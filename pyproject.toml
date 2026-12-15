@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 
 [build-system]
-requires = ["setuptools>=80,<82", "wheel"]
+requires = ["setuptools>=80,<85", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -55,7 +55,7 @@ rollout = [
 ]
 rl = [
   "verl==0.9.1",
-  "ray==2.55.1",
+  "ray==2.57.0",
   "tensordict==0.10.0",
   "datasets==4.0.0",
   "mathruler==0.1.0",
