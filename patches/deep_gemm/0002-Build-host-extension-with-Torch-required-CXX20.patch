@@ -1,0 +1,20 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Invariant Kernel Contributors <noreply@github.com>
+Date: Wed, 2 Sep 2026 11:42:25 +0800
+Subject: [PATCH] Build host extension with the C++20 required by pinned Torch
+
+Torch 2.13 headers reject C++17. This changes the host-extension language
+standard only; the JIT device compilation flags and kernel source are unchanged.
+
+diff --git a/setup.py b/setup.py
+--- a/setup.py
++++ b/setup.py
+@@ -25,7 +25,7 @@ DG_USE_LOCAL_VERSION = int(os.getenv('DG_USE_LOCAL_VERSION', '1')) == 1
+ DG_JIT_USE_RUNTIME_API = int(os.environ.get('DG_JIT_USE_RUNTIME_API', '0')) == 1
+ 
+ # Compiler flags
+-cxx_flags = ['-std=c++17', '-O3', '-fPIC', '-Wno-psabi', '-Wno-deprecated-declarations',
++cxx_flags = ['-std=c++20', '-O3', '-fPIC', '-Wno-psabi', '-Wno-deprecated-declarations',
+              f'-D_GLIBCXX_USE_CXX11_ABI={int(torch.compiled_with_cxx11_abi())}']
+ if DG_JIT_USE_RUNTIME_API:
+     cxx_flags.append('-DDG_JIT_USE_RUNTIME_API')

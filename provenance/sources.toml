@@ -1,0 +1,76 @@
+# Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
+# SPDX-License-Identifier: MIT
+
+schema_version = 1
+
+# Shared SM100 (B200) upstream & package provenance across all five supported
+# model families (Qwen/Qwen3.5-35B-A3B, google/gemma-4-26B-A4B-it,
+# Qwen/Qwen3.8-Flash-Next, Qwen/Qwen4-35B-A3B, and zai-org/GLM-5.3-BF16).
+# Per-model Hugging Face checkpoint revisions and shard SHA-256 pins are
+# enforced by tools/prepare_rl_assets.py and tools/checkpoints/*_verify_checkpoint.py;
+# [target] retains the full-file SHA-256 receipt for google/gemma-4-26B-A4B-it.
+[target]
+checkpoint = "google/gemma-4-26B-A4B-it"
+checkpoint_revision = "4d7ae4984b7db7de8f8457170b3f1a419ee76d52"
+gpu = "B200"
+sm = 100
+dtype = "bfloat16"
+rollout_tp = 1
+
+[target.files]
+"model-00001-of-00002.safetensors" = "1127684971bbca40465435a5cad69d67ad603bf5e61c6dfd5561fae4a3bcfdb3"
+"model-00002-of-00002.safetensors" = "aab47033e1e8a492ef8e581efae1cf36478d0433567e7729b3c1728bc8970db7"
+"model.safetensors.index.json" = "907826a6e46ff454272bd6db1fee629d5531a2303be22986d825a0871d7dc7a7"
+"config.json" = "ed0c1eb3633de771906e9ba004a44cc5635bcc06ee2062077c3d2e88a50707d3"
+"generation_config.json" = "d4226bbe3117d2d253ba4609720ba82c6c4ce4627a9a6ae05387c78983ac03de"
+"tokenizer.json" = "cc8d3a0ce36466ccc1278bf987df5f71db1719b9ca6b4118264f45cb627bfe0f"
+"tokenizer_config.json" = "9f4fec4b1dc6ecddf8f4a92e9caea5971c0e67d81309f3f9066a2bee8c362633"
+"processor_config.json" = "32bdf45d2ad4cc29a0822ddd157a182de76644f0419a6228d151495256e9813c"
+"chat_template.jinja" = "ae53464bf3be25802b3a5b37def7fd89667067d7577049b3b2d74c4d8de4c6d4"
+
+[upstream.vllm]
+repository = "https://github.com/vllm-project/vllm.git"
+version = "0.32.0"
+revision = "5df63a7203cdb9328d824a27b682e77c7b9928be"
+
+[upstream.verl]
+repository = "https://github.com/verl-project/verl.git"
+version = "0.9.1"
+revision = "1876b06d0a3e4e71e06230be10af14492ca8a75b"
+
+[upstream.transformers]
+repository = "https://github.com/huggingface/transformers.git"
+version = "5.19.0"
+revision = "c4c4605f961877852b89b97478536bb3a26b6fd1"
+
+[upstream.deep_gemm]
+repository = "https://github.com/deepseek-ai/DeepGEMM.git"
+revision = "559d79fb6994a58b8a15b4b93bf13ccc16edf247"
+
+[upstream.veomni]
+repository = "https://github.com/ByteDance-Seed/VeOmni.git"
+version = "0.1.12"
+revision = "3660a3249d6796d1e7577b424198b059c5cbc69d"
+
+[environment]
+python = ">=3.12,<3.13"
+torch = "2.13.0"
+triton = "3.7.1"
+cutlass_dsl = "4.7.1"
+quack_kernels = "0.6.5"
+flash_attn_4 = "4.0.0b39"
+flashinfer = "0.7.0.post1"
+ray = "2.55.1"
+accelerate = "1.14.0"
+pyarrow = "20.0.0"
+transferqueue = "0.1.12"
+liger_kernel = "0.8.5"
+deep_gemm_revision = "559d79fb6994a58b8a15b4b93bf13ccc16edf247"
+veomni_revision = "3660a3249d6796d1e7577b424198b059c5cbc69d"
+
+[exclusions]
+packed_qkv = true
+gemma4_hf_rl_sequence_packing = true
+tile_aligned_packing = true
+private_dependencies = true
+production_debug_telemetry = true

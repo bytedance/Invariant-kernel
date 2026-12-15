@@ -1,0 +1,17 @@
+# Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
+# SPDX-License-Identifier: MIT
+
+# Default owner for everything in the repository
+* @zzhhjjj @MonadMorph
+
+# Build, packaging, CI/CD, security, legal, and provenance surfaces
+/.github/ @zzhhjjj @MonadMorph
+/pyproject.toml @zzhhjjj @MonadMorph
+/uv.lock @zzhhjjj @MonadMorph
+/MANIFEST.in @zzhhjjj @MonadMorph
+/patches/ @zzhhjjj @MonadMorph
+/provenance/ @zzhhjjj @MonadMorph
+/tools/release/ @zzhhjjj @MonadMorph
+/SECURITY.md @zzhhjjj @MonadMorph
+/LICENSE.md @zzhhjjj @MonadMorph
+/NOTICE @zzhhjjj @MonadMorph

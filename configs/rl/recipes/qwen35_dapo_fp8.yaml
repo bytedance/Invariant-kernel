@@ -1,0 +1,25 @@
+# Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
+# SPDX-License-Identifier: MIT
+
+# Qwen3.5-35B-A3B FP8 W8A8 (0-ULP) on DAPO-Math-17k (8xB200 FSDP2, rollout TP1, 32K thinking, 100 steps).
+# Single-variable FP8 counterpart to recipes/qwen35_dapo.yaml (`invariant_veomni`).
+
+defaults:
+  - base
+  - models/qwen35
+  - datasets/dapo17k
+  - arms/invariant_veomni_fp8
+
+data:
+  max_response_length: 32768
+  apply_chat_template_kwargs:
+    enable_thinking: true
+
+actor_rollout_ref:
+  rollout:
+    max_model_len: 36864
+
+trainer:
+  experiment_name: qwen35_35b_dapo_invariant_veomni_fp8_100step
+  total_training_steps: 100
+  save_freq: -1

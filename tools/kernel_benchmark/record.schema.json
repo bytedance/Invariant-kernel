@@ -1,0 +1,272 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Kernel benchmark process receipt",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "manifest_sha256",
+    "arm",
+    "round",
+    "status",
+    "stage",
+    "case",
+    "cache_policy",
+    "scope"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "manifest_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "arm": {
+      "enum": [
+        "candidate",
+        "baseline"
+      ]
+    },
+    "round": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "status": {
+      "enum": [
+        "running",
+        "supported",
+        "measured",
+        "unsupported",
+        "failed",
+        "oom",
+        "timeout",
+        "budget_exceeded",
+        "gpu_contended"
+      ]
+    },
+    "stage": {
+      "type": "string"
+    },
+    "case": {
+      "type": "object"
+    },
+    "cache_policy": {
+      "enum": [
+        "cold_l2",
+        "hot"
+      ]
+    },
+    "scope": {
+      "type": "string"
+    },
+    "measurement": {
+      "type": "object",
+      "required": [
+        "samples_ms",
+        "cache",
+        "kernel_names",
+        "changed_input_graph",
+        "memory",
+        "timing_scope",
+        "invocations_per_sample",
+        "graph_exact_required"
+      ],
+      "properties": {
+        "samples_ms": {
+          "type": "array",
+          "minItems": 3,
+          "items": {
+            "type": "number"
+          }
+        },
+        "kernel_names": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string"
+          }
+        },
+        "changed_input_graph": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": [
+              "exact",
+              "equal",
+              "total"
+            ]
+          }
+        },
+        "cache": {
+          "type": "object",
+          "required": [
+            "policy",
+            "l2_bytes",
+            "flush_bytes"
+          ]
+        },
+        "memory": {
+          "type": "object",
+          "required": [
+            "pre_capture_allocated",
+            "capture_peak_allocated",
+            "post_capture_allocated",
+            "reserved_bytes",
+            "scope"
+          ],
+          "properties": {
+            "pre_capture_allocated": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "capture_peak_allocated": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "post_capture_allocated": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "reserved_bytes": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "pre_prepare_allocated": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "post_warmup_allocated": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "prepared_tensors_bytes": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "flush_buffer_bytes": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "pre_call_allocated": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "single_call_peak": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "single_input_bytes": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "output_bytes": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "saved_state_bytes": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "persistent_workspace_bytes": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "call_peak_delta_bytes": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "transient_bytes": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "active_peak_bytes": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "working_set_peak_bytes": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "timing_scope": {
+          "type": "string"
+        },
+        "invocations_per_sample": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4000
+        }
+      }
+    },
+    "output_contract": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": [
+          "shape",
+          "dtype"
+        ],
+        "properties": {
+          "shape": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "dtype": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "output_path": {
+      "type": "string"
+    },
+    "output_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "input_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "output_digest": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "output_validation": {
+      "enum": [
+        "saved_for_fidelity",
+        "streamed_for_fidelity",
+        "inline_fidelity",
+        "digest_only",
+        "output_budget_exceeded"
+      ]
+    }
+  },
+  "if": {
+    "properties": {
+      "status": {
+        "const": "measured"
+      }
+    }
+  },
+  "then": {
+    "required": [
+      "measurement",
+      "runtime",
+      "verified_files",
+      "loaded_sources",
+      "route",
+      "input_sha256",
+      "provider_file",
+      "output_contract",
+      "output_digest",
+      "output_validation"
+    ]
+  }
+}

@@ -1,0 +1,65 @@
+# Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
+# SPDX-License-Identifier: MIT
+
+# Qwen3.5-35B-A3B model profile (official HF snapshot on local NVMe).
+
+actor_rollout_ref:
+  model:
+    path: ./models/Qwen3.5-35B-A3B
+  rollout:
+    tensor_model_parallel_size: 1
+    gpu_memory_utilization: 0.75
+    max_num_seqs: 96
+    max_num_batched_tokens: 16384
+    enable_chunked_prefill: true
+    enable_prefix_caching: true
+    engine_kwargs:
+      vllm:
+        compilation_config:
+          cudagraph_mode: FULL_AND_PIECEWISE
+          cudagraph_capture_sizes: [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 256, 512, 768, 1024, 1536, 2048]
+
+# Per-arm model wiring applied by entry.rl.main after the arm layer and
+# stripped from the final resolved VeRL YAML.
+_arm_overrides:
+  invariant_veomni:
+    actor_rollout_ref:
+      rollout:
+        engine_kwargs:
+          vllm:
+            block_size: 128
+            mamba_cache_mode: align
+            mamba_ssm_cache_dtype: float32
+            prefix_match_unit: 128
+  invariant_veomni_fp8:
+    actor_rollout_ref:
+      model:
+        external_lib: invariant_kernel.integrations.veomni.verl_qwen3_5_fp8
+      rollout:
+        engine_kwargs:
+          vllm:
+            additional_config:
+              qwen35_fp8_w8a8: true
+    ray_kwargs:
+      ray_init:
+        runtime_env:
+          env_vars:
+            VERL_USE_EXTERNAL_MODULES: "invariant_kernel.integrations.veomni.verl_qwen3_5_fp8"
+  invariant_hf:
+    actor_rollout_ref:
+      model:
+        external_lib: invariant_kernel.integrations.verl.qwen3_5.verl
+        override_config:
+          attn_implementation: sdpa
+      rollout:
+        engine_kwargs:
+          vllm:
+            block_size: 128
+            mamba_cache_mode: align
+            mamba_ssm_cache_dtype: float32
+            prefix_match_unit: 128
+    ray_kwargs:
+      ray_init:
+        runtime_env:
+          env_vars:
+            VERL_USE_EXTERNAL_MODULES: "invariant_kernel.integrations.verl.qwen3_5.verl"

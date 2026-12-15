@@ -1,0 +1,16 @@
+include LICENSE.md NOTICE README.md SECURITY.md CONTRIBUTING.md
+recursive-include LICENSES *.txt
+recursive-include src *.py *.cu *.json *.md LICENSE.*
+
+prune .github
+prune configs
+prune docs
+prune entry
+prune examples
+prune experiments
+prune patches
+prune provenance
+prune tests
+prune tools
+exclude .gitignore ARCHITECTURE.md uv.lock
+global-exclude *.py[cod] __pycache__/* *.so *.cubin *.ptx

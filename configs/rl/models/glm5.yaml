@@ -1,0 +1,119 @@
+# Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
+# SPDX-License-Identifier: MIT
+
+# GLM-5.3 (zai-org/GLM-5.3-BF16, 744B MoE + MLA + DSA IndexShare) model profile.
+# Production 8x8 B200 topology (FSDP64 x EP8); rollout TP=8 fits one FP8 W8A8
+# replica inside a single 8xB200 node (~89 GiB/GPU weights). Explicit
+# kv_cache_dtype=bfloat16 prevents SM100 vLLM from overriding auto -> fp8_e4m3.
+#
+# 64-GPU Roofline-optimal actor memory/batching policy (see
+# tools/proofline/fsdp_offload_roofline.py):
+#   - enable_fsdp_offload=true (FSDP2 CPUOffloadPolicy) with param_offload=false
+#     and optimizer_offload=false keeps 744B sharded FP32 params/grads/optimizer
+#     states on CPU (~2.11 TiB/node RAM, ~120/133 GiB HBM, ~45 GiB HBM headroom).
+#   - On 64 GPUs, DAPO-32K (bs=64, n=8, M=2) yields ~68.8K tokens/GPU/mini-batch,
+#     so ppo_max_token_len_per_gpu=81920 stays in K=1 micro-batch/mini-batch
+#     (zero MB2_bwd_acc stall) even up to ~20.5K avg response length, well below
+#     T_mb_max (~113K tokens).
+#   - Rollout gpu_memory_utilization=0.88 + max_num_seqs=32 yields ~664K KV
+#     tokens/replica (exceeding the ~550K 32K DAPO peak with 0 KV preemptions)
+#     while keeping ~13.5 GiB colocated HBM headroom on B200 (178.35 GiB) for
+#     the colocated FSDP2+EP NCCL contexts (~5.0-5.4 GiB) during wake_up.
+
+trainer:
+  nnodes: 8
+  ray_wait_register_center_timeout: 1800
+
+actor_rollout_ref:
+  nccl_timeout: 1800
+  model:
+    path: ./models/GLM-5.3-BF16
+  actor:
+    use_kl_loss: false
+    ppo_max_token_len_per_gpu: 81920
+    ppo_infer_max_token_len_per_gpu: 81920
+  ref:
+    log_prob_max_token_len_per_gpu: 81920
+  rollout:
+    tensor_model_parallel_size: 8
+    expert_parallel_size: 8
+    gpu_memory_utilization: 0.88
+    max_num_seqs: 32
+    log_prob_max_token_len_per_gpu: 81920
+    disable_log_stats: false
+    prometheus:
+      enable: true
+    engine_kwargs:
+      vllm:
+        kv_cache_dtype: bfloat16
+        compilation_config:
+          cudagraph_mode: FULL_AND_PIECEWISE
+          cudagraph_capture_sizes: [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 256, 512, 768, 1024, 1536, 2048]
+
+# Per-arm model wiring applied by entry.rl.main after the arm layer and
+# stripped from the final resolved VeRL YAML.
+_arm_overrides:
+  native_veomni:
+    actor_rollout_ref:
+      actor:
+        veomni:
+          fsdp_size: 64
+          expert_parallel_size: 8
+          enable_fsdp_offload: true
+          param_offload: false
+          optimizer_offload: false
+          enable_async_activation_offload: false
+      ref:
+        veomni:
+          fsdp_size: 64
+          expert_parallel_size: 8
+          enable_fsdp_offload: true
+          param_offload: false
+  invariant_veomni:
+    actor_rollout_ref:
+      model:
+        external_lib: invariant_kernel.integrations.veomni.verl_glm5
+      actor:
+        veomni:
+          fsdp_size: 64
+          expert_parallel_size: 8
+          enable_fsdp_offload: true
+          param_offload: false
+          optimizer_offload: false
+          enable_async_activation_offload: false
+          dsa_attention_implementation: eager
+          dsa_indexer_implementation: eager
+      ref:
+        veomni:
+          fsdp_size: 64
+          expert_parallel_size: 8
+          enable_fsdp_offload: true
+          param_offload: false
+          dsa_attention_implementation: eager
+          dsa_indexer_implementation: eager
+      rollout:
+        engine_kwargs:
+          vllm:
+            # Invariant GLM-5.3 calls zero FlashInfer kernels (all MLA/indexer/MoE/linear
+            # ops are custom SM100 CuTe/DeepGEMM/Triton), so skip wasted startup autotuning.
+            kernel_config:
+              enable_flashinfer_autotune: false
+    ray_kwargs:
+      ray_init:
+        runtime_env:
+          env_vars:
+            VERL_USE_EXTERNAL_MODULES: "invariant_kernel.integrations.veomni.verl_glm5"
+  invariant_veomni_fp8:
+    actor_rollout_ref:
+      model:
+        external_lib: invariant_kernel.integrations.veomni.verl_glm5_fp8
+      rollout:
+        engine_kwargs:
+          vllm:
+            additional_config:
+              glm5_fp8_w8a8: true
+    ray_kwargs:
+      ray_init:
+        runtime_env:
+          env_vars:
+            VERL_USE_EXTERNAL_MODULES: "invariant_kernel.integrations.veomni.verl_glm5_fp8"

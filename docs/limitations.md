@@ -1,0 +1,142 @@
+<!-- Copyright (c) 2026 ByteDance Ltd. and/or its affiliates -->
+<!-- SPDX-License-Identifier: MIT -->
+
+# Limitations
+
+The invariance guarantee is forward-only: for the same weights and token, the
+selected-token log-probability recorded by vLLM rollout is bitwise equal to the
+one the HuggingFace/VeRL training forward computes. Backward produces
+mathematically correct gradients, not bitwise-reproducible ones.
+
+## Tested configurations
+
+Each configuration below was run as RL on 8 B200 GPUs (FSDP, rollout TP1), and
+every valid response token of every step was bitwise equal between rollout and
+training. A configuration that is not listed is not known to be invariant.
+
+| Setting | Gemma 4 | Qwen3.5 |
+| --- | :---: | :---: |
+| Reference recipe (Geo3K images for Gemma 4, DAPO-17K text for Qwen3.5) | ✓ | ✓ |
+| Rollout temperature 0.7 and 1.3 | ✓ | ✓ |
+| Different micro-batch sizes for actor, old log-prob and ref | ✓ | ✓ |
+| Dynamic batch size | ✓ | ✓ |
+| Batches mixing image and text-only prompts | ✓ | ✓ |
+| Checkpoint save and resume | ✓ | ✓ |
+| Validation during training | ✓ | ✓ |
+| Prompt lengths on attention-region, prefix-cache and state-block boundaries | ✓ | ✓ |
+| Shared prompt prefixes with KV-cache preemption | | ✓ |
+| Long prefills split across scheduler steps | | ✓ |
+| Prefix-cache block size 64 | | ✓ |
+| Attention region R256 | ✓ | |
+| CUDA Graph mode `PIECEWISE` | | ✓ |
+| Parameters stored in BF16 | | ✓ |
+| Left-truncated prompts | | ✓ |
+| Rollout `load_format: auto`, layer-by-layer weight publication | | ✓ |
+| Multiple PPO epochs and mini-batches, entropy bonus, KL in reward | ✓ | |
+| Opt-in FP8 W8A8 forward (`invariant_veomni_fp8`, `EP=1`, BF16 KV & STE backward) | | ✓ |
+
+For Qwen3.8, temperature other than 1 is verified at operator level only.
+For Qwen4-35B-A3B (`TP=1`, `FSDP=8`, `load_format: auto`), `8xB200` `0-ULP` RL is verified across Geo3K multimodal BF16 (`invariant_veomni`), Geo3K multimodal FP8 W8A8 (`invariant_veomni_fp8`), and DAPO pure-text BF16 (`invariant_veomni`), including the post-`(1604, 440)`-fix `10/10` BF16 & `10/10` FP8 Geo3K RL closure (`2348c5c`, [`experiments/2026-12-08_five_model_2348c5c_closeout`](../experiments/2026-12-08_five_model_2348c5c_closeout/report.md)); `TP=2/4` `K=8` EP-tree rollout is out of scope for the current release.
+For GLM-5.3 (`744B`, `TP=8 + EP=8` rollout, `FSDP32 × EP8` with `enable_fsdp_offload=true`), `32xB200` FP8 W8A8 DAPO RL `0-ULP` is verified across 4K-response Run v2 (`5/5` steps), Run v3 (`3/3` steps, `873,838/873,838` tokens), `7ebd90b` (`1,818,180/1,818,180` tokens), and `2348c5c` 32K-response (`3/3` steps, `8,738,028/8,738,028` Step-0 tokens), alongside `8xB200` Tier-B `TP=1` and `TP=8+EP=8` `0-ULP` RL.
+
+## Unsupported
+
+These are rejected at startup.
+
+| Setting | Reason |
+| --- | --- |
+| Rollout `top_p < 1`, `top_k > 0` | The rollout records the truncated distribution, which training does not score. |
+| `logprobs_mode` other than `processed_logprobs`; temperature `<= 0` | Training scores the temperature-scaled distribution. |
+| Ulysses sequence parallel, fused kernels, and `invariant_hf` / Gemma 4 legacy Triton sequence packing (`use_remove_padding`) | Ulysses SP and fused kernels are rejected on all models; `invariant_hf` RL stays dense/right-padded (`use_remove_padding: false`) and Gemma 4 legacy Triton packing fails closed (pure-VeOmni RL runs `use_remove_padding: true`). |
+| Speculative decoding | Advances GDN state outside the fixed chunk grid. |
+| Gemma 4 chunked prefill | Not supported by the attention contract. |
+| Qwen3.5 CUDA Graph mode `FULL_DECODE_ONLY` | Only `FULL_AND_PIECEWISE` and `PIECEWISE` are supported. |
+| vLLM Model Runner V1 for Qwen3.5 / Qwen3.8 / Qwen4-35B-A3B | Retired; Model Runner V2 is required and V1 is rejected at startup (`gdn_v2_common.assert_v2_model_runner`). |
+
+*Note on sequence packing (`use_remove_padding`):* SM100
+sequence packing preserves logical position-0 reduction origins across pure-VeOmni
+RL (`configs/rl/arms/invariant_veomni.yaml`, `use_remove_padding: true` across
+Qwen3.5, Qwen3.8, Qwen4-35B-A3B, and GLM-5.3; `203/203` `0-ULP` RL steps verified
+in the `2348c5c` closeout alongside standalone varlen SFT across all five models).
+By contrast, `invariant_hf` (`configs/rl/arms/invariant_hf.yaml`, used by Gemma 4
+HF/FSDP2 RL) remains dense/right-padded (`use_remove_padding: false`), and Gemma 4
+legacy Triton sequence packing continues to fail closed at startup (as tracked in
+the **Unsupported** table above).
+
+## Design and performance limits
+
+- **Hardware and versions.** B200 (SM100), BF16 default plus opt-in SM100 FP8 W8A8
+  (`E4M3` `1x128` act / `128x128` weight packed `INT32` UE8M0 forward with BF16 KV cache and BF16
+  STE backward: Qwen3.5 `EP=1` RL-qualified, Qwen4-35B-A3B `TP=1` / `EP=1` 8-GPU Geo3K multimodal
+  RL verified through `10/10` post-fix closure on `2348c5c`, Qwen3.8 `EP in {1,2,4,8}` / TP4
+  rollout operator-qualified with 8-GPU Geo3K RL verified through `10/10` + `30/30` `0-ULP` on
+  `2348c5c` [`596,471` FP8 Step-0 tokens], and GLM-5.3 `EP in {1,4,8}` / `TP=EP` rollout
+  operator-qualified with 32-GPU 4K & 32K `0-ULP` RL verified [`3/3` steps, `8,738,028` Step-0
+  tokens on `2348c5c`]); every dependency is
+  pinned ([environment](environment.md)). Another vLLM, FlashInfer, DeepGEMM,
+  CUTLASS DSL or FA4 build must be re-verified. Hardware schedules dispatch
+  through `kernels.common.arch.sm_capability()` rather than environment variables.
+- **Gemma 4 causal-only text attention.** Gemma 4 text global and sliding-window layers execute pure causal attention
+  (accepting and ignoring `mm_token_type_ids=None` in HF/VeRL and keeping
+  `supports_mm_prefix() -> True` while stripping `mm_req_doc_ranges=None` in
+  vLLM), while the 27-layer ViT vision tower retains bidirectional patch
+  self-attention. The Geo3K reference recipe (`10/10` steps `0-ULP`, `685,817`
+  tokens) is verified on `4b47d5e`
+  ([closeout report](../experiments/2026-12-08_five_model_2348c5c_closeout/report.md)).
+- **Fixed attention regions.** The region size (`R = 512`) is frozen in
+  Python/model configuration and shared by prefill, decode and training forward
+  ([knobs](implementation/knobs.md)). Decode splits depend only on sequence
+  length, not on batch occupancy.
+- **Long-sequence and sliding-window attention.** On SM100, Qwen3.5 FA4
+  virtual-split prefill matches or beats stock FA4 through `16K` and sits within
+  `1.02x–1.06x` at `262K` (decode passes `24/24` fast cells vs FA4 and `22/24`
+  vs FlashInfer on `2348c5c`). Gemma 4 SWA rollout prefill stays on its deterministic `KV=32 / R=128`
+  contract floor (`1.03x–1.26x` vs non-invariant FlashInfer, `< 0.006%` of an RL
+  step).
+- **GDN.** On SM100 (B200), Qwen3.5, Qwen3.8, and Qwen4-35B-A3B default unconditionally to
+  **Causal-WY (`C = 64`)**:
+  3-stage `tcgen05` WY prefill (`kernels/gdn/causal_wy_prefill.py`) and Zero-TMEM
+  `mma.sync.m16n8k16.bf16` paged decode (`kernels/gdn/causal_wy_decode.py`) with inline
+  `j == 63` commit (eliminating outside-graph `layer_batched_resync`, compacting SM100
+  `MambaSpec` from 3 to 2 payloads, enabling default `enable_chunked_prefill=True`, and
+  achieving `47/48` Q35, `45/48` Q38, and `47/48` Qwen4-35B `lat_ok` vs `fla_gdn` on `2348c5c`).
+  SM100 CuTe DSL backward (`kernels/gdn/cute_bwd/` + `kernels/gdn/sm100_backward.py`) is
+  the default backward route; legacy CPR (`state_mode="pool"`) is retained only for
+  non-SM100 GPUs and explicit fallback calls.
+- **TP4.** Qwen3.8's fixed-tree all-reduce (shared `SymmetricMemory` NVLink P2P
+  via `src/invariant_kernel/integrations/vllm/symm_p2p.py`) costs about 2.5%
+  of a decode step.
+- **Expert Parallelism (`EP > 1`).** Topology-invariant `0-ULP` All-to-All EP
+  (`common/moe/ep_all2all.py` for intra-node NVLink 5 `SymmP2P v3` +
+  `common/moe/ep_hier_all2all.py` for cross-node 2-level hierarchical rail IB +
+  NVLink 5) is wired on VeOmni for Qwen3.8 (`E=512`, `EP=2/4/8/16/32`,
+  `ep_tree_leaves in {0, 4, 8}`), Qwen3.5 (`E=256`, `EP=2/4/8`,
+  `ep_tree_leaves=0`), Qwen4-35B-A3B (`E=256, K=8, I=512`, `EP in {1, 4, 8}`,
+  `ep_tree_leaves=0` at `TP=1`; `EP=1` is optimal on `1x8xB200` SFT), and
+  GLM-5.3 (`E=256`, `K=8`, FP8 W8A8 `EP=1/4/8`,
+  canonical `tp_tree_leaves=ep_tree_leaves in {1, 2, 4, 8}` matching vLLM
+  `TP=EP`). Operator-level multi-GPU / multi-node
+  `EP=1 == EP=2 == EP=4 == EP=8 == EP=16 == EP=32` parity and `8x–32xB200`
+  VeOmni SFT sweeps are separate from full end-to-end RL Stage 4 Gate 1 matrix
+  entries above.
+- **Qwen4-35B-A3B (`qwen4_moe`, `Qwen4MoeForConditionalGeneration`, `40L`, `E=256, K=8`).**
+  Runs via the zero-upgrade runtime bridge on pinned `transformers==5.19.0`,
+  `vllm==0.32.0+batchinvariant1`, `veomni==0.1.12`, and `verl==0.9.1`.
+  Rollout is qualified at `TP=1` (`VLLM_COMPILE mode=3` + `FULL_AND_PIECEWISE`,
+  `cpu_offload_gb=48` for `38.15 GiB` frozen BF16 PLE at `ple_layer_ids=[2]`) in
+  both BF16 and opt-in FP8 W8A8 (`additional_config.qwen4_fp8_w8a8=true`).
+  Because VeOmni actor publication uses `export_trainable_only=True` (omitting
+  frozen PLE and 27L ViT weights from refit), `actor_rollout_ref.rollout.load_format: auto`
+  is mandatory. Single-node `8xB200` `FSDP=8, EP=1` BF16 & FP8 W8A8 Geo3K multimodal
+  RL (`10/10` steps `0-ULP` each on `2348c5c`,
+  [`experiments/2026-12-08_five_model_2348c5c_closeout`](../experiments/2026-12-08_five_model_2348c5c_closeout/report.md)) and DAPO pure-text BF16 RL are verified; `TP=2/4` `K=8` EP-tree
+  rollout is out of scope for the current release. See
+  [Qwen4-35B-A3B](implementation/qwen38.md#qwen4-35b-a3b-in-place-parameterization--zero-upgrade-bridge).
+- **GLM-5.3 (`GlmMoeDsaForCausalLM`, `744B` / `78L` / `E=256, K=8` / MLA+DSA).**
+  SM100 `0-ULP` FP8 W8A8 rollout (`vLLM TP=4/8 + EP=4/8`, BF16 KV cache,
+  `VLLM_COMPILE (mode=3) + FULL_AND_PIECEWISE`) and VeOmni FSDP2 × EP training
+  (`enable_fsdp_offload=true` for both 32-GPU and 64-GPU 744B) require matching
+  `rollout.expert_parallel_size == rollout.tensor_model_parallel_size` when
+  `rollout_tp > 1` (fail-closed in `integrations/veomni/main_ppo.py`); see
+  [GLM-5.3](implementation/glm5.md).
+- **Backward.** Not bitwise reproducible across batches.

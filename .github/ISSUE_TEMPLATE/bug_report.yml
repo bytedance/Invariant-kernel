@@ -1,0 +1,80 @@
+# Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
+# SPDX-License-Identifier: MIT
+
+name: Bug Report
+description: Report a 0-ULP rollout-vs-training discrepancy, kernel runtime error, or integration bug.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue in **Invariant Kernel**! Please do **not** report security vulnerabilities in public issues (see our [Security Policy](https://github.com/bytedance/Invariant-kernel/security/policy)).
+
+  - type: input
+    id: summary
+    attributes:
+      label: Summary
+      description: One-sentence summary of the issue.
+      placeholder: "e.g., 0-ULP diff > 0 on Qwen3.5-35B-A3B with FP8 W8A8 at seq_len=32769"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: usage_mode
+    attributes:
+      label: Usage Mode
+      description: Which entry point or integration surface were you using?
+      options:
+        - Drop-in vLLM
+        - Drop-in HF or VeOmni
+        - Standalone `ops` or `nn`
+        - VeRL RL
+        - Environment & Bootstrap
+    validations:
+      required: true
+
+  - type: input
+    id: model_precision
+    attributes:
+      label: Model & Precision
+      description: Official model ID (or custom geometry) and precision mode (`BF16` or `FP8 W8A8`).
+      placeholder: "e.g., Qwen/Qwen3.5-35B-A3B (BF16)"
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Hardware & Environment
+      description: |
+        GPU model / SM capability (e.g., NVIDIA B200 SM100), NVIDIA driver & CUDA version, and output of `bash tools/init_rl_node.sh --model <model> --dataset <dataset> --check` or `pip list`.
+      placeholder: |
+        - GPU: 8x NVIDIA B200 (SM100)
+        - Driver / CUDA: 580.xx / CUDA 13.0
+        - Python / PyTorch / vLLM: 3.12 / torch 2.13.0 / vllm 0.32.0
+        - init_rl_node.sh --check or pip list output:
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Minimal Reproduction & 0-ULP Diff / Traceback
+      description: |
+        Minimal self-contained command or Python snippet (`--tiny-random` or tensor shapes/seed) plus the exact `0-ULP` diff metric or traceback.
+      placeholder: |
+        ```python
+        # Paste minimal reproducer or CLI command + full traceback / 0-ULP diff output
+        ```
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_vs_actual
+    attributes:
+      label: Expected vs. Actual Behavior
+      description: What behavior or bit-exact invariant did you expect, and what happened instead?
+    validations:
+      required: true

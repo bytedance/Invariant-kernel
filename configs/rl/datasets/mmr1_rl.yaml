@@ -1,0 +1,35 @@
+# Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
+# SPDX-License-Identifier: MIT
+
+# MMR1-RL multimodal math RL dataset (prepared via tools/prepare_rl_assets.py dataset mmr1_rl).
+# Default subset contract: --filter-policy rule-gradable, deterministic seed=0 downsample to
+# 2,560 train rows (40 steps/epoch @ bs=64), max_pixels=1,572,864 (<=1,536 Qwen3.5 visual tokens),
+# and 1% relative tolerance for unspecified decimals in entry/rl/datasets/mmr1.py.
+
+data:
+  train_files: ./data/mmr1_rl/train.parquet
+  val_files: ./data/mmr1_rl/input-check.parquet
+  train_batch_size: 64
+  max_prompt_length: 2048
+  max_response_length: 32768
+  apply_chat_template_kwargs:
+    enable_thinking: true
+
+actor_rollout_ref:
+  actor:
+    ppo_mini_batch_size: 32
+    # Freezes ViT encoder backbone; Qwen3.5 keeps visual.merger unfrozen on both native & invariant arms.
+    freeze_vision_tower: true
+  rollout:
+    max_num_seqs: 96
+    max_num_batched_tokens: 24576
+    max_model_len: 36864
+
+reward:
+  custom_reward_function:
+    path: entry/rl/datasets/mmr1.py
+    name: compute_boxed_score
+
+trainer:
+  total_epochs: 5
+  save_freq: -1

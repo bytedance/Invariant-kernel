@@ -1,0 +1,48 @@
+# Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
+# SPDX-License-Identifier: MIT
+
+# Arm 4: Native VeOmni FSDP2 + stock vLLM 0.32.0 + Score Centering
+# (Marek & Ryabinin 2026-09, arXiv:2609.20807; bypass_pg_sc with Top-K=128
+# head + modeled tail correction).
+# Inherits arms/native_veomni verbatim (zero invariant_kernel operators or
+# vLLM plugins); differs strictly in score-centering rollout correction,
+# actor policy_loss, vLLM top-K logprob capture, and VERL_USE_EXTERNAL_MODULES.
+
+extends:
+  - arms/native_veomni
+
+algorithm:
+  rollout_correction:
+    bypass_mode: true
+    rollout_is: null
+    rollout_is_threshold: 2.0
+    rollout_is_batch_normalize: false
+    rollout_rs: null
+    rollout_rs_threshold: null
+    loss_type: reinforce
+
+actor_rollout_ref:
+  actor:
+    policy_loss:
+      loss_mode: score_centering
+      rollout_correction:
+        bypass_mode: true
+        rollout_is: null
+        rollout_is_threshold: 2.0
+        rollout_is_batch_normalize: false
+        rollout_rs: null
+        rollout_rs_threshold: null
+        loss_type: reinforce
+  rollout:
+    custom:
+      score_centering: true
+      score_centering_topk: 128
+    engine_kwargs:
+      vllm:
+        max_logprobs: 128
+
+ray_kwargs:
+  ray_init:
+    runtime_env:
+      env_vars:
+        VERL_USE_EXTERNAL_MODULES: "invariant_kernel.integrations.veomni.verl_default,invariant_kernel.integrations.verl.score_centering"

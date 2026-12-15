@@ -1,0 +1,164 @@
+# Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
+# SPDX-License-Identifier: MIT
+
+# Shared VeRL 0.9.1 + 8-GPU FSDP2 baseline for all composable RL recipes.
+# Engine/operator arm selection lives strictly in configs/rl/arms/*.yaml.
+
+data:
+  train_files: null
+  val_files: null
+  train_batch_size: 64
+  max_prompt_length: 1024
+  max_response_length: 2048
+  dataloader_num_workers: 4
+  shuffle: false
+  filter_overlong_prompts: false
+  truncation: error
+  seed: 42
+  apply_chat_template_kwargs:
+    enable_thinking: false
+
+actor_rollout_ref:
+  hybrid_engine: true
+  nccl_timeout: 600
+  model:
+    path: null
+    external_lib: null
+    enable_gradient_checkpointing: true
+    enable_activation_offload: false
+    use_liger: false
+    override_config: {}
+  actor:
+    ppo_mini_batch_size: 32
+    ppo_micro_batch_size_per_gpu: null
+    use_dynamic_bsz: true
+    ppo_max_token_len_per_gpu: 131072
+    ppo_infer_max_token_len_per_gpu: 262144
+    use_kl_loss: true
+    kl_loss_coef: 0.001
+    kl_loss_type: low_var_kl
+    entropy_coeff: 0.0
+    calculate_entropy: false
+    clip_ratio: 0.2
+    clip_ratio_low: 0.2
+    clip_ratio_high: 0.2
+    loss_agg_mode: token-mean
+    ppo_epochs: 1
+    freeze_vision_tower: true
+    optim:
+      optimizer: adamw
+      lr: 3.0e-6
+      betas: [0.9, 0.999]
+      weight_decay: 0.01
+      clip_grad: 1.0
+      lr_scheduler_type: constant
+      lr_warmup_steps: 0
+      lr_warmup_steps_ratio: 0.0
+      total_training_steps: -1
+  ref:
+    log_prob_micro_batch_size_per_gpu: null
+    log_prob_use_dynamic_bsz: true
+    log_prob_max_token_len_per_gpu: 262144
+  rollout:
+    name: vllm
+    n: 8
+    tensor_model_parallel_size: 1
+    gpu_memory_utilization: 0.75
+    free_cache_engine: true
+    temperature: 1.0
+    top_p: 1.0
+    top_k: -1
+    max_num_seqs: 64
+    max_num_batched_tokens: 16384
+    max_model_len: 4096
+    prompt_length: ${data.max_prompt_length}
+    response_length: ${data.max_response_length}
+    enable_chunked_prefill: true
+    enable_prefix_caching: true
+    logprobs_mode: processed_logprobs
+    calculate_log_probs: true
+    enforce_eager: false
+    log_prob_micro_batch_size_per_gpu: null
+    log_prob_use_dynamic_bsz: true
+    log_prob_max_token_len_per_gpu: 262144
+    engine_kwargs:
+      vllm:
+        mm_processor_cache_gb: 0
+    val_kwargs:
+      n: 1
+      do_sample: false
+      temperature: 0.0
+      top_p: 1.0
+      top_k: -1
+
+algorithm:
+  adv_estimator: grpo
+  norm_adv_by_std_in_grpo: true
+  use_kl_in_reward: false
+  rollout_correction:
+    bypass_mode: false
+    rollout_is: null
+    rollout_is_threshold: 2.0
+    rollout_is_batch_normalize: false
+    rollout_rs: null
+    rollout_rs_threshold: null
+    loss_type: ppo_clip
+
+reward:
+  num_workers: 8
+  reward_manager:
+    source: register
+    name: naive
+  custom_reward_function:
+    path: null
+    name: null
+
+transfer_queue:
+  enable: true
+
+trainer:
+  use_v1: true
+  v1:
+    trainer_mode: sync
+  project_name: invariant_kernel
+  experiment_name: default
+  nnodes: 1
+  n_gpus_per_node: 8
+  total_epochs: 30
+  total_training_steps: null
+  save_freq: -1
+  max_actor_ckpt_to_keep: 1
+  max_critic_ckpt_to_keep: 1
+  test_freq: -1
+  val_before_train: false
+  balance_batch: true
+  resume_mode: disable
+  resume_from_path: null
+  default_local_dir: ./outputs/${trainer.experiment_name}/checkpoints
+  logger:
+    - console
+    - file
+
+ray_kwargs:
+  ray_init:
+    num_cpus: null
+    runtime_env:
+      env_vars:
+        PYTHONNOUSERSITE: "1"
+        HF_HUB_OFFLINE: "1"
+        TRANSFORMERS_OFFLINE: "1"
+        TOKENIZERS_PARALLELISM: "false"
+        OMP_NUM_THREADS: "1"
+        XDG_CACHE_HOME: "~/.cache/invariant_kernel/rl_cache"
+        TRITON_CACHE_DIR: "~/.cache/invariant_kernel/rl_cache/triton"
+        TORCHINDUCTOR_CACHE_DIR: "~/.cache/invariant_kernel/rl_cache/inductor"
+        CUTE_DSL_CACHE_DIR: "~/.cache/invariant_kernel/rl_cache/cute_dsl"
+        CUDA_CACHE_PATH: "~/.cache/invariant_kernel/rl_cache/cuda"
+        QUACK_CACHE_ENABLED: "1"
+        QUACK_CACHE_DIR: "~/.cache/invariant_kernel/rl_cache/quack"
+        DG_JIT_CACHE_DIR: "~/.cache/invariant_kernel/rl_cache/deepgemm"
+        FLASH_ATTENTION_CUTE_DSL_CACHE_ENABLED: "1"
+        FLASH_ATTENTION_CUTE_DSL_CACHE_DIR: "~/.cache/invariant_kernel/rl_cache/fa4_cute"
+        VLLM_CACHE_ROOT: "~/.cache/invariant_kernel/rl_cache/vllm"
+        WANDB_DIR: "~/.cache/invariant_kernel/rl_cache/wandb"
+        VERL_FILE_LOGGER_ROOT: "~/.cache/invariant_kernel/rl_cache/file_logger"

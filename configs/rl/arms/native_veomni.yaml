@@ -1,0 +1,85 @@
+# Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
+# SPDX-License-Identifier: MIT
+
+# Native VeOmni FSDP2 + stock vLLM 0.32.0 baseline arm.
+# Zero invariant_kernel training hooks or vLLM plugins are active.
+
+model_engine: veomni
+
+actor_rollout_ref:
+  model:
+    external_lib: invariant_kernel.integrations.veomni.verl_default
+    use_remove_padding: true
+    use_fused_kernels: true
+  actor:
+    _target_: verl.workers.config.VeOmniActorConfig
+    strategy: veomni
+    use_remove_padding: true
+    use_fused_kernels: true
+    use_torch_compile: false
+    optim:
+      _target_: verl.workers.config.VeOmniOptimizerConfig
+    veomni:
+      _target_: verl.workers.config.VeOmniEngineConfig
+      strategy: veomni
+      fsdp_size: 8
+      ulysses_parallel_size: 1
+      expert_parallel_size: 1
+      param_offload: true
+      optimizer_offload: true
+      mixed_precision: true
+      enable_full_shard: true
+      use_remove_padding: true
+      forward_prefetch: true
+      use_torch_compile: false
+      seed: 42
+      attn_implementation: veomni_flash_attention_4
+      moe_implementation: fused_quack
+      rms_norm_implementation: eager
+      rotary_pos_emb_implementation: eager
+      rms_norm_gated_implementation: fla
+      causal_conv1d_implementation: fla
+      chunk_gated_delta_rule_implementation: fla
+      cross_entropy_loss_implementation: liger_kernel
+      router_replay:
+        _target_: verl.workers.config.EngineRouterReplayConfig
+        mode: disabled
+  ref:
+    _target_: verl.workers.config.VeOmniActorConfig
+    strategy: veomni
+    use_remove_padding: true
+    use_torch_compile: false
+    veomni:
+      _target_: verl.workers.config.VeOmniEngineConfig
+      strategy: veomni
+      fsdp_size: 8
+      ulysses_parallel_size: 1
+      expert_parallel_size: 1
+      param_offload: true
+      forward_only: true
+      mixed_precision: true
+      enable_full_shard: true
+      use_remove_padding: true
+      forward_prefetch: true
+      use_torch_compile: false
+      seed: 42
+      attn_implementation: veomni_flash_attention_4
+      moe_implementation: fused_quack
+      rms_norm_implementation: eager
+      rotary_pos_emb_implementation: eager
+      rms_norm_gated_implementation: fla
+      causal_conv1d_implementation: fla
+      chunk_gated_delta_rule_implementation: fla
+      cross_entropy_loss_implementation: liger_kernel
+      router_replay:
+        _target_: verl.workers.config.EngineRouterReplayConfig
+        mode: disabled
+
+ray_kwargs:
+  ray_init:
+    runtime_env:
+      env_vars:
+        VLLM_BATCH_INVARIANT: "0"
+        VLLM_PLUGINS: ""
+        VERL_USE_EXTERNAL_MODULES: "invariant_kernel.integrations.veomni.verl_default"
+        VERL_USE_EXTERNAL_PLUGINS: "none"

@@ -1,0 +1,45 @@
+# Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
+# SPDX-License-Identifier: MIT
+
+name: Feature Request
+description: Propose support for a new model, SM100 kernel, framework integration, or documentation example.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      description: Which part of Invariant Kernel does this request apply to?
+      options:
+        - New Model Support
+        - New SM100 Kernel
+        - Framework Integration
+        - Docs & Examples
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem & Use Case
+      description: Describe the model, workload, or workflow you want to enable and why current primitives or adapters do not cover it.
+      placeholder: "e.g., Supporting <model-id> on 8x B200 for on-policy GRPO with sequence packing..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed API or Behavior
+      description: Sketch the desired CLI flag, Python API (`invariant_kernel.ops` / `nn` / adapter), or operator contract.
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional Context
+      description: Relevant Hugging Face model links, upstream PRs, target sequence lengths / batch sizes, or benchmark baselines.
+    validations:
+      required: false

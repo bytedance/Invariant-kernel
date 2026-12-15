@@ -1,0 +1,37 @@
+# Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
+# SPDX-License-Identifier: MIT
+
+# GLM-5.3 BF16 control (0-ULP) on DAPO-Math-17k for 4x8 B200 (32 GPUs, FSDP32 x EP8,
+# rollout TP8 x 4 replicas, 32K thinking). Dedicated 32-GPU counterpart to the 64-GPU
+# default recipe recipes/glm5_dapo.yaml; uses the Roofline-verified 32-GPU K=2
+# micro-batch cap (69632 tokens/GPU) under FSDP2 CPU offload.
+
+defaults:
+  - base
+  - models/glm5
+  - datasets/dapo17k
+  - arms/invariant_veomni
+
+data:
+  max_response_length: 32768
+  apply_chat_template_kwargs:
+    enable_thinking: true
+
+actor_rollout_ref:
+  actor:
+    ppo_max_token_len_per_gpu: 69632
+    ppo_infer_max_token_len_per_gpu: 69632
+    veomni:
+      fsdp_size: 32
+  ref:
+    log_prob_max_token_len_per_gpu: 69632
+    veomni:
+      fsdp_size: 32
+  rollout:
+    max_model_len: 36864
+    log_prob_max_token_len_per_gpu: 69632
+
+trainer:
+  nnodes: 4
+  experiment_name: glm5_dapo_32gpu
+  save_freq: -1

@@ -1,0 +1,33 @@
+# Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
+# SPDX-License-Identifier: MIT
+
+# Gemma 4 26B-A4B-it model profile (official HF snapshot on local NVMe).
+# Chunked prefill stays disabled per docs/limitations.md.
+
+actor_rollout_ref:
+  model:
+    path: ./models/gemma-4-26B-A4B-it
+  rollout:
+    tensor_model_parallel_size: 1
+    gpu_memory_utilization: 0.75
+    max_num_seqs: 64
+    max_num_batched_tokens: 8192
+    enable_chunked_prefill: false
+    enable_prefix_caching: true
+
+_arm_overrides:
+  invariant_hf:
+    actor_rollout_ref:
+      model:
+        external_lib: invariant_kernel.integrations.verl.gemma4.verl
+        override_config:
+          text_config:
+            allow_global_per_layer_attribute_access: true
+      actor:
+        fsdp_config:
+          param_offload: true
+    ray_kwargs:
+      ray_init:
+        runtime_env:
+          env_vars:
+            VERL_USE_EXTERNAL_MODULES: "invariant_kernel.integrations.verl.gemma4.verl"

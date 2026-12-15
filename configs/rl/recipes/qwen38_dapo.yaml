@@ -1,0 +1,17 @@
+# Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
+# SPDX-License-Identifier: MIT
+
+# Qwen3.8-Flash-Next on DAPO-Math-17k (4x8 B200 FSDP32, rollout TP4).
+
+defaults:
+  - base
+  - models/qwen38
+  - datasets/dapo17k
+  - arms/invariant_veomni
+
+data:
+  apply_chat_template_kwargs:
+    enable_thinking: true
+
+trainer:
+  experiment_name: qwen38_dapo

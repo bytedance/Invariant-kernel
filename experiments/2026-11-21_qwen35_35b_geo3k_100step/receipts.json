@@ -1,0 +1,231 @@
+{
+  "schema_version": 1,
+  "arms": {
+    "arm1_native_veomni": {
+      "arm": "native_veomni",
+      "assets": {
+        "default_local_dir": "./outputs/qwen35_35b_geo3k_native_veomni_100step/checkpoints",
+        "model_path": "./models/Qwen3.5-35B-A3B",
+        "reward_name": "compute_boxed_score",
+        "reward_path": "entry/rl/datasets/geo3k.py",
+        "train_files": "./data/geo3k/train.parquet",
+        "val_files": "./data/geo3k/test.parquet"
+      },
+      "created_at_utc": "2026-11-21T07:15:17.589724+00:00",
+      "dry_run": false,
+      "git": {
+        "dirty": true,
+        "revision": "f338ea566bdec46fc9ab848c82e4bd377f297091"
+      },
+      "launch_dir": "./outputs/qwen35_35b_geo3k_native_veomni_100step/launches/20261121T071517Z-14924d2d53",
+      "launch_id": "20261121T071517Z-14924d2d53",
+      "layers": [
+        {
+          "name": "base",
+          "path": "configs/rl/base.yaml",
+          "sha256": "163bf93ac2a49510523f1cd5c8502eff6bb1d5702be822bce886f1296781e009"
+        },
+        {
+          "name": "models/qwen35",
+          "path": "configs/rl/models/qwen35.yaml",
+          "sha256": "89f65ff9ce572a2badb3a03b4aec13551f4ce6af25cedf06e9d0b7d9acc8ef4b"
+        },
+        {
+          "name": "datasets/geo3k",
+          "path": "configs/rl/datasets/geo3k.yaml",
+          "sha256": "5672d8a2863e3dee9e0c8ef3e8d1c50a3e779d3baf68e0892f182d6228947e32"
+        },
+        {
+          "name": "arms/native_veomni",
+          "path": "configs/rl/arms/native_veomni.yaml",
+          "sha256": "f24d3af4fc6f9481bdc1fd2c6b45ada7e2da8e47ae2d5409043c6a5d22e6e4d7"
+        }
+      ],
+      "mode": "launch",
+      "model_engine": "veomni",
+      "overrides": {
+        "arm": "native_veomni",
+        "experiment_name": "qwen35_35b_geo3k_native_veomni_100step",
+        "set": {
+          "trainer.logger": [
+            "console",
+            "wandb"
+          ],
+          "trainer.total_training_steps": 100
+        }
+      },
+      "recipe": {
+        "path": "configs/rl/recipes/qwen35_geo3k.yaml",
+        "sha256": "e8778a4d19cc4f7fdd5b27f901c5579aaf6eda9b398f18bf9afefdbfdee4dc22"
+      },
+      "resolved_sha256": "ca09c2c3c68e9575300632cde94a514087155c61a532e03521067d68334bf532",
+      "runtime_packages": {
+        "omegaconf": "2.3.1",
+        "pyyaml": "6.0.3",
+        "ray": "2.55.1",
+        "torch": "2.13.0",
+        "transformers": "5.19.0",
+        "veomni": "0.1.12",
+        "verl": "0.9.1",
+        "vllm": "0.32.0"
+      },
+      "schema_version": 1,
+      "validation": {
+        "checked_paths": true,
+        "checked_verl_schema": true,
+        "ok": true
+      }
+    },
+    "arm2_invariant_veomni": {
+      "arm": "invariant_veomni",
+      "assets": {
+        "default_local_dir": "./outputs/qwen35_35b_geo3k_invariant_veomni_100step/checkpoints",
+        "model_path": "./models/Qwen3.5-35B-A3B",
+        "reward_name": "compute_boxed_score",
+        "reward_path": "entry/rl/datasets/geo3k.py",
+        "train_files": "./data/geo3k/train.parquet",
+        "val_files": "./data/geo3k/test.parquet"
+      },
+      "created_at_utc": "2026-11-21T10:17:08.946452+00:00",
+      "dry_run": false,
+      "git": {
+        "dirty": null,
+        "revision": null
+      },
+      "launch_dir": "./outputs/qwen35_35b_geo3k_invariant_veomni_100step/launches/20261121T101708Z-7a740c5c1d",
+      "launch_id": "20261121T101708Z-7a740c5c1d",
+      "layers": [
+        {
+          "name": "base",
+          "path": "configs/rl/base.yaml",
+          "sha256": "163bf93ac2a49510523f1cd5c8502eff6bb1d5702be822bce886f1296781e009"
+        },
+        {
+          "name": "models/qwen35",
+          "path": "configs/rl/models/qwen35.yaml",
+          "sha256": "89f65ff9ce572a2badb3a03b4aec13551f4ce6af25cedf06e9d0b7d9acc8ef4b"
+        },
+        {
+          "name": "datasets/geo3k",
+          "path": "configs/rl/datasets/geo3k.yaml",
+          "sha256": "5672d8a2863e3dee9e0c8ef3e8d1c50a3e779d3baf68e0892f182d6228947e32"
+        },
+        {
+          "name": "arms/invariant_veomni",
+          "path": "configs/rl/arms/invariant_veomni.yaml",
+          "sha256": "0ed7488e1965a6a276e3f4241f734b6855c218d78644cd229438e31405fb8471"
+        }
+      ],
+      "mode": "launch",
+      "model_engine": "veomni",
+      "overrides": {
+        "arm": "invariant_veomni",
+        "experiment_name": "qwen35_35b_geo3k_invariant_veomni_100step",
+        "set": {
+          "trainer.logger": [
+            "console",
+            "wandb"
+          ],
+          "trainer.total_training_steps": 100
+        }
+      },
+      "recipe": {
+        "path": "configs/rl/recipes/qwen35_geo3k.yaml",
+        "sha256": "e8778a4d19cc4f7fdd5b27f901c5579aaf6eda9b398f18bf9afefdbfdee4dc22"
+      },
+      "resolved_sha256": "9c49400a59e09e1574578e28675482adfa5cf617066f53009a40750107621951",
+      "runtime_packages": {
+        "omegaconf": "2.3.1",
+        "pyyaml": "6.0.3",
+        "ray": "2.55.1",
+        "torch": "2.13.0",
+        "transformers": "5.19.0",
+        "veomni": "0.1.12",
+        "verl": "0.9.1",
+        "vllm": "0.32.0"
+      },
+      "schema_version": 1,
+      "validation": {
+        "checked_paths": true,
+        "checked_verl_schema": true,
+        "ok": true
+      }
+    },
+    "arm3_native_veomni_tis": {
+      "arm": "native_veomni_tis",
+      "assets": {
+        "default_local_dir": "./outputs/qwen35_35b_geo3k_native_veomni_tis_100step/checkpoints",
+        "model_path": "./models/Qwen3.5-35B-A3B",
+        "reward_name": "compute_boxed_score",
+        "reward_path": "entry/rl/datasets/geo3k.py",
+        "train_files": "./data/geo3k/train.parquet",
+        "val_files": "./data/geo3k/test.parquet"
+      },
+      "created_at_utc": "2026-11-21T20:43:03.197745+00:00",
+      "dry_run": false,
+      "git": {
+        "dirty": true,
+        "revision": "f338ea566bdec46fc9ab848c82e4bd377f297091"
+      },
+      "launch_dir": "./outputs/qwen35_35b_geo3k_native_veomni_tis_100step/launches/20261121T204303Z-7c903bfdd0",
+      "launch_id": "20261121T204303Z-7c903bfdd0",
+      "layers": [
+        {
+          "name": "base",
+          "path": "configs/rl/base.yaml",
+          "sha256": "163bf93ac2a49510523f1cd5c8502eff6bb1d5702be822bce886f1296781e009"
+        },
+        {
+          "name": "models/qwen35",
+          "path": "configs/rl/models/qwen35.yaml",
+          "sha256": "89f65ff9ce572a2badb3a03b4aec13551f4ce6af25cedf06e9d0b7d9acc8ef4b"
+        },
+        {
+          "name": "datasets/geo3k",
+          "path": "configs/rl/datasets/geo3k.yaml",
+          "sha256": "5672d8a2863e3dee9e0c8ef3e8d1c50a3e779d3baf68e0892f182d6228947e32"
+        },
+        {
+          "name": "arms/native_veomni_tis",
+          "path": "configs/rl/arms/native_veomni_tis.yaml",
+          "sha256": "babad54b0d1dd184b5a381b35228dd06b9373bd51e215325e9053ed250cb9516"
+        }
+      ],
+      "mode": "launch",
+      "model_engine": "veomni",
+      "overrides": {
+        "arm": "native_veomni_tis",
+        "experiment_name": "qwen35_35b_geo3k_native_veomni_tis_100step",
+        "set": {
+          "trainer.logger": [
+            "console",
+            "wandb"
+          ],
+          "trainer.save_freq": -1,
+          "trainer.total_training_steps": 100
+        }
+      },
+      "recipe": {
+        "path": "configs/rl/recipes/qwen35_geo3k.yaml",
+        "sha256": "e8778a4d19cc4f7fdd5b27f901c5579aaf6eda9b398f18bf9afefdbfdee4dc22"
+      },
+      "resolved_sha256": "e985de405d5d4fcdc9e8e0a206babeb675fb96d3fbfa0461c722108c58661289",
+      "runtime_packages": {
+        "omegaconf": "2.3.1",
+        "pyyaml": "6.0.3",
+        "ray": "2.55.1",
+        "torch": "2.13.0",
+        "transformers": "5.19.0",
+        "veomni": "0.1.12",
+        "verl": "0.9.1",
+        "vllm": "0.32.0"
+      },
+      "schema_version": 1,
+      "validation": {
+        "checked_paths": true,
+        "checked_verl_schema": true,
+        "ok": true
+      }
+    }
+  }
+}

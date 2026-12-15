@@ -1,0 +1,683 @@
+{
+  "schema_version": 1,
+  "v2_arms": {
+    "arm1_native_veomni": {
+      "arm": "native_veomni",
+      "assets": {
+        "default_local_dir": "./outputs/2026-11-24T042126Z_qwen35_mmr1_rl_100step/native_veomni/checkpoints",
+        "model_path": "./models/Qwen3.5-35B-A3B",
+        "reward_name": "compute_boxed_score",
+        "reward_path": "entry/rl/datasets/mmr1.py",
+        "train_files": "./data/mmr1_rl/train.parquet",
+        "val_files": "./data/mmr1_rl/input-check.parquet"
+      },
+      "created_at_utc": "2026-11-24T04:21:35.506894+00:00",
+      "dry_run": false,
+      "git": {
+        "dirty": null,
+        "revision": null
+      },
+      "launch_dir": "./outputs/2026-11-24T042126Z_qwen35_mmr1_rl_100step/native_veomni/launches/20261124T042135Z-42f6e0e617",
+      "launch_id": "20261124T042135Z-42f6e0e617",
+      "layers": [
+        {
+          "name": "base",
+          "path": "configs/rl/base.yaml",
+          "sha256": "dc57ac60b02dc051132bca405d9147877deaf88f7471c4f9cbfd5cd09157848f"
+        },
+        {
+          "name": "models/qwen35",
+          "path": "configs/rl/models/qwen35.yaml",
+          "sha256": "89f65ff9ce572a2badb3a03b4aec13551f4ce6af25cedf06e9d0b7d9acc8ef4b"
+        },
+        {
+          "name": "datasets/mmr1_rl",
+          "path": "configs/rl/datasets/mmr1_rl.yaml",
+          "sha256": "508846f20be4f935a59c09ae9a92f6db3a474f0c96a5bdbdd87360f850756e6d"
+        },
+        {
+          "name": "arms/native_veomni",
+          "path": "configs/rl/arms/native_veomni.yaml",
+          "sha256": "f24d3af4fc6f9481bdc1fd2c6b45ada7e2da8e47ae2d5409043c6a5d22e6e4d7"
+        }
+      ],
+      "mode": "launch",
+      "model_engine": "veomni",
+      "overrides": {
+        "arm": "native_veomni",
+        "data_dir": "./data/mmr1_rl",
+        "experiment_name": "qwen35_mmr1_rl_native_veomni_100step",
+        "model_path": "./models/Qwen3.5-35B-A3B",
+        "output_dir": "./outputs/2026-11-24T042126Z_qwen35_mmr1_rl_100step/native_veomni",
+        "set": {
+          "ray_kwargs.ray_init._temp_dir": "~/.cache/invariant_kernel/rl_cache/ray_tmp",
+          "ray_kwargs.ray_init.address": "local",
+          "ray_kwargs.ray_init.include_dashboard": false,
+          "trainer.logger": [
+            "console",
+            "file",
+            "wandb"
+          ],
+          "trainer.total_training_steps": 100
+        }
+      },
+      "recipe": {
+        "path": "configs/rl/recipes/qwen35_mmr1_rl.yaml",
+        "sha256": "74b49af49107f9c42e08c7386c13fbf3b5b6eb8972937f756a69846f6b492f7e"
+      },
+      "resolved_sha256": "d4a9fe8fea9ae2a85bc4f3994bed9bd51909766c9ffbefa8296e00fc0696b87c",
+      "runtime_packages": {
+        "omegaconf": "2.3.1",
+        "pyyaml": "6.0.3",
+        "ray": "2.55.1",
+        "torch": "2.13.0",
+        "transformers": "5.19.0",
+        "veomni": "0.1.12",
+        "verl": "0.9.1",
+        "vllm": "0.32.0+batchinvariant1.precompiled"
+      },
+      "schema_version": 1,
+      "validation": {
+        "checked_paths": true,
+        "checked_verl_schema": true,
+        "ok": true
+      }
+    },
+    "arm2_invariant_veomni": {
+      "arm": "invariant_veomni",
+      "assets": {
+        "default_local_dir": "./outputs/2026-11-24T042126Z_qwen35_mmr1_rl_100step/invariant_veomni/checkpoints",
+        "model_path": "./models/Qwen3.5-35B-A3B",
+        "reward_name": "compute_boxed_score",
+        "reward_path": "entry/rl/datasets/mmr1.py",
+        "train_files": "./data/mmr1_rl/train.parquet",
+        "val_files": "./data/mmr1_rl/input-check.parquet"
+      },
+      "created_at_utc": "2026-11-24T04:21:35.067309+00:00",
+      "dry_run": false,
+      "git": {
+        "dirty": null,
+        "revision": null
+      },
+      "launch_dir": "./outputs/2026-11-24T042126Z_qwen35_mmr1_rl_100step/invariant_veomni/launches/20261124T042135Z-708fd21e7f",
+      "launch_id": "20261124T042135Z-708fd21e7f",
+      "layers": [
+        {
+          "name": "base",
+          "path": "configs/rl/base.yaml",
+          "sha256": "dc57ac60b02dc051132bca405d9147877deaf88f7471c4f9cbfd5cd09157848f"
+        },
+        {
+          "name": "models/qwen35",
+          "path": "configs/rl/models/qwen35.yaml",
+          "sha256": "89f65ff9ce572a2badb3a03b4aec13551f4ce6af25cedf06e9d0b7d9acc8ef4b"
+        },
+        {
+          "name": "datasets/mmr1_rl",
+          "path": "configs/rl/datasets/mmr1_rl.yaml",
+          "sha256": "508846f20be4f935a59c09ae9a92f6db3a474f0c96a5bdbdd87360f850756e6d"
+        },
+        {
+          "name": "arms/invariant_veomni",
+          "path": "configs/rl/arms/invariant_veomni.yaml",
+          "sha256": "0ed7488e1965a6a276e3f4241f734b6855c218d78644cd229438e31405fb8471"
+        }
+      ],
+      "mode": "launch",
+      "model_engine": "veomni",
+      "overrides": {
+        "arm": "invariant_veomni",
+        "data_dir": "./data/mmr1_rl",
+        "experiment_name": "qwen35_mmr1_rl_invariant_veomni_100step",
+        "model_path": "./models/Qwen3.5-35B-A3B",
+        "output_dir": "./outputs/2026-11-24T042126Z_qwen35_mmr1_rl_100step/invariant_veomni",
+        "set": {
+          "ray_kwargs.ray_init._temp_dir": "~/.cache/invariant_kernel/rl_cache/ray_tmp",
+          "ray_kwargs.ray_init.address": "local",
+          "ray_kwargs.ray_init.include_dashboard": false,
+          "trainer.logger": [
+            "console",
+            "file",
+            "wandb"
+          ],
+          "trainer.total_training_steps": 100
+        }
+      },
+      "recipe": {
+        "path": "configs/rl/recipes/qwen35_mmr1_rl.yaml",
+        "sha256": "74b49af49107f9c42e08c7386c13fbf3b5b6eb8972937f756a69846f6b492f7e"
+      },
+      "resolved_sha256": "9be6e9e2c1be4e9dab8f229b06210076b62a6ed7c2bfde889befa358f67eb51f",
+      "runtime_packages": {
+        "omegaconf": "2.3.1",
+        "pyyaml": "6.0.3",
+        "ray": "2.55.1",
+        "torch": "2.13.0",
+        "transformers": "5.19.0",
+        "veomni": "0.1.12",
+        "verl": "0.9.1",
+        "vllm": "0.32.0+batchinvariant1.precompiled"
+      },
+      "schema_version": 1,
+      "validation": {
+        "checked_paths": true,
+        "checked_verl_schema": true,
+        "ok": true
+      }
+    },
+    "arm3_native_veomni_tis": {
+      "arm": "native_veomni_tis",
+      "assets": {
+        "default_local_dir": "./outputs/2026-11-24T042126Z_qwen35_mmr1_rl_100step/native_veomni_tis/checkpoints",
+        "model_path": "./models/Qwen3.5-35B-A3B",
+        "reward_name": "compute_boxed_score",
+        "reward_path": "entry/rl/datasets/mmr1.py",
+        "train_files": "./data/mmr1_rl/train.parquet",
+        "val_files": "./data/mmr1_rl/input-check.parquet"
+      },
+      "created_at_utc": "2026-11-24T04:21:35.358589+00:00",
+      "dry_run": false,
+      "git": {
+        "dirty": null,
+        "revision": null
+      },
+      "launch_dir": "./outputs/2026-11-24T042126Z_qwen35_mmr1_rl_100step/native_veomni_tis/launches/20261124T042135Z-0bdeb1f072",
+      "launch_id": "20261124T042135Z-0bdeb1f072",
+      "layers": [
+        {
+          "name": "base",
+          "path": "configs/rl/base.yaml",
+          "sha256": "dc57ac60b02dc051132bca405d9147877deaf88f7471c4f9cbfd5cd09157848f"
+        },
+        {
+          "name": "models/qwen35",
+          "path": "configs/rl/models/qwen35.yaml",
+          "sha256": "89f65ff9ce572a2badb3a03b4aec13551f4ce6af25cedf06e9d0b7d9acc8ef4b"
+        },
+        {
+          "name": "datasets/mmr1_rl",
+          "path": "configs/rl/datasets/mmr1_rl.yaml",
+          "sha256": "508846f20be4f935a59c09ae9a92f6db3a474f0c96a5bdbdd87360f850756e6d"
+        },
+        {
+          "name": "arms/native_veomni",
+          "path": "configs/rl/arms/native_veomni.yaml",
+          "sha256": "f24d3af4fc6f9481bdc1fd2c6b45ada7e2da8e47ae2d5409043c6a5d22e6e4d7"
+        },
+        {
+          "name": "arms/native_veomni_tis",
+          "path": "configs/rl/arms/native_veomni_tis.yaml",
+          "sha256": "9fdd25c7cbfe6f68cb0b0028ac23e52d5a8a4fd2b3862be77c7bc8025bc72df3"
+        }
+      ],
+      "mode": "launch",
+      "model_engine": "veomni",
+      "overrides": {
+        "arm": "native_veomni_tis",
+        "data_dir": "./data/mmr1_rl",
+        "experiment_name": "qwen35_mmr1_rl_native_veomni_tis_100step",
+        "model_path": "./models/Qwen3.5-35B-A3B",
+        "output_dir": "./outputs/2026-11-24T042126Z_qwen35_mmr1_rl_100step/native_veomni_tis",
+        "set": {
+          "ray_kwargs.ray_init._temp_dir": "~/.cache/invariant_kernel/rl_cache/ray_tmp",
+          "ray_kwargs.ray_init.address": "local",
+          "ray_kwargs.ray_init.include_dashboard": false,
+          "trainer.logger": [
+            "console",
+            "file",
+            "wandb"
+          ],
+          "trainer.total_training_steps": 100
+        }
+      },
+      "recipe": {
+        "path": "configs/rl/recipes/qwen35_mmr1_rl.yaml",
+        "sha256": "74b49af49107f9c42e08c7386c13fbf3b5b6eb8972937f756a69846f6b492f7e"
+      },
+      "resolved_sha256": "325db5c105a87bd24487e6d35a94abb13715ff0dd31876fb2ee22f4064d9dd0f",
+      "runtime_packages": {
+        "omegaconf": "2.3.1",
+        "pyyaml": "6.0.3",
+        "ray": "2.55.1",
+        "torch": "2.13.0",
+        "transformers": "5.19.0",
+        "veomni": "0.1.12",
+        "verl": "0.9.1",
+        "vllm": "0.32.0+batchinvariant1.precompiled"
+      },
+      "schema_version": 1,
+      "validation": {
+        "checked_paths": true,
+        "checked_verl_schema": true,
+        "ok": true
+      }
+    },
+    "arm4_native_veomni_sc": {
+      "arm": "native_veomni_sc",
+      "assets": {
+        "default_local_dir": "./outputs/2026-11-24T042126Z_qwen35_mmr1_rl_100step/native_veomni_sc/checkpoints",
+        "model_path": "./models/Qwen3.5-35B-A3B",
+        "reward_name": "compute_boxed_score",
+        "reward_path": "entry/rl/datasets/mmr1.py",
+        "train_files": "./data/mmr1_rl/train.parquet",
+        "val_files": "./data/mmr1_rl/input-check.parquet"
+      },
+      "created_at_utc": "2026-11-24T04:21:35.195108+00:00",
+      "dry_run": false,
+      "git": {
+        "dirty": null,
+        "revision": null
+      },
+      "launch_dir": "./outputs/2026-11-24T042126Z_qwen35_mmr1_rl_100step/native_veomni_sc/launches/20261124T042135Z-27dfcc6fd9",
+      "launch_id": "20261124T042135Z-27dfcc6fd9",
+      "layers": [
+        {
+          "name": "base",
+          "path": "configs/rl/base.yaml",
+          "sha256": "dc57ac60b02dc051132bca405d9147877deaf88f7471c4f9cbfd5cd09157848f"
+        },
+        {
+          "name": "models/qwen35",
+          "path": "configs/rl/models/qwen35.yaml",
+          "sha256": "89f65ff9ce572a2badb3a03b4aec13551f4ce6af25cedf06e9d0b7d9acc8ef4b"
+        },
+        {
+          "name": "datasets/mmr1_rl",
+          "path": "configs/rl/datasets/mmr1_rl.yaml",
+          "sha256": "508846f20be4f935a59c09ae9a92f6db3a474f0c96a5bdbdd87360f850756e6d"
+        },
+        {
+          "name": "arms/native_veomni",
+          "path": "configs/rl/arms/native_veomni.yaml",
+          "sha256": "f24d3af4fc6f9481bdc1fd2c6b45ada7e2da8e47ae2d5409043c6a5d22e6e4d7"
+        },
+        {
+          "name": "arms/native_veomni_sc",
+          "path": "configs/rl/arms/native_veomni_sc.yaml",
+          "sha256": "b82b3d2bb85771e8f9e2b6fe1ce842c1668ed31a9632ea045c59c5cf0d4b334b"
+        }
+      ],
+      "mode": "launch",
+      "model_engine": "veomni",
+      "overrides": {
+        "arm": "native_veomni_sc",
+        "data_dir": "./data/mmr1_rl",
+        "experiment_name": "qwen35_mmr1_rl_native_veomni_sc_100step",
+        "model_path": "./models/Qwen3.5-35B-A3B",
+        "output_dir": "./outputs/2026-11-24T042126Z_qwen35_mmr1_rl_100step/native_veomni_sc",
+        "set": {
+          "ray_kwargs.ray_init._temp_dir": "~/.cache/invariant_kernel/rl_cache/ray_tmp",
+          "ray_kwargs.ray_init.address": "local",
+          "ray_kwargs.ray_init.include_dashboard": false,
+          "trainer.logger": [
+            "console",
+            "file",
+            "wandb"
+          ],
+          "trainer.total_training_steps": 100
+        }
+      },
+      "recipe": {
+        "path": "configs/rl/recipes/qwen35_mmr1_rl.yaml",
+        "sha256": "74b49af49107f9c42e08c7386c13fbf3b5b6eb8972937f756a69846f6b492f7e"
+      },
+      "resolved_sha256": "0e696d2714971cd5a2e117a5e647caa7d2d734522ccbbaf6ff27d8118b54c06a",
+      "runtime_packages": {
+        "omegaconf": "2.3.1",
+        "pyyaml": "6.0.3",
+        "ray": "2.55.1",
+        "torch": "2.13.0",
+        "transformers": "5.19.0",
+        "veomni": "0.1.12",
+        "verl": "0.9.1",
+        "vllm": "0.32.0+batchinvariant1.precompiled"
+      },
+      "schema_version": 1,
+      "validation": {
+        "checked_paths": true,
+        "checked_verl_schema": true,
+        "ok": true
+      }
+    }
+  },
+  "v1_ablation_arms": {
+    "arm1_native_veomni": {
+      "arm": "native_veomni",
+      "assets": {
+        "default_local_dir": "./outputs/2026-11-23T055315Z_qwen35_mmr1_rl_100step/native_veomni/checkpoints",
+        "model_path": "./models/Qwen3.5-35B-A3B",
+        "reward_name": "compute_boxed_score",
+        "reward_path": "entry/rl/datasets/mmr1.py",
+        "train_files": "./data/mmr1_rl/train.parquet",
+        "val_files": "./data/mmr1_rl/input-check.parquet"
+      },
+      "created_at_utc": "2026-11-23T05:53:24.106302+00:00",
+      "dry_run": false,
+      "git": {
+        "dirty": null,
+        "revision": null
+      },
+      "launch_dir": "./outputs/2026-11-23T055315Z_qwen35_mmr1_rl_100step/native_veomni/launches/20261123T055324Z-0962060e3e",
+      "launch_id": "20261123T055324Z-0962060e3e",
+      "layers": [
+        {
+          "name": "base",
+          "path": "configs/rl/base.yaml",
+          "sha256": "dc57ac60b02dc051132bca405d9147877deaf88f7471c4f9cbfd5cd09157848f"
+        },
+        {
+          "name": "models/qwen35",
+          "path": "configs/rl/models/qwen35.yaml",
+          "sha256": "89f65ff9ce572a2badb3a03b4aec13551f4ce6af25cedf06e9d0b7d9acc8ef4b"
+        },
+        {
+          "name": "datasets/mmr1_rl",
+          "path": "configs/rl/datasets/mmr1_rl.yaml",
+          "sha256": "8f87a3ec55bc2d6dbd770ad4cc3c493509335e0ba58cc46a67e9dfbfd5d2d5c4"
+        },
+        {
+          "name": "arms/native_veomni",
+          "path": "configs/rl/arms/native_veomni.yaml",
+          "sha256": "f24d3af4fc6f9481bdc1fd2c6b45ada7e2da8e47ae2d5409043c6a5d22e6e4d7"
+        }
+      ],
+      "mode": "launch",
+      "model_engine": "veomni",
+      "overrides": {
+        "arm": "native_veomni",
+        "data_dir": "./data/mmr1_rl",
+        "experiment_name": "qwen35_mmr1_rl_native_veomni_100step",
+        "model_path": "./models/Qwen3.5-35B-A3B",
+        "output_dir": "./outputs/2026-11-23T055315Z_qwen35_mmr1_rl_100step/native_veomni",
+        "set": {
+          "ray_kwargs.ray_init._temp_dir": "~/.cache/invariant_kernel/rl_cache/ray_tmp",
+          "ray_kwargs.ray_init.address": "local",
+          "ray_kwargs.ray_init.include_dashboard": false,
+          "trainer.logger": [
+            "console",
+            "file",
+            "wandb"
+          ],
+          "trainer.total_training_steps": 100
+        }
+      },
+      "recipe": {
+        "path": "configs/rl/recipes/qwen35_mmr1_rl.yaml",
+        "sha256": "74b49af49107f9c42e08c7386c13fbf3b5b6eb8972937f756a69846f6b492f7e"
+      },
+      "resolved_sha256": "d5875872eba153204e9ba3177d8951de742d9300942f22ade0a81e3f46215812",
+      "runtime_packages": {
+        "omegaconf": "2.3.1",
+        "pyyaml": "6.0.3",
+        "ray": "2.55.1",
+        "torch": "2.13.0",
+        "transformers": "5.19.0",
+        "veomni": "0.1.12",
+        "verl": "0.9.1",
+        "vllm": "0.32.0+batchinvariant1.precompiled"
+      },
+      "schema_version": 1,
+      "validation": {
+        "checked_paths": true,
+        "checked_verl_schema": true,
+        "ok": true
+      }
+    },
+    "arm2_invariant_veomni": {
+      "arm": "invariant_veomni",
+      "assets": {
+        "default_local_dir": "./outputs/2026-11-23T055315Z_qwen35_mmr1_rl_100step/invariant_veomni/checkpoints",
+        "model_path": "./models/Qwen3.5-35B-A3B",
+        "reward_name": "compute_boxed_score",
+        "reward_path": "entry/rl/datasets/mmr1.py",
+        "train_files": "./data/mmr1_rl/train.parquet",
+        "val_files": "./data/mmr1_rl/input-check.parquet"
+      },
+      "created_at_utc": "2026-11-23T05:53:24.163774+00:00",
+      "dry_run": false,
+      "git": {
+        "dirty": null,
+        "revision": null
+      },
+      "launch_dir": "./outputs/2026-11-23T055315Z_qwen35_mmr1_rl_100step/invariant_veomni/launches/20261123T055324Z-30d85b4554",
+      "launch_id": "20261123T055324Z-30d85b4554",
+      "layers": [
+        {
+          "name": "base",
+          "path": "configs/rl/base.yaml",
+          "sha256": "dc57ac60b02dc051132bca405d9147877deaf88f7471c4f9cbfd5cd09157848f"
+        },
+        {
+          "name": "models/qwen35",
+          "path": "configs/rl/models/qwen35.yaml",
+          "sha256": "89f65ff9ce572a2badb3a03b4aec13551f4ce6af25cedf06e9d0b7d9acc8ef4b"
+        },
+        {
+          "name": "datasets/mmr1_rl",
+          "path": "configs/rl/datasets/mmr1_rl.yaml",
+          "sha256": "8f87a3ec55bc2d6dbd770ad4cc3c493509335e0ba58cc46a67e9dfbfd5d2d5c4"
+        },
+        {
+          "name": "arms/invariant_veomni",
+          "path": "configs/rl/arms/invariant_veomni.yaml",
+          "sha256": "0ed7488e1965a6a276e3f4241f734b6855c218d78644cd229438e31405fb8471"
+        }
+      ],
+      "mode": "launch",
+      "model_engine": "veomni",
+      "overrides": {
+        "arm": "invariant_veomni",
+        "data_dir": "./data/mmr1_rl",
+        "experiment_name": "qwen35_mmr1_rl_invariant_veomni_100step",
+        "model_path": "./models/Qwen3.5-35B-A3B",
+        "output_dir": "./outputs/2026-11-23T055315Z_qwen35_mmr1_rl_100step/invariant_veomni",
+        "set": {
+          "ray_kwargs.ray_init._temp_dir": "~/.cache/invariant_kernel/rl_cache/ray_tmp",
+          "ray_kwargs.ray_init.address": "local",
+          "ray_kwargs.ray_init.include_dashboard": false,
+          "trainer.logger": [
+            "console",
+            "file",
+            "wandb"
+          ],
+          "trainer.total_training_steps": 100
+        }
+      },
+      "recipe": {
+        "path": "configs/rl/recipes/qwen35_mmr1_rl.yaml",
+        "sha256": "74b49af49107f9c42e08c7386c13fbf3b5b6eb8972937f756a69846f6b492f7e"
+      },
+      "resolved_sha256": "899651e3b7bc7042e2b6f7596ca54463d56cb54caa5041ce159c25b1f6d583cf",
+      "runtime_packages": {
+        "omegaconf": "2.3.1",
+        "pyyaml": "6.0.3",
+        "ray": "2.55.1",
+        "torch": "2.13.0",
+        "transformers": "5.19.0",
+        "veomni": "0.1.12",
+        "verl": "0.9.1",
+        "vllm": "0.32.0+batchinvariant1.precompiled"
+      },
+      "schema_version": 1,
+      "validation": {
+        "checked_paths": true,
+        "checked_verl_schema": true,
+        "ok": true
+      }
+    },
+    "arm3_native_veomni_tis": {
+      "arm": "native_veomni_tis",
+      "assets": {
+        "default_local_dir": "./outputs/2026-11-23T055315Z_qwen35_mmr1_rl_100step/native_veomni_tis/checkpoints",
+        "model_path": "./models/Qwen3.5-35B-A3B",
+        "reward_name": "compute_boxed_score",
+        "reward_path": "entry/rl/datasets/mmr1.py",
+        "train_files": "./data/mmr1_rl/train.parquet",
+        "val_files": "./data/mmr1_rl/input-check.parquet"
+      },
+      "created_at_utc": "2026-11-23T05:53:24.484227+00:00",
+      "dry_run": false,
+      "git": {
+        "dirty": null,
+        "revision": null
+      },
+      "launch_dir": "./outputs/2026-11-23T055315Z_qwen35_mmr1_rl_100step/native_veomni_tis/launches/20261123T055324Z-177ec02b9d",
+      "launch_id": "20261123T055324Z-177ec02b9d",
+      "layers": [
+        {
+          "name": "base",
+          "path": "configs/rl/base.yaml",
+          "sha256": "dc57ac60b02dc051132bca405d9147877deaf88f7471c4f9cbfd5cd09157848f"
+        },
+        {
+          "name": "models/qwen35",
+          "path": "configs/rl/models/qwen35.yaml",
+          "sha256": "89f65ff9ce572a2badb3a03b4aec13551f4ce6af25cedf06e9d0b7d9acc8ef4b"
+        },
+        {
+          "name": "datasets/mmr1_rl",
+          "path": "configs/rl/datasets/mmr1_rl.yaml",
+          "sha256": "8f87a3ec55bc2d6dbd770ad4cc3c493509335e0ba58cc46a67e9dfbfd5d2d5c4"
+        },
+        {
+          "name": "arms/native_veomni",
+          "path": "configs/rl/arms/native_veomni.yaml",
+          "sha256": "f24d3af4fc6f9481bdc1fd2c6b45ada7e2da8e47ae2d5409043c6a5d22e6e4d7"
+        },
+        {
+          "name": "arms/native_veomni_tis",
+          "path": "configs/rl/arms/native_veomni_tis.yaml",
+          "sha256": "9fdd25c7cbfe6f68cb0b0028ac23e52d5a8a4fd2b3862be77c7bc8025bc72df3"
+        }
+      ],
+      "mode": "launch",
+      "model_engine": "veomni",
+      "overrides": {
+        "arm": "native_veomni_tis",
+        "data_dir": "./data/mmr1_rl",
+        "experiment_name": "qwen35_mmr1_rl_native_veomni_tis_100step",
+        "model_path": "./models/Qwen3.5-35B-A3B",
+        "output_dir": "./outputs/2026-11-23T055315Z_qwen35_mmr1_rl_100step/native_veomni_tis",
+        "set": {
+          "ray_kwargs.ray_init._temp_dir": "~/.cache/invariant_kernel/rl_cache/ray_tmp",
+          "ray_kwargs.ray_init.address": "local",
+          "ray_kwargs.ray_init.include_dashboard": false,
+          "trainer.logger": [
+            "console",
+            "file",
+            "wandb"
+          ],
+          "trainer.total_training_steps": 100
+        }
+      },
+      "recipe": {
+        "path": "configs/rl/recipes/qwen35_mmr1_rl.yaml",
+        "sha256": "74b49af49107f9c42e08c7386c13fbf3b5b6eb8972937f756a69846f6b492f7e"
+      },
+      "resolved_sha256": "58b218ca76e36a48e34234fc5bad5f142e5df076c861c73a584b9187c9624436",
+      "runtime_packages": {
+        "omegaconf": "2.3.1",
+        "pyyaml": "6.0.3",
+        "ray": "2.55.1",
+        "torch": "2.13.0",
+        "transformers": "5.19.0",
+        "veomni": "0.1.12",
+        "verl": "0.9.1",
+        "vllm": "0.32.0+batchinvariant1.precompiled"
+      },
+      "schema_version": 1,
+      "validation": {
+        "checked_paths": true,
+        "checked_verl_schema": true,
+        "ok": true
+      }
+    },
+    "arm4_native_veomni_sc": {
+      "arm": "native_veomni_sc",
+      "assets": {
+        "default_local_dir": "./outputs/2026-11-23T055315Z_qwen35_mmr1_rl_100step/native_veomni_sc/checkpoints",
+        "model_path": "./models/Qwen3.5-35B-A3B",
+        "reward_name": "compute_boxed_score",
+        "reward_path": "entry/rl/datasets/mmr1.py",
+        "train_files": "./data/mmr1_rl/train.parquet",
+        "val_files": "./data/mmr1_rl/input-check.parquet"
+      },
+      "created_at_utc": "2026-11-23T05:53:24.025908+00:00",
+      "dry_run": false,
+      "git": {
+        "dirty": null,
+        "revision": null
+      },
+      "launch_dir": "./outputs/2026-11-23T055315Z_qwen35_mmr1_rl_100step/native_veomni_sc/launches/20261123T055324Z-6713a0b648",
+      "launch_id": "20261123T055324Z-6713a0b648",
+      "layers": [
+        {
+          "name": "base",
+          "path": "configs/rl/base.yaml",
+          "sha256": "dc57ac60b02dc051132bca405d9147877deaf88f7471c4f9cbfd5cd09157848f"
+        },
+        {
+          "name": "models/qwen35",
+          "path": "configs/rl/models/qwen35.yaml",
+          "sha256": "89f65ff9ce572a2badb3a03b4aec13551f4ce6af25cedf06e9d0b7d9acc8ef4b"
+        },
+        {
+          "name": "datasets/mmr1_rl",
+          "path": "configs/rl/datasets/mmr1_rl.yaml",
+          "sha256": "8f87a3ec55bc2d6dbd770ad4cc3c493509335e0ba58cc46a67e9dfbfd5d2d5c4"
+        },
+        {
+          "name": "arms/native_veomni",
+          "path": "configs/rl/arms/native_veomni.yaml",
+          "sha256": "f24d3af4fc6f9481bdc1fd2c6b45ada7e2da8e47ae2d5409043c6a5d22e6e4d7"
+        },
+        {
+          "name": "arms/native_veomni_sc",
+          "path": "configs/rl/arms/native_veomni_sc.yaml",
+          "sha256": "b82b3d2bb85771e8f9e2b6fe1ce842c1668ed31a9632ea045c59c5cf0d4b334b"
+        }
+      ],
+      "mode": "launch",
+      "model_engine": "veomni",
+      "overrides": {
+        "arm": "native_veomni_sc",
+        "data_dir": "./data/mmr1_rl",
+        "experiment_name": "qwen35_mmr1_rl_native_veomni_sc_100step",
+        "model_path": "./models/Qwen3.5-35B-A3B",
+        "output_dir": "./outputs/2026-11-23T055315Z_qwen35_mmr1_rl_100step/native_veomni_sc",
+        "set": {
+          "ray_kwargs.ray_init._temp_dir": "~/.cache/invariant_kernel/rl_cache/ray_tmp",
+          "ray_kwargs.ray_init.address": "local",
+          "ray_kwargs.ray_init.include_dashboard": false,
+          "trainer.logger": [
+            "console",
+            "file",
+            "wandb"
+          ],
+          "trainer.total_training_steps": 100
+        }
+      },
+      "recipe": {
+        "path": "configs/rl/recipes/qwen35_mmr1_rl.yaml",
+        "sha256": "74b49af49107f9c42e08c7386c13fbf3b5b6eb8972937f756a69846f6b492f7e"
+      },
+      "resolved_sha256": "792df5ca27d9832abd14e68f11cecb6ca6eea397c707132bab05b429b8261c0f",
+      "runtime_packages": {
+        "omegaconf": "2.3.1",
+        "pyyaml": "6.0.3",
+        "ray": "2.55.1",
+        "torch": "2.13.0",
+        "transformers": "5.19.0",
+        "veomni": "0.1.12",
+        "verl": "0.9.1",
+        "vllm": "0.32.0+batchinvariant1.precompiled"
+      },
+      "schema_version": 1,
+      "validation": {
+        "checked_paths": true,
+        "checked_verl_schema": true,
+        "ok": true
+      }
+    }
+  }
+}

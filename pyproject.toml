@@ -1,0 +1,141 @@
+# Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
+# SPDX-License-Identifier: MIT
+
+[build-system]
+requires = ["setuptools>=80,<82", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "invariant-kernel"
+version = "0.1.0a0"
+description = "Fast and bitwise-consistent kernels for LLM reinforcement learning, training, and inference"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+license = "MIT AND Apache-2.0 AND BSD-3-Clause AND BSD-2-Clause"
+license-files = ["LICENSE.md", "NOTICE", "LICENSES/*.txt", "src/invariant_kernel/kernels/**/LICENSE.*"]
+authors = [{ name = "Invariant Kernel contributors" }]
+classifiers = [
+  "Programming Language :: Python :: 3.12",
+  "Operating System :: POSIX :: Linux",
+  "Environment :: GPU :: NVIDIA CUDA",
+]
+dependencies = ["packaging>=24"]
+
+[project.urls]
+Homepage = "https://github.com/bytedance/Invariant-kernel"
+Documentation = "https://github.com/bytedance/Invariant-kernel/tree/main/docs"
+Repository = "https://github.com/bytedance/Invariant-kernel"
+Issues = "https://github.com/bytedance/Invariant-kernel/issues"
+Security = "https://github.com/bytedance/Invariant-kernel/security/policy"
+
+# Unified Python 3.12 runtime contract covering Gemma 4, Qwen3.5, Qwen3.8,
+# Qwen4-35B-A3B, and GLM-5.3 on public vLLM 0.32.0, VeRL 0.9.1, and
+# Transformers 5.19.0 (with Qwen3.8 / GLM-5.3 TP using PyTorch SymmetricMemory
+# NVLink P2P on the stock vLLM wheel).
+[project.optional-dependencies]
+kernels = [
+  "flash-attn-4[cu13]==4.0.0b39",
+  "torch==2.13.0",
+  "triton==3.7.1",
+  "deep-gemm==2.6.1",
+  "nvidia-cutlass-dsl[cu13]==4.7.1",
+  "nvidia-cutlass-dsl-libs-cu13==4.7.1",
+  "quack-kernels==0.6.5",
+  "apache-tvm-ffi==0.1.11",
+]
+training = [
+  "torch==2.13.0",
+  "transformers==5.19.0",
+  "accelerate==1.14.0",
+  "safetensors==0.8.0",
+]
+rollout = [
+  "vllm==0.32.0",
+  "flashinfer-python[cu13]==0.7.0.post1",
+]
+rl = [
+  "verl==0.9.1",
+  "ray==2.55.1",
+  "tensordict==0.10.0",
+  "datasets==4.0.0",
+  "mathruler==0.1.0",
+  "qwen-vl-utils==0.0.14",
+  "av==17.1.0",
+  "TransferQueue==0.1.12",
+]
+veomni = [
+  "veomni==0.1.12",
+  "liger-kernel==0.8.5",
+]
+qualification = ["pyarrow==20.0.0", "Pillow==13.0.0"]
+# The suite imports torch and numpy at collection time; without them pytest
+# cannot even collect, so they belong here rather than in a GPU extra.
+test = ["pytest>=8,<9", "pytest-xdist>=3.6,<4", "safetensors>=0.6", "torch==2.13.0", "numpy>=1.26", "pyyaml>=6"]
+
+[project.scripts]
+invariant-vllm = "invariant_kernel.vllm:cli_main"
+
+[project.entry-points."vllm.general_plugins"]
+invariant_kernel = "invariant_kernel.integrations.vllm.plugin:register"
+invariant_kernel_qwen38 = "invariant_kernel.integrations.vllm.qwen3_8.tp:register"
+invariant_kernel_qwen38_gdn = "invariant_kernel.integrations.vllm.qwen3_8.gdn:register"
+invariant_kernel_qwen38_moe = "invariant_kernel.integrations.vllm.qwen3_8.moe:register"
+invariant_kernel_qwen38_qsa = "invariant_kernel.integrations.vllm.qwen3_8.qsa:register"
+
+[tool.setuptools]
+include-package-data = false
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"invariant_kernel.kernels.qwen38.gr.virtual" = ["README.md", "PROVENANCE.md", "LICENSE.*"]
+"invariant_kernel.kernels.qwen38.qsa.backward" = ["README.md", "provenance.json", "LICENSE.*"]
+"invariant_kernel.kernels.common.fa4" = ["*.json", "LICENSE.flash-attention"]
+"invariant_kernel.kernels.gemma4.attention.fa4" = ["*.cu", "*.json", "LICENSE.flash-attention", "README.md"]
+"invariant_kernel.kernels.qwen35.fa4" = ["*.cu", "*.json", "LICENSE.flash-attention", "README.md"]
+
+[tool.pytest.ini_options]
+pythonpath = [".", "src", "tests"]
+testpaths = ["tests"]
+# The default run is the development loop: everything except the whole-matrix
+# tier and end-to-end. Those are deselected, not skipped, so the report says
+# "not run" rather than showing a skip in the same green as a pass.
+addopts = "-ra --strict-markers -m 'not full and not e2e'"
+markers = [
+  "gpu: needs a CUDA device.",
+  "sm100: needs an SM100 device. On other hardware the candidate does not exist, which is not a skip.",
+  "stack: needs an optional GPU-stack package (transformers, verl, vllm, flash_attn, flashinfer, cutlass, quack, deep_gemm, omegaconf, cloudpickle).",
+  "gate1: invariance - byte equality across the required prefill/decode/forward arms.",
+  "gate2: fidelity against the untouched default's native execution strategy.",
+  "tools: exercises a script under tools/ rather than this package.",
+  "full: the whole parameter matrix. Required before a claim, not on every change.",
+  "e2e: end-to-end. Never selected by default.",
+  "kernel: pure device arithmetic (0-ULP, gate2, +1 eligibility, int64, single-kernel CUDA Graph; combine with gpu/full for GPU/full-matrix runs).",
+  "trainer: HF / VeOmni / FSDP2 forward, backward, old_log_prob, offload/reload, sequence packing.",
+  "vllm: vLLM rollout frontends, paged KV/Mamba cache, V2 runner, dynamic batching, sampler.",
+  "verl: configs/rl/, arm isolation, entry/rl/, rewards, Ray cloudpickle, tiny E2E lifecycle.",
+  "contract: pure CPU static/AST/reflection/docs/license/registry contract gates.",
+]
+
+[tool.uv]
+override-dependencies = [
+  "transformers==5.19.0",
+  "datasets==4.0.0",
+  "nvidia-cutlass-dsl[cu13]==4.7.1",
+  "nvidia-cutlass-dsl-libs-cu13==4.7.1",
+  "quack-kernels==0.6.5",
+  "nvidia-cudnn-frontend[cutedsl]==1.30.0",
+]
+
+[[tool.uv.dependency-metadata]]
+name = "deep-gemm"
+version = "2.6.1"
+requires-dist = ["torch"]
+
+[tool.uv.extra-build-dependencies]
+deep-gemm = ["torch"]
+
+[tool.uv.sources]
+deep-gemm = { git = "https://github.com/deepseek-ai/DeepGEMM.git", rev = "559d79fb6994a58b8a15b4b93bf13ccc16edf247" }
+veomni = { git = "https://github.com/ByteDance-Seed/VeOmni.git", rev = "3660a3249d6796d1e7577b424198b059c5cbc69d" }

@@ -1,0 +1,14 @@
+# Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
+# SPDX-License-Identifier: MIT
+
+version: 2
+updates:
+  # Keep GitHub Actions workflow dependencies up to date weekly.
+  # Python dependencies in uv.lock are intentionally excluded from automated
+  # bumps because 0-ULP rollout-training parity pins qualified PyTorch, Triton,
+  # CuTe, vLLM, VeRL, and Transformers versions.
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5

@@ -1,0 +1,23 @@
+{
+  "upstream": "NVIDIA/cudnn-frontend",
+  "repository": "https://github.com/NVIDIA/cudnn-frontend",
+  "revision": "91dbf3e976a161c1a6833198c708a449330dc3ce",
+  "license": "Apache-2.0",
+  "files": {
+    "_qsa_d256.py": {
+      "upstream_source": "NVIDIA/cudnn-frontend@91dbf3e976a161c1a6833198c708a449330dc3ce",
+      "sha256": "10d0b990ae2add2a3fa49f624c4068c512562331c1382ea97a90639530c6e82b"
+    },
+    "_bridge.py": {
+      "sha256": "9c80140edad4c526f13ae1c4c3ebe19520d877204ecf283c7a4caff42b176c88"
+    },
+    "_forward_lse.py": {
+      "upstream_source": "vllm-project/vllm@98dff2a81d747d1dba01a47f939f48c3526d4206",
+      "sha256": "23dab2553e75a4e7b1160bd94d0d216e4a2f0c590af395398dcf7fa0132fc48e"
+    },
+    "LICENSE.nvidia": {
+      "upstream_source": "NVIDIA/cudnn-frontend@91dbf3e976a161c1a6833198c708a449330dc3ce",
+      "sha256": "a58e7a5653d57f4907c73b6ed3bde05119cd9fb96a985bc944b4239a22d8f7ea"
+    }
+  }
+}

@@ -1,0 +1,258 @@
+# Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
+# SPDX-License-Identifier: MIT
+
+# GLM-5.3 (`zai-org/GLM-5.3-BF16`, 744B MoE + MLA + DSA IndexShare) kernel benchmark campaign.
+# Launch (auto-falls back to `<repo_root>/.venv/bin/python` when `${KBENCH_ROOT}/rl_v32/bin/python` is absent):
+#   .venv/bin/python -m tools.kernel_benchmark campaign --config tools/kernel_benchmark/campaigns/glm5.toml [--tier fast|full] [--canary-plus1]
+# Standalone FP8 W8A8 adapters also accept `model="glm5"` via `tools.kernel_benchmark.{fp8_linear,fp8_moe}`.
+# Paths are local execution settings, not public requirements. Relative results_dir is under repo_root (auto-resolved from checkout).
+
+[campaign]
+name = "glm5_3_744b"
+tier = "full"
+runs_dir = "${KBENCH_ROOT}/glm5/runs"
+manifests_dir = "${KBENCH_ROOT}/glm5/manifests"
+artifact_dir = "${KBENCH_ROOT}/glm5/artifacts"
+results_dir = "results/kernel_benchmark/glm5"
+cache_dir = "${KBENCH_ROOT}/glm5/cache"
+log_dir = "${KBENCH_ROOT}/glm5/logs"
+cell_timeout_s = 7200
+live_window_s = 1800
+max_retries = 1
+retry_statuses = ["gpu_contended", "timeout"]
+retry_errors = ["need at least three finite positive device samples"]
+gpu_wait_s = 30
+aa_expect = "unresolved"
+aa_band = [0.985, 1.015]
+known_2x_band = [0.475, 0.525]
+fast_adaptive_rounds = 1
+fast_adaptive_band = [0.97, 1.03]
+fast_adaptive_ci_width = 0.015
+fast_max_rounds = 6
+
+[env.golden]
+python = "${KBENCH_ROOT}/rl_v32/bin/python"
+imports = ["torch", "triton", "cutlass.cute", "quack.gemm_interface"]
+build = [
+  "cd <invariant-kernel checkout> && bash tools/init_rl_node.sh --step env  # Creates .venv (auto-fallback when ${KBENCH_ROOT}/rl_v32 is absent)",
+  "export UV_PROJECT_ENVIRONMENT=${KBENCH_ROOT}/rl_v32 UV_CACHE_DIR=${KBENCH_ROOT}/uv-cache",
+  "cd <invariant-kernel checkout> && uv sync --frozen --extra kernels --extra training --extra rollout --extra rl --extra veomni --extra test --no-install-package deep-gemm --python 3.12",
+]
+
+[env.liger]
+python = "${KBENCH_ROOT}/rl_v32/bin/python"
+imports = ["torch", "triton", "liger_kernel.ops.rms_norm", "liger_kernel.ops.cross_entropy", "quack.rmsnorm", "quack.cross_entropy"]
+build = [
+  "cd <invariant-kernel checkout> && bash tools/init_rl_node.sh --step env  # Creates .venv (auto-fallback when ${KBENCH_ROOT}/rl_v32 is absent)",
+  "export UV_PROJECT_ENVIRONMENT=${KBENCH_ROOT}/rl_v32 UV_CACHE_DIR=${KBENCH_ROOT}/uv-cache",
+  "cd <invariant-kernel checkout> && uv sync --frozen --extra kernels --extra training --extra rollout --extra rl --extra veomni --extra test --no-install-package deep-gemm --python 3.12",
+]
+
+[env.deepgemm]
+python = "${KBENCH_ROOT}/rl_v32/bin/python"
+imports = ["torch", "triton", "deep_gemm", "cutlass.cute", "quack.gemm_interface"]
+build = [
+  "bash tools/kernel_benchmark/campaigns/deepgemm-env-build.sh",
+]
+
+[env.sonicmoe]
+python = "${KBENCH_ROOT}/sonicmoe/bin/python"
+imports = ["torch", "triton", "cutlass.cute", "quack.gemm_interface", "sonicmoe.functional"]
+build = [
+  "export UV_PROJECT_ENVIRONMENT=${KBENCH_ROOT}/sonicmoe UV_CACHE_DIR=${KBENCH_ROOT}/uv-cache",
+  "cd <invariant-kernel checkout> && uv sync --frozen --extra kernels --extra test --no-install-project --no-install-package deep-gemm --no-editable --link-mode copy --python 3.12",
+  "git clone --filter=blob:none https://github.com/Dao-AILab/sonic-moe.git ${KBENCH_ROOT}/sonicmoe-src && git -C ${KBENCH_ROOT}/sonicmoe-src checkout --detach 7396f3e6",
+  "uv pip install --python ${KBENCH_ROOT}/sonicmoe/bin/python --no-build-isolation --no-deps ${KBENCH_ROOT}/sonicmoe-src",
+]
+
+[env.rl_v32]
+python = "${KBENCH_ROOT}/rl_v32/bin/python"
+imports = ["torch", "triton", "cutlass.cute", "deep_gemm", "liger_kernel.ops.rms_norm", "liger_kernel.ops.cross_entropy", "quack.rmsnorm", "quack.cross_entropy"]
+build = [
+  "cd <invariant-kernel checkout> && bash tools/init_rl_node.sh --step env  # Creates .venv (auto-fallback when ${KBENCH_ROOT}/rl_v32 is absent)",
+  "export UV_PROJECT_ENVIRONMENT=${KBENCH_ROOT}/rl_v32 UV_CACHE_DIR=${KBENCH_ROOT}/uv-cache",
+  "cd <invariant-kernel checkout> && uv sync --frozen --extra kernels --extra training --extra rollout --extra rl --extra veomni --extra test --no-install-package deep-gemm --python 3.12",
+]
+
+[env.flashinfer]
+python = "${KBENCH_ROOT}/rl_v32/bin/python"
+imports = ["torch", "triton", "cutlass.cute", "flashinfer.decode", "flashinfer.fused_moe"]
+build = [
+  "cd <invariant-kernel checkout> && bash tools/init_rl_node.sh --step env  # Creates .venv (auto-fallback when ${KBENCH_ROOT}/rl_v32 is absent)",
+  "export UV_PROJECT_ENVIRONMENT=${KBENCH_ROOT}/rl_v32 UV_CACHE_DIR=${KBENCH_ROOT}/uv-cache",
+  "cd <invariant-kernel checkout> && uv sync --frozen --extra kernels --extra training --extra rollout --extra rl --extra veomni --extra test --no-install-package deep-gemm --python 3.12",
+]
+
+[env.vllm]
+python = "${KBENCH_ROOT}/rl_v32/bin/python"
+imports = ["torch", "triton", "vllm._custom_ops"]
+build = [
+  "bash tools/init_rl_node.sh --step env  # Unified Python 3.12 vLLM 0.32.0 runtime environment (.venv or ${KBENCH_ROOT}/rl_v32).",
+]
+
+# Enabled families (`glm5_rms_norm`, `glm5_selected_head`) run in `[env.rl_v32]` and are registered in
+# `tools/kernel_benchmark/registry.py`. Remaining custom GLM-5.3 families stay `enabled = false` until
+# their dedicated campaign adapters land (FP8 linear/MoE shapes are already available via
+# `tools.kernel_benchmark.{fp8_linear,fp8_moe}` with `model="glm5"`).
+
+[[family]]
+name = "glm5_rms_norm"
+family = "rms_norm"
+model = "glm5"
+enabled = true
+candidate_env = "rl_v32"
+baseline_env = "rl_v32"
+baseline = "liger_rms"
+baselines = ["liger_rms", "quack_rms"]
+baseline_name = "Liger-Kernel / Dao-AILab QuACK"
+baseline_package = "liger-kernel"
+concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256]
+runs_dir = "${KBENCH_ROOT}/glm5/runs/rms_norm"
+manifests_dir = "${KBENCH_ROOT}/glm5/manifests/rms_norm"
+results_dir = "results/kernel_benchmark/glm5/rms_norm"
+tier = "full"
+rounds = "auto"
+max_output_bytes = 17179869184
+controls = ["aa", "known_2x"]
+controls_first = true
+
+[[family]]
+name = "glm5_indexer"
+family = "indexer"
+model = "glm5"
+enabled = false
+candidate_env = "flashinfer"
+baseline_env = "flashinfer"
+baseline = "cudnn_dsa_indexer"
+baseline_name = "cuDNN DSA Indexer + torch.topk"
+baseline_package = "nvidia-cudnn-frontend"
+concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256]
+runs_dir = "${KBENCH_ROOT}/glm5/runs/indexer"
+manifests_dir = "${KBENCH_ROOT}/glm5/manifests/indexer"
+results_dir = "results/kernel_benchmark/glm5/indexer"
+tier = "full"
+rounds = "auto"
+max_output_bytes = 25769803776
+controls = ["aa", "known_2x"]
+controls_first = true
+
+[[family]]
+name = "glm5_sparse_mla"
+family = "sparse_mla"
+model = "glm5"
+enabled = false
+candidate_env = "flashinfer"
+baseline_env = "flashinfer"
+baseline = "flashmla_sparse"
+baseline_name = "FlashMLA / cuDNN Sparse MLA"
+baseline_package = "flashinfer-python"
+concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256]
+runs_dir = "${KBENCH_ROOT}/glm5/runs/sparse_mla"
+manifests_dir = "${KBENCH_ROOT}/glm5/manifests/sparse_mla"
+results_dir = "results/kernel_benchmark/glm5/sparse_mla"
+tier = "full"
+rounds = "auto"
+max_output_bytes = 25769803776
+controls = ["aa", "known_2x"]
+controls_first = true
+
+[[family]]
+name = "glm5_rope"
+family = "rope"
+model = "glm5"
+enabled = false
+candidate_env = "golden"
+baseline_env = "golden"
+baseline = "torch_glm5_rope"
+baseline_name = "PyTorch interleaved RoPE-64 (theta=8M) + FP32 LayerNorm-128"
+baseline_package = "torch"
+concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256]
+runs_dir = "${KBENCH_ROOT}/glm5/runs/rope"
+manifests_dir = "${KBENCH_ROOT}/glm5/manifests/rope"
+results_dir = "results/kernel_benchmark/glm5/rope"
+tier = "full"
+rounds = "auto"
+max_output_bytes = 17179869184
+controls = ["aa", "known_2x"]
+controls_first = true
+
+[[family]]
+name = "glm5_moe_route"
+family = "moe_route"
+model = "glm5"
+enabled = false
+candidate_env = "golden"
+baseline_env = "golden"
+baseline = "torch_glm5_route"
+baseline_name = "PyTorch FP32 NoAux-TC Sigmoid Router (E=256, K=8)"
+baseline_package = "torch"
+concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256]
+runs_dir = "${KBENCH_ROOT}/glm5/runs/moe_route"
+manifests_dir = "${KBENCH_ROOT}/glm5/manifests/moe_route"
+results_dir = "results/kernel_benchmark/glm5/moe_route"
+tier = "full"
+rounds = "auto"
+max_output_bytes = 17179869184
+controls = ["aa", "known_2x"]
+controls_first = true
+
+[[family]]
+name = "glm5_linear"
+family = "linear"
+model = "glm5"
+enabled = false
+candidate_env = "deepgemm"
+baseline_env = "deepgemm"
+baseline = "cublas_linear"
+baseline_name = "cuBLAS"
+baseline_package = "torch"
+concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256]
+runs_dir = "${KBENCH_ROOT}/glm5/runs/linear"
+manifests_dir = "${KBENCH_ROOT}/glm5/manifests/linear"
+results_dir = "results/kernel_benchmark/glm5/linear"
+tier = "full"
+rounds = "auto"
+max_output_bytes = 17179869184
+controls = ["aa", "known_2x"]
+controls_first = true
+
+[[family]]
+name = "glm5_moe"
+family = "moe"
+model = "glm5"
+enabled = false
+candidate_env = "sonicmoe"
+baseline_env = "sonicmoe"
+baseline = "sonic_moe"
+baseline_name = "SonicMoE 7396f3e6"
+baseline_package = "sonic-moe"
+concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256]
+runs_dir = "${KBENCH_ROOT}/glm5/runs/moe"
+manifests_dir = "${KBENCH_ROOT}/glm5/manifests/moe"
+results_dir = "results/kernel_benchmark/glm5/moe"
+tier = "full"
+rounds = "auto"
+max_output_bytes = 25769803776
+controls = ["aa", "known_2x"]
+controls_first = true
+
+[[family]]
+name = "glm5_selected_head"
+family = "selected_head"
+model = "glm5"
+enabled = true
+candidate_env = "rl_v32"
+baseline_env = "rl_v32"
+baseline = "liger_fused_ce"
+baselines = ["liger_fused_ce", "quack_fused_ce"]
+baseline_name = "Liger-Kernel / Dao-AILab QuACK"
+baseline_package = "liger-kernel"
+concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256]
+runs_dir = "${KBENCH_ROOT}/glm5/runs/selected_head"
+manifests_dir = "${KBENCH_ROOT}/glm5/manifests/selected_head"
+results_dir = "results/kernel_benchmark/glm5/selected_head"
+tier = "full"
+rounds = "auto"
+max_output_bytes = 17179869184
+controls = ["aa", "known_2x"]
+controls_first = true

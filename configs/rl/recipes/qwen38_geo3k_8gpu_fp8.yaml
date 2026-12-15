@@ -1,0 +1,58 @@
+# Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
+# SPDX-License-Identifier: MIT
+
+# Single-node 8xB200 Qwen3.8-Flash-Next FP8 W8A8 (0-ULP) on Geo3K multimodal geometry
+# (FSDP8 + EP8 [ep_fsdp_size=1] + PLE CPU BF16 Offload + grad_ckpt + SwapAdamW, rollout TP4 x 2).
+# Single-variable FP8 counterpart to recipes/qwen38_geo3k_8gpu.yaml (`invariant_veomni`).
+
+defaults:
+  - base
+  - models/qwen38
+  - datasets/geo3k
+  - arms/invariant_veomni_fp8
+
+data:
+  train_batch_size: 32
+
+actor_rollout_ref:
+  actor:
+    ppo_mini_batch_size: 16
+    use_kl_loss: false
+    kl_loss_coef: 0.0
+    optim:
+      override_optimizer_config:
+        state_offload: cpu
+        state_offload_device_memory_fraction: 0.4
+        state_offload_pin_memory: true
+    veomni:
+      fsdp_size: 8
+      expert_parallel_size: 8
+      param_offload: true
+      optimizer_offload: true
+      enable_async_activation_offload: false
+      activation_offload_modules:
+        - "model.language_model.layers.{*}"
+      activation_offload_host_cache_limit_gb: 8.0
+    fsdp_config:
+      fsdp_size: 8
+  ref:
+    veomni:
+      fsdp_size: 8
+      expert_parallel_size: 8
+      param_offload: true
+    fsdp_config:
+      fsdp_size: 8
+  rollout:
+    expert_parallel_size: 4
+    load_format: auto
+    checkpoint_engine:
+      update_weights_bucket_megabytes: 4096
+
+trainer:
+  nnodes: 1
+  n_gpus_per_node: 8
+  total_training_steps: 100
+  val_before_train: true
+  test_freq: 20
+  save_freq: -1
+  experiment_name: qwen38_geo3k_8gpu_fp8

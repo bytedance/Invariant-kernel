@@ -1,0 +1,312 @@
+# Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
+# SPDX-License-Identifier: MIT
+# Gemma 4 26B-A4B kernel benchmark campaign (default tier="full"; pass `--tier fast` for the fast loop).
+# Launch (auto-falls back to `<repo_root>/.venv/bin/python` when `${KBENCH_ROOT}/rl_v32/bin/python` is absent):
+#   .venv/bin/python -m tools.kernel_benchmark campaign --config tools/kernel_benchmark/campaigns/gemma4.toml [--tier fast|full]
+# Paths are local execution settings, not public requirements. Relative results_dir is under repo_root (auto-resolved from checkout).
+
+[campaign]
+name = "gemma4_26b_a4b"
+tier = "full"
+runs_dir = "${KBENCH_ROOT}/gemma4/runs"
+manifests_dir = "${KBENCH_ROOT}/gemma4/manifests"
+artifact_dir = "${KBENCH_ROOT}/gemma4/artifacts"
+results_dir = "results/kernel_benchmark/gemma4"
+cache_dir = "${KBENCH_ROOT}/gemma4/cache"
+log_dir = "${KBENCH_ROOT}/gemma4/logs"
+cell_timeout_s = 7200
+live_window_s = 1800
+max_retries = 1
+retry_statuses = ["gpu_contended", "timeout"]
+retry_errors = ["need at least three finite positive device samples"]
+gpu_wait_s = 30
+aa_expect = "unresolved"
+# ±1.5% relative equivalence band on A/A 95% CI: accommodates 0.01%-0.5% sub-ms SM100 clock settle while known_2x confirms timing linearity.
+aa_band = [0.985, 1.015]
+# ±5% relative around 0.50: accommodates ~2.4% SM100 1000W TDP UMMA clock droop when repeat=2 doubles continuous burst duration (e.g. gemma4_linear prefill-16384: 0.4880 [0.4809, 0.4953]).
+known_2x_band = [0.475, 0.525]
+fast_adaptive_rounds = 1
+fast_adaptive_band = [0.97, 1.03]
+fast_adaptive_ci_width = 0.015
+fast_max_rounds = 6
+
+[env.liger]
+python = "${KBENCH_ROOT}/rl_v32/bin/python"
+imports = [
+  "torch",
+  "triton",
+  "liger_kernel.ops.rms_norm",
+  "liger_kernel.ops.fused_add_rms_norm",
+  "liger_kernel.ops.geglu",
+  "liger_kernel.ops.rope",
+  "liger_kernel.ops.cross_entropy",
+  "quack.rmsnorm",
+  "quack.rotary",
+]
+build = [
+  "cd <invariant-kernel checkout> && bash tools/init_rl_node.sh --step env  # Creates .venv (auto-fallback when ${KBENCH_ROOT}/rl_v32 is absent)",
+  "export UV_PROJECT_ENVIRONMENT=${KBENCH_ROOT}/rl_v32 UV_CACHE_DIR=${KBENCH_ROOT}/uv-cache",
+  "cd <invariant-kernel checkout> && uv sync --frozen --extra kernels --extra training --extra rollout --extra rl --extra veomni --extra test --no-install-package deep-gemm --python 3.12",
+]
+
+[env.deepgemm]
+python = "${KBENCH_ROOT}/rl_v32/bin/python"
+imports = ["torch", "triton", "deep_gemm"]
+build = [
+  "bash tools/kernel_benchmark/campaigns/deepgemm-env-build.sh",
+]
+
+[env.flashinfer]
+python = "${KBENCH_ROOT}/rl_v32/bin/python"
+imports = ["torch", "triton", "flash_attn.cute.interface", "flashinfer.prefill", "flashinfer.decode", "flashinfer.fused_moe"]
+build = [
+  "cd <invariant-kernel checkout> && bash tools/init_rl_node.sh --step env  # Creates .venv (auto-fallback when ${KBENCH_ROOT}/rl_v32 is absent)",
+  "export UV_PROJECT_ENVIRONMENT=${KBENCH_ROOT}/rl_v32 UV_CACHE_DIR=${KBENCH_ROOT}/uv-cache",
+  "cd <invariant-kernel checkout> && uv sync --frozen --extra kernels --extra training --extra rollout --extra rl --extra veomni --extra test --no-install-package deep-gemm --python 3.12",
+]
+
+[env.sonicmoe]
+python = "${KBENCH_ROOT}/sonicmoe/bin/python"
+imports = ["torch", "triton", "quack.gemm_interface", "sonicmoe.functional"]
+build = [
+  "export UV_PROJECT_ENVIRONMENT=${KBENCH_ROOT}/sonicmoe UV_CACHE_DIR=${KBENCH_ROOT}/uv-cache",
+  "cd <invariant-kernel checkout> && uv sync --frozen --extra kernels --extra test --no-install-project --no-install-package deep-gemm --no-editable --link-mode copy --python 3.12",
+  "git clone --filter=blob:none https://github.com/Dao-AILab/sonic-moe.git ${KBENCH_ROOT}/sonicmoe-src && git -C ${KBENCH_ROOT}/sonicmoe-src checkout --detach 7396f3e6",
+  "uv pip install --python ${KBENCH_ROOT}/sonicmoe/bin/python --no-build-isolation --no-deps ${KBENCH_ROOT}/sonicmoe-src",
+]
+
+[env.vllm]
+python = "${KBENCH_ROOT}/rl_v32/bin/python"
+imports = ["torch", "triton", "vllm._custom_ops"]
+build = [
+  "bash tools/init_rl_node.sh --step env  # Unified Python 3.12 vLLM 0.32.0 runtime environment (.venv or ${KBENCH_ROOT}/rl_v32).",
+]
+
+[[family]]
+name = "gemma4_fused_add_norm"
+family = "fused_add_norm"
+model = "gemma4"
+enabled = true
+candidate_env = "liger"
+baseline_env = "liger"
+baseline = "liger_add_norm"
+baselines = ["liger_add_norm", "quack_add_norm"]
+baseline_name = "Liger-Kernel / Dao-AILab QuACK"
+baseline_package = "liger-kernel"
+concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256]
+runs_dir = "${KBENCH_ROOT}/gemma4/runs/fused_add_norm"
+manifests_dir = "${KBENCH_ROOT}/gemma4/manifests/fused_add_norm"
+results_dir = "results/kernel_benchmark/gemma4/fused_add_norm"
+tier = "full"
+rounds = "auto"
+max_output_bytes = 17179869184
+controls = ["aa", "known_2x"]
+controls_first = true
+
+# Liger-only: QuACK provides GeGLU only as a fused GEMM epilogue (`quack.activation.geglu`), not a standalone kernel.
+[[family]]
+name = "gemma4_gated_gelu"
+family = "gated_gelu"
+model = "gemma4"
+enabled = true
+candidate_env = "liger"
+baseline_env = "liger"
+baseline = "liger_geglu"
+baseline_name = "Liger-Kernel"
+baseline_package = "liger-kernel"
+concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256]
+runs_dir = "${KBENCH_ROOT}/gemma4/runs/gated_gelu"
+manifests_dir = "${KBENCH_ROOT}/gemma4/manifests/gated_gelu"
+results_dir = "results/kernel_benchmark/gemma4/gated_gelu"
+tier = "full"
+rounds = "auto"
+max_output_bytes = 17179869184
+controls = ["aa", "known_2x"]
+controls_first = true
+
+[[family]]
+name = "gemma4_rope"
+family = "rope"
+model = "gemma4"
+enabled = true
+candidate_env = "liger"
+baseline_env = "liger"
+baseline = "liger_rope"
+baselines = ["liger_rope", "quack_rope"]
+baseline_name = "Liger-Kernel / Dao-AILab QuACK"
+baseline_package = "liger-kernel"
+concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256]
+runs_dir = "${KBENCH_ROOT}/gemma4/runs/rope"
+manifests_dir = "${KBENCH_ROOT}/gemma4/manifests/rope"
+results_dir = "results/kernel_benchmark/gemma4/rope"
+tier = "full"
+rounds = "auto"
+max_output_bytes = 25769803776
+controls = ["aa", "known_2x"]
+controls_first = true
+
+[[family]]
+name = "gemma4_moe_route"
+family = "moe_route"
+model = "gemma4"
+enabled = true
+candidate_env = "liger"
+baseline_env = "liger"
+baseline = "quack_topk"
+baseline_name = "Dao-AILab QuACK 0.6.5 (topk) / PyTorch Gemma4Router (projection)"
+baseline_package = "quack-kernels"
+concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256]
+runs_dir = "${KBENCH_ROOT}/gemma4/runs/moe_route"
+manifests_dir = "${KBENCH_ROOT}/gemma4/manifests/moe_route"
+results_dir = "results/kernel_benchmark/gemma4/moe_route"
+tier = "full"
+rounds = "auto"
+max_output_bytes = 17179869184
+controls = ["aa", "known_2x"]
+controls_first = true
+
+# Liger-only: QuACK `quack.cross_entropy` has no logit softcap (`softcap=30.0`).
+[[family]]
+name = "gemma4_selected_head"
+family = "selected_head"
+model = "gemma4"
+enabled = true
+candidate_env = "liger"
+baseline_env = "liger"
+baseline = "liger_fused_ce"
+baseline_name = "Liger-Kernel"
+baseline_package = "liger-kernel"
+concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256]
+runs_dir = "${KBENCH_ROOT}/gemma4/runs/selected_head"
+manifests_dir = "${KBENCH_ROOT}/gemma4/manifests/selected_head"
+results_dir = "results/kernel_benchmark/gemma4/selected_head"
+tier = "full"
+rounds = "auto"
+max_output_bytes = 17179869184
+controls = ["aa", "known_2x"]
+controls_first = true
+
+[[family]]
+name = "gemma4_rms_norm"
+family = "rms_norm"
+model = "gemma4"
+enabled = true
+candidate_env = "liger"
+baseline_env = "liger"
+baseline = "liger_rms"
+baselines = ["liger_rms", "quack_rms"]
+baseline_name = "Liger-Kernel / Dao-AILab QuACK"
+baseline_package = "liger-kernel"
+concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256]
+runs_dir = "${KBENCH_ROOT}/gemma4/runs/rms_norm"
+manifests_dir = "${KBENCH_ROOT}/gemma4/manifests/rms_norm"
+results_dir = "results/kernel_benchmark/gemma4/rms_norm"
+tier = "full"
+rounds = "auto"
+max_output_bytes = 17179869184
+controls = ["aa", "known_2x"]
+controls_first = true
+
+[[family]]
+name = "gemma4_sliding_attention"
+family = "sliding_attention"
+model = "gemma4"
+enabled = true
+candidate_env = "flashinfer"
+baseline_env = "flashinfer"
+baseline = "flashinfer_swa_prefill"
+baseline_name = "FlashInfer 0.7.0 (rollout) / cuDNN 9.20 (F_training) / PyTorch flex_attention (B, F+B)"
+baseline_package = "flashinfer-python"
+concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256]
+runs_dir = "${KBENCH_ROOT}/gemma4/runs/sliding_attention"
+manifests_dir = "${KBENCH_ROOT}/gemma4/manifests/sliding_attention"
+results_dir = "results/kernel_benchmark/gemma4/sliding_attention"
+tier = "full"
+rounds = "auto"
+max_output_bytes = 17179869184
+controls = ["aa", "known_2x"]
+controls_first = true
+
+[[family]]
+name = "gemma4_linear"
+family = "linear"
+model = "gemma4"
+enabled = true
+candidate_env = "deepgemm"
+baseline_env = "deepgemm"
+baseline = "cublas_linear"
+baseline_name = "cuBLAS"
+baseline_package = "torch"
+concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256]
+runs_dir = "${KBENCH_ROOT}/gemma4/runs/linear"
+manifests_dir = "${KBENCH_ROOT}/gemma4/manifests/linear"
+results_dir = "results/kernel_benchmark/gemma4/linear"
+tier = "full"
+rounds = "auto"
+max_output_bytes = 17179869184
+controls = ["aa", "known_2x"]
+controls_first = true
+
+[[family]]
+name = "gemma4_moe"
+family = "moe"
+model = "gemma4"
+enabled = true
+candidate_env = "sonicmoe"
+baseline_env = "sonicmoe"
+baseline = "sonic_moe"
+baseline_name = "SonicMoE 7396f3e6"
+baseline_package = "sonic-moe"
+baselines = ["sonic_moe", "sonic_moe_public"]
+concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256]
+runs_dir = "${KBENCH_ROOT}/gemma4/runs/moe"
+manifests_dir = "${KBENCH_ROOT}/gemma4/manifests/moe"
+results_dir = "results/kernel_benchmark/gemma4/moe"
+tier = "full"
+rounds = "auto"
+max_output_bytes = 17179869184
+controls = ["aa", "known_2x"]
+controls_first = true
+
+# Keep flashinfer_cutlass_moe: trtllm_bf16_routed_moe rejects GegluTanh and I=704 % 128 != 0.
+[[family]]
+name = "gemma4_moe_infer"
+family = "moe"
+model = "gemma4"
+enabled = true
+candidate_env = "flashinfer"
+baseline_env = "flashinfer"
+baseline = "flashinfer_cutlass_moe"
+baseline_name = "FlashInfer 0.7.0 cutlass_fused_moe"
+baseline_package = "flashinfer-python"
+modes = ["F_inference"]
+baselines = ["flashinfer_cutlass_moe"]
+concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256]
+runs_dir = "${KBENCH_ROOT}/gemma4/runs/moe_infer"
+manifests_dir = "${KBENCH_ROOT}/gemma4/manifests/moe_infer"
+results_dir = "results/kernel_benchmark/gemma4/moe_infer"
+tier = "full"
+rounds = "auto"
+max_output_bytes = 17179869184
+controls = ["aa", "known_2x"]
+controls_first = true
+
+[[family]]
+name = "gemma4_attention"
+family = "attention"
+model = "gemma4"
+enabled = true
+candidate_env = "flashinfer"
+baseline_env = "flashinfer"
+baseline = "flashinfer_gemma4_prefill"
+baseline_name = "FlashInfer 0.7.0 trtllm-gen (rollout) / PyTorch SDPA EFFICIENT_ATTENTION (train)"
+baseline_package = "flashinfer-python"
+concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256]
+runs_dir = "${KBENCH_ROOT}/gemma4/runs/attention"
+manifests_dir = "${KBENCH_ROOT}/gemma4/manifests/attention"
+results_dir = "results/kernel_benchmark/gemma4/attention"
+tier = "full"
+rounds = "auto"
+max_output_bytes = 25769803776
+controls = ["aa", "known_2x"]
+controls_first = true

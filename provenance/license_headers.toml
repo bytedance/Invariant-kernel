@@ -1,0 +1,95 @@
+# Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
+# SPDX-License-Identifier: MIT
+
+schema_version = 1
+base_revision = "08bc46cfdcc3165f5d862c9d2f69c41481c97d46"
+scope = "License notices only; no arithmetic or runtime qualification."
+notice_date_policy = "Existing year-only notices use the last file commit date at base_revision. Corrected notices use the correction date, 2026-11-05."
+
+[[sources]]
+name = "vllm-qsa"
+repository = "https://github.com/vllm-project/vllm.git"
+revision = "98dff2a81d747d1dba01a47f939f48c3526d4206"
+path = "vllm/models/qwen4_exp/nvidia/ops/qsa.py"
+sha256 = "faa8d358c79745f304edd363e4da21992e4cf015a22316b14980500bd199a0ad"
+spdx = "Apache-2.0"
+derived_files = [
+  "src/invariant_kernel/kernels/qwen38/qsa/qsa.py",
+  "src/invariant_kernel/kernels/qwen38/qsa/contiguous.py",
+  "src/invariant_kernel/kernels/qwen38/qsa/backward/_forward_lse.py",
+  "src/invariant_kernel/integrations/vllm/qwen3_8/qsa_selection.py",
+]
+
+[[sources]]
+name = "vllm-training-vision"
+repository = "https://github.com/vllm-project/vllm.git"
+revision = "5df63a7203cdb9328d824a27b682e77c7b9928be"
+path = "vllm/model_executor/layers/batch_invariant.py"
+sha256 = "04fe7db52f566f0c402020383bb54524b4edf7dbe5f50a44218c3862c778795f"
+spdx = "Apache-2.0"
+source_record = "provenance/training_vision_provider.toml"
+derived_files = ["src/invariant_kernel/kernels/common/training_vision.py"]
+
+[[sources]]
+name = "gdn-torch-chunk-ref"
+repository = "https://github.com/huggingface/transformers.git"
+revision = "c4c4605f961877852b89b97478536bb3a26b6fd1"
+upstream_note = "Derived from Apache-2.0 torch_chunk_gated_delta_rule reference (Qwen/Alibaba/HuggingFace Transformers and NVIDIA Megatron-LM)."
+spdx = "Apache-2.0"
+derived_files = ["src/invariant_kernel/kernels/gdn/_torch_chunk_ref.py"]
+
+[[sources]]
+name = "liger-rmsnorm"
+repository = "https://github.com/linkedin/Liger-Kernel.git"
+revision = "v0.8.0"
+path = "src/liger_kernel/ops/rms_norm.py"
+sha256 = "1759600f3a4a7f164c233f3d0a83d7eaaadb45f9d168b0caa2824029507311e1"
+spdx = "BSD-2-Clause AND Apache-2.0"
+derived_files = ["src/invariant_kernel/integrations/transformers/gemma4/liger_rms_norm.py"]
+
+[[sources]]
+name = "unsloth-rmsnorm"
+repository = "https://github.com/unslothai/unsloth.git"
+revision = "fd753fed99ed5f10ef8a9b7139588d9de9ddecfb"
+path = "unsloth/kernels/rms_layernorm.py"
+sha256 = "472880b1badd8bb277922eea7e5ea0054edb11eb20ff5794513b42bb1e9a68dd"
+spdx = "Apache-2.0"
+derived_files = ["src/invariant_kernel/integrations/transformers/gemma4/liger_rms_norm.py"]
+
+[[sources]]
+name = "cudnn-qsa-backward"
+repository = "https://github.com/NVIDIA/cudnn-frontend.git"
+revision = "91dbf3e976a161c1a6833198c708a449330dc3ce"
+spdx = "Apache-2.0"
+source_record = "src/invariant_kernel/kernels/qwen38/qsa/backward/provenance.json"
+license_file = "src/invariant_kernel/kernels/qwen38/qsa/backward/LICENSE.nvidia"
+license_sha256 = "a58e7a5653d57f4907c73b6ed3bde05119cd9fb96a985bc944b4239a22d8f7ea"
+
+[[sources]]
+name = "fla-gated-norm"
+repository = "https://github.com/fla-org/flash-linear-attention.git"
+revision = "ebf3a0cff2be3e6f2b2f99820b8fe4e28855ced0"
+path = "fla/modules/fused_norm_gate.py"
+sha256 = "09dec9b1d67df427af9c673172f2a1140bdb5f634d6ba40584aec5260da45321"
+spdx = "MIT"
+license_file = "LICENSES/MIT-FLA.txt"
+license_sha256 = "e1bbb517e1d97164150cdf6a763419e8ea4f67e97bcd6758c1913f1c7c56d922"
+derived_files = ["src/invariant_kernel/kernels/gdn/gated_norm_stats.py"]
+
+[[license_texts]]
+path = "LICENSES/Apache-2.0.txt"
+upstream_sha256 = "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+distributed_sha256 = "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+transform = "Verbatim."
+
+[[license_texts]]
+path = "LICENSES/BSD-2-Clause-Liger.txt"
+upstream_sha256 = "3a1ccb0c7274b68e1af2ca1d54b10b662085ca56753400182ecf87ae33f2d1a8"
+distributed_sha256 = "ce44b62686a1c1d23328eda871e2ad3a3dc21d7a6d291045dc125e779e0cbc36"
+transform = "Trailing whitespace removed."
+
+[[license_texts]]
+path = "LICENSES/MIT-FLA.txt"
+upstream_sha256 = "41a83c8187efc1e3ccc21909e806a9e52338e69448554d9754706c3d1cd610e7"
+distributed_sha256 = "e1bbb517e1d97164150cdf6a763419e8ea4f67e97bcd6758c1913f1c7c56d922"
+transform = "Standard flash-linear-attention MIT copyright notice line; full three-author file copyright preserved in derived_files and NOTICE."

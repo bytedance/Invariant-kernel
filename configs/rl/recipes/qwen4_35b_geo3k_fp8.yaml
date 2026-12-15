@@ -1,0 +1,23 @@
+# Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
+# SPDX-License-Identifier: MIT
+
+# Qwen4-35B-A3B FP8 W8A8 (0-ULP) on Geo3K multimodal geometry (1x8xB200 VeOmni FSDP2, rollout TP1).
+# Single-variable FP8 counterpart to recipes/qwen4_35b_geo3k.yaml (`invariant_veomni`).
+
+defaults:
+  - base
+  - models/qwen4_35b
+  - datasets/geo3k
+  - arms/invariant_veomni_fp8
+
+data:
+  train_batch_size: 256
+
+actor_rollout_ref:
+  actor:
+    ppo_mini_batch_size: 128
+
+trainer:
+  experiment_name: qwen4_35b_geo3k_fp8
+  total_training_steps: 100
+  save_freq: -1

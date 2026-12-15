@@ -1,0 +1,132 @@
+Invariant Kernel
+Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
+
+This product includes software developed at ByteDance Ltd. and/or its
+affiliates (https://github.com/bytedance/Invariant-kernel), released under the
+MIT License (see LICENSE.md), together with modified third-party components
+distributed under their respective open-source licenses as listed below.
+
+================================================================================
+Apache License 2.0 Attributions (Section 4(d) Notices)
+Full license text: LICENSES/Apache-2.0.txt
+================================================================================
+
+1. NVIDIA cuDNN Frontend (https://github.com/NVIDIA/cudnn-frontend)
+   Derived file:
+     - src/invariant_kernel/kernels/qwen38/qsa/backward/_qsa_d256.py
+   License text:
+     - src/invariant_kernel/kernels/qwen38/qsa/backward/LICENSE.nvidia
+     - LICENSES/Apache-2.0.txt
+   Upstream NOTICE:
+     cudnn-frontend Copyright (c) 2020-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+     This product includes software developed at NVIDIA CORPORATION (https://www.nvidia.com/).
+
+2. vLLM (https://github.com/vllm-project/vllm)
+   Derived files:
+     - src/invariant_kernel/integrations/vllm/**
+     - src/invariant_kernel/integrations/vllm/qwen3_8/qsa_selection.py
+     - src/invariant_kernel/kernels/common/moe/triton_sort.py
+     - src/invariant_kernel/kernels/common/training_vision.py
+     - src/invariant_kernel/kernels/gdn/fla/**
+     - src/invariant_kernel/kernels/gemma4/moe/router_projection_cute.py
+     - src/invariant_kernel/kernels/gemma4/moe/triton.py
+     - src/invariant_kernel/kernels/qwen38/qsa/qsa.py
+     - src/invariant_kernel/kernels/qwen38/qsa/contiguous.py
+     - src/invariant_kernel/kernels/qwen38/qsa/backward/_forward_lse.py
+     - patches/vllm/0001-Add-Gemma4-plugin-compatibility-seams.patch
+   License text:
+     - LICENSES/Apache-2.0.txt
+   Copyright notices:
+     Copyright contributors to the vLLM project
+     Copyright 2025 The vLLM team.
+     Copyright 2025 Google Inc. HuggingFace Inc. team. All rights reserved.
+     Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
+
+3. QuACK (https://github.com/Dao-AILab/quack)
+   Derived files:
+     - src/invariant_kernel/kernels/common/linear/virtual_sm100.py
+     - src/invariant_kernel/kernels/qwen38/_o_projection_kernel.py
+     - src/invariant_kernel/kernels/qwen38/gr/virtual/reduce_pdl.py
+     - src/invariant_kernel/kernels/qwen38/gr/virtual/sm100.py
+   License text:
+     - src/invariant_kernel/kernels/qwen38/gr/virtual/LICENSE.quack
+     - LICENSES/Apache-2.0.txt
+   Copyright notices:
+     Copyright (c) 2025-2026, QuACK team.
+     Copyright (c) 2026, QuACK team.
+
+4. Liger-Kernel (https://github.com/linkedin/Liger-Kernel) and
+   Unsloth (https://github.com/unslothai/unsloth)
+   Derived file:
+     - src/invariant_kernel/integrations/transformers/gemma4/liger_rms_norm.py
+   License texts (BSD-2-Clause AND Apache-2.0):
+     - LICENSES/BSD-2-Clause-Liger.txt
+     - LICENSES/Apache-2.0.txt
+   Copyright notices:
+     Copyright 2024 LinkedIn Corporation
+     Copyright 2023-present Daniel Han-Chen & the Unsloth team. All rights reserved.
+
+5. VeOmni (https://github.com/ByteDance-Seed/VeOmni)
+   Derived file:
+     - src/invariant_kernel/integrations/transformers/moe_native_backward.py
+   License text:
+     - LICENSES/Apache-2.0.txt
+   Copyright notice:
+     Copyright 2025-2026 Bytedance Ltd. and/or its affiliates
+
+6. HuggingFace Transformers (https://github.com/huggingface/transformers) and
+   NVIDIA Megatron-LM (https://github.com/NVIDIA/Megatron-LM)
+   Derived file:
+     - src/invariant_kernel/kernels/gdn/_torch_chunk_ref.py
+   License text:
+     - LICENSES/Apache-2.0.txt
+   Copyright notices:
+     Copyright 2025 The Qwen team, Alibaba Group and the HuggingFace Inc. team. All rights reserved.
+     Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+================================================================================
+BSD-3-Clause and MIT Third-Party Attributions
+================================================================================
+
+7. NVIDIA CUTLASS (https://github.com/NVIDIA/cutlass) — BSD-3-Clause
+   Derived files:
+     - src/invariant_kernel/kernels/common/linear/virtual_sm100.py
+     - src/invariant_kernel/kernels/qwen38/gr/virtual/sm100.py
+     - src/invariant_kernel/kernels/common/fa4/producer.py
+   License text:
+     - src/invariant_kernel/kernels/qwen38/gr/virtual/LICENSE.nvidia
+   Copyright notices:
+     Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+     Copyright (c) 2025 - 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+8. FlashAttention (https://github.com/Dao-AILab/flash-attention) — BSD-3-Clause
+   Derived directories:
+     - src/invariant_kernel/kernels/common/fa4/
+     - src/invariant_kernel/kernels/gemma4/attention/
+     - src/invariant_kernel/kernels/qwen35/fa4/
+   License texts:
+     - src/invariant_kernel/kernels/common/fa4/LICENSE.flash-attention
+     - src/invariant_kernel/kernels/gemma4/attention/fa4/LICENSE.flash-attention
+     - src/invariant_kernel/kernels/qwen35/fa4/LICENSE.flash-attention
+   Copyright notices:
+     Copyright (c) 2022, the respective contributors, as shown by the flash-attention AUTHORS file.
+     Copyright (c) 2025, Jay Shah, Ganesh Bikshandi, Ying Zhang, Vijay Thakkar, Pradeep Ramani, Tri Dao.
+     Copyright (c) 2025, Siyu Wang, Shengbin Di, Yuxi Chi, Johnsonms, Linfeng Zheng, Haoyan Huang, Lanbo Li, Yun Zhong, Man Yuan, Minmin Sun, Yong Li, Wei Lin.
+
+9. flash-linear-attention (https://github.com/fla-org/flash-linear-attention) — MIT
+   Derived file:
+     - src/invariant_kernel/kernels/gdn/gated_norm_stats.py
+   License text:
+     - LICENSES/MIT-FLA.txt
+   Copyright notices:
+     Copyright (c) 2023-2026, Songlin Yang, Yu Zhang
+     Copyright (c) 2023-2026, Songlin Yang, Yu Zhang, Zhiyuan Li
+
+10. DeepGEMM (https://github.com/deepseek-ai/DeepGEMM) — MIT
+    Patch files:
+      - patches/deep_gemm/0002-Build-host-extension-with-Torch-required-CXX20.patch
+      - patches/deep_gemm/0003-Load-build-helper-by-source-path.patch
+    License text:
+      - LICENSE.md
+    Copyright notice:
+      Copyright (c) 2025 DeepSeek

@@ -1,0 +1,22 @@
+# Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
+# SPDX-License-Identifier: MIT
+
+# Qwen3.5-35B-A3B on DAPO-Math-17k (8xB200 FSDP2, rollout TP1, thinking enabled).
+
+defaults:
+  - base
+  - models/qwen35
+  - datasets/dapo17k
+  - arms/invariant_veomni
+
+data:
+  max_response_length: 32768
+  apply_chat_template_kwargs:
+    enable_thinking: true
+
+actor_rollout_ref:
+  rollout:
+    max_model_len: 36864
+
+trainer:
+  experiment_name: qwen35_dapo

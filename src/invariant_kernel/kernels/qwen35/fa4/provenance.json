@@ -1,0 +1,52 @@
+{
+  "boundary": "Qwen3.5 FA4 forward phase family (virtual split + SM100/warp-MMA decode)",
+  "upstream_device": {
+    "distribution": "flash-attn-4==4.0.0b39",
+    "base_distribution": "flash-attn-4==4.0.0b19",
+    "base_wheel_sha256": "bc3856e018fa32e2b833726566641e51d02d45f2d444849937276a46c01653a2",
+    "file": "flash_fwd_sm100.py",
+    "sha256": "7d5f2baf8b9c9e28aade1591f6fd9353e16956a7b9b12e8bd00577fdab7f61e3",
+    "license": "BSD-3-Clause"
+  },
+  "shared_fa4_files": {
+    "src/invariant_kernel/kernels/common/fa4/LICENSE.flash-attention": "8c9ccb96c065e706135b6cbad279b721da6156e51f3a5f27c6b3329af9416d73",
+    "src/invariant_kernel/kernels/common/fa4/__init__.py": "286ef2718e8d064c145fab76b65b9057fb90f97cdc7d60be8e917892a15fb22b",
+    "src/invariant_kernel/kernels/common/fa4/block_info.py": "d55cca44eaafae92670ebbe4e865135c5a929d9eb90d41ac3cf4f2b0d70d6b4e",
+    "src/invariant_kernel/kernels/common/fa4/decode_sm100_base.py": "3f81a57d7f210ef9802312d11a64519f7a5093b1e33154bae24d9817f00a1699",
+    "src/invariant_kernel/kernels/common/fa4/fa4-helper-sha256.json": "62c111e7f518af98ad17cef729012a0e5f7bfd6336b3f364bac92a29300c2d49",
+    "src/invariant_kernel/kernels/common/fa4/merge.py": "54926e7ce3ecc7e9908a755ba50296cd03fd509f5daaeb45e234d0fbc27021e2",
+    "src/invariant_kernel/kernels/common/fa4/phase_host.py": "005ff440dfd531c9c3f1dfbf5924627e8fbe492a9ab906d8816a2010a8cf986d",
+    "src/invariant_kernel/kernels/common/fa4/producer.py": "a357e0b674b0a1790899d26220b8e93203f22c5d3320815b7e1319cd72f3458e",
+    "src/invariant_kernel/kernels/common/fa4/role_barrier.py": "7c6d319af74ee1d5f2d007d5a50b9b459364202778533b030a59b6c23b0f9df8",
+    "src/invariant_kernel/kernels/common/fa4/schedulers.py": "2b2445aaaf0d228626ada294ec571756beae759f2a92de6bd14d9cec41497661",
+    "src/invariant_kernel/kernels/common/fa4/source_contract.py": "65edaea4e0fad721ace6cb343e098f988281a310839a81e1623a1a78dfa259a6"
+  },
+  "qwen35_fa4_files": {
+    "src/invariant_kernel/kernels/qwen35/fa4/LICENSE.flash-attention": "8c9ccb96c065e706135b6cbad279b721da6156e51f3a5f27c6b3329af9416d73",
+    "src/invariant_kernel/kernels/qwen35/fa4/README.md": "bda50db8a33a02b1c7b0df1c68003e5ba75b329e0ad9f4eb87390cea304d035b",
+    "src/invariant_kernel/kernels/qwen35/fa4/__init__.py": "b87bac93b482f0190cd2bda4b65d2cbaf4993182bfaebf4a23db2b367be04ee1",
+    "src/invariant_kernel/kernels/qwen35/fa4/decode.cu": "475ea241a36cd1a15f688b7e71f31f96cb43a5c47b684b1ee608cc8553ef74c1",
+    "src/invariant_kernel/kernels/qwen35/fa4/decode.py": "46ba666ddf30fb70f27a455c0f5208eac6ac49b35b27aa92c5e7864f43aa37b3",
+    "src/invariant_kernel/kernels/qwen35/fa4/decode_sm100.py": "8b6cf1f7524b605c95bee44c83917958ab37596d250910787c2ceb67c904f318",
+    "src/invariant_kernel/kernels/qwen35/fa4/gate.py": "eae66aa0bc6c861daabfbd9fcd797f9a6419a043f6bb14941c5fa2fba4d3cf43",
+    "src/invariant_kernel/kernels/qwen35/fa4/producer.py": "56929a99cfd55bd99108edae3bcdf2ba8d4071db1d7f55c380ccec49eb4be73d",
+    "src/invariant_kernel/kernels/qwen35/fa4/runtime.py": "0b348601d4b350e0ad21b276770e96086109092e505e4bf7e1970a39065d4e1d"
+  },
+  "build_flags": [
+    "-std=c++17",
+    "-O3",
+    "-lineinfo",
+    "-arch=sm_100a",
+    "--fmad=false",
+    "--shared",
+    "-Xcompiler=-fPIC",
+    "-Xptxas=-v"
+  ],
+  "adaptation": [
+    "Reuse shared common/fa4 fixed-region producer, schedulers, and ordered merge",
+    "2-CTA virtual-split prefill and HF/FSDP forward; SM100 tcgen05 and warp-MMA decode",
+    "Keep BF16 K16 grouping, descending KV64, origin-zero R512 or separately tested R256",
+    "Apply consumed role-barrier repair and dual-correction ping-pong in virtual split",
+    "Decode owns every partial and empty slot; nofill proof under poisoned changed-input Graph"
+  ]
+}

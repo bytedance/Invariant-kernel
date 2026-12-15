@@ -1,0 +1,13 @@
+# Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
+# SPDX-License-Identifier: MIT
+
+# Gemma 4 26B-A4B-it on Geo3K (8xB200 FSDP2, rollout TP1, chunked prefill off).
+
+defaults:
+  - base
+  - models/gemma4
+  - datasets/geo3k
+  - arms/invariant_hf
+
+trainer:
+  experiment_name: gemma4_geo3k

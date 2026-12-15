@@ -1,0 +1,27 @@
+# Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
+# SPDX-License-Identifier: MIT
+
+schema_version = 1
+
+[[series]]
+name = "vllm"
+upstream = "https://github.com/vllm-project/vllm.git"
+revision = "5df63a7203cdb9328d824a27b682e77c7b9928be"
+directory = "vllm"
+reason = "Compatibility seams unavailable to the vLLM general plugin."
+delete_when = "The pinned upstream exposes equivalent public extension points."
+
+[series.patch_sha256]
+"0001-Add-Gemma4-plugin-compatibility-seams.patch" = "bb7bf8e0e421741b82484c9bded47793cd5d3904b11b449574a89e717e9682f4"
+
+[[series]]
+name = "deep_gemm"
+upstream = "https://github.com/deepseek-ai/DeepGEMM.git"
+revision = "559d79fb6994a58b8a15b4b93bf13ccc16edf247"
+directory = "deep_gemm"
+reason = "Required C++20 host-extension standard for Torch 2.13 headers and source-local build-helper path resolution under non-isolated builds."
+delete_when = "Upstream DeepGEMM adopts C++20 and path-relative stub-generator loading on the pinned revision."
+
+[series.patch_sha256]
+"0002-Build-host-extension-with-Torch-required-CXX20.patch" = "8f6aef5ede205e0ec92e55ea99730368c757627cd03659d5c0011dcde66bbdcd"
+"0003-Load-build-helper-by-source-path.patch" = "f17e289161a5a4100f26dd448455d4f6f70c4638086f6ddd8eabdd43fabc9b7c"

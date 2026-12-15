@@ -1,0 +1,571 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Kernel benchmark pilot manifest",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "comparison",
+    "seed",
+    "case",
+    "arms",
+    "measurement",
+    "fidelity",
+    "workspace_limit_bytes",
+    "max_output_bytes"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "comparison": {
+      "enum": [
+        "same_runtime",
+        "cross_runtime"
+      ]
+    },
+    "seed": {
+      "type": "integer"
+    },
+    "workspace_limit_bytes": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "max_output_bytes": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "case": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "model",
+        "family",
+        "phase",
+        "mode",
+        "length",
+        "concurrency",
+        "width",
+        "priority"
+      ],
+      "properties": {
+        "model": {
+          "enum": [
+            "qwen35",
+            "gemma4",
+            "qwen38",
+            "qwen4_35b",
+            "glm5"
+          ]
+        },
+        "family": {
+          "enum": [
+            "rms_norm",
+            "sliding_attention",
+            "moe",
+            "linear",
+            "selected_head",
+            "gated_gelu",
+            "rope",
+            "gdn_gated_norm",
+            "moe_route",
+            "fused_add_norm",
+            "gdn",
+            "attention",
+            "o_projection",
+            "gated_residual",
+            "qsa"
+          ]
+        },
+        "phase": {
+          "enum": [
+            "prefill",
+            "decode"
+          ]
+        },
+        "mode": {
+          "enum": [
+            "F_inference",
+            "F_training",
+            "B",
+            "F+B"
+          ]
+        },
+        "length": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "concurrency": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "width": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "priority": {
+          "enum": [
+            "P0",
+            "P1",
+            "P2"
+          ]
+        },
+        "instance": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Qwen3.5 instance key: RMSNorm (QWEN35_SHAPES), 'routed' (QWEN35_MOE_SHAPES), a dense linear n<N>k<K> (linear.LINEAR_SHAPES), a GDN instance (gdn.GDN_SHAPES) or an attention instance 'rollout'/'train' (attention.ATTENTION_SHAPES)"
+        },
+        "rows_per_token": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "kv_length": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Attention decode: KV length of every request (decode cases only)"
+        },
+        "routing": {
+          "enum": [
+            "uniform",
+            "skewed"
+          ],
+          "description": "Routed-MoE routing distribution (deterministic CPU generation from the seed)"
+        }
+      }
+    },
+    "arms": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "candidate",
+        "baseline"
+      ],
+      "properties": {
+        "candidate": {
+          "type": "object",
+          "required": [
+            "python",
+            "provider",
+            "revision",
+            "files"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "python": {
+              "type": "string",
+              "minLength": 1
+            },
+            "provider": {
+              "enum": [
+                "gemma_rms",
+                "liger_rms",
+                "quack_rms",
+                "gemma_rms_twice",
+                "qwen35_rms",
+                "qwen35_rms_twice",
+                "qwen35_moe",
+                "qwen35_moe_twice",
+                "sonic_moe",
+                "sonic_moe_public",
+                "trtllm_moe",
+                "qwen35_linear",
+                "qwen35_linear_twice",
+                "cublas_linear",
+                "qwen35_gated_norm",
+                "qwen35_gated_norm_twice",
+                "fla_gated_norm",
+                "qwen35_route",
+                "qwen35_route_twice",
+                "torch_route",
+                "qwen35_add_norm",
+                "qwen35_add_norm_twice",
+                "liger_add_norm",
+                "quack_add_norm",
+                "qwen35_gdn",
+                "qwen35_gdn_twice",
+                "qwen35_gdn_pool",
+                "qwen35_gdn_pool_twice",
+                "qwen35_gdn_eagerbwd",
+                "qwen35_gdn_eagerbwd_twice",
+                "fla_gdn",
+                "vllm_gdn",
+                "flash_qla_gdn",
+                "qwen35_attention",
+                "qwen35_attention_twice",
+                "fa4_gated_attention",
+                "flashinfer_decode_gated",
+                "fa4_decode_gated",
+                "gemma4_fused_add_norm",
+                "gemma4_fused_add_norm_twice",
+                "gemma4_swa",
+                "gemma4_swa_twice",
+                "flashinfer_swa_prefill",
+                "flashinfer_swa_decode",
+                "flex_swa",
+                "cudnn_swa",
+                "gemma4_moe",
+                "gemma4_moe_twice",
+                "flashinfer_cutlass_moe",
+                "gemma4_linear",
+                "gemma4_linear_twice",
+                "gemma4_selected_head",
+                "gemma4_selected_head_twice",
+                "liger_fused_ce",
+                "quack_fused_ce",
+                "gemma4_gated_gelu",
+                "gemma4_gated_gelu_twice",
+                "liger_geglu",
+                "gemma4_rope",
+                "gemma4_rope_twice",
+                "liger_rope",
+                "quack_rope",
+                "gemma4_moe_route",
+                "gemma4_moe_route_twice",
+                "torch_gemma4_route",
+                "quack_topk",
+                "gemma4_attention",
+                "gemma4_attention_twice",
+                "flashinfer_gemma4_prefill",
+                "flashinfer_gemma4_decode",
+                "sdpa_gemma4_attn",
+                "qwen38_rms",
+                "qwen38_rms_twice",
+                "qwen38_linear",
+                "qwen38_linear_twice",
+                "qwen38_o_proj",
+                "qwen38_o_proj_twice",
+                "qwen38_gr",
+                "qwen38_gr_twice",
+                "pytorch_gr",
+                "quack_hc_norm",
+                "qwen38_moe",
+                "qwen38_moe_twice",
+                "qwen38_gdn",
+                "qwen38_gdn_twice",
+                "qwen38_qsa",
+                "qwen38_qsa_twice",
+                "flex_qsa",
+                "flashinfer_qsa_decode",
+                "qwen38_selected_head",
+                "qwen38_selected_head_twice",
+                "qwen38_route",
+                "qwen38_route_twice",
+                "torch_qwen38_route",
+                "vllm_route",
+                "qwen38_qk_gate",
+                "qwen38_qk_gate_twice",
+                "torch_qwen38_qk_gate",
+                "glm5_rms",
+                "glm5_rms_twice",
+                "glm5_selected_head",
+                "glm5_selected_head_twice",
+                "qwen4_35b_qsa",
+                "qwen4_35b_qsa_twice",
+                "qwen4_35b_gr",
+                "qwen4_35b_gr_twice",
+                "qwen4_35b_gdn",
+                "qwen4_35b_gdn_twice",
+                "qwen4_35b_moe",
+                "qwen4_35b_moe_twice",
+                "qwen4_35b_linear",
+                "qwen4_35b_linear_twice"
+              ]
+            },
+            "revision": {
+              "type": "string",
+              "minLength": 1
+            },
+            "files": {
+              "type": "object",
+              "minProperties": 1,
+              "propertyNames": {
+                "pattern": "^/"
+              },
+              "additionalProperties": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              }
+            }
+          }
+        },
+        "baseline": {
+          "type": "object",
+          "required": [
+            "python",
+            "provider",
+            "revision",
+            "files"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "python": {
+              "type": "string",
+              "minLength": 1
+            },
+            "provider": {
+              "enum": [
+                "gemma_rms",
+                "liger_rms",
+                "quack_rms",
+                "gemma_rms_twice",
+                "qwen35_rms",
+                "qwen35_rms_twice",
+                "qwen35_moe",
+                "qwen35_moe_twice",
+                "sonic_moe",
+                "sonic_moe_public",
+                "trtllm_moe",
+                "qwen35_linear",
+                "qwen35_linear_twice",
+                "cublas_linear",
+                "qwen35_gated_norm",
+                "qwen35_gated_norm_twice",
+                "fla_gated_norm",
+                "qwen35_route",
+                "qwen35_route_twice",
+                "torch_route",
+                "qwen35_add_norm",
+                "qwen35_add_norm_twice",
+                "liger_add_norm",
+                "quack_add_norm",
+                "qwen35_gdn",
+                "qwen35_gdn_twice",
+                "qwen35_gdn_pool",
+                "qwen35_gdn_pool_twice",
+                "qwen35_gdn_eagerbwd",
+                "qwen35_gdn_eagerbwd_twice",
+                "fla_gdn",
+                "vllm_gdn",
+                "flash_qla_gdn",
+                "qwen35_attention",
+                "qwen35_attention_twice",
+                "fa4_gated_attention",
+                "flashinfer_decode_gated",
+                "fa4_decode_gated",
+                "gemma4_fused_add_norm",
+                "gemma4_fused_add_norm_twice",
+                "gemma4_swa",
+                "gemma4_swa_twice",
+                "flashinfer_swa_prefill",
+                "flashinfer_swa_decode",
+                "flex_swa",
+                "cudnn_swa",
+                "gemma4_moe",
+                "gemma4_moe_twice",
+                "flashinfer_cutlass_moe",
+                "gemma4_linear",
+                "gemma4_linear_twice",
+                "gemma4_selected_head",
+                "gemma4_selected_head_twice",
+                "liger_fused_ce",
+                "quack_fused_ce",
+                "gemma4_gated_gelu",
+                "gemma4_gated_gelu_twice",
+                "liger_geglu",
+                "gemma4_rope",
+                "gemma4_rope_twice",
+                "liger_rope",
+                "quack_rope",
+                "gemma4_moe_route",
+                "gemma4_moe_route_twice",
+                "torch_gemma4_route",
+                "quack_topk",
+                "gemma4_attention",
+                "gemma4_attention_twice",
+                "flashinfer_gemma4_prefill",
+                "flashinfer_gemma4_decode",
+                "sdpa_gemma4_attn",
+                "qwen38_rms",
+                "qwen38_rms_twice",
+                "qwen38_linear",
+                "qwen38_linear_twice",
+                "qwen38_o_proj",
+                "qwen38_o_proj_twice",
+                "qwen38_gr",
+                "qwen38_gr_twice",
+                "pytorch_gr",
+                "quack_hc_norm",
+                "qwen38_moe",
+                "qwen38_moe_twice",
+                "qwen38_gdn",
+                "qwen38_gdn_twice",
+                "qwen38_qsa",
+                "qwen38_qsa_twice",
+                "flex_qsa",
+                "flashinfer_qsa_decode",
+                "qwen38_selected_head",
+                "qwen38_selected_head_twice",
+                "qwen38_route",
+                "qwen38_route_twice",
+                "torch_qwen38_route",
+                "vllm_route",
+                "qwen38_qk_gate",
+                "qwen38_qk_gate_twice",
+                "torch_qwen38_qk_gate",
+                "glm5_rms",
+                "glm5_rms_twice",
+                "glm5_selected_head",
+                "glm5_selected_head_twice",
+                "qwen4_35b_qsa",
+                "qwen4_35b_qsa_twice",
+                "qwen4_35b_gr",
+                "qwen4_35b_gr_twice",
+                "qwen4_35b_gdn",
+                "qwen4_35b_gdn_twice",
+                "qwen4_35b_moe",
+                "qwen4_35b_moe_twice",
+                "qwen4_35b_linear",
+                "qwen4_35b_linear_twice"
+              ]
+            },
+            "revision": {
+              "type": "string",
+              "minLength": 1
+            },
+            "files": {
+              "type": "object",
+              "minProperties": 1,
+              "propertyNames": {
+                "pattern": "^/"
+              },
+              "additionalProperties": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              }
+            }
+          }
+        }
+      }
+    },
+    "measurement": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "cache_policy",
+        "rounds",
+        "samples",
+        "warmup",
+        "timeout_s",
+        "bootstrap_draws",
+        "cv_limit",
+        "drift_limit"
+      ],
+      "properties": {
+        "cache_policy": {
+          "enum": [
+            "cold_l2",
+            "hot"
+          ]
+        },
+        "rounds": {
+          "type": "integer",
+          "minimum": 4
+        },
+        "samples": {
+          "type": "integer",
+          "minimum": 3
+        },
+        "warmup": {
+          "type": "integer",
+          "minimum": 3
+        },
+        "timeout_s": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "bootstrap_draws": {
+          "type": "integer",
+          "minimum": 100
+        },
+        "cv_limit": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "exclusiveMaximum": 1
+        },
+        "drift_limit": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "exclusiveMaximum": 1
+        },
+        "l2_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "flush_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "invocations_per_sample": {
+          "description": "\"auto\" (common K from the slower arm's pilot) or an integer 1-4000; validated in contract.py"
+        },
+        "target_sample_ms": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "input_copies": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1024
+        },
+        "rotation_bytes": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "fidelity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "mae",
+        "cosine"
+      ],
+      "properties": {
+        "mae": {
+          "type": "number",
+          "minimum": 0
+        },
+        "cosine": {
+          "type": "number",
+          "minimum": -1,
+          "maximum": 1
+        },
+        "dw_mae": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Optional MAE limit for the summed weight gradient (dw); other outputs use mae"
+        },
+        "output_mae": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "number",
+            "minimum": 0
+          },
+          "description": "Optional per-output MAE limits by output name (routed MoE)"
+        },
+        "output_cosine": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "number",
+            "minimum": -1,
+            "maximum": 1
+          },
+          "description": "Optional per-output cosine limits by output name (routed MoE)"
+        }
+      }
+    },
+    "artifact_dir": {
+      "type": "string",
+      "pattern": "^/",
+      "description": "Local-disk directory for round-0 full output artifacts; defaults to the run directory"
+    },
+    "control": {
+      "enum": [
+        "none",
+        "aa",
+        "known_2x"
+      ],
+      "description": "Harness self-check: aa = identical provider in both arms; known_2x = baseline runs the candidate kernel twice"
+    }
+  }
+}

@@ -1,0 +1,12 @@
+# Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
+# SPDX-License-Identifier: MIT
+
+# Batch-invariant FP8 W8A8 VeOmni FSDP2 + vLLM 0.32.0 arm.
+# Inherits arms/invariant_veomni verbatim (same VeOmni FSDP2 engine, packing,
+# batching, BF16 KV cache, and STE BF16 backward). Model-specific FP8 W8A8
+# external_lib, VERL_USE_EXTERNAL_MODULES, and vLLM additional_config flags
+# live under each supported model's _arm_overrides.invariant_veomni_fp8
+# (models/{qwen35,qwen38,qwen4_35b,glm5}.yaml).
+
+extends:
+  - arms/invariant_veomni

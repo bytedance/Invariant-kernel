@@ -1,0 +1,24 @@
+# Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
+# SPDX-License-Identifier: MIT
+
+# DAPO-Math-17k dataset (prepared via tools/prepare_rl_assets.py dataset dapo17k).
+
+data:
+  train_files: ./data/dapo17k/train.parquet
+  val_files: ./data/dapo17k/input-check.parquet
+  max_prompt_length: 2048
+  max_response_length: 8192
+
+actor_rollout_ref:
+  rollout:
+    max_num_batched_tokens: 24576
+    max_model_len: 12288
+
+reward:
+  custom_reward_function:
+    path: entry/rl/datasets/geo3k.py
+    name: compute_boxed_score
+
+trainer:
+  total_epochs: 3
+  save_freq: 80

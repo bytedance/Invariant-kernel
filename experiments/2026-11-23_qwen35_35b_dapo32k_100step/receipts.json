@@ -1,0 +1,259 @@
+{
+  "schema_version": 1,
+  "arms": {
+    "arm1_native_veomni": {
+      "arm": "native_veomni",
+      "assets": {
+        "default_local_dir": "./outputs/2026-11-22T051814Z_qwen35_dapo_100step/native_veomni/checkpoints",
+        "model_path": "./models/Qwen3.5-35B-A3B",
+        "reward_name": "compute_boxed_score",
+        "reward_path": "entry/rl/datasets/geo3k.py",
+        "train_files": "./data/dapo17k/train.parquet",
+        "val_files": "./data/dapo17k/input-check.parquet"
+      },
+      "created_at_utc": "2026-11-22T05:18:22.792629+00:00",
+      "dry_run": false,
+      "git": {
+        "dirty": false,
+        "revision": "8ce7d51793b5a084c25fe47c2a0f32cefb349989"
+      },
+      "launch_dir": "./outputs/2026-11-22T051814Z_qwen35_dapo_100step/native_veomni/launches/20261122T051822Z-9e7849052c",
+      "launch_id": "20261122T051822Z-9e7849052c",
+      "layers": [
+        {
+          "name": "base",
+          "path": "configs/rl/base.yaml",
+          "sha256": "163bf93ac2a49510523f1cd5c8502eff6bb1d5702be822bce886f1296781e009"
+        },
+        {
+          "name": "models/qwen35",
+          "path": "configs/rl/models/qwen35.yaml",
+          "sha256": "89f65ff9ce572a2badb3a03b4aec13551f4ce6af25cedf06e9d0b7d9acc8ef4b"
+        },
+        {
+          "name": "datasets/dapo17k",
+          "path": "configs/rl/datasets/dapo17k.yaml",
+          "sha256": "c61b27e0b61ab4685ad1f5681237de18ac57847d4fe4d2c07b20abb8fc29b77c"
+        },
+        {
+          "name": "arms/native_veomni",
+          "path": "configs/rl/arms/native_veomni.yaml",
+          "sha256": "f24d3af4fc6f9481bdc1fd2c6b45ada7e2da8e47ae2d5409043c6a5d22e6e4d7"
+        }
+      ],
+      "mode": "launch",
+      "model_engine": "veomni",
+      "overrides": {
+        "arm": "native_veomni",
+        "data_dir": "./data/dapo17k",
+        "experiment_name": "qwen35_dapo_native_veomni_100step",
+        "model_path": "./models/Qwen3.5-35B-A3B",
+        "output_dir": "./outputs/2026-11-22T051814Z_qwen35_dapo_100step/native_veomni",
+        "set": {
+          "ray_kwargs.ray_init._temp_dir": "~/.cache/invariant_kernel/rl_cache/ray_tmp",
+          "ray_kwargs.ray_init.address": "local",
+          "ray_kwargs.ray_init.include_dashboard": false,
+          "trainer.logger": [
+            "console",
+            "file",
+            "wandb"
+          ],
+          "trainer.save_freq": -1,
+          "trainer.total_training_steps": 100
+        }
+      },
+      "recipe": {
+        "path": "configs/rl/recipes/qwen35_dapo.yaml",
+        "sha256": "a60f34b7a2672cf38e74b8a4d5cdf08d1e3b1b3df8e91c8abba6ffb19b6c1fbb"
+      },
+      "resolved_sha256": "6143482eb362e898ac6e257fc5ce0eb96615d6978d9a7a2697dd350c2b807a9c",
+      "runtime_packages": {
+        "omegaconf": "2.3.1",
+        "pyyaml": "6.0.3",
+        "ray": "2.55.1",
+        "torch": "2.13.0",
+        "transformers": "5.19.0",
+        "veomni": "0.1.12",
+        "verl": "0.9.1",
+        "vllm": "0.32.0+batchinvariant1.precompiled"
+      },
+      "schema_version": 1,
+      "validation": {
+        "checked_paths": true,
+        "checked_verl_schema": true,
+        "ok": true
+      }
+    },
+    "arm2_invariant_veomni": {
+      "arm": "invariant_veomni",
+      "assets": {
+        "default_local_dir": "./outputs/2026-11-22T051814Z_qwen35_dapo_100step/invariant_veomni/checkpoints",
+        "model_path": "./models/Qwen3.5-35B-A3B",
+        "reward_name": "compute_boxed_score",
+        "reward_path": "entry/rl/datasets/geo3k.py",
+        "train_files": "./data/dapo17k/train.parquet",
+        "val_files": "./data/dapo17k/input-check.parquet"
+      },
+      "created_at_utc": "2026-11-22T05:18:22.978809+00:00",
+      "dry_run": false,
+      "git": {
+        "dirty": false,
+        "revision": "8ce7d51793b5a084c25fe47c2a0f32cefb349989"
+      },
+      "launch_dir": "./outputs/2026-11-22T051814Z_qwen35_dapo_100step/invariant_veomni/launches/20261122T051822Z-2b449c520a",
+      "launch_id": "20261122T051822Z-2b449c520a",
+      "layers": [
+        {
+          "name": "base",
+          "path": "configs/rl/base.yaml",
+          "sha256": "163bf93ac2a49510523f1cd5c8502eff6bb1d5702be822bce886f1296781e009"
+        },
+        {
+          "name": "models/qwen35",
+          "path": "configs/rl/models/qwen35.yaml",
+          "sha256": "89f65ff9ce572a2badb3a03b4aec13551f4ce6af25cedf06e9d0b7d9acc8ef4b"
+        },
+        {
+          "name": "datasets/dapo17k",
+          "path": "configs/rl/datasets/dapo17k.yaml",
+          "sha256": "c61b27e0b61ab4685ad1f5681237de18ac57847d4fe4d2c07b20abb8fc29b77c"
+        },
+        {
+          "name": "arms/invariant_veomni",
+          "path": "configs/rl/arms/invariant_veomni.yaml",
+          "sha256": "0ed7488e1965a6a276e3f4241f734b6855c218d78644cd229438e31405fb8471"
+        }
+      ],
+      "mode": "launch",
+      "model_engine": "veomni",
+      "overrides": {
+        "arm": "invariant_veomni",
+        "data_dir": "./data/dapo17k",
+        "experiment_name": "qwen35_dapo_invariant_veomni_100step",
+        "model_path": "./models/Qwen3.5-35B-A3B",
+        "output_dir": "./outputs/2026-11-22T051814Z_qwen35_dapo_100step/invariant_veomni",
+        "set": {
+          "ray_kwargs.ray_init._temp_dir": "~/.cache/invariant_kernel/rl_cache/ray_tmp",
+          "ray_kwargs.ray_init.address": "local",
+          "ray_kwargs.ray_init.include_dashboard": false,
+          "trainer.logger": [
+            "console",
+            "file",
+            "wandb"
+          ],
+          "trainer.save_freq": -1,
+          "trainer.total_training_steps": 100
+        }
+      },
+      "recipe": {
+        "path": "configs/rl/recipes/qwen35_dapo.yaml",
+        "sha256": "a60f34b7a2672cf38e74b8a4d5cdf08d1e3b1b3df8e91c8abba6ffb19b6c1fbb"
+      },
+      "resolved_sha256": "c04bf9e7dd1b5d70e0214ebfd599b59bcfd3cf5659b83180489c8ec43b695447",
+      "runtime_packages": {
+        "omegaconf": "2.3.1",
+        "pyyaml": "6.0.3",
+        "ray": "2.55.1",
+        "torch": "2.13.0",
+        "transformers": "5.19.0",
+        "veomni": "0.1.12",
+        "verl": "0.9.1",
+        "vllm": "0.32.0+batchinvariant1.precompiled"
+      },
+      "schema_version": 1,
+      "validation": {
+        "checked_paths": true,
+        "checked_verl_schema": true,
+        "ok": true
+      }
+    },
+    "arm3_native_veomni_tis": {
+      "arm": "native_veomni_tis",
+      "assets": {
+        "default_local_dir": "./outputs/2026-11-22T051814Z_qwen35_dapo_100step/native_veomni_tis/checkpoints",
+        "model_path": "./models/Qwen3.5-35B-A3B",
+        "reward_name": "compute_boxed_score",
+        "reward_path": "entry/rl/datasets/geo3k.py",
+        "train_files": "./data/dapo17k/train.parquet",
+        "val_files": "./data/dapo17k/input-check.parquet"
+      },
+      "created_at_utc": "2026-11-22T05:18:22.852966+00:00",
+      "dry_run": false,
+      "git": {
+        "dirty": false,
+        "revision": "8ce7d51793b5a084c25fe47c2a0f32cefb349989"
+      },
+      "launch_dir": "./outputs/2026-11-22T051814Z_qwen35_dapo_100step/native_veomni_tis/launches/20261122T051822Z-e2122b0149",
+      "launch_id": "20261122T051822Z-e2122b0149",
+      "layers": [
+        {
+          "name": "base",
+          "path": "configs/rl/base.yaml",
+          "sha256": "163bf93ac2a49510523f1cd5c8502eff6bb1d5702be822bce886f1296781e009"
+        },
+        {
+          "name": "models/qwen35",
+          "path": "configs/rl/models/qwen35.yaml",
+          "sha256": "89f65ff9ce572a2badb3a03b4aec13551f4ce6af25cedf06e9d0b7d9acc8ef4b"
+        },
+        {
+          "name": "datasets/dapo17k",
+          "path": "configs/rl/datasets/dapo17k.yaml",
+          "sha256": "c61b27e0b61ab4685ad1f5681237de18ac57847d4fe4d2c07b20abb8fc29b77c"
+        },
+        {
+          "name": "arms/native_veomni",
+          "path": "configs/rl/arms/native_veomni.yaml",
+          "sha256": "f24d3af4fc6f9481bdc1fd2c6b45ada7e2da8e47ae2d5409043c6a5d22e6e4d7"
+        },
+        {
+          "name": "arms/native_veomni_tis",
+          "path": "configs/rl/arms/native_veomni_tis.yaml",
+          "sha256": "9fdd25c7cbfe6f68cb0b0028ac23e52d5a8a4fd2b3862be77c7bc8025bc72df3"
+        }
+      ],
+      "mode": "launch",
+      "model_engine": "veomni",
+      "overrides": {
+        "arm": "native_veomni_tis",
+        "data_dir": "./data/dapo17k",
+        "experiment_name": "qwen35_dapo_native_veomni_tis_100step",
+        "model_path": "./models/Qwen3.5-35B-A3B",
+        "output_dir": "./outputs/2026-11-22T051814Z_qwen35_dapo_100step/native_veomni_tis",
+        "set": {
+          "ray_kwargs.ray_init._temp_dir": "~/.cache/invariant_kernel/rl_cache/ray_tmp",
+          "ray_kwargs.ray_init.address": "local",
+          "ray_kwargs.ray_init.include_dashboard": false,
+          "trainer.logger": [
+            "console",
+            "file",
+            "wandb"
+          ],
+          "trainer.save_freq": -1,
+          "trainer.total_training_steps": 100
+        }
+      },
+      "recipe": {
+        "path": "configs/rl/recipes/qwen35_dapo.yaml",
+        "sha256": "a60f34b7a2672cf38e74b8a4d5cdf08d1e3b1b3df8e91c8abba6ffb19b6c1fbb"
+      },
+      "resolved_sha256": "4f08c797b57b5487cddcb51a1860179108988f1378221cf8f61e9da05df80217",
+      "runtime_packages": {
+        "omegaconf": "2.3.1",
+        "pyyaml": "6.0.3",
+        "ray": "2.55.1",
+        "torch": "2.13.0",
+        "transformers": "5.19.0",
+        "veomni": "0.1.12",
+        "verl": "0.9.1",
+        "vllm": "0.32.0+batchinvariant1.precompiled"
+      },
+      "schema_version": 1,
+      "validation": {
+        "checked_paths": true,
+        "checked_verl_schema": true,
+        "ok": true
+      }
+    }
+  }
+}

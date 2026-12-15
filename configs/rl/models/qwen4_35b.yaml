@@ -1,0 +1,104 @@
+# Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
+# SPDX-License-Identifier: MIT
+
+# Qwen4-35B-A3B model profile (1x8xB200, rollout TP=1, FSDP8, CPU-offloaded PLE ngram_embedding).
+
+trainer:
+  nnodes: 1
+  n_gpus_per_node: 8
+  save_freq: -1
+
+data:
+  trust_remote_code: true
+
+actor_rollout_ref:
+  model:
+    path: ./models/Qwen4-35B-A3B
+    trust_remote_code: true
+  actor:
+    use_remove_padding: true
+    use_dynamic_bsz: true
+    ppo_max_token_len_per_gpu: 65536
+    ppo_infer_max_token_len_per_gpu: 131072
+  ref:
+    log_prob_max_token_len_per_gpu: 131072
+  rollout:
+    load_format: auto
+    tensor_model_parallel_size: 1
+    gpu_memory_utilization: 0.75
+    max_num_seqs: 128
+    max_num_batched_tokens: 16384
+    enable_chunked_prefill: true
+    enable_prefix_caching: true
+    log_prob_max_token_len_per_gpu: 131072
+    engine_kwargs:
+      vllm:
+        trust_remote_code: true
+        cpu_offload_gb: 48
+        cpu_offload_params:
+          - ngram_embedding
+        compilation_config:
+          cudagraph_mode: FULL_AND_PIECEWISE
+          cudagraph_capture_sizes: [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 256, 512, 768, 1024, 1536, 2048]
+
+_arm_overrides:
+  native_veomni:
+    actor_rollout_ref:
+      actor:
+        veomni:
+          fsdp_size: 8
+          expert_parallel_size: 1
+          enable_fsdp_offload: false
+          use_remove_padding: true
+      ref:
+        veomni:
+          fsdp_size: 8
+          expert_parallel_size: 1
+          enable_fsdp_offload: false
+          use_remove_padding: true
+  invariant_veomni:
+    actor_rollout_ref:
+      model:
+        external_lib: invariant_kernel.integrations.veomni.verl_qwen4_35b
+      actor:
+        veomni:
+          fsdp_size: 8
+          expert_parallel_size: 1
+          enable_fsdp_offload: false
+          use_remove_padding: true
+      ref:
+        veomni:
+          fsdp_size: 8
+          expert_parallel_size: 1
+          enable_fsdp_offload: false
+          use_remove_padding: true
+      rollout:
+        engine_kwargs:
+          vllm:
+            worker_extension_cls: invariant_kernel.integrations.verl.qwen3_8.worker.Qwen38WorkerExtension
+            kernel_config:
+              moe_backend: triton
+            compilation_config:
+              mode: 3
+    ray_kwargs:
+      ray_init:
+        runtime_env:
+          worker_process_setup_hook: invariant_kernel.integrations.verl.qwen3_8.worker.setup_worker
+          env_vars:
+            VLLM_USE_BREAKABLE_CUDAGRAPH: "0"
+            VLLM_PLUGINS: "invariant_kernel_qwen38,invariant_kernel_qwen38_gdn,invariant_kernel_qwen38_qsa,invariant_kernel_qwen38_moe"
+            VERL_USE_EXTERNAL_MODULES: "invariant_kernel.integrations.veomni.verl_qwen4_35b"
+  invariant_veomni_fp8:
+    actor_rollout_ref:
+      model:
+        external_lib: invariant_kernel.integrations.veomni.verl_qwen4_35b_fp8
+      rollout:
+        engine_kwargs:
+          vllm:
+            additional_config:
+              qwen4_fp8_w8a8: true
+    ray_kwargs:
+      ray_init:
+        runtime_env:
+          env_vars:
+            VERL_USE_EXTERNAL_MODULES: "invariant_kernel.integrations.veomni.verl_qwen4_35b_fp8"

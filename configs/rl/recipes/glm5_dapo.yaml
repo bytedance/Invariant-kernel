@@ -1,0 +1,23 @@
+# Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
+# SPDX-License-Identifier: MIT
+
+# GLM-5.3 BF16 control (0-ULP) on DAPO-Math-17k (8x8 B200 FSDP64 x EP8, rollout TP8, 32K thinking).
+
+defaults:
+  - base
+  - models/glm5
+  - datasets/dapo17k
+  - arms/invariant_veomni
+
+data:
+  max_response_length: 32768
+  apply_chat_template_kwargs:
+    enable_thinking: true
+
+actor_rollout_ref:
+  rollout:
+    max_model_len: 36864
+
+trainer:
+  experiment_name: glm5_dapo
+  save_freq: -1

@@ -1,0 +1,39 @@
+# Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
+# SPDX-License-Identifier: MIT
+
+schema_version = 1
+destination = "src/invariant_kernel/kernels/common/training_vision.py"
+
+[[source]]
+role = "fixed-DAG linear, bmm, softmax/log-softmax, mean, and RMSNorm"
+repository = "https://github.com/vllm-project/vllm.git"
+revision = "5df63a7203cdb9328d824a27b682e77c7b9928be"
+path = "vllm/model_executor/layers/batch_invariant.py"
+blob = "28a83bf718bdc661daa45eba85c31072f930a87f"
+sha256 = "04fe7db52f566f0c402020383bb54524b4edf7dbe5f50a44218c3862c778795f"
+symbols = [
+  "_compute_pid",
+  "matmul_kernel_persistent",
+  "matmul_persistent",
+  "bmm_kernel",
+  "_log_softmax_kernel",
+  "log_softmax",
+  "mean_kernel",
+  "mean_dim",
+  "bmm_batch_invariant",
+  "softmax_batch_invariant",
+  "_log_softmax_batch_invariant",
+  "mean_batch_invariant",
+  "_rms_norm_kernel",
+  "rms_norm_batch_invariant",
+  "linear_batch_invariant",
+]
+transform = "public Triton/device imports; remove launch metadata, vLLM global registration/environment controls, residual custom-op path, and unused matmul overloads; retain fixed tiles and arithmetic statements"
+
+[exclusions]
+debug_timing = true
+sequence_packing = true
+tile_packing = true
+media_bootstrap = true
+environment_configuration = true
+release_tooling = true

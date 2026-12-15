@@ -1,0 +1,25 @@
+# Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
+# SPDX-License-Identifier: MIT
+
+# Geo3K multimodal geometry dataset (prepared via tools/prepare_rl_assets.py dataset geo3k).
+
+data:
+  train_files: ./data/geo3k/train.parquet
+  val_files: ./data/geo3k/test.parquet
+  max_prompt_length: 1024
+  max_response_length: 2048
+  apply_chat_template_kwargs:
+    enable_thinking: false
+
+actor_rollout_ref:
+  rollout:
+    max_model_len: 4096
+
+reward:
+  custom_reward_function:
+    path: entry/rl/datasets/geo3k.py
+    name: compute_boxed_score
+
+trainer:
+  total_epochs: 30
+  save_freq: 80

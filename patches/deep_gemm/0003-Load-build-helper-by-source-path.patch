@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Invariant Kernel Contributors <noreply@github.com>
+Date: Wed, 2 Sep 2026 11:42:25 +0800
+Subject: [PATCH] Load the source-local stub generator without a scripts import
+
+VeRL installs a regular top-level scripts package, which shadows DeepGEMM's
+namespace directory during a non-isolated build. Load the pinned helper by
+its own path; no dependency, extension or device arithmetic changes.
+
+diff --git a/setup.py b/setup.py
+--- a/setup.py
++++ b/setup.py
+@@ -16,7 +16,11 @@ from packaging.version import parse
+ from pathlib import Path
+ from torch.utils.cpp_extension import CUDAExtension, CUDA_HOME
+ from wheel.bdist_wheel import bdist_wheel as _bdist_wheel
+-from scripts.generate_pyi import generate_pyi_file
++from runpy import run_path
++
++generate_pyi_file = run_path(
++    str(Path(__file__).resolve().parent / 'scripts' / 'generate_pyi.py')
++)['generate_pyi_file']
+ 
+ 
+ DG_SKIP_CUDA_BUILD = int(os.getenv('DG_SKIP_CUDA_BUILD', '0')) == 1

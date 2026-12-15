@@ -1,0 +1,28 @@
+# Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
+# SPDX-License-Identifier: MIT
+
+# Gemma 4 26B-A4B-it on DAPO-Math-17k (8xB200 FSDP2, rollout TP1, accuracy-only boxed reward).
+
+defaults:
+  - base
+  - models/gemma4
+  - datasets/dapo17k
+  - arms/invariant_hf
+
+data:
+  apply_chat_template_kwargs:
+    enable_thinking: false
+
+actor_rollout_ref:
+  rollout:
+    max_num_batched_tokens: 12288
+    max_model_len: 10240
+
+reward:
+  custom_reward_function:
+    reward_kwargs:
+      format_score: 0.0
+
+trainer:
+  experiment_name: gemma4_dapo
+  save_freq: 40

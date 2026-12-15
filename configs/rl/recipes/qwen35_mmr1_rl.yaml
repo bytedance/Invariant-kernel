@@ -1,0 +1,14 @@
+# Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
+# SPDX-License-Identifier: MIT
+
+# Qwen3.5-35B-A3B on MMR1-RL (8xB200 FSDP2, rollout TP1, 32K thinking enabled).
+# Switch arms cleanly via `--arm native_veomni|invariant_veomni|native_veomni_tis|native_veomni_sc`.
+
+defaults:
+  - base
+  - models/qwen35
+  - datasets/mmr1_rl
+  - arms/invariant_veomni
+
+trainer:
+  experiment_name: qwen35_mmr1_rl

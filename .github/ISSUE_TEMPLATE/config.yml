@@ -1,0 +1,14 @@
+# Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
+# SPDX-License-Identifier: MIT
+
+blank_issues_enabled: true
+contact_links:
+  - name: Security Advisories
+    url: https://github.com/bytedance/Invariant-kernel/security/policy
+    about: Privately report a security vulnerability in accordance with our Security Policy. Please do not open public issues for security vulnerabilities.
+  - name: ByteDance Security Response Center (SRC)
+    url: https://security.bytedance.com/src
+    about: Report security vulnerabilities through the ByteDance Security Response Center.
+  - name: Documentation
+    url: https://github.com/bytedance/Invariant-kernel/tree/main/docs
+    about: Browse architecture guides, operator contracts, environment pins, and benchmark reports.
