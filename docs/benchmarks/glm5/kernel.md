@@ -8,7 +8,7 @@ Implementation contract lives in [`docs/implementation/glm5.md`](../../implement
 retained kernel optimization details live in [`docs/optimizations/attention.md`](../../optimizations/attention.md),
 [`docs/optimizations/moe_and_ep.md`](../../optimizations/moe_and_ep.md), and
 [`docs/optimizations/norms_rope_head.md`](../../optimizations/norms_rope_head.md);
-archived closeout receipts live in [`experiments/2026-12-08_five_model_2348c5c_closeout/report.md`](../../../experiments/2026-12-08_five_model_2348c5c_closeout/report.md).
+archived closeout receipts live in [`experiments/2026-12-08_five_model_release_closeout/report.md`](../../../experiments/2026-12-08_five_model_release_closeout/report.md).
 
 ---
 
@@ -38,18 +38,18 @@ in both BF16 (`invariant_veomni`) and primary FP8 W8A8 (`invariant_veomni_fp8`, 
 
 ---
 
-## 3. Kernel Benchmark Campaign Results (`--tier fast`, `release baseline 2348c5c`, `2026-12-07`)
+## 3. Kernel Benchmark Campaign Results (`--tier fast`, `release baseline v0.1.0a0-rc`, `2026-12-07`)
 
 Configured in [`tools/kernel_benchmark/campaigns/glm5.toml`](../../../tools/kernel_benchmark/campaigns/glm5.toml)
-(unified Python `3.12` `rl_v32` environment; methodology in [`docs/runbooks/kernel-benchmark-campaign.md`](../../runbooks/kernel-benchmark-campaign.md); archived in [`experiments/2026-12-08_five_model_2348c5c_closeout/report.md`](../../../experiments/2026-12-08_five_model_2348c5c_closeout/report.md) and [`summary.json`](../../../experiments/2026-12-08_five_model_2348c5c_closeout/summary.json); `ratio = T_invariant / T_baseline` `< 1.0` faster; 1-round L0 `--tier fast` diagnostics):
+(unified Python `3.12` `rl_v32` environment; methodology in [`docs/runbooks/kernel-benchmark-campaign.md`](../../runbooks/kernel-benchmark-campaign.md); archived in [`experiments/2026-12-08_five_model_release_closeout/report.md`](../../../experiments/2026-12-08_five_model_release_closeout/report.md) and [`summary.json`](../../../experiments/2026-12-08_five_model_release_closeout/summary.json); `ratio = T_invariant / T_baseline` `< 1.0` faster; 1-round L0 `--tier fast` diagnostics):
 
-| Family (`2348c5c`, `--tier fast`) | Baseline(s) | Done (`Fail/NA`) | Strict `<= 1.00` | Lat OK (`<= 1.015` / `+0.30 us`) | Peak Mem OK | Dual OK | `> 1.03x` | Ratio `min / med / gm / max` |
+| Family (`v0.1.0a0-rc`, `--tier fast`) | Baseline(s) | Done (`Fail/NA`) | Strict `<= 1.00` | Lat OK (`<= 1.015` / `+0.30 us`) | Peak Mem OK | Dual OK | `> 1.03x` | Ratio `min / med / gm / max` |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
 | `glm5_rms_norm` | Liger (`143/144`, `99.3%`) / QuACK (`103/144`, `71.5%`) | `288` (`0/0`) | `230/288` (`79.9%`) | `246/288` (`85.4%`) | **`288/288` (`100.0%`)** | `246/288` (`85.4%`) | `46` | `0.1074 / 0.8416 / 0.7197 / 1.3009` |
 | `glm5_selected_head` | Liger (`48/48`) / QuACK (`0/48` upstream bug*) | `48` (`48*/0`) | `28/48` (`58.3%`) | `31/48` (`64.6%`) | `41/48` (`85.4%`) | `25/48` (`52.1%`) | `21` | `0.0659 / 1.0112 / 0.7498 / 1.2171` |
 | **Total (`2/2` enabled)** | — | **`336` (`48*/0`)** | **`258/336` (`76.79%`)** | **`277/336` (`82.44%`)** | **`329/336` (`97.92%`)** | **`271/336` (`80.65%`)** | **`67`** | — |
 
 - **\*Root cause of `glm5_selected_head` vs `quack_fused_ce` (`0/48` failed) — 100% upstream `quack 0.6.5` bug:** Candidate `glm5_selected_head` passes full-output fidelity `48/48` against `liger_fused_ce` (`lp` mae `1.53e-7`, `cos = 1.0`, `0` NaNs) and matches FP32 reference identically. Against `quack_fused_ce`, `HeadFamilyBase.run_quack_chunked` calls `cross_entropy_fwd_out(..., dx=None)` (`online_softmax=True`, `quack/cross_entropy.py:299`); on `V=154880` (`cluster_n=16`, `tiler_mn=(1, 10240)`), CTA 15 has only `1,280` valid columns so warps `5–7` are 100% `-inf` and `online_softmax_reduce` (`quack/reduce.py:282-290`) computes `exp2((-inf) - (-inf)) = NaN`, poisoning 100% of `quack_fused_ce` outputs (`dx != None` 2-pass max yields `0` NaNs, `mae = 2.38e-7`, `cos = 1.0`).
-- **New optimization targets exposed on `2348c5c`:** `glm5_rms_norm` `hidden` (`width=6144`) vs `quack_rms` misses all `40/40` prefill cells (`1.046x–1.301x`, worst `B` `M=327680` `1.3009x`; `liger_rms` passes `143/144 = 99.31%`), and `glm5_selected_head` vs `liger_fused_ce` has `17` prefill `lat_fail` cells (`1.032x–1.217x`).
+- **New optimization targets exposed on `v0.1.0a0-rc`:** `glm5_rms_norm` `hidden` (`width=6144`) vs `quack_rms` misses all `40/40` prefill cells (`1.046x–1.301x`, worst `B` `M=327680` `1.3009x`; `liger_rms` passes `143/144 = 99.31%`), and `glm5_selected_head` vs `liger_fused_ce` has `17` prefill `lat_fail` cells (`1.032x–1.217x`).
 - **Standalone FP8 W8A8 adapters:** `tools.kernel_benchmark.fp8_linear` and `tools.kernel_benchmark.fp8_moe` both accept `model="glm5"` shapes.
 - **Custom MLA/DSA campaign families** (`glm5_indexer`, `glm5_sparse_mla`, `glm5_rope`, `glm5_moe_route`, `glm5_linear`, `glm5_moe`) remain `enabled = false` in `glm5.toml` pending dedicated campaign adapter registration; kernel-boundary verification for those operators is covered directly by the dedicated GPU unit/roofline suites in Section 2.

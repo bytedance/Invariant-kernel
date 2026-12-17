@@ -3,7 +3,7 @@
 
 """CPU-only anti-regression guards for Nov 22-24 SM100 kernel, vLLM V2, and 512K optimizations.
 
-Locks the structural invariants introduced across ``f8d2ea3..27b646e`` (plus Stage-5
+Locks the structural invariants introduced by the pre-release Nov 22-24 optimization series (plus Stage-5
 consolidation cleanups) via static AST inspection, signature binding, and zero-GPU
 CPU/meta-tensor checks so subtle races, deadlocks, 512K int32 overflows, dynamic-shape
 JIT regressions, and CPU hot-path regressions cannot silently re-enter the codebase.
@@ -459,7 +459,7 @@ def test_qwen35_512k_fa4_l2_thrash_and_output_gate_chunking() -> None:
 
 
 def test_512k_int64_indexing_fixes_gemma4_and_qwen38() -> None:
-    """bc9b807 Int64 coordinate/stride guards in shared FA4 producer and Qwen3.8 QSA backward."""
+    """Int64 coordinate/stride guards in shared FA4 producer and Qwen3.8 QSA backward."""
     _, fa4_src, fa4_tree = _parse_module(
         "src/invariant_kernel/kernels/common/fa4/producer.py"
     )

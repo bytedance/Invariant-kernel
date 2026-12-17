@@ -10,7 +10,7 @@ and [`docs/runbooks/sm100-roofline-stopping-criteria.md`](../../runbooks/sm100-r
 
 ---
 
-## 1. Model Geometry & Operator Qualification (`B200 SM100`, `0c6becc`)
+## 1. Model Geometry & Operator Qualification (`B200 SM100`)
 
 `Qwen/Qwen4-35B-A3B` (`model_type="qwen4_moe"`, `Qwen4MoeForConditionalGeneration`, slug `qwen4_35b`)
 is parameterized in place under `src/invariant_kernel/kernels/qwen38/` via `QWEN4_35B_A3B_SPEC`
@@ -24,14 +24,14 @@ is parameterized in place under `src/invariant_kernel/kernels/qwen38/` via `QWEN
 
 ---
 
-## 2. Latest `--tier fast` + `--canary-plus1` 6-Family Campaign (`release baseline 2348c5c`, `2026-12-06..08`)
+## 2. Latest `--tier fast` + `--canary-plus1` 6-Family Campaign (`release baseline v0.1.0a0-rc`, `2026-12-06..08`)
 
-Executed across all **`6/6`** enabled families in [`tools/kernel_benchmark/campaigns/qwen4_35b.toml`](../../../tools/kernel_benchmark/campaigns/qwen4_35b.toml) (archived in [`experiments/2026-12-08_five_model_2348c5c_closeout/report.md`](../../../experiments/2026-12-08_five_model_2348c5c_closeout/report.md) and [`summary.json`](../../../experiments/2026-12-08_five_model_2348c5c_closeout/summary.json); `ratio = T_invariant / T_baseline` `< 1.0` faster; 1-round L0 `--tier fast` diagnostics, not `--tier full` release certification):
+Executed across all **`6/6`** enabled families in [`tools/kernel_benchmark/campaigns/qwen4_35b.toml`](../../../tools/kernel_benchmark/campaigns/qwen4_35b.toml) (archived in [`experiments/2026-12-08_five_model_release_closeout/report.md`](../../../experiments/2026-12-08_five_model_release_closeout/report.md) and [`summary.json`](../../../experiments/2026-12-08_five_model_release_closeout/summary.json); `ratio = T_invariant / T_baseline` `< 1.0` faster; 1-round L0 `--tier fast` diagnostics, not `--tier full` release certification):
 **`863/863`** runnable cells `diagnostic_complete` (`0` failed, `0` missing, `83` declared NA -> `946` required):
 **`740/863 (85.75%)`** `lat_ok` (`<= 1.015` / `+0.30 us`), **`736/863 (85.28%)`** NI (`<= 1.015`), **`685/863 (79.37%)`** strict `<= 1.00`, **`833/863 (96.52%)`** `mem_ok` (`796/863 = 92.24%` strict `<= 1.00`), **`102/104 (98.08%)`** tail `max_M`, **`712/863 (82.50%)`** dual-gate (`122` cells `> 1.03x`).
 All **`3/3`** `+1` cliff canaries (`<= 1.25x`) **PASSED (`21/21` pairs)**: `qwen4_35b_qsa` `9/9` (`max 1.0383x`), `qwen4_35b_moe` `6/6` (`max 1.0779x`), `qwen4_35b_gdn` `6/6` (`max 1.1097x`).
 
-| Family (`2348c5c`, `--tier fast`) | Baseline(s) | Done (`NA`) | Strict `<= 1.00` | Lat OK (`<= 1.015` / `+0.30 us`) | Peak Mem OK | Dual OK | `> 1.03x` | Ratio `min / med / gm / max` |
+| Family (`v0.1.0a0-rc`, `--tier fast`) | Baseline(s) | Done (`NA`) | Strict `<= 1.00` | Lat OK (`<= 1.015` / `+0.30 us`) | Peak Mem OK | Dual OK | `> 1.03x` | Ratio `min / med / gm / max` |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
 | `qwen4_35b_moe` | SonicMoE (`64/64`) + public (`64/64`) | `128` (`0`) | `127/128` (`99.2%`) | **`128/128` (`100.0%`)** | **`128/128` (`100.0%`)** | **`128/128` (`100.0%`)** | `0` | `0.2293 / 0.9638 / 0.8657 / 1.0066` |
 | `qwen4_35b_qsa` | `flex_qsa` (`44/44`) / FlashInfer (`21/24`) | `68` (`18`) | `65/68` (`95.6%`) | **`65/68` (`95.6%`)** | `40/68` (`58.8%`)* | `37/68` (`54.4%`) | `3` | `0.0805 / 0.5828 / 0.4138 / 1.1756` |
@@ -43,7 +43,7 @@ All **`3/3`** `+1` cliff canaries (`<= 1.25x`) **PASSED (`21/21` pairs)**: `qwen
 
 *\*`qwen4_35b_qsa` `strict mem <= 1.00` and legacy `active <= 1.015` remain **`68/68 (100.0%)`**.*
 
-### Key Takeaways & Newly Exposed Optimization Targets (`2348c5c`)
+### Key Takeaways & Newly Exposed Optimization Targets (`v0.1.0a0-rc`)
 
 - **Closed families:** `qwen4_35b_moe` achieves **`128/128 (100%)`** dual-gate vs both `sonic_moe` and `sonic_moe_public` (`0` cells `> 1.03x`); `qwen4_35b_gdn` beats `fla_gdn` **`47/48 (97.9%)`** (`med 0.4851x`, `100%` mem) and `vllm_gdn` `3/4` (`c>=8` `0.602–0.935x`); `qwen4_35b_qsa` (`r_q=14` split_mode) holds **`65/68 (95.6%)`** `lat_ok` (`9/9` `+1`, `max 1.0383x`); `qwen4_35b_moe_infer` holds `19/22 (86.4%)` `lat_ok` / `100%` mem.
 - **New optimization targets from `linear` & `gated_residual` expansion:**
@@ -53,7 +53,7 @@ All **`3/3`** `+1` cliff canaries (`<= 1.25x`) **PASSED (`21/21` pairs)**: `qwen
 
 ---
 
-## 3. Historical 2-Family Qualification (`0c6becc`)
+## 3. Historical 2-Family Qualification
 
 Configured in [`tools/kernel_benchmark/campaigns/qwen4_35b.toml`](../../../tools/kernel_benchmark/campaigns/qwen4_35b.toml):
 

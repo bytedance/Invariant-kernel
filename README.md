@@ -63,7 +63,7 @@ flowchart LR
 - **Fast, bitwise-consistent RL up to 744B:**
   - **Qwen3.5-35B (8 GPUs):** `19.1%–20.7%` Actor MFU vs. `12.4%` native; opt-in FP8 W8A8 cuts step time by `17%–22%` (`2.28×` faster on Qwen4-35B) with exact bit-for-bit parity.
   - **Qwen3.8-Flash-Next 180B:** Fits on **8 GPUs** (native OOMs).
-  - **GLM-5.3 744B (32 GPUs, 32K context):** `13.9%` Actor MFU with bitwise-consistent log-probs across every step ([Closeout Report](experiments/2026-12-08_five_model_2348c5c_closeout/report.md)).
+  - **GLM-5.3 744B (32 GPUs, 32K context):** `13.9%` Actor MFU with bitwise-consistent log-probs across every step ([Closeout Report](experiments/2026-12-08_five_model_release_closeout/report.md)).
 - **Direct rollout log-prob reuse:** Because rollout and training log-probs match bit-for-bit (`max diff == 0`), the trainer can reuse rollout log-probs directly instead of recomputing `old_log_prob`, saving **`7.5s–36.9s/step`**.
 
 > [!NOTE]

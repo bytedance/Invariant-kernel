@@ -38,7 +38,7 @@ OFFLOAD_MODES: tuple[OffloadMode, ...] = (
     "fsdp_offload_fast_opt",
 )
 
-# Active planning offload regimes post-19afcca (bit-exact async grad_acc + CPU fused AdamW + MKL clip).
+# Active planning offload regimes (bit-exact async grad_acc + CPU fused AdamW + MKL clip).
 ACTIVE_PLANNING_OFFLOAD_MODES: tuple[OffloadMode, ...] = (
     "none",
     "swap_adamw",
@@ -61,7 +61,7 @@ def _is_non_pow2(value: int) -> bool:
 def _causal_sparse_pairs_per_token(seq_len: int, window_or_topk: int | None) -> float:
     """Exact mean causal attended KV pairs per query token for a sequence of length ``seq_len``.
 
-    Matches VeRL ``_estimate_glm5_flops`` (commit ``8f683b8``):
+    Matches ``_estimate_glm5_flops`` (``integrations/veomni/glm5.py``, registered into VeRL's flops counter):
     - Dense causal (``k is None`` or ``seq_len <= k``): ``(S^2 / 2) / S = S / 2``.
     - Sparse top-k / sliding window (``seq_len > k``): ``k * (S - k / 2) / S``.
     """
@@ -404,7 +404,7 @@ class ModelProfile:
         num_attention_heads: int,
         embed_mult: int,
     ) -> ModelProfile:
-        """Exact MLA + Sparse DSA IndexShare parameter counter (matches commit ``8f683b8``)."""
+        """Exact MLA + Sparse DSA IndexShare parameter counter (matches ``_estimate_glm5_flops``)."""
         intermediate_size = int(cfg.get("intermediate_size") or 0)
         moe_intermediate_size = int(cfg.get("moe_intermediate_size") or 0)
 
@@ -808,7 +808,7 @@ HARDWARE_PRESETS: dict[str, HardwareProfile] = {
 def flops_per_token(profile: ModelProfile, seq_len: int) -> float:
     """Compute exact training model FLOPs per token (fwd + bwd, standard 6N convention).
 
-    Matches commit ``8f683b8`` (``_estimate_glm5_flops``) for Sparse MLA + IndexShare + MoE:
+    Matches ``_estimate_glm5_flops`` for Sparse MLA + IndexShare + MoE:
     - Trainable linear projections (fwd + bwd): ``6 * active_trainable_params``.
     - Forward-only ``@torch.no_grad()`` indexer linear projections: ``2 * active_fwd_only_params``.
     - Core attention across ``attn_layers`` (sparse top-k or dense causal):
@@ -1289,7 +1289,7 @@ VALIDATION_POINTS: tuple[ValidationPoint, ...] = (
     ),
 )
 
-# Post-19afcca / 7ebd90b / ec2de86 live 32xB200 GLM-5.3 744B 32K DAPO RL measurements
+# Pre-release live 32xB200 GLM-5.3 744B 32K DAPO RL measurements
 # under fsdp_offload_fast_opt (async grad_acc + fused CPU AdamW + MKL clip_grad_norm).
 FAST_OPT_VALIDATION_POINTS: tuple[ValidationPoint, ...] = (
     ValidationPoint(
@@ -1915,7 +1915,7 @@ def evaluate_training_plan_candidate(
     else:
         t_tp_comm_mb = 0.0
 
-    # 5) Optimizer & grad-acc time (aligned with post-19afcca async grad_acc + fast CPU opt).
+    # 5) Optimizer & grad-acc time (aligned with the async grad_acc + fast CPU opt).
     adam_traffic_gb = 2.0 * master_gb + grad_gb + 2.0 * opt_state_gb
     if offload_mode == "none":
         t_acc = 0.0
@@ -1937,7 +1937,7 @@ def evaluate_training_plan_candidate(
             adam_traffic_gb / hw.cpu_opt_stock_eff_gbs_per_gpu
         )
         t_lazy_pf = (opt_state_gb / hw.lazy_pf_eff_gbs_per_gpu) if first_step else 0.0
-    else:  # fsdp_offload_fast_opt (post-19afcca default)
+    else:  # fsdp_offload_fast_opt (default)
         t_acc = float(m_mini * (k_mb - 1)) * (grad_gb / hw.async_acc_eff_gbs_per_gpu)
         t_opt_single = adam_traffic_gb / hw.cpu_opt_fast_eff_gbs_per_gpu
         t_lazy_pf = (opt_state_gb / hw.lazy_pf_eff_gbs_per_gpu) if first_step else 0.0
@@ -2685,7 +2685,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--plan-modes",
         type=str,
         default=",".join(ACTIVE_PLANNING_OFFLOAD_MODES),
-        help="Comma-separated offload modes for --plan (defaults to post-19afcca active modes).",
+        help="Comma-separated offload modes for --plan (defaults to the active modes).",
     )
     parser.add_argument(
         "--plan-t-mb-caps",
