@@ -90,7 +90,7 @@ P2P AllReduce.
 - **Evidence** — before the public release, `src/invariant_kernel/integrations/vllm/symm_p2p.py`, `src/invariant_kernel/integrations/verl/qwen3_8/rl_contract.py`.
 
 ### Redundant Thin Wrapper `qwen38/o_projection_fp8_cute.py`
-- **Candidate** — Retaining `src/invariant_kernel/kernels/qwen38/o_projection_fp8_cute.py` (before the public release) after the SM100 CuTe FP8 TP-tree kernels were hoisted to `src/invariant_kernel/kernels/common/fp8/tp_tree_cute.py`.
+- **Candidate** — Retaining `src/invariant_kernel/kernels/qwen38/o_projection_fp8_cute.py` (deleted before the public release) after the SM100 CuTe FP8 TP-tree kernels were hoisted to `src/invariant_kernel/kernels/common/fp8/tp_tree_cute.py`.
 - **Why Rejected** — Zero callers remained under `src/` (`qwen38/linear_fp8.py` already called `common/fp8/tp_tree_cute.py` directly); hard-switched `tools/precompile_kernels.py` and tests directly onto `sm100_fp8_tp_tree_cute_{prepare,forward}` and deleted the wrapper.
 - **Reopen Condition** — None (shared `common/fp8/tp_tree_cute.py` is the canonical single source of truth).
 - **Evidence** — before the public release, `src/invariant_kernel/kernels/common/fp8/tp_tree_cute.py`, `src/invariant_kernel/kernels/qwen38/linear_fp8.py`, `tools/precompile_kernels.py`.
