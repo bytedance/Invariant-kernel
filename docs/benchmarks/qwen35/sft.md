@@ -26,7 +26,7 @@ and Section 7 records the historical `a8f2089` FP8 W8A8 sweep.
 
 ## 1. Latest `8×B200` `quick` + `long` (`native` vs BF16 vs FP8, `release baseline 2348c5c`, `2026-12-07`)
 
-Measured on `8x NVIDIA B200` (`FSDP=8, EP=1, grad_ckpt=True, reshard=all, opt_step=False, async_act_offload=False`; archived in [`experiments/2026-12-08_five_model_2348c5c_closeout/report.md`](../../../experiments/2026-12-08_five_model_2348c5c_closeout/report.md) and [`summary.json`](../../../experiments/2026-12-08_five_model_2348c5c_closeout/summary.json)):
+Measured on `8x NVIDIA B200` (`FSDP=8, EP=1, grad_ckpt=True, reshard=all, opt_step=False, async_act_offload=False`; archived in [`experiments/2026-12-08_five_model_release_closeout/report.md`](../../../experiments/2026-12-08_five_model_release_closeout/report.md) and [`summary.json`](../../../experiments/2026-12-08_five_model_release_closeout/summary.json)):
 
 | `(seq_len, tok/GPU)` | Arm (`2348c5c`, `--suite long`) | fwd_ms | bwd_ms | step_ms | tok/s/GPU | vs Native | MFU `6N` (`@2250/@1800`) | HFU `8N` (`@2250/@1800`) | Peak Alloc / Resv (GiB) |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -137,7 +137,7 @@ From `/tmp/q35_256k_inv_profile.json` (`invariant_veomni` pre-`conv1d` `7aca006`
 
 ## 5. Full `FSDP={2,4,8} × EP={1..FSDP}` 9-Topology Matrix (`seq_len=4096`, `4K..131K`, Pre-Opt vs Post-Opt `cdb57c3`)
 
-Historical sweeps (superseded by the `2348c5c` closeout in Section 1 and [`experiments/2026-12-08_five_model_2348c5c_closeout/report.md`](../../../experiments/2026-12-08_five_model_2348c5c_closeout/report.md)):
+Historical sweeps (superseded by the `2348c5c` closeout in Section 1 and [`experiments/2026-12-08_five_model_release_closeout/report.md`](../../../experiments/2026-12-08_five_model_release_closeout/report.md)):
 - **Pre-opt baseline (`2026-11-25 @ 2b0de32`):** `90/90` `invariant_veomni` ok; `30/90` `native_veomni` ok (`EP>1` fails with upstream `CheckpointError` under non-reentrant `--grad-ckpt`).
 - **Post-opt re-sweep (`2026-11-25 @ cdb57c3`, `120/120` ok):** `8xB200`, `seq_len=4096`, `tokens/GPU=4096..131072`, `grad_ckpt=True`, `opt_step=False`, `warmup=2, bench=5`; includes `9c2dcc8` SM100 EP `SymmP2P v3` 126 MiB L2 pool + `f1c1cfe`/`7aca006` Qwen3.5 `0-ULP` glue fusions & tempered BF16 LM head.
 
@@ -169,7 +169,7 @@ Historical sweeps (superseded by the `2348c5c` closeout in Section 1 and [`exper
 
 ## 6. High-HBM `256K` Envelope & `--no-grad-ckpt` Ablations (`8×B200`, `cdb57c3`)
 
-Historical 9-run suite (`2026-11-25 @ cdb57c3`, `8xB200` per node across 4 homogeneous nodes, `opt_step=False`, `async_act_offload=False`; superseded by the `2348c5c` `256K` closeout in Section 1 and [`experiments/2026-12-08_five_model_2348c5c_closeout/report.md`](../../../experiments/2026-12-08_five_model_2348c5c_closeout/report.md)).
+Historical 9-run suite (`2026-11-25 @ cdb57c3`, `8xB200` per node across 4 homogeneous nodes, `opt_step=False`, `async_act_offload=False`; superseded by the `2348c5c` `256K` closeout in Section 1 and [`experiments/2026-12-08_five_model_release_closeout/report.md`](../../../experiments/2026-12-08_five_model_release_closeout/report.md)).
 
 ### 6.1 `FSDP=4, EP=1, seq_len=8192`: `invariant_veomni` vs `native_veomni` up to `262K` (`grad_ckpt=True`)
 
@@ -198,7 +198,7 @@ Historical 9-run suite (`2026-11-25 @ cdb57c3`, `8xB200` per node across 4 homog
 
 ## 7. Opt-In FP8 W8A8 (`--suite quick`, `8×B200`, `2026-11-30 @ a8f2089`)
 
-Historical Stage 2B qualification (`2026-11-30 @ a8f2089`, `FSDP=8, EP=1, grad_ckpt=True`, `--profile-breakdown`; superseded by the `2348c5c` FP8 closeout in Section 1 and [`experiments/2026-12-08_five_model_2348c5c_closeout/report.md`](../../../experiments/2026-12-08_five_model_2348c5c_closeout/report.md)):
+Historical Stage 2B qualification (`2026-11-30 @ a8f2089`, `FSDP=8, EP=1, grad_ckpt=True`, `--profile-breakdown`; superseded by the `2348c5c` FP8 closeout in Section 1 and [`experiments/2026-12-08_five_model_release_closeout/report.md`](../../../experiments/2026-12-08_five_model_release_closeout/report.md)):
 
 | Arm | `seq_len` | `tok/GPU` | fwd_ms | bwd_ms | step_ms | tok/s/GPU | Total tok/s | `6N` MFU (`@2250/@1800`) | Peak HBM (GiB) | Anomalies |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |

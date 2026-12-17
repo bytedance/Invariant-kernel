@@ -11,7 +11,7 @@ reproduction CLI commands live in [`docs/runbooks/standalone-sft-and-inference-b
 
 ## 1. Latest `release baseline 2348c5c` `1×8×B200` SFT Refresh (`opt_step=False`, `2026-12-06`)
 
-Executed on `8× NVIDIA B200` (`FSDP=8, 65,536 tok/GPU, grad_ckpt=True, reshard=all, ple_cpu_offload=True, opt_step=False`; archived in [`experiments/2026-12-08_five_model_2348c5c_closeout/report.md`](../../../experiments/2026-12-08_five_model_2348c5c_closeout/report.md) and [`summary.json`](../../../experiments/2026-12-08_five_model_2348c5c_closeout/summary.json); note `opt_step=False` yields lower alloc HBM `85.56 GiB` than the `opt_step=True` `ac504ca` sweep below at `118.16 GiB`):
+Executed on `8× NVIDIA B200` (`FSDP=8, 65,536 tok/GPU, grad_ckpt=True, reshard=all, ple_cpu_offload=True, opt_step=False`; archived in [`experiments/2026-12-08_five_model_release_closeout/report.md`](../../../experiments/2026-12-08_five_model_release_closeout/report.md) and [`summary.json`](../../../experiments/2026-12-08_five_model_release_closeout/summary.json); note `opt_step=False` yields lower alloc HBM `85.56 GiB` than the `opt_step=True` `ac504ca` sweep below at `118.16 GiB`):
 
 | Arm & Precision (`2348c5c`) | Topology | `seq_len` | `tok/GPU` | fwd_ms | bwd_ms | step_ms | tok/s/GPU | Total tok/s | MFU `6N` (`@2250/@1800`) | HFU `8N` (`@2250/@1800`) | Peak Alloc / Resv (GiB) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |

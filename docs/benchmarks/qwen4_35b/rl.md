@@ -5,7 +5,7 @@
 
 Per-stage navigation: [Overview](../README.md) | [Kernel](kernel.md) | [Inference](inference.md) | [SFT](sft.md) | **RL**.
 Composable RL config layers live in [`configs/rl/README.md`](../../../configs/rl/README.md);
-closeout archive lives in [`experiments/2026-12-08_five_model_2348c5c_closeout/report.md`](../../../experiments/2026-12-08_five_model_2348c5c_closeout/report.md).
+closeout archive lives in [`experiments/2026-12-08_five_model_release_closeout/report.md`](../../../experiments/2026-12-08_five_model_release_closeout/report.md).
 
 All runs below execute on `1×8×B200` with the official 40L + 27L ViT `Qwen/Qwen4-35B-A3B` checkpoint
 (`FSDP=8, EP=1`, rollout `TP=1`, `VLLM_COMPILE mode=3` + `FULL_AND_PIECEWISE`, `cpu_offload_gb=48`,
@@ -16,7 +16,7 @@ ppo_mini_batch_size=128`; the 2-step onboarding smokes in Sections 2–4 use `tr
 
 ## 1. Latest `release baseline 2348c5c` 10-Step 3-Arm Geo3K RL (Post-`(1604, 440)` Fix Closure, `2026-12-06/07`)
 
-Executed on `1×8×B200` with the full Geo3K RL recipe (`bs=256, n=8, mb=128`, `FSDP=8, EP=1`, rollout `TP=1`, `VLLM_COMPILE mode=3` + `FULL_AND_PIECEWISE`; archived in [`experiments/2026-12-08_five_model_2348c5c_closeout/report.md`](../../../experiments/2026-12-08_five_model_2348c5c_closeout/report.md) and [`summary.json`](../../../experiments/2026-12-08_five_model_2348c5c_closeout/summary.json)):
+Executed on `1×8×B200` with the full Geo3K RL recipe (`bs=256, n=8, mb=128`, `FSDP=8, EP=1`, rollout `TP=1`, `VLLM_COMPILE mode=3` + `FULL_AND_PIECEWISE`; archived in [`experiments/2026-12-08_five_model_release_closeout/report.md`](../../../experiments/2026-12-08_five_model_release_closeout/report.md) and [`summary.json`](../../../experiments/2026-12-08_five_model_release_closeout/summary.json)):
 
 | Arm (`2348c5c`, Geo3K 10-step) | Steps (`0-ULP`) | Max `dmax` / Max `kl` | `Step 1` (`step / gen / old / act / w`) | Steady `s2..10` `step_s` (`gen / old / act / w`) | Peak HBM (`Alloc / Resv` GiB) | Reward (`s1 -> s10` \| Peak) |
 | --- | ---: | --- | --- | --- | ---: | --- |

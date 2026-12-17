@@ -233,7 +233,7 @@ BF16/FP32:
 - **Verification & archives:** Pinned by `tests/kernels/test_fp8_w8a8_sm100.py`,
   `tests/trainer/test_qwen35_fp8_integration.py`, and `tests/vllm/test_qwen35_fp8_vllm.py`;
   B200 Stage 1–4 benchmarks and 100-step Geo3K / DAPO-Math-17k / MMR1-RL summaries live in
-  [`experiments/2026-12-08_five_model_2348c5c_closeout/report.md`](../../experiments/2026-12-08_five_model_2348c5c_closeout/report.md)
+  [`experiments/2026-12-08_five_model_release_closeout/report.md`](../../experiments/2026-12-08_five_model_release_closeout/report.md)
   and [`docs/benchmarks/qwen35/rl.md`](../benchmarks/qwen35/rl.md).
 
 ## Qwen3.8 opt-in FP8 W8A8 training and rollout integration

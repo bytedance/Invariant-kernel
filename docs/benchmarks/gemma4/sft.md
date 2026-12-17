@@ -11,7 +11,7 @@ reproduction CLI commands live in [`docs/runbooks/standalone-sft-and-inference-b
 
 ## 1. Latest `8×B200` `invariant_veomni` vs `native_veomni` (`release baseline 2348c5c`, `2026-12-07`)
 
-Executed on `8x NVIDIA B200` (`FSDP=8, EP=1, grad_ckpt=True, reshard=all, opt_step=False`, native SM100 varlen `use_remove_padding=True`; archived in [`experiments/2026-12-08_five_model_2348c5c_closeout/report.md`](../../../experiments/2026-12-08_five_model_2348c5c_closeout/report.md) and [`summary.json`](../../../experiments/2026-12-08_five_model_2348c5c_closeout/summary.json)):
+Executed on `8x NVIDIA B200` (`FSDP=8, EP=1, grad_ckpt=True, reshard=all, opt_step=False`, native SM100 varlen `use_remove_padding=True`; archived in [`experiments/2026-12-08_five_model_release_closeout/report.md`](../../../experiments/2026-12-08_five_model_release_closeout/report.md) and [`summary.json`](../../../experiments/2026-12-08_five_model_release_closeout/summary.json)):
 
 | Arm & Suite (`2348c5c`) | `(seq_len, tok/GPU)` | fwd_ms | bwd_ms | step_ms | tok/s/GPU | Total tok/s | MFU `6N` (`@2250/@1800`) | HFU `8N` (`@2250/@1800`) | Peak Alloc / Resv (GiB) | Notes |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |

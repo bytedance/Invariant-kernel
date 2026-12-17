@@ -6,13 +6,13 @@
 Per-stage navigation: [Overview](../README.md) | [Kernel](kernel.md) | **Inference** | [SFT](sft.md) | [RL](rl.md).
 Unified runtime pins live in [`docs/environment.md`](../../environment.md);
 CLI reproduction commands live in [`docs/runbooks/standalone-sft-and-inference-benchmarks.md`](../../runbooks/standalone-sft-and-inference-benchmarks.md);
-archived closeout metrics live in [`experiments/2026-12-08_five_model_2348c5c_closeout/summary.json`](../../../experiments/2026-12-08_five_model_2348c5c_closeout/summary.json).
+archived closeout metrics live in [`experiments/2026-12-08_five_model_release_closeout/summary.json`](../../../experiments/2026-12-08_five_model_release_closeout/summary.json).
 
 ---
 
 ## 1. Latest Standalone vLLM FP8 W8A8: Tier-B `TP=8` & Full 744B `TP=8+EP=8` (`release baseline 2348c5c`, `2026-12-07`)
 
-Executed on `8x NVIDIA B200` (`rl_v32`, `vLLM 0.32.0`, `VLLM_COMPILE mode=3` + `FULL_AND_PIECEWISE`, `--check-zero-ulp`; archived in [`experiments/2026-12-08_five_model_2348c5c_closeout/report.md`](../../../experiments/2026-12-08_five_model_2348c5c_closeout/report.md) and [`summary.json`](../../../experiments/2026-12-08_five_model_2348c5c_closeout/summary.json); wall ratio `= T_invariant / T_stock`, `< 1.0` faster):
+Executed on `8x NVIDIA B200` (`rl_v32`, `vLLM 0.32.0`, `VLLM_COMPILE mode=3` + `FULL_AND_PIECEWISE`, `--check-zero-ulp`; archived in [`experiments/2026-12-08_five_model_release_closeout/report.md`](../../../experiments/2026-12-08_five_model_release_closeout/report.md) and [`summary.json`](../../../experiments/2026-12-08_five_model_release_closeout/summary.json); wall ratio `= T_invariant / T_stock`, `< 1.0` faster):
 
 | Model & Topology (`2348c5c`) | Case (`B / P / G`) | Stock Native Steady | Inv FP8 Steady | Steady Ratio (`%`) | Stock Native Ragged | Inv FP8 Ragged | Ragged Ratio (`%`) | `0-ULP` (`B=1 == B=N`) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |

@@ -11,7 +11,7 @@ Exact CLI commands and `--suite` definitions live in
 
 ## 1. Latest Standalone vLLM `quick` + `long32k` (BF16 & FP8 W8A8, `TP=1`, `release baseline 2348c5c`, `2026-12-07`)
 
-Measured on `1x NVIDIA B200` (`rl_v32`, `vLLM 0.32.0`, `VLLM_COMPILE mode=3` + `FULL_AND_PIECEWISE`, `ignore_eos=True`, `--check-zero-ulp`; archived in [`experiments/2026-12-08_five_model_2348c5c_closeout/report.md`](../../../experiments/2026-12-08_five_model_2348c5c_closeout/report.md) and [`summary.json`](../../../experiments/2026-12-08_five_model_2348c5c_closeout/summary.json); wall ratio `= T_invariant / T_stock`, `< 1.0` faster):
+Measured on `1x NVIDIA B200` (`rl_v32`, `vLLM 0.32.0`, `VLLM_COMPILE mode=3` + `FULL_AND_PIECEWISE`, `ignore_eos=True`, `--check-zero-ulp`; archived in [`experiments/2026-12-08_five_model_release_closeout/report.md`](../../../experiments/2026-12-08_five_model_release_closeout/report.md) and [`summary.json`](../../../experiments/2026-12-08_five_model_release_closeout/summary.json); wall ratio `= T_invariant / T_stock`, `< 1.0` faster):
 
 | Suite & Case (`B / P / G`) | Stock Steady (`wall_s` / `gen tok/s`) | Inv BF16 Steady (`wall_s` / `gen tok/s` / ratio) | **Inv FP8 Steady (`wall_s` / `gen tok/s` / ratio)** | Ragged `stock` / `inv` / **`inv_fp8`** (`gen tok/s`) | `0-ULP` (`BF16` / `FP8`) |
 | --- | ---: | ---: | ---: | ---: | --- |
@@ -67,7 +67,7 @@ commit `1ae9100` with SM100 CuTe `scalar_gate+mul` + 6-kernel fused GDN `layer_b
 
 ## 4. Historical Opt-In FP8 W8A8 (`long32k`, `TP=1`, `2026-11-30 @ a8f2089`)
 
-Historical Stage 1–3 qualification (`2026-11-30 @ a8f2089`, `additional_config.qwen35_fp8_w8a8=true`, `1x NVIDIA B200`, `VLLM_COMPILE mode=3` + `FULL_AND_PIECEWISE`; superseded by the `2348c5c` closeout in Section 1 and [`experiments/2026-12-08_five_model_2348c5c_closeout/report.md`](../../../experiments/2026-12-08_five_model_2348c5c_closeout/report.md)):
+Historical Stage 1–3 qualification (`2026-11-30 @ a8f2089`, `additional_config.qwen35_fp8_w8a8=true`, `1x NVIDIA B200`, `VLLM_COMPILE mode=3` + `FULL_AND_PIECEWISE`; superseded by the `2348c5c` closeout in Section 1 and [`experiments/2026-12-08_five_model_release_closeout/report.md`](../../../experiments/2026-12-08_five_model_release_closeout/report.md)):
 
 | Case (`B / P / G`) | `stock` Steady (wall / tok/s) | `invariant` BF16 Steady (`0-ULP`) | **`invariant_fp8` Steady (`0-ULP`)** | Ragged `stock` / `inv` / `inv_fp8` (tok/s) |
 | --- | ---: | ---: | ---: | ---: |

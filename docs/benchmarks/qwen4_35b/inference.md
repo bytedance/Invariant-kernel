@@ -11,7 +11,7 @@ CLI reproduction commands live in [`docs/runbooks/standalone-sft-and-inference-b
 
 ## 1. Latest Standalone vLLM `1×B200` (`TP=1`, `release baseline 2348c5c`, `2026-12-06`)
 
-Executed on `1× NVIDIA B200` (`rl_v32`, `vLLM 0.32.0`, `TP=1`, `VLLM_COMPILE mode=3` + `FULL_AND_PIECEWISE`, `cpu_offload_gb=48`, `--suite quick --check-zero-ulp`; archived in [`experiments/2026-12-08_five_model_2348c5c_closeout/report.md`](../../../experiments/2026-12-08_five_model_2348c5c_closeout/report.md) and [`summary.json`](../../../experiments/2026-12-08_five_model_2348c5c_closeout/summary.json); wall ratio `= T_invariant / T_stock`, `< 1.0` faster):
+Executed on `1× NVIDIA B200` (`rl_v32`, `vLLM 0.32.0`, `TP=1`, `VLLM_COMPILE mode=3` + `FULL_AND_PIECEWISE`, `cpu_offload_gb=48`, `--suite quick --check-zero-ulp`; archived in [`experiments/2026-12-08_five_model_release_closeout/report.md`](../../../experiments/2026-12-08_five_model_release_closeout/report.md) and [`summary.json`](../../../experiments/2026-12-08_five_model_release_closeout/summary.json); wall ratio `= T_invariant / T_stock`, `< 1.0` faster):
 
 | Case (`B / P / G`) | Stock Native Steady (`wall_s` / `gen tok/s`) | Inv BF16 Steady (`wall_s` / `gen tok/s` / ratio) | **Inv FP8 Steady (`wall_s` / `gen tok/s` / ratio)** | Ragged `stock` / `inv` / **`inv_fp8`** (`gen tok/s`) | `0-ULP` (`BF16` / `FP8`) |
 | --- | ---: | ---: | ---: | ---: | --- |

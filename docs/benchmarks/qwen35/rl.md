@@ -15,7 +15,7 @@ per arm with single-variable arm isolation (`configs/rl/`).
 
 ## 1. Latest `release baseline 2348c5c` 3-Arm Geo3K RL (`50`-Step + `10`-Step, `8×B200`, `2026-12-07/08`)
 
-Executed on `8x NVIDIA B200` per arm (`bs=256, n=8, mb=128`, Causal-WY `C=64`, `VLLM_COMPILE mode=3` + `FULL_AND_PIECEWISE`; 4 completed Step-0 Gate 1 binary SHA-256 receipts archived in [`experiments/2026-12-08_five_model_2348c5c_closeout/report.md`](../../../experiments/2026-12-08_five_model_2348c5c_closeout/report.md) and [`summary.json`](../../../experiments/2026-12-08_five_model_2348c5c_closeout/summary.json)):
+Executed on `8x NVIDIA B200` per arm (`bs=256, n=8, mb=128`, Causal-WY `C=64`, `VLLM_COMPILE mode=3` + `FULL_AND_PIECEWISE`; 4 completed Step-0 Gate 1 binary SHA-256 receipts archived in [`experiments/2026-12-08_five_model_release_closeout/report.md`](../../../experiments/2026-12-08_five_model_release_closeout/report.md) and [`summary.json`](../../../experiments/2026-12-08_five_model_release_closeout/summary.json)):
 
 | Run & Arm (`2348c5c`) | Steps (`0-ULP`) | Step-0 Gate 1 Tokens (`SHA-256`) | Max `dmax` / Max `kl` | Steady `s2..N` `step_s` (`gen / old / act / w`) | Steady Actor MFU | Peak HBM (`Alloc / Resv` GiB) | Reward (`s1 -> s_end` \| `Last-10` \| Peak) |
 | --- | ---: | ---: | --- | --- | ---: | ---: | --- |

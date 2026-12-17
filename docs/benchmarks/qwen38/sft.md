@@ -22,7 +22,7 @@ Section 1 records the latest `release baseline 2348c5c` single-node `8xB200` `EP
 
 ## 1. Latest Single-Node `8×B200` `EP=8` SFT (BF16 & FP8 + `65K` Offload, `release baseline 2348c5c`, `2026-12-07`)
 
-Executed on `8x NVIDIA B200` (`FSDP=8, EP=8, grad_ckpt=True, reshard=all, ple_cpu_offload=True, opt_step=False`; archived in [`experiments/2026-12-08_five_model_2348c5c_closeout/report.md`](../../../experiments/2026-12-08_five_model_2348c5c_closeout/report.md) and [`summary.json`](../../../experiments/2026-12-08_five_model_2348c5c_closeout/summary.json)):
+Executed on `8x NVIDIA B200` (`FSDP=8, EP=8, grad_ckpt=True, reshard=all, ple_cpu_offload=True, opt_step=False`; archived in [`experiments/2026-12-08_five_model_release_closeout/report.md`](../../../experiments/2026-12-08_five_model_release_closeout/report.md) and [`summary.json`](../../../experiments/2026-12-08_five_model_release_closeout/summary.json)):
 
 | Arm & Suite (`2348c5c`, `EP=8`) | `(seq_len, tok/GPU)` | fwd_ms | bwd_ms | step_ms | tok/s/GPU | Total tok/s | MFU `6N` (`@2250/@1800`) | HFU `8N` (`@2250/@1800`) | Peak Alloc / Resv (GiB) | Notes |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |

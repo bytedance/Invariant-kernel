@@ -12,7 +12,7 @@ and [`docs/runbooks/sm100-roofline-stopping-criteria.md`](../../runbooks/sm100-r
 
 ## 1. Latest `--tier fast` + `--canary-plus1` 11-Family Campaign (`release baseline 2348c5c`, `2026-12-06..08`)
 
-Executed across all **`11/11`** enabled Qwen3.8 families (archived in [`experiments/2026-12-08_five_model_2348c5c_closeout/report.md`](../../../experiments/2026-12-08_five_model_2348c5c_closeout/report.md) and [`summary.json`](../../../experiments/2026-12-08_five_model_2348c5c_closeout/summary.json); `ratio = T_invariant / T_baseline` `< 1.0` faster; 1-round L0 `--tier fast` diagnostics, not `--tier full` release certification):
+Executed across all **`11/11`** enabled Qwen3.8 families (archived in [`experiments/2026-12-08_five_model_release_closeout/report.md`](../../../experiments/2026-12-08_five_model_release_closeout/report.md) and [`summary.json`](../../../experiments/2026-12-08_five_model_release_closeout/summary.json); `ratio = T_invariant / T_baseline` `< 1.0` faster; 1-round L0 `--tier fast` diagnostics, not `--tier full` release certification):
 **`1,345/1,345`** runnable cells `diagnostic_complete` (`0` failed, `0` missing, `112` declared NA -> `1,457` required):
 **`1,255/1,345 (93.31%)`** `lat_ok` (`<= 1.015` / `+0.30 us`), **`1,242/1,345 (92.34%)`** NI (`<= 1.015`), **`1,155/1,345 (85.87%)`** strict `<= 1.00`, **`1,304/1,345 (96.95%)`** `mem_ok` (`1,182/1,345 = 87.88%` strict `<= 1.00`), **`156/158 (98.73%)`** tail `max_M`, **`1,216/1,345 (90.41%)`** dual-gate (`100` cells `> 1.03x`).
 All **`3/3`** `+1` cliff canaries (`<= 1.25x`) **PASSED (`21/21` pairs)**: `qwen38_qsa` `9/9` (`max 1.0574x`), `qwen38_gdn` `6/6` (`max 1.0884x`), `qwen38_moe` `6/6` (`max 1.0071x`).

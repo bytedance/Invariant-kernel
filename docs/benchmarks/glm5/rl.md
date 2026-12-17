@@ -6,13 +6,13 @@
 Per-stage navigation: [Overview](../README.md) | [Kernel](kernel.md) | [Inference](inference.md) | [SFT](sft.md) | **RL**.
 Composable RL config layers live in [`configs/rl/README.md`](../../../configs/rl/README.md);
 complete closeout Gate 1 SHA-256 receipts and per-step metrics live in
-[`experiments/2026-12-08_five_model_2348c5c_closeout/report.md`](../../../experiments/2026-12-08_five_model_2348c5c_closeout/report.md).
+[`experiments/2026-12-08_five_model_release_closeout/report.md`](../../../experiments/2026-12-08_five_model_release_closeout/report.md).
 
 ---
 
 ## 1. Latest `release baseline 2348c5c` `32×B200` Full 744B **32K-Response** FP8 DAPO RL (`2026-12-07`)
 
-First full-scale **`max_response_length=32768`** (`enable_thinking=true`, `bs=64, n=8`, `ppo_max_token_len_per_gpu=69632`, `FSDP32 × EP8`, `4× vLLM TP=8+EP=8`, `enable_fsdp_offload=true`) 744B RL receipt via [`configs/rl/recipes/glm5_dapo_fp8_32gpu.yaml`](../../../configs/rl/recipes/glm5_dapo_fp8_32gpu.yaml) (archived in [`experiments/2026-12-08_five_model_2348c5c_closeout/report.md`](../../../experiments/2026-12-08_five_model_2348c5c_closeout/report.md) and [`summary.json`](../../../experiments/2026-12-08_five_model_2348c5c_closeout/summary.json)):
+First full-scale **`max_response_length=32768`** (`enable_thinking=true`, `bs=64, n=8`, `ppo_max_token_len_per_gpu=69632`, `FSDP32 × EP8`, `4× vLLM TP=8+EP=8`, `enable_fsdp_offload=true`) 744B RL receipt via [`configs/rl/recipes/glm5_dapo_fp8_32gpu.yaml`](../../../configs/rl/recipes/glm5_dapo_fp8_32gpu.yaml) (archived in [`experiments/2026-12-08_five_model_release_closeout/report.md`](../../../experiments/2026-12-08_five_model_release_closeout/report.md) and [`summary.json`](../../../experiments/2026-12-08_five_model_release_closeout/summary.json)):
 
 - **Step-0 Gate 1 (`0-ULP`):** **`8,738,028 / 8,738,028`** bitwise-equal tokens (`source_shape=[512, 32768]`, `0` mismatches, exact matching `actor == rollout` SHA-256 `d5cfbd1f6726bada...`).
 - **`3 / 3` steps EXACT `0-ULP`** (`dmax=0.0, kl=0.0, pearson=1.0`), reaching **`13.91%` steady Actor MFU** (`2.78×` higher than the 4K-response `5.01%` run below):

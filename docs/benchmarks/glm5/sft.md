@@ -12,7 +12,7 @@ optimization details live in [`docs/optimizations/moe_and_ep.md`](../../optimiza
 
 ## 1. Latest `release baseline 2348c5c` SFT: Tier-B (`8×B200`) & Full 744B (`32×B200`, `2026-12-07`)
 
-Archived in [`experiments/2026-12-08_five_model_2348c5c_closeout/report.md`](../../../experiments/2026-12-08_five_model_2348c5c_closeout/report.md) and [`summary.json`](../../../experiments/2026-12-08_five_model_2348c5c_closeout/summary.json). Full 744B ran on `4×8×B200` (`FSDP=32, EP=8, grad_ckpt=True, fsdp_offload=True, opt_step=True`, real DAPO-17k parquet `17,398` docs, `loss_mean=0.5819`); Tier-B ran on `1×8×B200` (`FSDP=8, EP=8, grad_ckpt=True, opt_step=False`).
+Archived in [`experiments/2026-12-08_five_model_release_closeout/report.md`](../../../experiments/2026-12-08_five_model_release_closeout/report.md) and [`summary.json`](../../../experiments/2026-12-08_five_model_release_closeout/summary.json). Full 744B ran on `4×8×B200` (`FSDP=32, EP=8, grad_ckpt=True, fsdp_offload=True, opt_step=True`, real DAPO-17k parquet `17,398` docs, `loss_mean=0.5819`); Tier-B ran on `1×8×B200` (`FSDP=8, EP=8, grad_ckpt=True, opt_step=False`).
 
 | Scale & Arm (`2348c5c`) | Topology | `(seq_len, tok/GPU)` | fwd_ms | bwd_ms | step_ms | tok/s/GPU (Total) | MFU `6N` (`@2250/@1800`) | HFU `8N` (`@2250/@1800`) | Peak Alloc / Resv (GiB) | Notes |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |

@@ -36,7 +36,7 @@ training. A configuration that is not listed is not known to be invariant.
 | Opt-in FP8 W8A8 forward (`invariant_veomni_fp8`, `EP=1`, BF16 KV & STE backward) | | ✓ |
 
 For Qwen3.8, temperature other than 1 is verified at operator level only.
-For Qwen4-35B-A3B (`TP=1`, `FSDP=8`, `load_format: auto`), `8xB200` `0-ULP` RL is verified across Geo3K multimodal BF16 (`invariant_veomni`), Geo3K multimodal FP8 W8A8 (`invariant_veomni_fp8`), and DAPO pure-text BF16 (`invariant_veomni`), including the post-`(1604, 440)`-fix `10/10` BF16 & `10/10` FP8 Geo3K RL closure (`2348c5c`, [`experiments/2026-12-08_five_model_2348c5c_closeout`](../experiments/2026-12-08_five_model_2348c5c_closeout/report.md)); `TP=2/4` `K=8` EP-tree rollout is out of scope for the current release.
+For Qwen4-35B-A3B (`TP=1`, `FSDP=8`, `load_format: auto`), `8xB200` `0-ULP` RL is verified across Geo3K multimodal BF16 (`invariant_veomni`), Geo3K multimodal FP8 W8A8 (`invariant_veomni_fp8`), and DAPO pure-text BF16 (`invariant_veomni`), including the post-`(1604, 440)`-fix `10/10` BF16 & `10/10` FP8 Geo3K RL closure (`2348c5c`, [`experiments/2026-12-08_five_model_release_closeout`](../experiments/2026-12-08_five_model_release_closeout/report.md)); `TP=2/4` `K=8` EP-tree rollout is out of scope for the current release.
 For GLM-5.3 (`744B`, `TP=8 + EP=8` rollout, `FSDP32 × EP8` with `enable_fsdp_offload=true`), `32xB200` FP8 W8A8 DAPO RL `0-ULP` is verified across 4K-response Run v2 (`5/5` steps), Run v3 (`3/3` steps, `873,838/873,838` tokens), `7ebd90b` (`1,818,180/1,818,180` tokens), and `2348c5c` 32K-response (`3/3` steps, `8,738,028/8,738,028` Step-0 tokens), alongside `8xB200` Tier-B `TP=1` and `TP=8+EP=8` `0-ULP` RL.
 
 ## Unsupported
@@ -82,7 +82,7 @@ the **Unsupported** table above).
   vLLM), while the 27-layer ViT vision tower retains bidirectional patch
   self-attention. The Geo3K reference recipe (`10/10` steps `0-ULP`, `685,817`
   tokens) is verified on `4b47d5e`
-  ([closeout report](../experiments/2026-12-08_five_model_2348c5c_closeout/report.md)).
+  ([closeout report](../experiments/2026-12-08_five_model_release_closeout/report.md)).
 - **Fixed attention regions.** The region size (`R = 512`) is frozen in
   Python/model configuration and shared by prefill, decode and training forward
   ([knobs](implementation/knobs.md)). Decode splits depend only on sequence
@@ -129,7 +129,7 @@ the **Unsupported** table above).
   frozen PLE and 27L ViT weights from refit), `actor_rollout_ref.rollout.load_format: auto`
   is mandatory. Single-node `8xB200` `FSDP=8, EP=1` BF16 & FP8 W8A8 Geo3K multimodal
   RL (`10/10` steps `0-ULP` each on `2348c5c`,
-  [`experiments/2026-12-08_five_model_2348c5c_closeout`](../experiments/2026-12-08_five_model_2348c5c_closeout/report.md)) and DAPO pure-text BF16 RL are verified; `TP=2/4` `K=8` EP-tree
+  [`experiments/2026-12-08_five_model_release_closeout`](../experiments/2026-12-08_five_model_release_closeout/report.md)) and DAPO pure-text BF16 RL are verified; `TP=2/4` `K=8` EP-tree
   rollout is out of scope for the current release. See
   [Qwen4-35B-A3B](implementation/qwen38.md#qwen4-35b-a3b-in-place-parameterization--zero-upgrade-bridge).
 - **GLM-5.3 (`GlmMoeDsaForCausalLM`, `744B` / `78L` / `E=256, K=8` / MLA+DSA).**

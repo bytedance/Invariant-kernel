@@ -8,7 +8,7 @@ Implementation contract lives in [`docs/implementation/glm5.md`](../../implement
 retained kernel optimization details live in [`docs/optimizations/attention.md`](../../optimizations/attention.md),
 [`docs/optimizations/moe_and_ep.md`](../../optimizations/moe_and_ep.md), and
 [`docs/optimizations/norms_rope_head.md`](../../optimizations/norms_rope_head.md);
-archived closeout receipts live in [`experiments/2026-12-08_five_model_2348c5c_closeout/report.md`](../../../experiments/2026-12-08_five_model_2348c5c_closeout/report.md).
+archived closeout receipts live in [`experiments/2026-12-08_five_model_release_closeout/report.md`](../../../experiments/2026-12-08_five_model_release_closeout/report.md).
 
 ---
 
@@ -41,7 +41,7 @@ in both BF16 (`invariant_veomni`) and primary FP8 W8A8 (`invariant_veomni_fp8`, 
 ## 3. Kernel Benchmark Campaign Results (`--tier fast`, `release baseline 2348c5c`, `2026-12-07`)
 
 Configured in [`tools/kernel_benchmark/campaigns/glm5.toml`](../../../tools/kernel_benchmark/campaigns/glm5.toml)
-(unified Python `3.12` `rl_v32` environment; methodology in [`docs/runbooks/kernel-benchmark-campaign.md`](../../runbooks/kernel-benchmark-campaign.md); archived in [`experiments/2026-12-08_five_model_2348c5c_closeout/report.md`](../../../experiments/2026-12-08_five_model_2348c5c_closeout/report.md) and [`summary.json`](../../../experiments/2026-12-08_five_model_2348c5c_closeout/summary.json); `ratio = T_invariant / T_baseline` `< 1.0` faster; 1-round L0 `--tier fast` diagnostics):
+(unified Python `3.12` `rl_v32` environment; methodology in [`docs/runbooks/kernel-benchmark-campaign.md`](../../runbooks/kernel-benchmark-campaign.md); archived in [`experiments/2026-12-08_five_model_release_closeout/report.md`](../../../experiments/2026-12-08_five_model_release_closeout/report.md) and [`summary.json`](../../../experiments/2026-12-08_five_model_release_closeout/summary.json); `ratio = T_invariant / T_baseline` `< 1.0` faster; 1-round L0 `--tier fast` diagnostics):
 
 | Family (`2348c5c`, `--tier fast`) | Baseline(s) | Done (`Fail/NA`) | Strict `<= 1.00` | Lat OK (`<= 1.015` / `+0.30 us`) | Peak Mem OK | Dual OK | `> 1.03x` | Ratio `min / med / gm / max` |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |

@@ -11,7 +11,7 @@ Exact CLI commands and `--suite` definitions live in
 
 ## 1. Latest Standalone vLLM `quick` + `long32k` (`TP=1`, `release baseline 2348c5c`, `2026-12-07`)
 
-Measured on `1x NVIDIA B200` (`rl_v32`, `vLLM 0.32.0`, `VLLM_COMPILE mode=3` + `FULL_AND_PIECEWISE` CUDA Graphs, `ignore_eos=True`, `--check-zero-ulp`; archived in [`experiments/2026-12-08_five_model_2348c5c_closeout/report.md`](../../../experiments/2026-12-08_five_model_2348c5c_closeout/report.md) and [`summary.json`](../../../experiments/2026-12-08_five_model_2348c5c_closeout/summary.json); wall ratio `= T_invariant / T_stock`, `< 1.0` faster):
+Measured on `1x NVIDIA B200` (`rl_v32`, `vLLM 0.32.0`, `VLLM_COMPILE mode=3` + `FULL_AND_PIECEWISE` CUDA Graphs, `ignore_eos=True`, `--check-zero-ulp`; archived in [`experiments/2026-12-08_five_model_release_closeout/report.md`](../../../experiments/2026-12-08_five_model_release_closeout/report.md) and [`summary.json`](../../../experiments/2026-12-08_five_model_release_closeout/summary.json); wall ratio `= T_invariant / T_stock`, `< 1.0` faster):
 
 | Suite & Case (`B / P / G`) | Stock Steady (`wall_s` / `gen tok/s`) | Inv Steady (`wall_s` / `gen tok/s`) | Steady Ratio (`%`) | Stock Ragged (`wall_s` / `gen tok/s`) | Inv Ragged (`wall_s` / `gen tok/s`) | Ragged Ratio (`%`) | `0-ULP` (`B=1 == B=N`) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
