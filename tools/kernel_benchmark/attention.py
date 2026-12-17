@@ -36,7 +36,7 @@ vLLM frontend source so a change to it is visible.
 
 Baselines (stock, native dispatch, gate applied the way a user of the library would: ``attn * torch.sigmoid(gate)`` inside the
 timed body, two elementwise kernels)
-* prefill and training forward: ``flash_attn.cute.interface._flash_attn_fwd`` (flash-attn-4 4.0.0b19, hd256 2CTA SM100), varlen
+* prefill and training forward: ``flash_attn.cute.interface._flash_attn_fwd`` (flash-attn-4 4.0.0b39, hd256 2CTA SM100), varlen
   ``cu_seqlens`` on the flat token stream, scale 1/16, causal. Paged FA4 is not applicable to the rollout prefill: the hd256 kernel
   needs ``page_size == 128`` and no ``seqused_k`` (``interface.py:893-909``), the Qwen cache has 64-token pages.
 * decode, primary: FlashInfer ``BatchDecodeWithPagedKVCacheWrapper`` (pinned ``uv.lock`` / vLLM 0.32.0 FlashInfer wheel), NHD page-64
@@ -68,7 +68,7 @@ BASELINES = (FA4_GATED, FLASHINFER, FA4_DECODE)
 PROVIDERS = (CANDIDATE, CANDIDATE + "_twice", *BASELINES)
 DECODE_BASELINES = (FLASHINFER, FA4_DECODE)
 BASELINE_SLUG = {FA4_GATED: "fa4", FLASHINFER: "fi", FA4_DECODE: "fa4pg", CANDIDATE: "self"}
-BASELINE_NAME = {FA4_GATED: "stock FA4 (flash-attn-4 4.0.0b19) + torch sigmoid gate",
+BASELINE_NAME = {FA4_GATED: "stock FA4 (flash-attn-4 4.0.0b39) + torch sigmoid gate",
                  FLASHINFER: "FlashInfer BatchDecodeWithPagedKVCacheWrapper + torch sigmoid gate",
                  FA4_DECODE: "stock FA4 paged hd256 (page 128) + torch sigmoid gate"}
 
