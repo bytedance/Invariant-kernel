@@ -1,7 +1,7 @@
 # Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
 # SPDX-License-Identifier: MIT
 
-"""CPU anti-regression unit and contract tests for the 490cd8c..e1ee7e9 wave.
+"""CPU anti-regression unit and contract tests for a pre-release optimization wave.
 
 Covers (strictly on CPU, zero GPU usage, zero skips):
 1. ``kernels/common/dist_p2p.py``:
