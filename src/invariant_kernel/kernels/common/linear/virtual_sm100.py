@@ -9,13 +9,15 @@
 #
 # This modified file is released under the same license.
 
-"""Experimental BF16 SM100 virtual split-K, derived from Quack 0.6.4.
+"""BF16 SM100 virtual split-K, derived from Quack 0.6.4.
 
 Quack revision 4709411169dcc3dc4e23f8f32f385eb4b6871d9d, gemm_sm100.py.
 The kernel method retains the upstream TMA/UMMA scheduler and transport.
 The two changed regions publish/consume a TMEM partial every K1024 and
 fold it into a per-thread FP32 prefix. See PROVENANCE.md and LICENSE.quack.
-This is an isolated GR kernel; no model provider selects it automatically.
+Used by the Qwen3.8 / Qwen4 GR projections (``kernels/qwen38/gr/virtual``),
+the TP4 single-GPU tree replay (``Qwen38OProjectionKernel``) and the FP8 TP tree
+(``kernels/common/fp8/tp_tree_cute``).
 """
 from typing import Optional, Type, Tuple, Union, Callable, Literal
 from functools import partial
