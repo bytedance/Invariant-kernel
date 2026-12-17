@@ -28,7 +28,7 @@ contracts; the tools and GPU test tiers reproduce bounded operator and FSDP chec
   inventory fail closed. There are no extra gradient collectives or shadow weights.
 - Pure-VeOmni RL (`configs/rl/arms/invariant_veomni.yaml`) runs sequence packing
   (`use_remove_padding: true`) by default across Qwen3.5, Qwen3.8, Qwen4-35B-A3B,
-  and GLM-5.3 (`203/203` `0-ULP` RL steps verified in the `2348c5c` closeout),
+  and GLM-5.3 (`203/203` `0-ULP` RL steps verified in the `v0.1.0a0-rc` closeout),
   while `invariant_hf` (`configs/rl/arms/invariant_hf.yaml`, used by Gemma 4
   HF/FSDP2 RL) remains dense/right-padded (`use_remove_padding: false`). At the
   operator and `fully_shard` FSDP2/SFT boundary, SM100 sequence packing
@@ -54,7 +54,7 @@ contracts; the tools and GPU test tiers reproduce bounded operator and FSDP chec
     (`validate_gemma4_triton_sequence_packing_compatibility`).
   End-to-end pure-VeOmni RL (`use_remove_padding: true`) is verified across Qwen3.5,
   Qwen3.8, Qwen4-35B-A3B, and GLM-5.3 (`203/203` `0-ULP` steps and `10/10` Step-0
-  Gate-1 SHA-256 receipts in the `2348c5c` closeout); Gemma 4 HF/FSDP2 RL
+  Gate-1 SHA-256 receipts in the `v0.1.0a0-rc` closeout); Gemma 4 HF/FSDP2 RL
   (`invariant_hf`) stays dense/right-padded (`use_remove_padding: false`), while
   Gemma 4 varlen SFT uses `use_remove_padding: true` and legacy Triton packing
   fails closed.
@@ -192,7 +192,7 @@ input alignment, strides, masks, signed zero and changed Graph inputs.
 gated-RMSNorm backward parity, changed-input Graph replay and
 saved-state/fallback contracts, and `tools/kernel_benchmark/leaves.py`
 measures both leaves against stock baselines (the earlier one-off parent-diff and FSDP
-probes were retired in commit `3f51c760bfc0e3330c8e95767cda9a92321bc81a`). These checks do not admit
+probes were retired before the public release). These checks do not admit
 the complete model, compiled training graph or RL lifecycle.
 
 Row metadata belongs to one model invocation and is passed through activation
@@ -380,7 +380,7 @@ not grant full-model, rollout or RL admission.
 
 ## Gemma fused RMSNorm backward
 
-*(Note: the earlier experimental `gemma4/recomputed_mlp.py` whole-MLP rematerialization candidate and its synthetic probes were retired in commit `3f51c760bfc0e3330c8e95767cda9a92321bc81a` in favor of `gemma4/fused_mlp_activation.py`.)*
+*(Note: the earlier experimental `gemma4/recomputed_mlp.py` whole-MLP rematerialization candidate and its synthetic probes were retired before the public release in favor of `gemma4/fused_mlp_activation.py`.)*
 
 `gemma4/rms_norm_backward.py:install_gemma4_rms_norm_backward(model)` selects
 the shared SM100 backward (`kernels/common/rms_norm.py`) after installing the invariant
@@ -391,7 +391,7 @@ CPU calls retain the original mathematical backward.
 
 The device entry `gemma4_rms_norm_backward` in `kernels/gemma4/rms_norm.py` delegates to
 `kernels/common/rms_norm.py` (the former `kernels/gemma4_rms_backward/` shim directory was
-folded into `kernels/gemma4/rms_norm.py` at pre-refactor commit `5ef1387`),
+folded into `kernels/gemma4/rms_norm.py` before the public release),
 recomputing row statistics without materializing full FP32 intermediates, accumulating grouped
 scale-gradient partials, and casting dW through BF16 before returning FP32 master
 gradients. Supported widths are 256, 512 and 2816, with optional BF16/FP32 scales.

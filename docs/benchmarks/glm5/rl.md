@@ -10,7 +10,7 @@ complete closeout Gate 1 SHA-256 receipts and per-step metrics live in
 
 ---
 
-## 1. Latest `release baseline 2348c5c` `32×B200` Full 744B **32K-Response** FP8 DAPO RL (`2026-12-07`)
+## 1. Latest `release baseline v0.1.0a0-rc` `32×B200` Full 744B **32K-Response** FP8 DAPO RL (`2026-12-07`)
 
 First full-scale **`max_response_length=32768`** (`enable_thinking=true`, `bs=64, n=8`, `ppo_max_token_len_per_gpu=69632`, `FSDP32 × EP8`, `4× vLLM TP=8+EP=8`, `enable_fsdp_offload=true`) 744B RL receipt via [`configs/rl/recipes/glm5_dapo_fp8_32gpu.yaml`](../../../configs/rl/recipes/glm5_dapo_fp8_32gpu.yaml) (archived in [`experiments/2026-12-08_five_model_release_closeout/report.md`](../../../experiments/2026-12-08_five_model_release_closeout/report.md) and [`summary.json`](../../../experiments/2026-12-08_five_model_release_closeout/summary.json)):
 
@@ -61,7 +61,7 @@ and [`configs/rl/recipes/glm5_dapo_fp8.yaml`](../../../configs/rl/recipes/glm5_d
 
 ---
 
-## 4. Post-Offload Optimization RL Verification (`7ebd90b`, `32×B200` Full 744B)
+## 4. Post-Offload Optimization RL Verification (`32×B200` Full 744B)
 
 With bit-exact FSDP2 CPU-offload acceleration (`src/invariant_kernel/integrations/veomni/fsdp2_cpu_offload_opt.py`:
 async flat D2H grad accumulation, CPU `AdamW(fused=True, foreach=False)` under physical-core thread scoping,

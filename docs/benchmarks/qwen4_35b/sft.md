@@ -9,11 +9,11 @@ reproduction CLI commands live in [`docs/runbooks/standalone-sft-and-inference-b
 
 ---
 
-## 1. Latest `release baseline 2348c5c` `1×8×B200` SFT Refresh (`opt_step=False`, `2026-12-06`)
+## 1. Latest `release baseline v0.1.0a0-rc` `1×8×B200` SFT Refresh (`opt_step=False`, `2026-12-06`)
 
-Executed on `8× NVIDIA B200` (`FSDP=8, 65,536 tok/GPU, grad_ckpt=True, reshard=all, ple_cpu_offload=True, opt_step=False`; archived in [`experiments/2026-12-08_five_model_release_closeout/report.md`](../../../experiments/2026-12-08_five_model_release_closeout/report.md) and [`summary.json`](../../../experiments/2026-12-08_five_model_release_closeout/summary.json); note `opt_step=False` yields lower alloc HBM `85.56 GiB` than the `opt_step=True` `ac504ca` sweep below at `118.16 GiB`):
+Executed on `8× NVIDIA B200` (`FSDP=8, 65,536 tok/GPU, grad_ckpt=True, reshard=all, ple_cpu_offload=True, opt_step=False`; archived in [`experiments/2026-12-08_five_model_release_closeout/report.md`](../../../experiments/2026-12-08_five_model_release_closeout/report.md) and [`summary.json`](../../../experiments/2026-12-08_five_model_release_closeout/summary.json); note `opt_step=False` yields lower alloc HBM `85.56 GiB` than the `opt_step=True` `pre-release` sweep below at `118.16 GiB`):
 
-| Arm & Precision (`2348c5c`) | Topology | `seq_len` | `tok/GPU` | fwd_ms | bwd_ms | step_ms | tok/s/GPU | Total tok/s | MFU `6N` (`@2250/@1800`) | HFU `8N` (`@2250/@1800`) | Peak Alloc / Resv (GiB) |
+| Arm & Precision (`v0.1.0a0-rc`) | Topology | `seq_len` | `tok/GPU` | fwd_ms | bwd_ms | step_ms | tok/s/GPU | Total tok/s | MFU `6N` (`@2250/@1800`) | HFU `8N` (`@2250/@1800`) | Peak Alloc / Resv (GiB) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `native_veomni` (BF16) | `FSDP=8, EP=1` | `4K/32K` | `65,536` | — | — | — | — | — | — | — | OOM (`128 GiB` alloc) |
 | **`invariant_veomni` (BF16)** | **`FSDP=8, EP=1`** | `4096` | `65,536` | `999.97` | `2,479.32` | **`3,476.90`** | **`18,848.98`** | `150,791.84` | **`17.49% / 21.87%`** | `23.34% / 29.18%` | `85.56 / 111.90` |
@@ -26,11 +26,11 @@ Executed on `8× NVIDIA B200` (`FSDP=8, 65,536 tok/GPU, grad_ckpt=True, reshard=
 | `invariant_veomni_fp8` (FP8) | `FSDP=8, EP=8` | `32768` | `65,536` | `1,380.60` | `3,567.96` | `4,946.12` | `13,249.97` | `105,999.79` | `12.45% / 15.56%` | `16.62% / 20.78%` | `86.03 / 110.65` |
 
 - Re-confirms `EP=1` beats `EP=8` by **`+24.06%`** (`4K`) and **`+19.57%`** (`32K`) at slightly lower alloc HBM (`-0.47 GiB`), with `native_veomni` OOMing at both `4K` and `32K`.
-- *Methodological note:* The single-node `2348c5c` SFT sweep above ran pre-`38d30f2` with `dataset_path=None` (synthetic tokens, `opt_step=False`); real DAPO-Math-17k parquet (`--dataset-path ./data/dapo17k`, `opt_step=True`) was used for the 32-GPU GLM-5.3 744B closeout run (`sft_glm5_32gpu_fp8.json`) and is the default for all subsequent Stage 3A/3B benchmarks.
+- *Methodological note:* The single-node `v0.1.0a0-rc` SFT sweep above ran before real-dataset loading was added, with `dataset_path=None` (synthetic tokens, `opt_step=False`); real DAPO-Math-17k parquet (`--dataset-path ./data/dapo17k`, `opt_step=True`) was used for the 32-GPU GLM-5.3 744B closeout run (`sft_glm5_32gpu_fp8.json`) and is the default for all subsequent Stage 3A/3B benchmarks.
 
 ---
 
-## 2. Full-40L `1×8×B200` SFT Topology Sweep (`ac504ca`, `opt_step=True`, Merged Stage 3A/3B)
+## 2. Full-40L `1×8×B200` SFT Topology Sweep (`opt_step=True`, Merged Stage 3A/3B)
 
 Stage 3A and Stage 3B
 merge (`--merge-3a-3b`) into full-40L single-node `1×8×B200` SFT (`FSDP=8`, `65,536 tok/GPU`,

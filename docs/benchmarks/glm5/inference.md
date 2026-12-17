@@ -10,11 +10,11 @@ archived closeout metrics live in [`experiments/2026-12-08_five_model_release_cl
 
 ---
 
-## 1. Latest Standalone vLLM FP8 W8A8: Tier-B `TP=8` & Full 744B `TP=8+EP=8` (`release baseline 2348c5c`, `2026-12-07`)
+## 1. Latest Standalone vLLM FP8 W8A8: Tier-B `TP=8` & Full 744B `TP=8+EP=8` (`release baseline v0.1.0a0-rc`, `2026-12-07`)
 
 Executed on `8x NVIDIA B200` (`rl_v32`, `vLLM 0.32.0`, `VLLM_COMPILE mode=3` + `FULL_AND_PIECEWISE`, `--check-zero-ulp`; archived in [`experiments/2026-12-08_five_model_release_closeout/report.md`](../../../experiments/2026-12-08_five_model_release_closeout/report.md) and [`summary.json`](../../../experiments/2026-12-08_five_model_release_closeout/summary.json); wall ratio `= T_invariant / T_stock`, `< 1.0` faster):
 
-| Model & Topology (`2348c5c`) | Case (`B / P / G`) | Stock Native Steady | Inv FP8 Steady | Steady Ratio (`%`) | Stock Native Ragged | Inv FP8 Ragged | Ragged Ratio (`%`) | `0-ULP` (`B=1 == B=N`) |
+| Model & Topology (`v0.1.0a0-rc`) | Case (`B / P / G`) | Stock Native Steady | Inv FP8 Steady | Steady Ratio (`%`) | Stock Native Ragged | Inv FP8 Ragged | Ragged Ratio (`%`) | `0-ULP` (`B=1 == B=N`) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
 | Tier-B (`7L`), `TP=8` | `bs96_p256_g256` | `0.784s` (`31,362.3 tok/s`) | `0.813s` (`30,223.4`) | `1.0377x` (`+3.77%`) | `0.702s` (`21,895.0`) | **`0.665s` (`23,106.6`)** | **`0.9476x` (`-5.24%`)** | **PASS** (`0 / 1,024`) |
 | Tier-B (`7L`), `TP=8` | `bs64_p512_g4096` | `10.503s` (`24,959.5 tok/s`) | `10.765s` (`24,351.5`) | **`1.0250x` (`+2.50%`)** | `9.151s` (`17,904.0`) | **`9.024s` (`18,155.2`)** | **`0.9862x` (`-1.38%`)** | **PASS** (`0 / 16,384`) |

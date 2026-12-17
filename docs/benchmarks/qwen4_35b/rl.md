@@ -14,11 +14,11 @@ ppo_mini_batch_size=128`; the 2-step onboarding smokes in Sections 2–4 use `tr
 
 ---
 
-## 1. Latest `release baseline 2348c5c` 10-Step 3-Arm Geo3K RL (Post-`(1604, 440)` Fix Closure, `2026-12-06/07`)
+## 1. Latest `release baseline v0.1.0a0-rc` 10-Step 3-Arm Geo3K RL (Post-`(1604, 440)` Fix Closure, `2026-12-06/07`)
 
 Executed on `1×8×B200` with the full Geo3K RL recipe (`bs=256, n=8, mb=128`, `FSDP=8, EP=1`, rollout `TP=1`, `VLLM_COMPILE mode=3` + `FULL_AND_PIECEWISE`; archived in [`experiments/2026-12-08_five_model_release_closeout/report.md`](../../../experiments/2026-12-08_five_model_release_closeout/report.md) and [`summary.json`](../../../experiments/2026-12-08_five_model_release_closeout/summary.json)):
 
-| Arm (`2348c5c`, Geo3K 10-step) | Steps (`0-ULP`) | Max `dmax` / Max `kl` | `Step 1` (`step / gen / old / act / w`) | Steady `s2..10` `step_s` (`gen / old / act / w`) | Peak HBM (`Alloc / Resv` GiB) | Reward (`s1 -> s10` \| Peak) |
+| Arm (`v0.1.0a0-rc`, Geo3K 10-step) | Steps (`0-ULP`) | Max `dmax` / Max `kl` | `Step 1` (`step / gen / old / act / w`) | Steady `s2..10` `step_s` (`gen / old / act / w`) | Peak HBM (`Alloc / Resv` GiB) | Reward (`s1 -> s10` \| Peak) |
 | --- | ---: | --- | --- | --- | ---: | --- |
 | `native_veomni` (BF16) | `10` (`0/10`) | `1.000` / `1.935e-2` *(pearson `0.960–0.989`)* | `277.28` (`56.94 / 26.98 / 141.20 / 9.18`) | `230.49s` (`54.66 / 24.78 / 115.62 / 8.97`) | `133.94 / 159.31` | `0.6610 -> 0.6938` \| `0.7647@s7` |
 | **`invariant_veomni` (BF16)** | **`10` (`10/10`)** | **`0.0` / `0.0`** | `165.94` (`52.76 / 18.98 / 56.44 / 7.36`) | **`104.09s`** (`46.16 / 10.46 / 28.26 / 7.45`, **`2.21×`** vs nat) | **`130.76 / 149.86`** | `0.6685 -> 0.7251` \| `0.7755@s7` |
@@ -28,7 +28,7 @@ Executed on `1×8×B200` with the full Geo3K RL recipe (`bs=256, n=8, mb=128`, `
 
 ---
 
-## 2. Historical Geo3K Multimodal BF16 (`qwen4_35b_geo3k`, `invariant_veomni`, 2 Steps, `0c6becc`)
+## 2. Historical Geo3K Multimodal BF16 (`qwen4_35b_geo3k`, `invariant_veomni`, 2 Steps)
 
 Recipe: [`configs/rl/recipes/qwen4_35b_geo3k.yaml`](../../../configs/rl/recipes/qwen4_35b_geo3k.yaml).
 
@@ -79,4 +79,4 @@ Aligned with [`2026-11-21_qwen35_35b_geo3k_100step`](../../../experiments/2026-1
 | **`invariant_veomni`** (BF16 `0-ULP` `ppo_clip`) | **`0.9241` / `0.9265` / `0.9486`** | **`63/100`** *(all non-`(1604,440)` steps)* | **`3.32e-6` / `2.89e-5`** | **`26.12s`** (`3.25×`) | **`94.97s`** (`1.82×`) | **`2.68h`** | **`150.03 GiB`** |
 | **`invariant_veomni_fp8`** (FP8 W8A8 `0-ULP` `ppo_clip`) | **`0.9159` / `0.9169` / `0.9401`** | **`63/100`** *(all non-`(1604,440)` steps)* | **`3.78e-6` / `3.80e-5`** | **`25.87s`** (`3.28×`) | **`90.93s`** (`1.90×`) | **`2.57h`** | **`149.82 GiB`** |
 
-- **Post-run `(1604, 440)` `0-ULP` closure (`2026-12-06`)**: The 4-row `(1604, 440)` (`grid_thw=[[1, 28, 100]]`) micro-mismatch was localized to CUDA vs CPU FP32 `inv_freq` (`1` FP32 ULP at `inv_freq[1]` flipping BF16 `cos_sin_cache` starting at `pos=76`) in `integrations/transformers/qwen3_5/invariant_vision.py`. After aligning `build_qwen_vllm_vision_cos_sin_cache` with vLLM's CPU-`inv_freq` -> CUDA-trig path (`tests/vllm/test_qwen4_35b_mm_1604x440_0ulp.py`), official 40L Qwen4-35B-A3B vLLM `TP=1` vs VeOmni forward verified **`0/4,041`** BF16 and **`0/3,667`** FP8 W8A8 bit diffs (`diff_max=0.0`, `kl=0.0`) across all 4 `(1604, 440)` rows (single & packed, including `L=2187 > 2048` QSA). Historical 100-step table entries above remain unchanged as recorded at commit `331b7d6`.
+- **Post-run `(1604, 440)` `0-ULP` closure (`2026-12-06`)**: The 4-row `(1604, 440)` (`grid_thw=[[1, 28, 100]]`) micro-mismatch was localized to CUDA vs CPU FP32 `inv_freq` (`1` FP32 ULP at `inv_freq[1]` flipping BF16 `cos_sin_cache` starting at `pos=76`) in `integrations/transformers/qwen3_5/invariant_vision.py`. After aligning `build_qwen_vllm_vision_cos_sin_cache` with vLLM's CPU-`inv_freq` -> CUDA-trig path (`tests/vllm/test_qwen4_35b_mm_1604x440_0ulp.py`), official 40L Qwen4-35B-A3B vLLM `TP=1` vs VeOmni forward verified **`0/4,041`** BF16 and **`0/3,667`** FP8 W8A8 bit diffs (`diff_max=0.0`, `kl=0.0`) across all 4 `(1604, 440)` rows (single & packed, including `L=2187 > 2048` QSA). Historical 100-step table entries above remain unchanged as recorded in pre-release history.

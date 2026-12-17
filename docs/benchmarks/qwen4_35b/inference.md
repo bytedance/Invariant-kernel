@@ -9,7 +9,7 @@ CLI reproduction commands live in [`docs/runbooks/standalone-sft-and-inference-b
 
 ---
 
-## 1. Latest Standalone vLLM `1×B200` (`TP=1`, `release baseline 2348c5c`, `2026-12-06`)
+## 1. Latest Standalone vLLM `1×B200` (`TP=1`, `release baseline v0.1.0a0-rc`, `2026-12-06`)
 
 Executed on `1× NVIDIA B200` (`rl_v32`, `vLLM 0.32.0`, `TP=1`, `VLLM_COMPILE mode=3` + `FULL_AND_PIECEWISE`, `cpu_offload_gb=48`, `--suite quick --check-zero-ulp`; archived in [`experiments/2026-12-08_five_model_release_closeout/report.md`](../../../experiments/2026-12-08_five_model_release_closeout/report.md) and [`summary.json`](../../../experiments/2026-12-08_five_model_release_closeout/summary.json); wall ratio `= T_invariant / T_stock`, `< 1.0` faster):
 
@@ -18,11 +18,11 @@ Executed on `1× NVIDIA B200` (`rl_v32`, `vLLM 0.32.0`, `TP=1`, `VLLM_COMPILE mo
 | `bs96_p256_g256` | `4.047s` / `6,073.3` | **`3.755s` / `6,544.8` (`0.9280x`, `-7.20%`)** | **`2.925s` / `8,401.7` (`0.7229x`, `-27.71%`)** | `4,506.2` / **`5,010.3`** (`0.8994x`) / **`6,084.4`** (`0.7406x`) | **PASS** / **PASS** (`0/1,024`) |
 | `bs64_p512_g4096` | `48.729s` / `5,379.7` | **`46.334s` / `5,657.7` (`0.9509x`, `-4.91%`)** | **`37.909s` / `6,915.1` (`0.7780x`, `-22.20%`)** | `3,920.6` / **`4,203.5`** (`0.9327x`) / **`4,914.0`** (`0.7978x`) | **PASS** / **PASS** (`0/16,384`) |
 
-- **`4/4` case-arms `0-ULP` PASS (`0 / 34,816` bit diffs, `0` token diffs):** `invariant_fp8` further improved over `0c6becc` (`bs96` `3.028s -> 2.925s` = **`+38.34%`** gen tok/s vs stock; `4K` `38.130s -> 37.909s` = **`+28.54%`** gen tok/s vs stock), while `invariant` BF16 beats stock cleanly on both steady (`-7.20% / -4.91%`) and ragged (`-10.06% / -6.73%`).
+- **`4/4` case-arms `0-ULP` PASS (`0 / 34,816` bit diffs, `0` token diffs):** `invariant_fp8` further improved over `pre-release` (`bs96` `3.028s -> 2.925s` = **`+38.34%`** gen tok/s vs stock; `4K` `38.130s -> 37.909s` = **`+28.54%`** gen tok/s vs stock), while `invariant` BF16 beats stock cleanly on both steady (`-7.20% / -4.91%`) and ragged (`-10.06% / -6.73%`).
 
 ---
 
-## 2. Historical Standalone vLLM (`TP=1`, `0c6becc`)
+## 2. Historical Standalone vLLM (`TP=1`)
 
 Executed on `1× NVIDIA B200` (`rl_v32`, pinned `vllm==0.32.0+batchinvariant1` via zero-upgrade `qwen4_moe` bridge, `TP=1`, `VLLM_COMPILE mode=3` + `FULL_AND_PIECEWISE` CUDA Graphs, `cpu_offload_gb=48` for the `38.15 GiB` frozen BF16 PLE table):
 

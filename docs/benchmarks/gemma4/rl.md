@@ -8,7 +8,7 @@ Composable RL config layers live in [`configs/rl/README.md`](../../../configs/rl
 
 ---
 
-## 1. Latest `8xB200` Geo3K 10-Step `0-ULP` RL Verification (`release baseline 4b47d5e`, `2026-12-08`)
+## 1. Latest `8xB200` Geo3K 10-Step `0-ULP` RL Verification (`release baseline`, `2026-12-08`)
 
 Executed on `8x NVIDIA B200` (`FSDP2`, rollout `8x TP=1`, `VLLM_COMPILE mode=3` + `FULL_AND_PIECEWISE`, `use_v1=true`, `bs=64, n=8`, zero CLI workaround overrides) using [`configs/rl/recipes/gemma4_geo3k.yaml`](../../../configs/rl/recipes/gemma4_geo3k.yaml) with `--arm invariant_hf` (sole supported Gemma 4 RL arm: VeOmni `0.1.12` lacks a native `gemma4` model class and no `native_hf` arm exists in `configs/rl/arms/`). Archived in [`experiments/2026-12-08_five_model_release_closeout/report.md`](../../../experiments/2026-12-08_five_model_release_closeout/report.md) and [`summary.json`](../../../experiments/2026-12-08_five_model_release_closeout/summary.json).
 
@@ -22,7 +22,7 @@ Executed on `8x NVIDIA B200` (`FSDP2`, rollout `8x TP=1`, `VLLM_COMPILE mode=3` 
 
 *\*VeRL `0.9.1`'s built-in FLOP estimator does not recognize `model_type=gemma4`, so `perf/mfu/actor` logs `0.0` verbatim.*
 
-- **Zero-arithmetic compatibility fixes validated (`4b47d5e`):** Resolved vLLM `0.32.0` `AutoWeightsLoader._check_skipped_aliases` on bucketed tied-`lm_head` weight sync, `transformers==5.19.0` `Gemma4VisionRotaryEmbedding.compute_axial_rope_parameters` CUDA-vs-CPU `inv_freq` 1-ULP drift at `x >= 76` (eliminating `38,292 -> 0` mismatches on 4/64 wide-aspect Geo3K prompts), `TaskRunnerV1` Gate 1 capture, `Gemma4Processor` placeholder synthesis, and `FSDPOptimizerConfig` `AdamW` casing.
+- **Zero-arithmetic compatibility fixes validated:** Resolved vLLM `0.32.0` `AutoWeightsLoader._check_skipped_aliases` on bucketed tied-`lm_head` weight sync, `transformers==5.19.0` `Gemma4VisionRotaryEmbedding.compute_axial_rope_parameters` CUDA-vs-CPU `inv_freq` 1-ULP drift at `x >= 76` (eliminating `38,292 -> 0` mismatches on 4/64 wide-aspect Geo3K prompts), `TaskRunnerV1` Gate 1 capture, `Gemma4Processor` placeholder synthesis, and `FSDPOptimizerConfig` `AdamW` casing.
 
 ---
 

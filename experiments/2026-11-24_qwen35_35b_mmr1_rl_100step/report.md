@@ -6,8 +6,8 @@
 - **Date:** 2026-11-23 – 2026-11-25
 - **Hardware:** 8× NVIDIA B200 (180 GB HBM3e) per arm (4 nodes in parallel, 1 node per arm)
 - **Code Revisions:**
-  - **Primary v2 (`2.5` epochs):** `55c199f455c3923c53978ae32b684b4e5695b106` (symmetric actor-only unfreezing of `visual.merger` = `30,679,808` trainable params + `MMR1_DECIMAL_REL_TOL=0.01` on unspecified pure-decimal GTs + `--max-train-rows 2560`, `total_epochs=5`)
-  - **Baseline v1 ablation (`0.67` epoch):** `e26a97f07f95a441b9b48e89a270a986e6eb0673` (frozen `visual.merger`, strict exact decimal grading, `9,497` rule-gradable rows)
+  - **Primary v2 (`2.5` epochs):** pre-release tree (symmetric actor-only unfreezing of `visual.merger` = `30,679,808` trainable params + `MMR1_DECIMAL_REL_TOL=0.01` on unspecified pure-decimal GTs + `--max-train-rows 2560`, `total_epochs=5`)
+  - **Baseline v1 ablation (`0.67` epoch):** earlier pre-release tree (frozen `visual.merger`, strict exact decimal grading, `9,497` rule-gradable rows)
 - **Dataset (`v2`):** `./data/mmr1_rl` from `MMR1/MMR1-RL @ b9712c8e` (`filter_policy=rule-gradable`: `raw=14,996`, `kept_filtered=9,497`, deterministic `seed=0` downsample to `train=2,560`, `input_check=64`, `max_pixels=1572864`; `train` categories: `861` plain numbers, `813` single-letter MC, `609` clean math exprs, `239` number+unit, `27` yes/no, `11` prefix MC)
 - **Recipe:** `configs/rl/recipes/qwen35_mmr1_rl.yaml` (`train_batch_size=64` → `40` steps/epoch in v2 / `2.5` epochs in `100` steps, `ppo_mini_batch_size=32`, `max_prompt_length=2048`, `max_response_length=32768`, `max_model_len=36864`, `enable_thinking=true`, `freeze_vision_tower=true`)
 - **WandB Project (`v2`):** `invariant-kernel-rl`
