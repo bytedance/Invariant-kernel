@@ -13,6 +13,10 @@ from invariant_kernel.kernels.common.logprob.sm100_selected import (
     launch_sm100_selected_logprobs,
     launch_sm100_tempered_selected_logprobs,
 )
+from invariant_kernel.kernels.common.logprob.sm100_selected_aux import (
+    launch_sm100_selected_logprobs_aux,
+    selected_logprob_aux_vjp_fast,
+)
 from invariant_kernel.kernels.common.logprob.softmax_backward import (
     selected_logprob_logits_vjp_fast,
     selected_logprob_tempered_vjp_fast,
@@ -276,6 +280,8 @@ def _chunked_lm_head_forward_2d(
     temps_1d: torch.Tensor | None,
     mask_1d: torch.Tensor | None,
     chunk_size: int,
+    entropy_1d: torch.Tensor | None = None,
+    sum_pi_squared_1d: torch.Tensor | None = None,
 ) -> torch.Tensor:
     rows = int(h_2d.shape[0])
     vocab_size = int(w_bf16.shape[0])
@@ -296,7 +302,20 @@ def _chunked_lm_head_forward_2d(
             bf16_linear_2d_into(h_2d[start:stop], w_bf16, l_slice)
             if mask_1d is not None:
                 apply_sparse_vocab_mask(l_slice, mask_1d)
-            if temps_1d is None:
+            if entropy_1d is not None:
+                launch_sm100_selected_logprobs_aux(
+                    l_slice,
+                    labels_1d[start:stop],
+                    out_1d[start:stop],
+                    entropy_1d[start:stop],
+                    max_contiguous_4=max_c4,
+                    sum_pi_squared=(
+                        None if sum_pi_squared_1d is None else sum_pi_squared_1d[start:stop]
+                    ),
+                    temperatures=None if temps_1d is None else temps_1d[start:stop],
+                    workspace=ws,
+                )
+            elif temps_1d is None:
                 launch_sm100_selected_logprobs(
                     l_slice,
                     labels_1d[start:stop],
@@ -463,6 +482,203 @@ class _ChunkedSelectedLmHeadFn(torch.autograd.Function):
         return dh_out, dw_out, None, None, None, None
 
 
+def _prepare_chunked_head_inputs(
+    hidden_states: torch.Tensor,
+    weight: torch.Tensor,
+    labels: torch.Tensor,
+    temperatures: torch.Tensor | None,
+    vocabulary_mask: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    """Flatten to contiguous 2D hidden / BF16 weight / 1D labels, temperatures and mask."""
+    hidden_dim = int(hidden_states.shape[-1])
+    rows = int(hidden_states.numel() // hidden_dim)
+    h_2d = (
+        hidden_states
+        if (hidden_states.ndim == 2 and hidden_states.is_contiguous())
+        else hidden_states.reshape(rows, hidden_dim).contiguous()
+    )
+    w_bf16 = (
+        weight
+        if (weight.dtype is torch.bfloat16 and weight.is_contiguous())
+        else weight.to(dtype=torch.bfloat16).contiguous()
+    )
+    labels_1d = labels.reshape(rows)
+    if not labels_1d.is_contiguous():
+        labels_1d = labels_1d.contiguous()
+    temps_1d = None
+    if temperatures is not None:
+        temps_1d = temperatures.reshape(rows)
+        if not temps_1d.is_contiguous():
+            temps_1d = temps_1d.contiguous()
+    mask_1d = None
+    if vocabulary_mask is not None:
+        mask_1d = vocabulary_mask if vocabulary_mask.is_contiguous() else vocabulary_mask.contiguous()
+    return h_2d, w_bf16, labels_1d, temps_1d, mask_1d
+
+
+def _mask_invalid_label_grads(
+    grad_1d: torch.Tensor,
+    labels_1d: torch.Tensor,
+    mask_1d: torch.Tensor | None,
+    vocab_size: int,
+) -> torch.Tensor:
+    """Zero the selected-logprob gradient of sentinel, out-of-range or masked-target rows."""
+    valid = (labels_1d >= 0) & (labels_1d < vocab_size)
+    if mask_1d is not None:
+        safe_ids = torch.where(
+            valid,
+            labels_1d.to(torch.int64),
+            torch.zeros((), dtype=torch.int64, device=labels_1d.device),
+        )
+        valid = valid & (~mask_1d[safe_ids])
+    return torch.where(valid, grad_1d, torch.zeros_like(grad_1d)).contiguous()
+
+
+class _ChunkedSelectedLmHeadAuxFn(torch.autograd.Function):
+    """``_ChunkedSelectedLmHeadFn`` that also returns same-pass entropy and/or ``sum(p^2)``."""
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        hidden_states: torch.Tensor,
+        weight: torch.Tensor,
+        labels: torch.Tensor,
+        temperatures: torch.Tensor | None,
+        vocabulary_mask: torch.Tensor | None,
+        chunk_size: int,
+        calculate_entropy: bool,
+        calculate_sum_pi_squared: bool,
+    ) -> tuple[torch.Tensor, ...]:
+        ctx.set_materialize_grads(False)
+        lead_shape = hidden_states.shape[:-1]
+        h_2d, w_bf16, labels_1d, temps_1d, mask_1d = _prepare_chunked_head_inputs(
+            hidden_states, weight, labels, temperatures, vocabulary_mask
+        )
+        rows = int(h_2d.shape[0])
+        entropy_1d = torch.empty((rows,), dtype=torch.float32, device=h_2d.device)
+        sq_1d = (
+            torch.empty((rows,), dtype=torch.float32, device=h_2d.device)
+            if calculate_sum_pi_squared
+            else None
+        )
+        out_1d = _chunked_lm_head_forward_2d(
+            h_2d, w_bf16, labels_1d, temps_1d, mask_1d, int(chunk_size), entropy_1d, sq_1d
+        )
+        empty_u8 = torch.empty(0, dtype=torch.uint8, device=hidden_states.device)
+        outputs = [out_1d.view(lead_shape)]
+        saved_entropy = empty_u8
+        if calculate_entropy:
+            outputs.append(entropy_1d.view(lead_shape))
+            saved_entropy = outputs[-1]
+            ctx.entropy_1d = None
+        else:
+            # Not an output: autograd cannot track it, so it lives on the node instead.
+            ctx.entropy_1d = entropy_1d
+        saved_sq = empty_u8
+        if sq_1d is not None:
+            outputs.append(sq_1d.view(lead_shape))
+            saved_sq = outputs[-1]
+        ctx.save_for_backward(
+            h_2d,
+            weight,
+            labels_1d,
+            temps_1d if temps_1d is not None else empty_u8,
+            mask_1d if mask_1d is not None else empty_u8,
+            saved_entropy,
+            saved_sq,
+        )
+        ctx.has_temps = temps_1d is not None
+        ctx.has_mask = mask_1d is not None
+        ctx.has_entropy = bool(calculate_entropy)
+        ctx.has_sq = sq_1d is not None
+        ctx.chunk_size = int(chunk_size)
+        ctx.input_shape = hidden_states.shape
+        return tuple(outputs)
+
+    @staticmethod
+    def backward(ctx: Any, *grads: torch.Tensor | None) -> tuple[torch.Tensor | None, ...]:
+        need_h = bool(ctx.needs_input_grad[0])
+        need_w = bool(ctx.needs_input_grad[1])
+        no_grad = (None,) * 8
+        if all(g is None for g in grads) or not (need_h or need_w):
+            return no_grad
+
+        h_2d, weight, labels_1d, temps_saved, mask_saved, ent_saved, sq_saved = ctx.saved_tensors
+        temps_1d = temps_saved if ctx.has_temps else None
+        mask_1d = mask_saved if ctx.has_mask else None
+        rows, hidden_dim = int(h_2d.shape[0]), int(h_2d.shape[1])
+        vocab_size = int(weight.shape[0])
+        if rows == 0:
+            dh_empty = torch.empty(ctx.input_shape, dtype=h_2d.dtype, device=h_2d.device) if need_h else None
+            dw_empty = torch.zeros_like(weight) if need_w else None
+            return (dh_empty, dw_empty) + no_grad[2:]
+
+        def _row_grad(grad: torch.Tensor | None) -> torch.Tensor:
+            if grad is None:
+                return torch.zeros((rows,), dtype=torch.float32, device=h_2d.device)
+            return grad.reshape(rows).to(dtype=torch.float32).contiguous()
+
+        grad_iter = iter(grads)
+        grad_1d = _row_grad(next(grad_iter))
+        grad_ent_1d = _row_grad(next(grad_iter) if ctx.has_entropy else None)
+        ent_1d = (ent_saved if ctx.has_entropy else ctx.entropy_1d).reshape(rows)
+        grad_sq_1d = _row_grad(next(grad_iter)) if ctx.has_sq else None
+        sq_1d = sq_saved.reshape(rows) if ctx.has_sq else None
+
+        w_bf16 = (
+            weight
+            if (weight.dtype is torch.bfloat16 and weight.is_contiguous())
+            else weight.to(dtype=torch.bfloat16).contiguous()
+        )
+        grad_1d = _mask_invalid_label_grads(grad_1d, labels_1d, mask_1d, vocab_size)
+
+        chunks = _plan_row_chunks(rows, ctx.chunk_size)
+        max_span = max(stop - start for start, stop in chunks)
+        logits_buf = torch.empty((max_span, vocab_size), dtype=torch.bfloat16, device=h_2d.device)
+        dh_2d = torch.empty_like(h_2d) if need_h else None
+        dw_fp32 = (
+            torch.empty((vocab_size, hidden_dim), dtype=torch.float32, device=h_2d.device)
+            if need_w
+            else None
+        )
+        vjp_ws: dict[str, torch.Tensor] = {}
+
+        with torch.cuda.device(h_2d.device), torch.autocast("cuda", enabled=False):
+            for idx, (start, stop) in enumerate(chunks):
+                h_slice = h_2d[start:stop]
+                l_slice = logits_buf[: stop - start]
+                bf16_linear_2d_into(h_slice, w_bf16, l_slice)
+                if mask_1d is not None:
+                    apply_sparse_vocab_mask(l_slice, mask_1d)
+                dz = selected_logprob_aux_vjp_fast(
+                    l_slice,
+                    labels_1d[start:stop],
+                    grad_1d[start:stop],
+                    grad_ent_1d[start:stop],
+                    ent_1d[start:stop],
+                    grad_sum_pi_squared=None if grad_sq_1d is None else grad_sq_1d[start:stop],
+                    sum_pi_squared=None if sq_1d is None else sq_1d[start:stop],
+                    temperatures=None if temps_1d is None else temps_1d[start:stop],
+                    out=l_slice,
+                    workspace=vjp_ws,
+                )
+                if need_h and dh_2d is not None:
+                    torch.mm(dz, w_bf16, out=dh_2d[start:stop])
+                if need_w and dw_fp32 is not None:
+                    torch.addmm(
+                        dw_fp32,
+                        dz.t(),
+                        h_slice,
+                        beta=0 if idx == 0 else 1,
+                        out_dtype=torch.float32,
+                        out=dw_fp32,
+                    )
+
+        dh_out = dh_2d.view(ctx.input_shape) if (need_h and dh_2d is not None) else None
+        dw_out = dw_fp32.to(weight.dtype) if (need_w and dw_fp32 is not None) else None
+        return (dh_out, dw_out) + no_grad[2:]
+
+
 def chunked_selected_lm_head(
     hidden_states: torch.Tensor,
     weight: torch.Tensor,
@@ -471,7 +687,9 @@ def chunked_selected_lm_head(
     temperatures: torch.Tensor | None = None,
     vocabulary_mask: torch.Tensor | None = None,
     chunk_size: int = 1024,
-) -> torch.Tensor:
+    calculate_entropy: bool = False,
+    calculate_sum_pi_squared: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, ...]:
     """Bounded-memory SM100 chunked LM-head projection + selected-token log-probabilities.
 
     Streams row chunks through a single ``[min(T, chunk_size), V]`` BF16 buffer without ever
@@ -491,11 +709,19 @@ def chunked_selected_lm_head(
             ``[...]`` in ``float32`` or ``bfloat16`` (non-differentiable).
         vocabulary_mask: Optional boolean mask ``[V]`` (``True`` entries masked to ``-inf``).
         chunk_size: Maximum token rows materialized per chunk (default ``1024``).
+        calculate_entropy: Also return the Shannon entropy ``[...]`` (FP32) of each row's
+            (tempered, masked) distribution, accumulated in the same exp-sum pass as the
+            log-probability instead of a second full-vocabulary softmax.
+        calculate_sum_pi_squared: Also return ``sum_j p_j^2`` ``[...]`` (FP32) the same way.
 
     Returns:
         Selected log-probabilities ``[...]`` in ``torch.float32`` (``-inf`` on sentinel ``-1`` /
         ``-100`` or ``vocabulary_mask``-masked target rows). Autograd is supported for
         ``hidden_states`` and ``weight`` (using in-place online Triton VJP and FP32 ``dW``).
+        With ``calculate_entropy`` and/or ``calculate_sum_pi_squared`` the result is the tuple
+        ``(log_probs[, entropy][, sum_pi_squared])``: the log-probabilities keep their bits,
+        the metrics are batch-invariant FP32 (``0-ULP`` across ``chunk_size`` and batch size)
+        without an external bitwise reference, and all returned values are differentiable.
     """
     _require_sm100_cuda(hidden_states, "chunked_selected_lm_head")
     if hidden_states.ndim < 2 or hidden_states.dtype is not torch.bfloat16:
@@ -561,7 +787,19 @@ def chunked_selected_lm_head(
     if int(chunk_size) <= 0:
         raise ValueError(f"chunk_size must be positive, got {chunk_size}")
 
+    with_aux = bool(calculate_entropy) or bool(calculate_sum_pi_squared)
     if torch.is_grad_enabled() and (hidden_states.requires_grad or weight.requires_grad):
+        if with_aux:
+            return _ChunkedSelectedLmHeadAuxFn.apply(
+                hidden_states,
+                weight,
+                labels,
+                temperatures,
+                vocabulary_mask,
+                int(chunk_size),
+                bool(calculate_entropy),
+                bool(calculate_sum_pi_squared),
+            )
         return _ChunkedSelectedLmHeadFn.apply(
             hidden_states,
             weight,
@@ -571,32 +809,31 @@ def chunked_selected_lm_head(
             int(chunk_size),
         )
 
-    rows = int(hidden_states.numel() // hidden_dim)
-    h_2d = (
-        hidden_states
-        if (hidden_states.ndim == 2 and hidden_states.is_contiguous())
-        else hidden_states.reshape(rows, hidden_dim).contiguous()
+    h_2d, w_bf16, labels_1d, temps_1d, mask_1d = _prepare_chunked_head_inputs(
+        hidden_states, weight, labels, temperatures, vocabulary_mask
     )
-    w_bf16 = (
-        weight
-        if (weight.dtype is torch.bfloat16 and weight.is_contiguous())
-        else weight.to(dtype=torch.bfloat16).contiguous()
+    if not with_aux:
+        out_1d = _chunked_lm_head_forward_2d(
+            h_2d, w_bf16, labels_1d, temps_1d, mask_1d, int(chunk_size)
+        )
+        return out_1d.view(lead_shape)
+
+    rows = int(h_2d.shape[0])
+    entropy_1d = torch.empty((rows,), dtype=torch.float32, device=h_2d.device)
+    sq_1d = (
+        torch.empty((rows,), dtype=torch.float32, device=h_2d.device)
+        if calculate_sum_pi_squared
+        else None
     )
-    labels_1d = labels.reshape(rows)
-    if not labels_1d.is_contiguous():
-        labels_1d = labels_1d.contiguous()
-    temps_1d = None
-    if temperatures is not None:
-        temps_1d = temperatures.reshape(rows)
-        if not temps_1d.is_contiguous():
-            temps_1d = temps_1d.contiguous()
-    mask_1d = None
-    if vocabulary_mask is not None:
-        mask_1d = vocabulary_mask if vocabulary_mask.is_contiguous() else vocabulary_mask.contiguous()
     out_1d = _chunked_lm_head_forward_2d(
-        h_2d, w_bf16, labels_1d, temps_1d, mask_1d, int(chunk_size)
+        h_2d, w_bf16, labels_1d, temps_1d, mask_1d, int(chunk_size), entropy_1d, sq_1d
     )
-    return out_1d.view(lead_shape)
+    outputs = [out_1d.view(lead_shape)]
+    if calculate_entropy:
+        outputs.append(entropy_1d.view(lead_shape))
+    if sq_1d is not None:
+        outputs.append(sq_1d.view(lead_shape))
+    return tuple(outputs)
 
 
 __all__ = [

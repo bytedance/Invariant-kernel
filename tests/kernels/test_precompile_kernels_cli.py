@@ -183,6 +183,15 @@ def test_precompile_all_models_dry_run_and_qwen38_gemma4_coverage(
     q38_lp_src = inspect.getsource(pk._precompile_qwen38_logprob)
     assert "selected_logprob_logits_vjp" in q38_lp_src
 
+    # Every fused selected-logprob head also warms its same-pass entropy / sum(p^2) kernels.
+    aux_src = inspect.getsource(pk._warm_selected_logprob_aux_suite)
+    assert "launch_sm100_selected_logprobs_aux" in aux_src
+    assert "selected_logprob_aux_vjp_fast" in aux_src
+    assert "_warm_selected_logprob_aux_suite" in inspect.getsource(pk._warm_selected_logprob_suite)
+    assert "_warm_selected_logprob_aux_suite" in inspect.getsource(pk._precompile_glm5_logprob)
+    assert "aux_max_contiguous_4=True" in inspect.getsource(pk._precompile_qwen35_logprob)
+    assert "aux_max_contiguous_4=False" in q38_lp_src
+
     g4_attn_src = inspect.getsource(pk._precompile_gemma4_attention)
     assert "Attention(" in g4_attn_src and 'route="virtual"' in g4_attn_src
 

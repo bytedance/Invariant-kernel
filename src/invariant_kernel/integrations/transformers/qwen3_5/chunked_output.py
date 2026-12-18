@@ -11,7 +11,9 @@ scoring routes through the shared fused chunked autograd path in
 sparse vocabulary masking, fused in-register FP32 IEEE-754 temperature division
 (``kernels/common/logprob/{sm100_selected,softmax_backward}.py``), tail-absorbing
 chunk scheduling, and the fast in-place 2-pass online VJP with FP32 ``addmm``
-weight accumulation.
+weight accumulation. Requested entropy / ``sum(p^2)`` stay on that path, computed
+in the exp-sum pass (``kernels/common/logprob/sm100_selected_aux.py``), unless
+``ScoringRequest.fused_aux_metrics`` is ``False``, which keeps the chunked route.
 """
 from __future__ import annotations
 

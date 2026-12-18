@@ -66,6 +66,7 @@ tests/kernels/test_qwen4_35b_qsa.py	optional dependency 'cutlass' is not install
 tests/kernels/test_sm100_moe_routing.py	optional dependency 'cutlass' is not installed
 tests/kernels/test_sm100_rms_norm_shared.py	liger_kernel is not installed in this interpreter
 tests/kernels/test_sm100_rms_norm_shared.py	requires B200/SM100
+tests/kernels/test_sm100_selected_aux.py	SM100 CUDA required
 tests/kernels/test_sm100_selected_stride_contract.py	SM100 CUDA required
 tests/kernels/test_sm100_swiglu_moe.py	SM100 and QuACK required
 tests/kernels/test_tp_tree_0ulp.py	SM100 CUDA required
@@ -74,6 +75,7 @@ tests/trainer/test_bench_veomni_train_standalone.py	optional dependency 'transfo
 tests/trainer/test_bench_veomni_train_standalone.py	optional dependency 'veomni' is not installed
 tests/trainer/test_fsdp2_cpu_offload_opt.py	optional dependency 'veomni' is not installed
 tests/trainer/test_fsdp2_cpu_offload_opt.py	optional dependency 'verl' is not installed
+tests/trainer/test_fused_head_aux_metrics.py	fused-head auxiliary metrics require SM100/B200 CUDA
 tests/trainer/test_gemma4_chunked_output.py	optional dependency 'verl' is not installed
 tests/trainer/test_gemma4_direct_rope_integration.py	optional dependency 'transformers' is not installed
 tests/trainer/test_gemma4_fused_head.py	B200 CUDA required

@@ -10,7 +10,10 @@ On SM100/B200, un-tempered selected-only scoring routes through the shared fused
 chunked autograd path in ``_chunked_output_base`` using the 0-ULP SM100 LM-head
 projection (with fused per-row max when unmasked), the split-tile 0-ULP
 selected-logprob reduction, tail-absorbing chunk scheduling, and the fast
-in-place 2-pass online VJP.
+in-place 2-pass online VJP. Entropy and ``sum(p^2)`` requests stay on that path
+when every temperature is exactly ``1`` (the metrics ride the exp-sum pass);
+greedy ``0`` rows, and requests with ``fused_aux_metrics=False``, keep the chunked
+route and its BF16, clamped-temperature metrics.
 """
 from __future__ import annotations
 
@@ -25,6 +28,9 @@ from .._chunked_output_base import (
     VocabularyScoringRequest as ScoringRequest,
     as_fp32,
     entropy_from_logits,
+    fused_aux_kwargs,
+    fused_head_admits_aux_metrics,
+    fused_scores_to_dict,
     fused_selected_head_backward,
     fused_selected_head_forward,
     install_chunked_output_hooks,
@@ -153,8 +159,14 @@ class _RolloutTemperature(torch.autograd.Function):
         return (grad / divisor.unsqueeze(-1)).to(ctx.logits_dtype), None
 
 
-def _is_qwen38_temperature_processed(request: Any) -> bool:
-    """Return True when any row needs vLLM V2 FP32 temperature scaling (``T not in {0, 1}``).
+# Temperature classes of one scoring request, ordered so a row's class is a max-reduction.
+_TEMPERATURE_UNIT = 0  # every row samples at exactly T == 1
+_TEMPERATURE_GREEDY = 1  # T in {0, 1} with at least one greedy 0 row
+_TEMPERATURE_PROCESSED = 2  # some row needs vLLM V2 FP32 temperature scaling
+
+
+def _qwen38_temperature_class(request: Any) -> int:
+    """Classify ``request.temperatures`` as unit / greedy / processed with at most one sync.
 
     Resolves on CPU with zero GPU->CPU sync whenever ``request.temperature_is_one``
     is ``True`` or ``request.temperatures`` is ``None`` / a Python scalar. When
@@ -163,18 +175,29 @@ def _is_qwen38_temperature_processed(request: Any) -> bool:
     rather than assuming ``T not in {0, 1}``.
     """
     if getattr(request, "temperature_is_one", None) is True:
-        return False
+        return _TEMPERATURE_UNIT
     raw_temps = request.temperatures
     if raw_temps is None:
-        return False
+        return _TEMPERATURE_UNIT
     if isinstance(raw_temps, (int, float)) and not isinstance(raw_temps, bool):
-        return float(raw_temps) not in (0.0, 1.0)
+        value = float(raw_temps)
+        if value == 1.0:
+            return _TEMPERATURE_UNIT
+        return _TEMPERATURE_GREEDY if value == 0.0 else _TEMPERATURE_PROCESSED
     if isinstance(raw_temps, torch.Tensor):
         temperatures = as_fp32(raw_temps, "temperatures")
         if temperatures.numel() == 0:
-            return False
-        return bool(((temperatures != 0) & (temperatures != 1)).any().item())
-    return False
+            return _TEMPERATURE_UNIT
+        per_row = (temperatures != 1).to(torch.int8) + (
+            (temperatures != 0) & (temperatures != 1)
+        ).to(torch.int8)
+        return int(per_row.max().item())
+    return _TEMPERATURE_GREEDY
+
+
+def _is_qwen38_temperature_processed(request: Any) -> bool:
+    """Return True when any row needs vLLM V2 FP32 temperature scaling (``T not in {0, 1}``)."""
+    return _qwen38_temperature_class(request) == _TEMPERATURE_PROCESSED
 
 
 def score_hidden_rows(hidden, weight, request: ScoringRequest, *, linear=None):
@@ -182,14 +205,21 @@ def score_hidden_rows(hidden, weight, request: ScoringRequest, *, linear=None):
         linear = _head_linear
     # vLLM V2 decides per step: any row needing processing sends FP32 logits to
     # the logprob kernel, otherwise the BF16 logits go directly.
-    processed = _is_qwen38_temperature_processed(request)
+    temperature_class = _qwen38_temperature_class(request)
+    processed = temperature_class == _TEMPERATURE_PROCESSED
 
     hidden_dim = int(hidden.shape[-1])
     if (
         linear is _head_linear
         and not processed
-        and not request.calculate_entropy
-        and not request.calculate_sum_pi_squared
+        and fused_head_admits_aux_metrics(request)
+        # The fused head takes auxiliary metrics from the logits the log-probability uses,
+        # which for a greedy row are the raw logits; the chunked route reports that row's
+        # metrics at the clamped temperature, so only all-unit requests may move.
+        and (
+            not (request.calculate_entropy or request.calculate_sum_pi_squared)
+            or temperature_class == _TEMPERATURE_UNIT
+        )
         and hidden.is_cuda
         and hidden.dtype is torch.bfloat16
         and hidden_dim in _ALLOWED_HEAD_HIDDEN_SIZES
@@ -207,15 +237,16 @@ def score_hidden_rows(hidden, weight, request: ScoringRequest, *, linear=None):
             require_nonempty=True,
         )
         labels = request.labels.reshape(-1).long().contiguous()
-        selected = run_fused_selected_head(
+        scores = run_fused_selected_head(
             valid,
             weight,
             labels,
             spec=_qwen38_head_spec(hidden_dim),
             vocabulary_mask=request.vocabulary_mask,
             chunk_size=request.chunk_size,
+            **fused_aux_kwargs(request),
         )
-        return {"log_probs": selected}
+        return fused_scores_to_dict(scores, request)
 
     return score_chunked_lm_head_rows(
         hidden,

@@ -649,6 +649,9 @@ class InvariantChunkedLMHead(nn.Module):
       logp, 0.0)`` rather than ``logp * mask`` to avoid ``-inf * 0.0 == NaN``) and receive exact
       zero gradients in backward (as do ``vocabulary_mask``-masked target labels). Optional
       ``temperatures`` must be strictly positive (``temperatures > 0``).
+    - ``calculate_entropy`` / ``calculate_sum_pi_squared`` also return each row's FP32 entropy
+      and ``sum(p^2)`` from the same exp-sum pass, as ``(log_probs[, entropy][, sum_pi_squared])``;
+      the selected log-probabilities keep their bits.
     - When ``labels`` is ``None``, returns full ``0-ULP`` BF16 logits via :func:`bf16_linear`.
     """
 
@@ -687,11 +690,18 @@ class InvariantChunkedLMHead(nn.Module):
         temperatures: torch.Tensor | None = None,
         vocabulary_mask: torch.Tensor | None = None,
         chunk_size: int | None = None,
-    ) -> torch.Tensor:
+        calculate_entropy: bool = False,
+        calculate_sum_pi_squared: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, ...]:
         if labels is None:
             if temperatures is not None or vocabulary_mask is not None:
                 raise ValueError(
                     "temperatures and vocabulary_mask require labels to compute selected log-probabilities"
+                )
+            if calculate_entropy or calculate_sum_pi_squared:
+                raise ValueError(
+                    "calculate_entropy and calculate_sum_pi_squared require labels: the metrics "
+                    "are computed by the selected log-probability pass"
                 )
             return bf16_linear(hidden_states, self.weight)
         eff_chunk = self.chunk_size if chunk_size is None else int(chunk_size)
@@ -702,6 +712,8 @@ class InvariantChunkedLMHead(nn.Module):
             temperatures=temperatures,
             vocabulary_mask=vocabulary_mask,
             chunk_size=eff_chunk,
+            calculate_entropy=calculate_entropy,
+            calculate_sum_pi_squared=calculate_sum_pi_squared,
         )
 
     def extra_repr(self) -> str:

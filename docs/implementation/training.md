@@ -202,6 +202,22 @@ the LM-head module through its separate FSDP boundary and retains invariant
 GEMM/logprob, vocabulary suppression, temperature rounding and entropy behavior.
 It does not enable packed model inputs.
 
+On SM100 a request for entropy or sum-pi-squared stays on the fused
+selected-logprob head (Q35, GLM-5.3, and Q38 when every temperature is exactly
+1): `kernels/common/logprob/sm100_selected_aux.py` accumulates both metrics in
+the exp-sum pass that produces the log-probability denominator, and the joint
+VJP adds their gradients in the existing write pass. The selected
+log-probabilities keep their bits. The metrics are FP32 values of the
+distribution the log-probability uses (FP32 `logit / temperature`), and are
+batch- and chunk-invariant; the chunked route computes them from BF16-tempered
+logits in BF16, so the two routes agree only to BF16 precision and the metrics
+remain outside the byte-exact contract. `fused_aux_metrics=False` on the scoring
+request, or `compute_token_logprobs(fused_aux_metrics=False)`, keeps the chunked
+route and its values; the VeRL integrations use the default.
+`tests/kernels/test_sm100_selected_aux.py`
+and `tests/trainer/test_fused_head_aux_metrics.py` pin the routing on CPU and
+the bits, accuracy and Gate 2 gradients on SM100.
+
 The backward wiring is pinned on CPU by `tests/trainer/test_qwen35_native_backward.py`
 and the scoring path by `tests/trainer/test_qwen35_chunked_output.py`. As an internal
 measurement, four combined FSDP8 updates preserved all monitored valid
@@ -319,7 +335,9 @@ The precision policy and the frozen table are pinned by
 the full RL results are internal measurements, kept separate from each other.
 Output chunking preserves selected scores at the real-input RL scoring boundary.
 Entropy is a metric at the baseline entropy_coeff=0 and has no byte-exact
-requirement.
+requirement. At unit temperature it is computed in the fused head's exp-sum
+pass; a request with a greedy `0` row, or with `fused_aux_metrics=False`, keeps
+the chunked route, whose metrics use the clamped temperature.
 
 ## Gemma SM100 training operators (enabled by default)
 

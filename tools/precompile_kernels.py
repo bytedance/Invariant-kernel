@@ -609,7 +609,14 @@ def _warm_selected_logprob_suite(
     forward_only: bool,
     logits_vjp_fns: Sequence[Callable[..., Any]] = (),
     first_order_vjp_fn: Callable[..., Any] | None = None,
+    aux_max_contiguous_4: bool | None = None,
+    aux_tempered: tuple[bool, ...] = (False,),
 ) -> dict[str, Any]:
+    """Warm one model's selected-logprob kernels.
+
+    ``aux_max_contiguous_4`` (the head's lane assignment) also warms the same-pass entropy /
+    sum(p^2) kernels of its fused head, for the ``aux_tempered`` routes that head requests.
+    """
     import torch
 
     for rows in (4, 128, 4097):
@@ -634,7 +641,74 @@ def _warm_selected_logprob_suite(
                 del probs
             del labels, grad_sel
 
-    return {"vocab_size": vocab_size, "forward_only": forward_only}
+    result: dict[str, Any] = {"vocab_size": vocab_size, "forward_only": forward_only}
+    if aux_max_contiguous_4 is not None:
+        result["aux_metrics"] = _warm_selected_logprob_aux_suite(
+            device,
+            vocab_size,
+            max_contiguous_4=aux_max_contiguous_4,
+            tempered=aux_tempered,
+            forward_only=forward_only,
+        )
+    return result
+
+
+def _warm_selected_logprob_aux_suite(
+    device: Any,
+    vocab_size: int,
+    *,
+    max_contiguous_4: bool,
+    tempered: tuple[bool, ...],
+    forward_only: bool,
+) -> dict[str, Any]:
+    """Warm the same-pass entropy / sum(p^2) kernels behind the fused selected-logprob head.
+
+    ``rows`` cover the two split-tile grids (``<= 64`` and ``<= 4096`` rows) and the 1-CTA
+    scan above them; each is compiled with and without ``sum(p^2)``.
+    """
+    import torch
+
+    from invariant_kernel.kernels.common.logprob.sm100_selected_aux import (
+        launch_sm100_selected_logprobs_aux,
+        selected_logprob_aux_vjp_fast,
+    )
+
+    for rows in (4, 128, 4097):
+        logits = _bf16_randn(device, (rows, vocab_size))
+        ids = torch.randint(0, vocab_size, (rows,), dtype=torch.int64, device=device)
+        out_lp, out_ent, out_sq = (
+            torch.empty((rows,), dtype=torch.float32, device=device) for _ in range(3)
+        )
+        for is_tempered in tempered:
+            temps = torch.ones((rows,), dtype=torch.float32, device=device) if is_tempered else None
+            for sum_pi_squared in (None, out_sq):
+                launch_sm100_selected_logprobs_aux(
+                    logits,
+                    ids,
+                    out_lp,
+                    out_ent,
+                    max_contiguous_4=max_contiguous_4,
+                    sum_pi_squared=sum_pi_squared,
+                    temperatures=temps,
+                )
+            if not forward_only and rows <= 128:
+                grad = torch.randn((rows,), dtype=torch.float32, device=device)
+                for with_sq in (False, True):
+                    _ = selected_logprob_aux_vjp_fast(
+                        logits,
+                        ids,
+                        grad,
+                        grad,
+                        out_ent,
+                        grad_sum_pi_squared=grad if with_sq else None,
+                        sum_pi_squared=out_sq if with_sq else None,
+                        temperatures=temps,
+                    )
+                del grad
+            del temps
+        del logits, ids, out_lp, out_ent, out_sq
+
+    return {"max_contiguous_4": max_contiguous_4, "tempered": list(tempered)}
 
 
 # ---------------------------------------------------------------------------
@@ -1115,6 +1189,8 @@ def _precompile_qwen35_logprob(device: Any, *, forward_only: bool) -> dict[str, 
         forward_only=forward_only,
         logits_vjp_fns=(selected_logprob_logits_vjp,),
         first_order_vjp_fn=selected_logprob_first_order_vjp,
+        aux_max_contiguous_4=True,
+        aux_tempered=(False, True),
     )
 
 
@@ -2899,6 +2975,9 @@ def _precompile_qwen38_logprob(device: Any, *, forward_only: bool) -> dict[str, 
         forward_only=forward_only,
         logits_vjp_fns=(selected_logprob_logits_vjp, selected_logprob_logits_vjp_fast),
         first_order_vjp_fn=selected_logprob_first_order_vjp,
+        # The Qwen3.8 fused head requests auxiliary metrics only at unit temperature.
+        aux_max_contiguous_4=False,
+        aux_tempered=(False,),
     )
 
     optional_components: dict[str, Any] = {}
@@ -3665,7 +3744,14 @@ def _precompile_glm5_logprob(device: Any, *, forward_only: bool) -> dict[str, An
                 del probs
             del labels, grad_sel, temps
 
-    return {"vocab_size": vocab_size, "forward_only": forward_only}
+    aux_metrics = _warm_selected_logprob_aux_suite(
+        device,
+        vocab_size,
+        max_contiguous_4=True,
+        tempered=(False, True),
+        forward_only=forward_only,
+    )
+    return {"vocab_size": vocab_size, "forward_only": forward_only, "aux_metrics": aux_metrics}
 
 
 # ---------------------------------------------------------------------------

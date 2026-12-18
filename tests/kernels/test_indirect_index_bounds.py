@@ -68,6 +68,13 @@ _GUARDED_TRITON_KERNELS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "gemma4/head/selected.py",
         ("_selected_write", "_lsm_fold_and_write"),
     ),
+    (
+        "common/logprob/sm100_selected_aux.py",
+        (
+            "_sm100_fold_selected_logprob_aux_vec_kernel",
+            "_sm100_selected_logprob_aux_kernel",
+        ),
+    ),
 )
 
 
@@ -119,8 +126,8 @@ def _fn_indirect_bounds_audit(fn: ast.FunctionDef) -> tuple[bool, bool, int]:
 @pytest.mark.contract
 @pytest.mark.kernel
 def test_all_guarded_modules_enforce_lower_and_upper_bounds_and_device_assert() -> None:
-    """Every guarded Triton kernel across the 8 target modules enforces >= 0, < N, and tl.device_assert."""
-    assert len(_GUARDED_TRITON_KERNELS) == 8
+    """Every guarded Triton kernel across the 9 target modules enforces >= 0, < N, and tl.device_assert."""
+    assert len(_GUARDED_TRITON_KERNELS) == 9
     checked_kernels = 0
     for rel_path, kernel_names in _GUARDED_TRITON_KERNELS:
         path = KERNELS_ROOT / rel_path
