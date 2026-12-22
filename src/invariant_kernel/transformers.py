@@ -1132,6 +1132,7 @@ def _build_scoring_request(
     calculate_entropy: bool,
     chunk_size: int,
     vocabulary_mask: Any | None,
+    fused_aux_metrics: bool = True,
 ) -> Any:
     import torch
 
@@ -1169,6 +1170,7 @@ def _build_scoring_request(
             calculate_entropy=bool(calculate_entropy),
             chunk_size=int(chunk_size),
             temperature_is_one=temperature_is_one,
+            fused_aux_metrics=bool(fused_aux_metrics),
         )
     if profile in ("qwen38", "qwen4_35b"):
         from invariant_kernel.integrations.transformers.qwen3_8.chunked_output import (
@@ -1183,6 +1185,7 @@ def _build_scoring_request(
             calculate_entropy=bool(calculate_entropy),
             chunk_size=int(chunk_size),
             temperature_is_one=temperature_is_one,
+            fused_aux_metrics=bool(fused_aux_metrics),
         )
     if profile == "glm5":
         from invariant_kernel.integrations.transformers.glm5.chunked_output import (
@@ -1197,6 +1200,7 @@ def _build_scoring_request(
             calculate_entropy=bool(calculate_entropy),
             chunk_size=int(chunk_size),
             temperature_is_one=temperature_is_one,
+            fused_aux_metrics=bool(fused_aux_metrics),
         )
     raise ValueError(f"Unsupported profile {profile!r}")
 
@@ -1285,6 +1289,7 @@ def compute_token_logprobs(
     calculate_entropy: bool = False,
     chunk_size: int = 1024,
     vocabulary_mask: Any | None = None,
+    fused_aux_metrics: bool = True,
     **forward_kwargs: Any,
 ) -> Any:
     """Compute bounded-memory 0-ULP token log-probabilities matching vLLM rollout bit-for-bit.
@@ -1313,6 +1318,14 @@ def compute_token_logprobs(
     Returns:
         ``log_probs`` (:class:`torch.Tensor`) when ``calculate_entropy=False``,
         or ``(log_probs, entropy)`` when ``calculate_entropy=True``.
+
+    On SM100 (Qwen3.5, Qwen3.8 / Qwen4-35B, GLM-5.3) a request for entropy stays on the fused
+    selected-logprob head: FP32 entropy of the distribution the log-probability uses.
+    ``fused_aux_metrics=False`` computes it on the chunked route instead, from BF16-tempered
+    logits in BF16; the two agree only to BF16 precision, and the log-probabilities are the
+    same bits either way. Qwen3.8 / Qwen4-35B take the fused head only when every temperature
+    of the call is exactly ``1``, so a row's entropy there also depends on the other rows'
+    temperatures unless ``fused_aux_metrics=False``.
     """
     import torch
 
@@ -1540,6 +1553,7 @@ def compute_token_logprobs(
         calculate_entropy=bool(calculate_entropy),
         chunk_size=int(chunk_size),
         vocabulary_mask=vocabulary_mask,
+        fused_aux_metrics=bool(fused_aux_metrics),
     )
 
     call_kwargs["input_ids"] = ids_2d

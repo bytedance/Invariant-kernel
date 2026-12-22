@@ -8,7 +8,9 @@ sharded head gathers its own Parameters before chunked scoring. On SM100/B200,
 selected-only scoring routes through ``_chunked_output_base.run_fused_selected_head``
 with ``deep_gemm.bf16_gemm_nt(..., compiled_dims="nk")`` (``V=154,880, H=6,144``),
 optional sparse vocabulary masking, fused in-register FP32 temperature division,
-and in-place online VJP backward with FP32 weight accumulation.
+and in-place online VJP backward with FP32 weight accumulation. Requested
+entropy / ``sum(p^2)`` stay on that path, computed in the exp-sum pass, unless
+``ScoringRequest.fused_aux_metrics`` is ``False``, which keeps the chunked route.
 """
 
 from __future__ import annotations
@@ -51,6 +53,7 @@ class ScoringRequest:
     chunk_size: int = GLM5_DEFAULT_OUTPUT_CHUNK_SIZE
     vocabulary_mask: torch.Tensor | None = None
     temperature_is_one: bool | None = None
+    fused_aux_metrics: bool = True
 
 
 def _glm5_head_spec() -> FusedSelectedHeadSpec:

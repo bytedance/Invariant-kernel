@@ -226,7 +226,14 @@ def _tempered_vjp_online_stats_kernel(
     BLOCK: tl.constexpr,
     TPC: tl.constexpr,
 ) -> None:
-    """Pass-1 online softmax stats over ``logits_fp32 / temp`` directly from BF16 HBM."""
+    """Pass-1 online softmax stats over ``logits_fp32 / temp`` directly from BF16 HBM.
+
+    The running maximum stays in logit units and the gap to it is scaled afterwards:
+    ``(raw - max) * inv_t`` is never positive and exactly ``0`` at the maximum. Shifting the
+    scaled value instead (``raw * inv_t - max``) contracts to an FMA that returns the rounding
+    residual of ``max / temp``, up to half an ULP of it, and ``exp`` of that overflows or
+    underflows once ``|logit / temp| >= 2^31`` (a logit of ``21.5`` at the ``1e-8`` greedy clamp).
+    """
     row = tl.program_id(0).to(tl.int64)
     pid_t = tl.program_id(1)
     stride_i64 = logits_stride + tl.zeros((), dtype=tl.int64)
@@ -240,11 +247,12 @@ def _tempered_vjp_online_stats_kernel(
         col = tl.max_contiguous((base_tile + k) * BLOCK + tl.arange(0, BLOCK), 16)
         in_bounds = col < vocab_size
         raw = tl.load(row_ptr + col, mask=in_bounds, other=float("-inf")).to(tl.float32)
-        v = raw * inv_t
-        m_tile = tl.max(v, 0)
+        m_tile = tl.max(raw, 0)
         m_new = tl.maximum(m, m_tile)
-        scale_old = tl.where(m > float("-inf"), tl.exp2((m - m_new) * _LOG2E), 0.0)
-        e_tile = tl.where(in_bounds & (raw > float("-inf")), tl.exp2((v - m_new) * _LOG2E), 0.0)
+        scale_old = tl.where(m > float("-inf"), tl.exp2((m - m_new) * inv_t * _LOG2E), 0.0)
+        e_tile = tl.where(
+            in_bounds & (raw > float("-inf")), tl.exp2((raw - m_new) * inv_t * _LOG2E), 0.0
+        )
         l = l * scale_old + tl.sum(e_tile, 0)
         m = m_new
     slot = row * N_CTAS + pid_t
@@ -254,20 +262,25 @@ def _tempered_vjp_online_stats_kernel(
 
 @triton.jit
 def _tempered_vjp_fold_stats_kernel(
+    temps_ptr,
     pm_ptr,
     pl_ptr,
     rmax_out_ptr,
     log2_l_out_ptr,
     N_CTAS: tl.constexpr,
 ) -> None:
-    """Fold per-CTA online stats into separate ``(rmax, log2_l)`` for low-T stability."""
+    """Fold per-CTA online stats into separate ``(rmax, log2_l)`` for low-T stability.
+
+    ``rmax`` is the row maximum in logit units, as the statistics pass keeps it.
+    """
     row = tl.program_id(0).to(tl.int64)
     offs = tl.arange(0, N_CTAS)
+    inv_t = 1.0 / tl.load(temps_ptr + row).to(tl.float32)
     m = tl.load(pm_ptr + row * N_CTAS + offs)
     l = tl.load(pl_ptr + row * N_CTAS + offs)
     rmax = tl.max(m, 0)
     l_tot = tl.sum(
-        tl.where(m > float("-inf"), l * tl.exp2((m - rmax) * _LOG2E), 0.0),
+        tl.where(m > float("-inf"), l * tl.exp2((m - rmax) * inv_t * _LOG2E), 0.0),
         0,
     )
     tl.store(rmax_out_ptr + row, rmax)
@@ -307,10 +320,10 @@ def _tempered_vjp_write_grad_kernel(
         col = tl.max_contiguous((base_tile + k) * BLOCK + tl.arange(0, BLOCK), 16)
         in_bounds = col < vocab_size
         raw = tl.load(row_in + col, mask=in_bounds, other=float("-inf")).to(tl.float32)
-        v = raw * inv_t
+        # Gap in logit units first, as the statistics pass: exactly 0 at the row maximum.
         p = tl.where(
             in_bounds & (raw > float("-inf")),
-            tl.exp2((v - rmax) * _LOG2E - log2_l),
+            tl.exp2(tl.fma((raw - rmax) * inv_t, _LOG2E, -log2_l)),
             0.0,
         )
         res = -p * g_scaled
@@ -506,6 +519,7 @@ def selected_logprob_tempered_vjp_fast(
             num_warps=4,
         )
         _tempered_vjp_fold_stats_kernel[(rows,)](
+            temps_c,
             pm,
             pl,
             rmax,

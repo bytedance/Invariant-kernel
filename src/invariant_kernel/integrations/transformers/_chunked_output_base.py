@@ -126,6 +126,13 @@ class ScoringRequestBase:
     (``rollout_sampling.fp32_bits``): FSDP2 ``cast_forward_inputs`` would round
     a floating tensor here to BF16. Plain FP32, scalar float, or ``None`` (unit
     temperature) are accepted for direct callers.
+
+    ``fused_aux_metrics`` keeps requested entropy / ``sum(p^2)`` on the fused SM100
+    selected-logprob head: FP32 metrics of the distribution the log-probability uses.
+    ``False`` restores the chunked route's BF16 metrics of BF16-tempered logits; the two
+    definitions differ per token. An adapter picks the route per request (Qwen3.8 fuses
+    only all-unit-temperature requests), so with the default a row's metrics can depend on
+    the other rows' temperatures; with ``False`` they do not.
     """
 
     indices: torch.Tensor
@@ -135,11 +142,15 @@ class ScoringRequestBase:
     calculate_sum_pi_squared: bool = False
     chunk_size: int = 1024
     temperature_is_one: bool | None = None
+    fused_aux_metrics: bool = True
 
 
 @dataclass(frozen=True)
 class VocabularyScoringRequest:
-    """Per-valid-row scoring inputs with an optional vocabulary mask."""
+    """Per-valid-row scoring inputs with an optional vocabulary mask.
+
+    ``fused_aux_metrics`` has the meaning it has on ``ScoringRequestBase``.
+    """
 
     indices: torch.Tensor
     labels: torch.Tensor
@@ -149,6 +160,7 @@ class VocabularyScoringRequest:
     calculate_sum_pi_squared: bool = False
     chunk_size: int = 1024
     temperature_is_one: bool | None = None
+    fused_aux_metrics: bool = True
 
 
 def resolve_untempered_temperatures(
@@ -357,17 +369,36 @@ def fused_selected_head_forward(
     temperatures: torch.Tensor | None = None,
     chunk_size: int = 1024,
     vocabulary_mask: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """0-ULP SM100 chunked selected-logprob forward parameterized by ``spec``."""
+    calculate_entropy: bool = False,
+    calculate_sum_pi_squared: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """0-ULP SM100 chunked selected-logprob forward parameterized by ``spec``.
+
+    With ``calculate_entropy`` and/or ``calculate_sum_pi_squared`` the exp-sum pass also
+    accumulates the two auxiliary sums and the result is ``(selected, entropy,
+    sum_pi_squared | None)``; the selected log-probabilities keep their bits.
+    """
     from invariant_kernel.kernels.common.logprob.sm100_selected import (
         launch_sm100_selected_logprobs,
         launch_sm100_tempered_selected_logprobs,
     )
+    from invariant_kernel.kernels.common.logprob.sm100_selected_aux import (
+        launch_sm100_selected_logprobs_aux,
+    )
 
     rows = int(hidden.shape[0])
     selected_out = torch.empty((rows,), device=hidden.device, dtype=torch.float32)
+    with_aux = bool(calculate_entropy) or bool(calculate_sum_pi_squared)
+    entropy_out = (
+        torch.empty((rows,), device=hidden.device, dtype=torch.float32) if with_aux else None
+    )
+    sq_out = (
+        torch.empty((rows,), device=hidden.device, dtype=torch.float32)
+        if calculate_sum_pi_squared
+        else None
+    )
     if rows == 0:
-        return selected_out
+        return (selected_out, entropy_out, sq_out) if with_aux else selected_out
 
     h_contig = hidden if hidden.is_contiguous() else hidden.contiguous()
     w_contig = weight_bf16 if weight_bf16.is_contiguous() else weight_bf16.contiguous()
@@ -407,21 +438,44 @@ def fused_selected_head_forward(
                     )
                 rm_slice = row_max_buf[:n]
                 spec.linear_with_rowmax_into(h_slice, w_contig, l_slice, rm_slice, workspace=ws)
-                launch_sm100_selected_logprobs(
-                    l_slice,
-                    labels_c[start:stop],
-                    selected_out[start:stop],
-                    num_token_ids=1,
-                    max_contiguous_4=spec.max_contiguous_4,
-                    scalar_topk=True,
-                    precomputed_row_max=rm_slice,
-                    workspace=ws,
-                )
+                if entropy_out is not None:
+                    launch_sm100_selected_logprobs_aux(
+                        l_slice,
+                        labels_c[start:stop],
+                        selected_out[start:stop],
+                        entropy_out[start:stop],
+                        max_contiguous_4=spec.max_contiguous_4,
+                        sum_pi_squared=None if sq_out is None else sq_out[start:stop],
+                        precomputed_row_max=rm_slice,
+                        workspace=ws,
+                    )
+                else:
+                    launch_sm100_selected_logprobs(
+                        l_slice,
+                        labels_c[start:stop],
+                        selected_out[start:stop],
+                        num_token_ids=1,
+                        max_contiguous_4=spec.max_contiguous_4,
+                        scalar_topk=True,
+                        precomputed_row_max=rm_slice,
+                        workspace=ws,
+                    )
             else:
                 spec.linear_into(h_slice, w_contig, l_slice)
                 if mask_c is not None:
                     apply_sparse_vocab_mask(l_slice, mask_c)
-                if temps_c is None:
+                if entropy_out is not None:
+                    launch_sm100_selected_logprobs_aux(
+                        l_slice,
+                        labels_c[start:stop],
+                        selected_out[start:stop],
+                        entropy_out[start:stop],
+                        max_contiguous_4=spec.max_contiguous_4,
+                        sum_pi_squared=None if sq_out is None else sq_out[start:stop],
+                        temperatures=None if temps_c is None else temps_c[start:stop],
+                        workspace=ws,
+                    )
+                elif temps_c is None:
                     launch_sm100_selected_logprobs(
                         l_slice,
                         labels_c[start:stop],
@@ -439,7 +493,7 @@ def fused_selected_head_forward(
                         selected_out[start:stop],
                         workspace=ws,
                     )
-    return selected_out
+    return (selected_out, entropy_out, sq_out) if with_aux else selected_out
 
 
 def fused_selected_head_backward(
@@ -454,8 +508,21 @@ def fused_selected_head_backward(
     vocabulary_mask: torch.Tensor | None = None,
     need_h: bool = True,
     need_w: bool = True,
+    entropy: torch.Tensor | None = None,
+    grad_entropy: torch.Tensor | None = None,
+    sum_pi_squared: torch.Tensor | None = None,
+    grad_sum_pi_squared: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-    """SM100 chunked selected-logprob backward with in-place online VJP and FP32 ``dW``."""
+    """SM100 chunked selected-logprob backward with in-place online VJP and FP32 ``dW``.
+
+    Passing the forward ``entropy`` and/or ``sum_pi_squared`` of the same rows switches to the
+    joint VJP, which adds ``grad_entropy`` / ``grad_sum_pi_squared`` (``None`` means zero) to
+    the selected-logprob gradient in the same write pass. ``entropy`` is only read where its
+    cotangent is non-zero, so a request without an entropy output passes ``None``.
+    """
+    from invariant_kernel.kernels.common.logprob.sm100_selected_aux import (
+        selected_logprob_aux_vjp_fast,
+    )
     from invariant_kernel.kernels.common.logprob.softmax_backward import (
         selected_logprob_logits_vjp_fast,
         selected_logprob_tempered_vjp_fast,
@@ -490,6 +557,18 @@ def fused_selected_head_backward(
     )
     mask_c = ensure_device_contiguous(vocabulary_mask, hidden.device)
 
+    def _fp32_rows(value: torch.Tensor | None) -> torch.Tensor:
+        if value is None:
+            return torch.zeros((rows,), device=hidden.device, dtype=torch.float32)
+        return value.reshape(-1).to(device=hidden.device, dtype=torch.float32).contiguous()
+
+    with_aux = entropy is not None or sum_pi_squared is not None
+    grad_ent_c = _fp32_rows(grad_entropy if entropy is not None else None) if with_aux else None
+    # Without the forward entropy its cotangent is zero, and those zeros stand in for it.
+    ent_c = grad_ent_c if entropy is None else _fp32_rows(entropy)
+    sq_c = None if sum_pi_squared is None else _fp32_rows(sum_pi_squared)
+    grad_sq_c = None if sq_c is None else _fp32_rows(grad_sum_pi_squared)
+
     chunks = plan_head_chunks(rows, chunk_size, mode="backward", error_prefix=spec.error_prefix)
     max_span = max(stop - start for start, stop in chunks)
     logits_buf = torch.empty(
@@ -514,7 +593,20 @@ def fused_selected_head_backward(
             spec.linear_into(h_slice, w_contig, l_slice)
             if mask_c is not None:
                 apply_sparse_vocab_mask(l_slice, mask_c)
-            if temps_c is None:
+            if ent_c is not None:
+                dz = selected_logprob_aux_vjp_fast(
+                    l_slice,
+                    labels_c[start:stop],
+                    grad_c[start:stop],
+                    grad_ent_c[start:stop],
+                    ent_c[start:stop],
+                    grad_sum_pi_squared=None if grad_sq_c is None else grad_sq_c[start:stop],
+                    sum_pi_squared=None if sq_c is None else sq_c[start:stop],
+                    temperatures=None if temps_c is None else temps_c[start:stop],
+                    out=l_slice,
+                    workspace=vjp_ws,
+                )
+            elif temps_c is None:
                 dz = selected_logprob_logits_vjp_fast(
                     l_slice,
                     labels_c[start:stop],
@@ -594,6 +686,90 @@ class _FusedSelectedHead(torch.autograd.Function):
         return dh, dw_out, None, None, None, None, None
 
 
+class _FusedSelectedHeadAux(torch.autograd.Function):
+    """``_FusedSelectedHead`` returning ``(selected[, entropy][, sum_pi_squared])``."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        hidden,
+        weight,
+        labels,
+        temperatures,
+        vocabulary_mask,
+        chunk_size,
+        spec,
+        calculate_entropy,
+        calculate_sum_pi_squared,
+    ):
+        ctx.chunk_size = int(chunk_size)
+        ctx.spec = spec
+        ctx.set_materialize_grads(False)
+        w_bf16 = ensure_head_weight_dtype(weight, device=hidden.device, dtype=torch.bfloat16)
+        selected, entropy, sum_pi_squared = fused_selected_head_forward(
+            hidden,
+            w_bf16,
+            labels,
+            spec=spec,
+            temperatures=temperatures,
+            chunk_size=ctx.chunk_size,
+            vocabulary_mask=vocabulary_mask,
+            calculate_entropy=calculate_entropy,
+            calculate_sum_pi_squared=calculate_sum_pi_squared,
+        )
+        outputs = [selected]
+        if calculate_entropy:
+            outputs.append(entropy)
+        if calculate_sum_pi_squared:
+            outputs.append(sum_pi_squared)
+        ctx.has_entropy = bool(calculate_entropy)
+        ctx.has_sum_pi_squared = bool(calculate_sum_pi_squared)
+        ctx.save_for_backward(hidden, weight, labels, temperatures, vocabulary_mask, *outputs[1:])
+        return tuple(outputs)
+
+    @staticmethod
+    def backward(ctx, *grads):
+        hidden, weight, labels, temperatures, vocabulary_mask, *aux = ctx.saved_tensors
+        need_h, need_w = ctx.needs_input_grad[:2]
+        tail = (None,) * 7
+        if all(grad is None for grad in grads):
+            return (
+                torch.zeros_like(hidden) if need_h else None,
+                torch.zeros_like(weight) if need_w else None,
+                *tail,
+            )
+        grad_iter = iter(grads)
+        aux_iter = iter(aux)
+        grad_selected = next(grad_iter)
+        if grad_selected is None:
+            grad_selected = torch.zeros(
+                (hidden.shape[0],), device=hidden.device, dtype=torch.float32
+            )
+        entropy = next(aux_iter) if ctx.has_entropy else None
+        grad_entropy = next(grad_iter) if ctx.has_entropy else None
+        sum_pi_squared = next(aux_iter) if ctx.has_sum_pi_squared else None
+        grad_sum_pi_squared = next(grad_iter) if ctx.has_sum_pi_squared else None
+        w_bf16 = ensure_head_weight_dtype(weight, device=hidden.device, dtype=torch.bfloat16)
+        dh, dw_fp32 = fused_selected_head_backward(
+            hidden,
+            w_bf16,
+            labels,
+            grad_selected,
+            spec=ctx.spec,
+            temperatures=temperatures,
+            chunk_size=ctx.chunk_size,
+            vocabulary_mask=vocabulary_mask,
+            need_h=need_h,
+            need_w=need_w,
+            entropy=entropy,
+            grad_entropy=grad_entropy,
+            sum_pi_squared=sum_pi_squared,
+            grad_sum_pi_squared=grad_sum_pi_squared,
+        )
+        dw_out = dw_fp32.to(weight.dtype) if (need_w and dw_fp32 is not None) else None
+        return (dh, dw_out, *tail)
+
+
 def run_fused_selected_head(
     valid: torch.Tensor,
     weight: torch.Tensor,
@@ -603,8 +779,45 @@ def run_fused_selected_head(
     temperatures: torch.Tensor | None = None,
     vocabulary_mask: torch.Tensor | None = None,
     chunk_size: int = 1024,
-) -> torch.Tensor:
-    """Dispatch fused SM100 selected-logprob scoring with autograd only when grads are required."""
+    calculate_entropy: bool = False,
+    calculate_sum_pi_squared: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, ...]:
+    """Dispatch fused SM100 selected-logprob scoring with autograd only when grads are required.
+
+    Returns the selected log-probabilities, or ``(selected[, entropy][, sum_pi_squared])``
+    when an auxiliary metric is requested.
+    """
+    if calculate_entropy or calculate_sum_pi_squared:
+        if torch.is_grad_enabled() and (valid.requires_grad or weight.requires_grad):
+            return _FusedSelectedHeadAux.apply(
+                valid,
+                weight,
+                labels,
+                temperatures,
+                vocabulary_mask,
+                chunk_size,
+                spec,
+                bool(calculate_entropy),
+                bool(calculate_sum_pi_squared),
+            )
+        w_bf16 = ensure_head_weight_dtype(weight, device=valid.device, dtype=torch.bfloat16)
+        selected, entropy, sum_pi_squared = fused_selected_head_forward(
+            valid,
+            w_bf16,
+            labels,
+            spec=spec,
+            temperatures=temperatures,
+            chunk_size=chunk_size,
+            vocabulary_mask=vocabulary_mask,
+            calculate_entropy=calculate_entropy,
+            calculate_sum_pi_squared=calculate_sum_pi_squared,
+        )
+        outputs = [selected]
+        if calculate_entropy:
+            outputs.append(entropy)
+        if calculate_sum_pi_squared:
+            outputs.append(sum_pi_squared)
+        return tuple(outputs)
     if torch.is_grad_enabled() and (valid.requires_grad or weight.requires_grad):
         return _FusedSelectedHead.apply(
             valid,
@@ -627,6 +840,43 @@ def run_fused_selected_head(
     )
 
 
+def fused_scores_to_dict(
+    scores: torch.Tensor | tuple[torch.Tensor, ...],
+    request: Any,
+) -> dict[str, torch.Tensor]:
+    """Name ``run_fused_selected_head`` results like ``run_chunked_hidden_scoring`` does."""
+    if isinstance(scores, torch.Tensor):
+        return {"log_probs": scores}
+    names = ["log_probs"]
+    if request.calculate_entropy:
+        names.append("entropy")
+    if request.calculate_sum_pi_squared:
+        names.append("sum_pi_squared")
+    return dict(zip(names, scores, strict=True))
+
+
+def fused_aux_kwargs(request: Any) -> dict[str, bool]:
+    """Auxiliary-metric kwargs for ``run_fused_selected_head`` (empty for selected-only)."""
+    kwargs: dict[str, bool] = {}
+    if request.calculate_entropy:
+        kwargs["calculate_entropy"] = True
+    if request.calculate_sum_pi_squared:
+        kwargs["calculate_sum_pi_squared"] = True
+    return kwargs
+
+
+def fused_head_admits_aux_metrics(request: Any) -> bool:
+    """Whether ``request`` may take the fused head with the metrics it asks for.
+
+    A selected-only request always may. One that asks for entropy / ``sum(p^2)`` does unless
+    it clears ``fused_aux_metrics``: the fused head defines them differently from the chunked
+    route, and a caller may need the chunked definition.
+    """
+    if not (request.calculate_entropy or request.calculate_sum_pi_squared):
+        return True
+    return bool(getattr(request, "fused_aux_metrics", True))
+
+
 def score_hidden_rows_with_sm100_fastpath(
     hidden: torch.Tensor,
     weight: torch.Tensor,
@@ -643,7 +893,12 @@ def score_hidden_rows_with_sm100_fastpath(
     linear: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
     require_vocabulary_mask: bool | None = None,
 ) -> dict[str, torch.Tensor]:
-    """Route selected-only SM100 scoring to ``run_fused_selected_head`` without host sync."""
+    """Route SM100 scoring to ``run_fused_selected_head`` without host sync.
+
+    Requested entropy / ``sum(p^2)`` ride the fused head's exp-sum pass: FP32, taken from the
+    distribution the selected log-probability uses (FP32 ``logit / temperature``). A request
+    with ``fused_aux_metrics=False`` keeps the chunked route and its BF16 metrics instead.
+    """
     from invariant_kernel.kernels.common.arch import is_sm100
 
     vocab_mask = getattr(request, "vocabulary_mask", None)
@@ -651,8 +906,7 @@ def score_hidden_rows_with_sm100_fastpath(
 
     if (
         (linear is None or linear in fastpath_linears)
-        and not request.calculate_entropy
-        and not request.calculate_sum_pi_squared
+        and fused_head_admits_aux_metrics(request)
         and hidden.is_cuda
         and hidden.dtype is torch.bfloat16
         and hidden.shape[-1] == hidden_size
@@ -675,7 +929,7 @@ def score_hidden_rows_with_sm100_fastpath(
             raw_temperatures=request.temperatures,
         )
         labels = request.labels.reshape(-1).long().contiguous()
-        selected = run_fused_selected_head(
+        scores = run_fused_selected_head(
             valid,
             weight,
             labels,
@@ -683,8 +937,9 @@ def score_hidden_rows_with_sm100_fastpath(
             temperatures=temps_arg,
             vocabulary_mask=vocab_mask,
             chunk_size=request.chunk_size,
+            **fused_aux_kwargs(request),
         )
-        return {"log_probs": selected}
+        return fused_scores_to_dict(scores, request)
 
     return score_chunked_lm_head_rows(
         hidden,
@@ -785,6 +1040,9 @@ __all__ = [
     "ensure_head_weight_dtype",
     "entropy_from_logits",
     "fp32_bits",
+    "fused_aux_kwargs",
+    "fused_head_admits_aux_metrics",
+    "fused_scores_to_dict",
     "fused_selected_head_backward",
     "fused_selected_head_forward",
     "install_chunked_output_hooks",

@@ -13,7 +13,9 @@ Verifies two key RL invariants on 1x NVIDIA B200:
      (`ops.fp8_swiglu_moe`), with autograd `.backward()`.
   2. Chunked Selected Log-Prob LM Head (`V = 248320, T = 513, chunk_size = 128`):
      `ops.chunked_selected_lm_head` matches `ops.selected_logprobs(ops.bf16_linear(h, w), y)`
-     bit-for-bit (`0-ULP`) without ever allocating the full `[T, V]` logits tensor.
+     bit-for-bit (`0-ULP`) without ever allocating the full `[T, V]` logits tensor. Requesting
+     per-row entropy and `sum(p^2)` keeps those bits; both metrics come out of the same
+     exp-sum pass and do not depend on the chunk size.
 """
 
 from __future__ import annotations
@@ -147,7 +149,40 @@ def main() -> None:
             "chunked_selected_lm_head drifted from bf16_linear + selected_logprobs!"
         )
 
-    (-logp_chunked.mean()).backward()
+    # Entropy and sum(p^2) ride the exp-sum pass that normalizes the log-probabilities.
+    logp_aux, entropy, sum_pi_squared = lm_head(
+        h_lm,
+        labels,
+        temperatures=temperatures,
+        calculate_entropy=True,
+        calculate_sum_pi_squared=True,
+    )
+    with torch.no_grad():
+        _, entropy_rechunked, sum_pi_squared_rechunked = lm_head(
+            h_lm,
+            labels,
+            temperatures=temperatures,
+            chunk_size=64,
+            calculate_entropy=True,
+            calculate_sum_pi_squared=True,
+        )
+        scaled = (full_logits.float() / temperatures.unsqueeze(-1)).double()
+        ref_logp = scaled - torch.logsumexp(scaled, dim=-1, keepdim=True)
+        ref_entropy = -(ref_logp.exp() * ref_logp).sum(dim=-1)
+        ref_sum_pi_squared = (2.0 * ref_logp).exp().sum(dim=-1)
+    if not torch.equal(logp_aux.detach(), logp_full):
+        raise RuntimeError("Requesting entropy changed the selected log-probabilities!")
+    if not torch.equal(entropy.detach(), entropy_rechunked) or not torch.equal(
+        sum_pi_squared.detach(), sum_pi_squared_rechunked
+    ):
+        raise RuntimeError("entropy / sum(p^2) depend on the chunk size!")
+    if float((entropy.detach().double() - ref_entropy).abs().max()) > 1e-4:
+        raise RuntimeError("Same-pass entropy drifted from the FP64 reference!")
+    if float((sum_pi_squared.detach().double() / ref_sum_pi_squared - 1.0).abs().max()) > 1e-4:
+        raise RuntimeError("Same-pass sum(p^2) drifted from the FP64 reference!")
+
+    # PPO-style loss with an entropy bonus: one backward through the joint VJP.
+    (-logp_aux.mean() - 0.01 * entropy.mean()).backward()
     if h_lm.grad is None or not bool(torch.isfinite(h_lm.grad).all()):
         raise RuntimeError("Invalid gradient for h_lm!")
     if lm_head.weight.grad is None or not bool(torch.isfinite(lm_head.weight.grad).all()):
@@ -155,7 +190,8 @@ def main() -> None:
 
     print(
         "[PASS 0-ULP] 04_moe_and_chunked_logprobs: "
-        "MoE(M=1==M=2500 BF16 & FP8)=0-ULP chunked_lm_head(V=248320)=0-ULP backward=OK"
+        "MoE(M=1==M=2500 BF16 & FP8)=0-ULP chunked_lm_head(V=248320)=0-ULP "
+        "entropy/sum_pi_squared=chunk-invariant backward=OK"
     )
 
 
