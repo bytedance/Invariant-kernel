@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 
 [build-system]
-requires = ["setuptools>=80,<82", "wheel"]
+requires = ["setuptools>=80,<85", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -46,7 +46,7 @@ kernels = [
 training = [
   "torch==2.13.0",
   "transformers==5.19.0",
-  "accelerate==1.14.0",
+  "accelerate==1.15.0",
   "safetensors==0.8.0",
 ]
 rollout = [
@@ -55,7 +55,7 @@ rollout = [
 ]
 rl = [
   "verl==0.9.1",
-  "ray==2.55.1",
+  "ray==2.57.0",
   "tensordict==0.10.0",
   "datasets==4.0.0",
   "mathruler==0.1.0",
@@ -67,10 +67,10 @@ veomni = [
   "veomni==0.1.12",
   "liger-kernel==0.8.5",
 ]
-qualification = ["pyarrow==20.0.0", "Pillow==13.0.0"]
+qualification = ["pyarrow==23.0.1", "Pillow==13.0.0"]
 # The suite imports torch and numpy at collection time; without them pytest
 # cannot even collect, so they belong here rather than in a GPU extra.
-test = ["pytest>=8,<9", "pytest-xdist>=3.6,<4", "safetensors>=0.6", "torch==2.13.0", "numpy>=1.26", "pyyaml>=6"]
+test = ["pytest>=8,<10", "pytest-xdist>=3.6,<4", "safetensors>=0.6", "torch==2.13.0", "numpy>=1.26", "pyyaml>=6"]
 
 [project.scripts]
 invariant-vllm = "invariant_kernel.vllm:cli_main"
