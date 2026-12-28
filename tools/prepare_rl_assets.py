@@ -11,7 +11,7 @@ Supports two primary asset subcommands (plus ``list``):
   local/NAS mirror via ``--local-source``), with resume support, optional
   revision pinning, and full SHA-256 / git-blob SHA-1 integrity verification.
 - ``dataset``: downloads and converts RL & offline-evaluation datasets
-  (``geo3k``, ``dapo17k``, ``mmr1_rl``, ``aime24``, ``aime25``,
+  (``geo3k``, ``dapo17k``, ``deepmath65``, ``mmr1_rl``, ``aime24``, ``aime25``,
   ``math500``) into canonical VeRL parquet format with SHA-256 receipts and
   ``pyarrow`` + ``datasets`` schema validation.
 
@@ -148,6 +148,30 @@ MODEL_PRESETS: dict[str, ModelPreset] = {
             "model.safetensors.index.json": "5fd47a926aefce0f2c917f42523e5e0f3c87e23e389e767c3681536a62f5cf5e",
         },
     ),
+    "inkling2": ModelPreset(
+        name="inkling2",
+        repo_id="thinkingmachines/Inkling-2-Small-MXFP8",
+        default_dir_name="Inkling-2-Small-MXFP8",
+        default_revision="main",
+        description="Official Inkling-2-Small MXFP8 594B-A19B MoE + Hybrid SWA/Full + ViT checkpoint.",
+        expected_model_type="inkling2",
+        expected_architectures=("Inkling2ForConditionalGeneration",),
+    ),
+    "deepseek_v41": ModelPreset(
+        name="deepseek_v41",
+        repo_id="deepseek-ai/DeepSeek-V4.1-Flash-1214",
+        default_dir_name="DeepSeek-V4.1-Flash-1214",
+        default_revision="1589ebaad349c28fa53ee02584ff0b48c1728522",
+        description="Official DeepSeek-V4.1-Flash 749B MoE + CSA2 Sparse MQA + Engram + ViT checkpoint (48 shards, 475.3 GiB).",
+        expected_model_type="deepseek_v41",
+        expected_architectures=("DeepseekV41ForCausalLM",),
+        expected_weight_shards=48,
+        expected_total_weight_bytes=510_286_023_000,
+        expected_file_sha256={
+            "config.json": "8be45ce0476004a3f529fd896115a4a2e800a129ad2d3ec05b16050f52e21879",
+            "model.safetensors.index.json": "defec104573adef334cdd62afa003f4b939dbfdd5b027c1b429b040a6972e05e",
+        },
+    ),
 }
 
 
@@ -185,7 +209,16 @@ DAPO_SPPO_SUFFIX = "Please output the final answer within \\boxed{}."
 DAPO_EXPECTED_RAW_ROWS = 17_398
 DAPO_EXPECTED_CONFLICTS = 5
 
+DEEPMATH_REPO_ID = "zwhe99/DeepMath-103K"
+DEEPMATH_DEFAULT_REVISION = "5cf055d1fe3d7a2eb19719ac020211469736ae44"
+DEEPMATH_DIFFICULTY_LO = 6.5
+DEEPMATH_DIFFICULTY_HI = 8.0
+DEEPMATH_MAX_ANSWER_CHARS = 50
+DEEPMATH_MAX_QUESTION_CHARS = 2000
+DEEPMATH_PROMPT_SUFFIX = "\n\nLet's think step by step and output the final answer within \\boxed{}."
 DEFAULT_DATASET_SEED = 0
+DEEPMATH_DEFAULT_VAL_SIZE = 512
+DEEPMATH_DEFAULT_SEED = DEFAULT_DATASET_SEED
 
 MMR1_RL_REPO_ID = "MMR1/MMR1-RL"
 MMR1_RL_DEFAULT_REVISION = "b9712c8ed8e49895e984e18fa2acfa861d24a256"
@@ -510,7 +543,9 @@ def resolve_model_spec(
     revision: str | None,
 ) -> tuple[ModelPreset | None, str, str | None, Path]:
     if preset_name is None and not repo_id:
-        raise ValueError("Provide either a model preset (e.g. 'qwen35', 'gemma4', 'qwen38', 'qwen4_35b', 'glm5') or --repo-id.")
+        raise ValueError(
+            "Provide either a model preset (e.g. 'qwen35', 'gemma4', 'qwen38', 'qwen4_35b', 'glm5', 'inkling2', 'deepseek_v41') or --repo-id."
+        )
     preset = MODEL_PRESETS[preset_name] if preset_name is not None else None
     resolved_repo_id = repo_id or (preset.repo_id if preset is not None else "")
     if preset is not None and repo_id is not None and repo_id != preset.repo_id:
@@ -1229,6 +1264,97 @@ def _build_dapo17k_asset(
     )
 
 
+def _build_deepmath65_asset(
+    spec: DatasetAssetSpec,
+    *,
+    output_dir: Path,
+    resolved_revision: str,
+    local_source: Path | None,
+    endpoint: str | None,
+    token: str | None,
+    max_workers: int,
+    force: bool,
+    log: Callable[[str], None],
+    opts: dict[str, Any],
+) -> dict[str, Any]:
+    """Prepare DeepMath-103K difficulty 6.5-8.0 subset in VeRL format."""
+    del force
+    import pandas as pd
+    import pyarrow.parquet as pq
+
+    seed, val_size = opts["seed"], opts["val_size"]
+    raw_root = _resolve_hf_dataset_root(
+        spec, resolved_revision=resolved_revision, local_source=local_source,
+        endpoint=endpoint, token=token, max_workers=max_workers, log=log,
+    )
+    parquet_files = _discover_parquet_shards(raw_root)
+    if not parquet_files:
+        raise RuntimeError(f"No raw DeepMath parquet shards found under {raw_root}")
+
+    df = pd.concat(
+        [pq.read_table(f, columns=["question", "final_answer", "difficulty"]).to_pandas() for f in parquet_files],
+        ignore_index=True,
+    )
+    rows_raw = len(df)
+    df["raw_index"] = df.index
+    df["final_answer"] = df["final_answer"].astype(str).str.strip()
+    df["question"] = df["question"].astype(str)
+    df = df[df["difficulty"].between(DEEPMATH_DIFFICULTY_LO, DEEPMATH_DIFFICULTY_HI)]
+    df = df[(df["final_answer"].str.len() > 0) & (df["final_answer"].str.len() <= DEEPMATH_MAX_ANSWER_CHARS)]
+    df = df[df["question"].str.len() <= DEEPMATH_MAX_QUESTION_CHARS]
+    df = df.drop_duplicates("question").reset_index(drop=True)
+    if len(df) <= val_size:
+        raise RuntimeError(f"Filtered DeepMath rows ({len(df)}) must exceed --val-size ({val_size})")
+
+    verl_rows = [
+        {
+            "data_source": "math_dapo_boxed",
+            "prompt": [{"content": r.question + DEEPMATH_PROMPT_SUFFIX, "role": "user"}],
+            "ability": "MATH",
+            "reward_model": {"ground_truth": str(r.final_answer), "style": "rule-lighteval/MATH_v2"},
+            "extra_info": {"index": f"deepmath-{int(r.raw_index)}"},
+        }
+        for r in df.itertuples(index=False)
+    ]
+    shuffled = pd.DataFrame(verl_rows).sample(frac=1.0, random_state=seed).reset_index(drop=True)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    split_infos: dict[str, dict[str, Any]] = {}
+    for fname, sub_df in (("train.parquet", shuffled.iloc[val_size:].reset_index(drop=True)), ("val.parquet", shuffled.iloc[:val_size].reset_index(drop=True))):
+        dst = output_dir / fname
+        tmp = dst.with_suffix(".parquet.tmp")
+        sub_df.to_parquet(tmp, index=False)
+        os.replace(tmp, dst)
+        split_infos[fname] = _verify_parquet_readable(dst, required_columns=spec.required_columns)
+
+    train_info, val_info = split_infos["train.parquet"], split_infos["val.parquet"]
+    return _finalize_dataset_manifest(
+        spec,
+        output_dir,
+        source={
+            "repo_id": DEEPMATH_REPO_ID,
+            "revision": resolved_revision,
+            "local_source": str(local_source.resolve()) if local_source is not None else None,
+        },
+        rows={"raw": rows_raw, "filtered": len(df), "train": train_info["rows"], "val": val_info["rows"]},
+        files=split_infos,
+        extra={
+            "filters": {
+                "difficulty": [DEEPMATH_DIFFICULTY_LO, DEEPMATH_DIFFICULTY_HI],
+                "max_answer_chars": DEEPMATH_MAX_ANSWER_CHARS,
+                "max_question_chars": DEEPMATH_MAX_QUESTION_CHARS,
+                "dedup": "question",
+            },
+            "prompt_suffix": DEEPMATH_PROMPT_SUFFIX,
+            "seed": seed,
+        },
+        ready_msg=(
+            f"[dataset:deepmath65] Ready: train={train_info['rows']} rows ({_format_gib(train_info['size'])}), "
+            f"val={val_info['rows']} rows ({_format_gib(val_info['size'])})"
+        ),
+        log=log,
+    )
+
+
 def _normalize_mmr1_image(img: Any, *, max_pixels: int, row_idx: int) -> tuple[dict[str, Any], bool]:
     """Inspect a raw MMR1-RL image record and aspect-resize if ``w * h > max_pixels``."""
     from PIL import Image as PILImage
@@ -1649,6 +1775,24 @@ DATASET_ASSET_SPECS: dict[str, DatasetAssetSpec] = {
         builder=_build_dapo17k_asset,
         cache_matches=lambda ex, opts, _rev: ex.get("policy") == opts["policy"],
     ),
+    "deepmath65": DatasetAssetSpec(
+        name="deepmath65",
+        display_name="DeepMath-103K (d6.5-8.0)",
+        source=DEEPMATH_REPO_ID,
+        default_revision=DEEPMATH_DEFAULT_REVISION,
+        description=(
+            "zwhe99/DeepMath-103K difficulty 6.5-8.0 subset in VeRL format "
+            "(seed 0: 33,893 train / 512 val rows)."
+        ),
+        required_files=("train.parquet", "val.parquet"),
+        required_columns=_VERL_TEXT_COLUMNS,
+        builder=_build_deepmath65_asset,
+        repo_id=DEEPMATH_REPO_ID,
+        allow_patterns=("data/train-*.parquet",),
+        cache_matches=lambda ex, opts, _rev: (
+            ex.get("seed") == opts["seed"] and (ex.get("rows") or {}).get("val") == opts["val_size"]
+        ),
+    ),
     "mmr1_rl": DatasetAssetSpec(
         name="mmr1_rl",
         display_name="MMR1-RL",
@@ -1725,6 +1869,7 @@ def prepare_dataset(
     prompt_style: str = "verl-default",
     policy: str = "dedup-exclude-conflicts",
     seed: int | None = None,
+    val_size: int = DEEPMATH_DEFAULT_VAL_SIZE,
     max_pixels: int = MMR1_RL_DEFAULT_MAX_PIXELS,
     filter_policy: str = MMR1_RL_DEFAULT_FILTER_POLICY,
     max_train_rows: int = MMR1_RL_DEFAULT_MAX_TRAIN_ROWS,
@@ -1748,6 +1893,7 @@ def prepare_dataset(
         "prompt_style": prompt_style,
         "policy": policy,
         "seed": DEFAULT_DATASET_SEED if seed is None else seed,
+        "val_size": val_size,
         "max_pixels": max_pixels,
         "filter_policy": filter_policy,
         "max_train_rows": max_train_rows,
@@ -1810,6 +1956,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  python tools/prepare_rl_assets.py model --repo-id Qwen/Qwen3-8B --output-dir ./models/Qwen3-8B\n"
             "  python tools/prepare_rl_assets.py dataset geo3k\n"
             "  python tools/prepare_rl_assets.py dataset dapo17k --policy dedup-exclude-conflicts\n"
+            "  python tools/prepare_rl_assets.py dataset deepmath65\n"
             "  python tools/prepare_rl_assets.py dataset mmr1_rl\n"
             "  python tools/prepare_rl_assets.py dataset aime24\n"
             "  python tools/prepare_rl_assets.py dataset aime25\n"
@@ -1848,7 +1995,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_dataset.add_argument("--local-source", type=Path, default=None, help="Use pre-downloaded raw source parquets from a local directory instead of downloading.")
     p_dataset.add_argument("--prompt-style", choices=sorted(GEO3K_PROMPT_STYLES), default="verl-default", help="Geo3K prompt suffix style (default: verl-default).")
     p_dataset.add_argument("--policy", choices=("dedup-exclude-conflicts", "preserve"), default="dedup-exclude-conflicts", help="DAPO-17k duplicate/conflict policy aligned with dapo_prepare.py (default: dedup-exclude-conflicts).")
-    p_dataset.add_argument("--seed", type=int, default=None, help=f"Deterministic shuffle seed for MMR1-RL (default: {DEFAULT_DATASET_SEED}).")
+    p_dataset.add_argument("--seed", type=int, default=None, help=f"Deterministic shuffle seed for DeepMath-65 / MMR1-RL (default: {DEFAULT_DATASET_SEED}).")
+    p_dataset.add_argument("--val-size", type=int, default=DEEPMATH_DEFAULT_VAL_SIZE, help=f"DeepMath-65 validation row count (default: {DEEPMATH_DEFAULT_VAL_SIZE}).")
     p_dataset.add_argument(
         "--max-pixels",
         type=int,
@@ -1905,7 +2053,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "model":
         if args.preset is None and not args.repo_id:
-            parser.error("model requires either a preset name (qwen35, gemma4, qwen38, qwen4_35b, glm5) or --repo-id")
+            parser.error(
+                "model requires either a preset name (qwen35, gemma4, qwen38, qwen4_35b, glm5, inkling2, deepseek_v41) or --repo-id"
+            )
         result = prepare_model(
             preset_name=args.preset,
             repo_id=args.repo_id,
@@ -1954,6 +2104,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             prompt_style=args.prompt_style,
             policy=args.policy,
             seed=args.seed,
+            val_size=args.val_size,
             max_pixels=args.max_pixels,
             filter_policy=args.filter_policy,
             max_train_rows=args.max_train_rows,

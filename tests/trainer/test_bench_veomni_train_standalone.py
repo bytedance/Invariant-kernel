@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 from pathlib import Path
@@ -863,7 +864,7 @@ class TestResolveTorchrunBin:
         venv_python = venv_bin / "python"
         venv_python.symlink_to(real_python)
 
-        other_bin = tmp_path / "other-venv" / "bin"
+        other_bin = tmp_path / "vidi-venv" / "bin"
         other_bin.mkdir(parents=True)
         other_torchrun = other_bin / "torchrun"
         other_torchrun.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
@@ -2626,10 +2627,15 @@ class TestGlm5StandaloneTrainContract:
             "install_fsdp2_cpu_offload_opt",
             lambda: trace.__setitem__("cpu_offload_opt_installed", True) or {},
         )
+        def _fake_configure_cpu_adamw(opt: Any, **kw: Any) -> dict[str, Any]:
+            trace["cpu_adamw_configured_opt"] = opt
+            trace["cpu_adamw_configured_kwargs"] = kw
+            return {}
+
         monkeypatch.setattr(
             cpu_offload_opt,
             "configure_cpu_offload_adamw",
-            lambda opt: trace.__setitem__("cpu_adamw_configured_opt", opt) or {},
+            _fake_configure_cpu_adamw,
         )
         monkeypatch.setattr(
             fast_stream_load,
@@ -2645,10 +2651,13 @@ class TestGlm5StandaloneTrainContract:
         assert trace["cpu_offload_opt_installed"] is True
         assert trace["fast_ep_stream_load_installed"] is True
         assert trace["parallelize_kwargs"]["enable_fsdp_offload"] is True
-        assert trace["parallelize_kwargs"]["ep_sharded_stream_load"] is True
+        assert trace["parallelize_kwargs"]["extra_parallel_stream_load"] is True
         assert trace["parallelize_kwargs"]["broadcast_model_weights_from_rank0"] is False
         assert trace["opt_kwargs"]["optimizer_config"].state_offload == "none"
+        import torch
+
         assert trace["cpu_adamw_configured_opt"] is fake_opt
+        assert trace["cpu_adamw_configured_kwargs"]["state_dtype"] is torch.bfloat16
 
 
 class TestRealDatasetTokenPoolAndBatching:
@@ -2845,6 +2854,89 @@ class TestRealDatasetTokenPoolAndBatching:
 
 
 class TestInitRandomWeightsLocalShards:
+    def test_init_random_weights_local_shards_inkling2_finite_and_balanced_routing(self) -> None:
+        """--random-weights local shard init prevents zero-page NaN loss and EP Rank-0 router collapse."""
+        import torch
+        from transformers.models.inkling2.configuration_inkling2 import (
+            Inkling2Config,
+            Inkling2TextConfig,
+            Inkling2VisionConfig,
+        )
+        from transformers.models.inkling2.modeling_inkling2 import (
+            Inkling2ForConditionalGeneration,
+        )
+
+        cfg = Inkling2Config(
+            text_config=Inkling2TextConfig(
+                vocab_size=256,
+                unpadded_vocab_size=256,
+                hidden_size=128,
+                eos_token_id=None,
+                num_hidden_layers=6,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                head_dim=32,
+                swa_num_attention_heads=4,
+                swa_num_key_value_heads=2,
+                swa_head_dim=32,
+                n_routed_experts=16,
+                num_experts_per_tok=4,
+                moe_intermediate_size=64,
+                n_layers_per_attn_res_block=6,
+            ),
+            vision_config=Inkling2VisionConfig(
+                hidden_size=64,
+                intermediate_size=128,
+                num_hidden_layers=1,
+                num_attention_heads=2,
+                text_hidden_size=128,
+            ),
+        )
+        with torch.device("meta"):
+            model = Inkling2ForConditionalGeneration(cfg)
+        model.to_empty(device="cpu")
+        # Simulate VeOmni's zero-filled OS pages after should_skip_hf_weight_load=True.
+        with torch.no_grad():
+            for p in model.parameters():
+                p.zero_()
+
+        info = bench._init_random_weights_local_shards(model, seed=1234)
+        bench._reinit_inkling2_random_buffers(model)
+        assert info["inited_params"] > 0
+        assert info["inited_elems"] > 0
+
+        # Check special Inkling-2 parameter scales (norms/scales=1.0, queries/static_weight/bias=0.0, routers!=0).
+        for name, p in model.named_parameters():
+            assert torch.isfinite(p).all(), f"Non-finite param {name}"
+            if name.endswith((".norm.scale", "layernorm.weight", "embed_norm.weight", "language_model.norm.weight")):
+                assert torch.equal(p, torch.ones_like(p)), f"{name} expected 1.0"
+            elif name.endswith((".query", ".static_weight", ".bias")):
+                assert torch.equal(p, torch.zeros_like(p)), f"{name} expected 0.0"
+            elif name.endswith("mlp.gate.weight"):
+                assert float(p.std().item()) > 0.01, f"{name} must not stay zero"
+
+        # Real forward must produce finite CE loss and balanced Top-K routing across all 16 experts.
+        torch.manual_seed(0)
+        input_ids = torch.randint(0, 256, (2, 24))
+        out = model(input_ids=input_ids, labels=input_ids)
+        assert torch.isfinite(out.loss).item()
+
+        h = torch.randn(256, 128)
+        for layer in model.model.language_model.layers:
+            top_idx = torch.topk(h @ layer.mlp.gate.weight.T, k=4, dim=-1).indices.reshape(-1)
+            counts = torch.bincount(top_idx, minlength=16)
+            assert int((counts > 0).sum().item()) == 16
+
+        # Large CPU tiled path (> 2M elems) must be deterministic and preserve N(0, std).
+        m1 = torch.nn.Module()
+        m1.big = torch.nn.Parameter(torch.empty((2_400_000,), dtype=torch.float32))
+        m2 = torch.nn.Module()
+        m2.big = torch.nn.Parameter(torch.empty((2_400_000,), dtype=torch.float32))
+        bench._init_random_weights_local_shards(m1, seed=77, initializer_range=0.02)
+        bench._init_random_weights_local_shards(m2, seed=77, initializer_range=0.02)
+        assert torch.equal(m1.big, m2.big)
+        assert 0.018 <= float(m1.big.std().item()) <= 0.022
+
     def test_init_random_weights_local_shards_synthetic_moe_and_large_cpu_tiled(self) -> None:
         """--random-weights local shard init prevents zero-page NaN loss and EP Rank-0 router collapse."""
         import torch
@@ -3186,3 +3278,906 @@ class TestProfileMemoryAndSnapshotAttribution:
         assert worker_src.index("pin_local_rank_ib_hca(") < worker_src.index("dist.init_process_group(")
         assert "gc.disable()" in worker_src and "gc.enable()" in worker_src
         assert "FATAL OOM rank=" in worker_src
+
+
+def test_deepseek_v41_profile_flops_buckets_and_fp8_wiring(tmp_path: Path) -> None:
+    """Verify DeepSeek-V4.1-Flash profile inference, 40L MoE FLOPs math, buckets, and FP8 wiring."""
+    cfg_dict = {
+        "model_type": "deepseek_v41",
+        "text_config": {
+            "model_type": "deepseek_v41_text",
+            "vocab_size": 129280,
+            "hidden_size": 5120,
+            "num_hidden_layers": 40,
+            "num_attention_heads": 64,
+            "num_key_value_heads": 1,
+            "head_dim": 512,
+            "q_lora_rank": 1280,
+            "o_lora_rank": 1024,
+            "o_groups": 8,
+            "n_routed_experts": 384,
+            "n_shared_experts": 1,
+            "num_experts_per_tok": 6,
+            "moe_intermediate_size": 2304,
+            "sliding_window": 128,
+            "index_topk": 512,
+            "index_n_heads": 32,
+            "index_head_dim": 128,
+            "candidate_topk_blocks": 2048,
+            "candidate_block_size": 8,
+            "compress_ratios": [0, 0] + [2] * 18 + [1] * 20,
+            "kv_source_layer_ids": [2, 8, 14, 20],
+            "index_source_layer_ids": [2, 8, 14, 20, 24, 28, 32, 36],
+            "hc_mult": 4,
+            "engram_layer_ids": [1, 14],
+            "engram_max_ngram_size": 4,
+            "engram_n_heads": 8,
+            "engram_head_dim": 256,
+        },
+    }
+    model_dir = tmp_path / "DeepSeek-V4.1-Flash-synthetic"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text(json.dumps(cfg_dict), encoding="utf-8")
+
+    assert "deepseek_v41" in bench.VALID_MODEL_PROFILES
+    assert bench._infer_model_profile_with_config(str(model_dir), "auto") == "deepseek_v41"
+    assert bench._supports_ep("deepseek_v41", "invariant_veomni_fp8") is True
+    assert bench.PROFILE_DEFAULT_EP["deepseek_v41"] == 8
+    assert bench.PROFILE_FULL_LAYER_COUNTS["deepseek_v41"] == 40
+
+    flops = bench.compute_active_flops_per_token(cfg_dict, seq_len=32768, grad_ckpt=True)
+    assert flops["layer_type_counts"] == {"swa_only": 2, "csa2_swa": 38}
+    assert flops["param_breakdown"]["dense_mlp"] == 0
+    assert flops["param_breakdown"]["moe_routed_active"] == 40 * 6 * 3 * 5120 * 2304
+    assert flops["param_breakdown"]["moe_shared_expert"] == 40 * 1 * 3 * 5120 * 2304
+    assert 16.5 < flops["active_params_b"] < 17.2
+    assert 105.0 < flops["effective_gflops_per_token"] < 115.0
+
+    assert "DeepSeek-V4.1 Attn" in bench.GPU_KERNEL_BUCKETS
+    assert "mHC/Engram" in bench.GPU_KERNEL_BUCKETS
+    assert bench.classify_gpu_kernel_bucket("dsv41_sparse_mqa_fwd_kernel") == "DeepSeek-V4.1 Attn"
+    assert bench.classify_gpu_kernel_bucket("dsv41_indexer_scores_paged") == "DeepSeek-V4.1 Attn"
+    assert bench.classify_gpu_kernel_bucket("mhc_post_expand_kernel") == "mHC/Engram"
+    assert bench.classify_gpu_kernel_bucket("engram_gate_fwd") == "mHC/Engram"
+    assert bench.classify_gpu_kernel_bucket("dsv41_router_logits_kernel") == "MoE non-GEMM"
+
+    out_json = tmp_path / "dry.json"
+    rc = bench.main(
+        [
+            "--model",
+            str(model_dir),
+            "--model-profile",
+            "auto",
+            "--arm",
+            "invariant_veomni_fp8",
+            "--nnodes",
+            "4",
+            "--fsdp-size",
+            "32",
+            "--ep-sizes",
+            "8",
+            "--seq-len",
+            "32768",
+            "--tokens-per-gpu",
+            "65536",
+            "--grad-ckpt",
+            "--fsdp-cpu-offload",
+            "--include-optimizer-step",
+            "--dry-run",
+            "--json",
+            str(out_json),
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(out_json.read_text(encoding="utf-8"))
+    assert payload["config"]["model_profile"] == "deepseek_v41"
+    assert payload["flops"]["layer_type_counts"] == {"swa_only": 2, "csa2_swa": 38}
+
+    # Verify in-place zero-copy Engram buffer reinit preserves data_ptr() (no transient HBM doubling).
+    import torch
+
+    class _DummyEngramMod(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.engram = torch.nn.Module()
+            self.engram.embed = torch.nn.Module()
+            self.engram.embed.register_buffer("weight", torch.ones((4, 32), dtype=torch.float8_e4m3fn))
+            self.engram.embed.register_buffer("scale", torch.zeros((4, 1), dtype=torch.float8_e8m0fnu))
+
+    dummy = _DummyEngramMod()
+    w_ptr = dummy.engram.embed.weight.data_ptr()
+    s_ptr = dummy.engram.embed.scale.data_ptr()
+    bench._reinit_deepseek_v41_random_buffers(dummy)
+    assert dummy.engram.embed.weight.data_ptr() == w_ptr
+    assert dummy.engram.embed.scale.data_ptr() == s_ptr
+    assert int(dummy.engram.embed.weight.view(torch.uint8).sum().item()) == 0
+    assert (dummy.engram.embed.scale.view(torch.uint8) == 127).all()
+
+
+class TestCodexRound1SftFixes:
+    """Anti-regression CPU tests for P0-5, P1-8, P1-11, P1-15, and P2-4 in bench_veomni_train_standalone.py."""
+
+    @staticmethod
+    def _make_fake_dist(rank_values: list[dict[str, Any]]):
+        """Simulate multi-rank torch.distributed all_reduce over per-rank tensors."""
+        import torch
+
+        class _FakeReduceOp:
+            MAX = "MAX"
+            SUM = "SUM"
+            AVG = "AVG"
+
+        def _run_all_ranks(worker_fn):
+            n_ranks = len(rank_values)
+            calls: list[list[tuple[str, torch.Tensor]]] = [[] for _ in range(n_ranks)]
+
+            # Collect calls in lockstep via simple sequential replay per collective index:
+            # First run a probe-free barriered execution using threads so all ranks meet at each all_reduce.
+            import threading
+
+            barrier = threading.Barrier(n_ranks)
+            slot: list[tuple[str, torch.Tensor] | None] = [None] * n_ranks
+            results: list[Any] = [None] * n_ranks
+            errors: list[Exception] = []
+
+            def _make_dist_for_rank(r: int):
+                class _Dist:
+                    ReduceOp = _FakeReduceOp
+
+                    @staticmethod
+                    def all_reduce(tensor: torch.Tensor, op: str = _FakeReduceOp.SUM) -> None:
+                        slot[r] = (op, tensor.clone())
+                        barrier.wait()
+                        stacked = torch.stack([slot[i][1] for i in range(n_ranks)], dim=0)
+                        if op == _FakeReduceOp.MAX:
+                            reduced = stacked.max(dim=0).values
+                        elif op == _FakeReduceOp.SUM:
+                            reduced = stacked.sum(dim=0)
+                        elif op == _FakeReduceOp.AVG:
+                            reduced = stacked.mean(dim=0)
+                        else:
+                            raise ValueError(f"unsupported op {op}")
+                        tensor.copy_(reduced)
+                        barrier.wait()
+
+                return _Dist
+
+            def _runner(r: int) -> None:
+                try:
+                    results[r] = worker_fn(r, rank_values[r], _make_dist_for_rank(r))
+                except Exception as exc:
+                    errors.append(exc)
+                    barrier.abort()
+
+            threads = [threading.Thread(target=_runner, args=(r,)) for r in range(n_ranks)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            if errors:
+                raise errors[0]
+            return results
+
+        return _run_all_ranks
+
+    def test_p0_5_partial_payload_marks_incomplete_and_launcher_rejects_partial_slices(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        ckpt_dir = _write_synthetic_checkpoint(tmp_path, "qwen35")
+        args = bench.build_parser().parse_args(
+            [
+                "--model", str(ckpt_dir), "--model-profile", "qwen35",
+                "--arm", "invariant_veomni", "--tokens-per-gpu", "4096,8192",
+                "--seq-len", "4096", "--gpus", "0,1", "--dry-run",
+            ]
+        )
+        cfg = bench.validate_args(args)
+        flops = bench.compute_active_flops_per_token(_synthetic_qwen35_config(), seq_len=4096, grad_ckpt=True)
+        partial = bench._build_partial_payload(
+            cfg=cfg,
+            flops_base=flops,
+            flops_by_seq_len={4096: flops},
+            points=[
+                {
+                    "status": "ok",
+                    "arm": "invariant_veomni",
+                    "fsdp_size": 2,
+                    "ep_size": 1,
+                    "tokens_per_gpu": 4096,
+                    "seq_len": 4096,
+                    "num_packed_seqs": 1,
+                    "mfu_effective_pct": 22.0,
+                    "tok_per_s_per_gpu": 1000.0,
+                }
+            ],
+        )
+        assert partial["status"] == "partial"
+        assert partial["completed"] is False
+        assert partial["expected_points"] == 2
+        assert partial["completed_points"] == 1
+        assert "allocator_oom_retries" not in partial
+        assert "degradations" not in partial
+
+        # Multi-slice launcher MUST reject a slice that returned status="partial" or missing points.
+        args_live = bench.build_parser().parse_args(
+            [
+                "--model", str(ckpt_dir), "--model-profile", "qwen35",
+                "--arm", "invariant_veomni", "--tokens-per-gpu", "4096,8192",
+                "--seq-len", "4096", "--gpus", "0,1",
+            ]
+        )
+        monkeypatch.setattr(bench, "_is_torchrun_env", lambda _env=None: False)
+        monkeypatch.setattr(bench, "_launch_torchrun_slice", lambda *_a, **_kw: dict(partial))
+        rep = bench.run_benchmark(args_live)
+        assert rep["status"] == "failed"
+        assert rep["expected_points"] == 2
+        assert rep["completed_points"] == 1
+
+    def test_p1_8_distributed_allocator_retries_and_ooms_cover_all_ranks_and_full_window(self) -> None:
+        import inspect
+        import torch
+
+        # Rank 3 alone has 2 allocator retries and 1 OOM; ranks 0..2 have 0.
+        run_all = self._make_fake_dist([
+            {"retries": 0, "ooms": 0},
+            {"retries": 0, "ooms": 0},
+            {"retries": 0, "ooms": 0},
+            {"retries": 2, "ooms": 1},
+        ])
+        out = run_all(
+            lambda _r, rv, d: bench.reduce_distributed_allocator_totals(
+                retries_local=rv["retries"],
+                ooms_local=rv["ooms"],
+                device=torch.device("cpu"),
+                dist_mod=d,
+            )
+        )
+        for rec in out:
+            assert rec["allocator_oom_retries"] == 2
+            assert rec["allocator_oom_retries_max_rank"] == 2
+            assert rec["allocator_oom_retries_sum"] == 2
+            assert rec["cuda_ooms"] == 1
+            assert rec["cuda_ooms_max_rank"] == 1
+            assert rec["cuda_ooms_sum"] == 1
+
+        # Multiple ranks with retries: sum=3, max_rank=2.
+        run_multi = self._make_fake_dist([
+            {"retries": 0, "ooms": 0},
+            {"retries": 1, "ooms": 0},
+            {"retries": 0, "ooms": 0},
+            {"retries": 2, "ooms": 0},
+        ])
+        out_m = run_multi(
+            lambda _r, rv, d: bench.reduce_distributed_allocator_totals(
+                retries_local=rv["retries"],
+                ooms_local=rv["ooms"],
+                device=torch.device("cpu"),
+                dist_mod=d,
+            )
+        )
+        assert out_m[0]["allocator_oom_retries_sum"] == 3
+        assert out_m[0]["allocator_oom_retries_max_rank"] == 2
+        assert out_m[0]["allocator_oom_retries"] == 3
+
+        # Structural guard: _run_worker_slice samples run_retries_start BEFORE model/slab
+        # materialization and reduces across all ranks (including all_gather_object degradations).
+        src = inspect.getsource(bench._run_worker_slice)
+        assert src.index("run_retries_start =") < src.index("_build_veomni_model_and_optimizer(")
+        assert "reduce_distributed_allocator_totals(" in src
+        assert "dist.all_gather_object(" in src
+
+    def test_p1_11_non_finite_loss_on_any_rank_fails_point_without_zero_avg_corruption(self) -> None:
+        import torch
+
+        # Rank 0 has finite losses; Rank 1 has all NaNs (empty loss_samples, non_finite_loss_local=3).
+        run_nan = self._make_fake_dist([
+            {"losses": [2.0, 2.1, 2.2], "bad": 0},
+            {"losses": [], "bad": 3},
+        ])
+        res_nan = run_nan(
+            lambda _r, rv, d: bench.reduce_distributed_step_metrics(
+                fwd_samples=[10.0, 10.0, 10.0],
+                bwd_samples=[20.0, 20.0, 20.0],
+                opt_samples=[5.0, 5.0, 5.0],
+                step_samples=[35.0, 35.0, 35.0],
+                loss_samples=rv["losses"],
+                non_finite_loss_local=rv["bad"],
+                peak_alloc_gib=50.0,
+                peak_reserved_gib=60.0,
+                pt_retries_local=0,
+                pt_ooms_local=0,
+                device=torch.device("cpu"),
+                dist_mod=d,
+            )
+        )
+        for rec in res_nan:
+            assert rec["has_non_finite_loss"] is True
+            assert rec["non_finite_loss_count"] == 3
+            assert rec["non_finite_loss_total"] == 3
+            assert rec["loss_mean"] is None
+
+        # Healthy finite losses across both ranks produce exact distributed AVG and count == 0.
+        run_ok = self._make_fake_dist([
+            {"losses": [2.0, 2.0, 2.0], "bad": 0},
+            {"losses": [4.0, 4.0, 4.0], "bad": 0},
+        ])
+        res_ok = run_ok(
+            lambda _r, rv, d: bench.reduce_distributed_step_metrics(
+                fwd_samples=[10.0, 10.0, 10.0],
+                bwd_samples=[20.0, 20.0, 20.0],
+                opt_samples=[5.0, 5.0, 5.0],
+                step_samples=[35.0, 35.0, 35.0],
+                loss_samples=rv["losses"],
+                non_finite_loss_local=rv["bad"],
+                peak_alloc_gib=50.0,
+                peak_reserved_gib=60.0,
+                pt_retries_local=0,
+                pt_ooms_local=0,
+                device=torch.device("cpu"),
+                dist_mod=d,
+            )
+        )
+        assert res_ok[0]["has_non_finite_loss"] is False
+        assert res_ok[0]["non_finite_loss_count"] == 0
+        assert res_ok[0]["loss_mean"] == pytest.approx(3.0)
+
+    def test_p1_15_nnodes_auto_derived_and_validated_under_multinode_torchrun(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        ckpt_dir = _write_synthetic_checkpoint(tmp_path, "glm5")
+        parser = bench.build_parser()
+        torchrun_4node_env = {
+            "RANK": "10",
+            "LOCAL_RANK": "2",
+            "WORLD_SIZE": "32",
+            "LOCAL_WORLD_SIZE": "8",
+        }
+
+        # 1. Omitting --nnodes under 4-node torchrun auto-derives nnodes=4 (never falls back to 1).
+        args_auto = parser.parse_args(
+            [
+                "--model", str(ckpt_dir), "--model-profile", "glm5",
+                "--arm", "invariant_veomni_fp8", "--ep-sizes", "8", "--fsdp-size", "32",
+            ]
+        )
+        cfg_auto = bench.validate_args(args_auto, environ=torchrun_4node_env)
+        assert cfg_auto["nnodes"] == 4
+        assert cfg_auto["world_size"] == 32
+
+        # 2. Passing matching --nnodes 4 succeeds.
+        args_match = parser.parse_args(
+            [
+                "--model", str(ckpt_dir), "--model-profile", "glm5",
+                "--arm", "invariant_veomni_fp8", "--nnodes", "4", "--ep-sizes", "8", "--fsdp-size", "32",
+            ]
+        )
+        assert bench.validate_args(args_match, environ=torchrun_4node_env)["nnodes"] == 4
+
+        # 3. Passing conflicting --nnodes 1 or --nnodes 2 under 4-node torchrun fails closed.
+        for bad_n in ("1", "2"):
+            args_bad = parser.parse_args(
+                [
+                    "--model", str(ckpt_dir), "--model-profile", "glm5",
+                    "--arm", "invariant_veomni_fp8", "--nnodes", bad_n,
+                ]
+            )
+            with pytest.raises(ValueError, match="disagrees with torchrun WORLD_SIZE/LOCAL_WORLD_SIZE"):
+                bench.validate_args(args_bad, environ=torchrun_4node_env)
+
+        # 4. Derived nnodes=4 preserves multi-node NCCL_NET=gIB and activates 1:1 RDMA HCA pinning.
+        ib_root = tmp_path / "ib"
+        for idx in range(8):
+            p = ib_root / f"mlx5_{idx}" / "ports" / "1"
+            p.mkdir(parents=True)
+            (p / "state").write_text("4: ACTIVE\n", encoding="utf-8")
+        worker_env = {"NCCL_NET": "gIB", "NCCL_IB_HCA": "mlx5"}
+        bench.sanitize_single_node_nccl_and_alloc_env(worker_env, nnodes=cfg_auto["nnodes"])
+        assert worker_env.get("NCCL_NET") == "gIB"
+        pinned = bench.pin_local_rank_ib_hca(
+            worker_env,
+            local_rank=2,
+            local_world_size=8,
+            nnodes=cfg_auto["nnodes"],
+            ep_size=8,
+            ib_root=ib_root,
+        )
+        assert pinned == "mlx5_2"
+        assert worker_env["NCCL_IB_HCA"] == "mlx5_2"
+
+    def test_p2_4_distributed_jitter_reduces_per_step_max_before_median_and_max(self) -> None:
+        import torch
+
+        # Exact Codex counterexample: alternating stragglers across ranks:
+        # Rank 0: [100, 100, 150], Rank 1: [100, 150, 100]
+        # Global per-step max: [100, 150, 150] -> median=150, max=150, jitter=1.0 (NOT 1.5!).
+        run_alt = self._make_fake_dist([
+            {"step": [100.0, 100.0, 150.0], "fwd": [40.0, 40.0, 60.0], "bwd": [50.0, 50.0, 75.0], "opt": [10.0, 10.0, 15.0]},
+            {"step": [100.0, 150.0, 100.0], "fwd": [40.0, 60.0, 40.0], "bwd": [50.0, 75.0, 50.0], "opt": [10.0, 15.0, 10.0]},
+        ])
+        res_alt = run_alt(
+            lambda _r, rv, d: bench.reduce_distributed_step_metrics(
+                fwd_samples=rv["fwd"],
+                bwd_samples=rv["bwd"],
+                opt_samples=rv["opt"],
+                step_samples=rv["step"],
+                loss_samples=[1.5, 1.5, 1.5],
+                non_finite_loss_local=0,
+                peak_alloc_gib=50.0,
+                peak_reserved_gib=60.0,
+                pt_retries_local=0,
+                pt_ooms_local=0,
+                device=torch.device("cpu"),
+                dist_mod=d,
+            )
+        )
+        r0 = res_alt[0]
+        assert r0["step_latencies_ms"] == [100.0, 150.0, 150.0]
+        assert r0["step_ms"] == pytest.approx(150.0)
+        assert r0["step_ms_max"] == pytest.approx(150.0)
+        assert r0["step_ms_min"] == pytest.approx(100.0)
+        health_alt = bench.evaluate_point_health(
+            step_ms=r0["step_ms"],
+            step_ms_max=r0["step_ms_max"],
+            peak_mem_reserved_gib=r0["peak_mem_reserved_gib"],
+        )
+        assert health_alt["step_jitter_ratio"] == pytest.approx(1.0)
+        assert health_alt["jitter_fail"] is False
+
+        # Genuine single-step global spike on rank 0: [100, 100, 200] vs [100, 100, 100] -> jitter=2.0 -> fail!
+        run_spike = self._make_fake_dist([
+            {"step": [100.0, 100.0, 200.0]},
+            {"step": [100.0, 100.0, 100.0]},
+        ])
+        res_spike = run_spike(
+            lambda _r, rv, d: bench.reduce_distributed_step_metrics(
+                fwd_samples=[30.0, 30.0, 30.0],
+                bwd_samples=[60.0, 60.0, 60.0],
+                opt_samples=[10.0, 10.0, 10.0],
+                step_samples=rv["step"],
+                loss_samples=[1.5, 1.5, 1.5],
+                non_finite_loss_local=0,
+                peak_alloc_gib=50.0,
+                peak_reserved_gib=60.0,
+                pt_retries_local=0,
+                pt_ooms_local=0,
+                device=torch.device("cpu"),
+                dist_mod=d,
+            )
+        )
+        health_spike = bench.evaluate_point_health(
+            step_ms=res_spike[0]["step_ms"],
+            step_ms_max=res_spike[0]["step_ms_max"],
+            peak_mem_reserved_gib=60.0,
+        )
+        assert res_spike[0]["step_latencies_ms"] == [100.0, 100.0, 200.0]
+        assert health_spike["step_jitter_ratio"] == pytest.approx(2.0)
+        assert health_spike["jitter_fail"] is True
+
+
+class TestCarbonReviewShallowTruncationFixes:
+    """Anti-regression tests for cliffs-v020-carbon P0-C3 & P1-C4 shallow truncation fixes."""
+
+    def test_p0_c3_gemma4_kv_shared_shallow_interleaving_and_real_meta_init(self) -> None:
+        from transformers.initialization import no_init_weights
+        from transformers.models.gemma4.configuration_gemma4 import (
+            Gemma4Config,
+            Gemma4TextConfig,
+            Gemma4VisionConfig,
+        )
+        from transformers.models.gemma4.modeling_gemma4 import Gemma4TextModel
+        from veomni.models.checkpoint.weights import init_empty_weights
+
+        from invariant_kernel.integrations.transformers.gemma4.modeling import (
+            Gemma4ForConditionalGenerationWithSparseSFTLoss,
+        )
+
+        # Real 30L Gemma 4 config with num_kv_shared_layers=12 (repro from cliffs-v020-carbon P0-C3).
+        full_cfg = Gemma4Config(
+            text_config=Gemma4TextConfig(
+                vocab_size=262144,
+                hidden_size=256,
+                intermediate_size=512,
+                num_hidden_layers=30,
+                num_kv_shared_layers=12,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                num_global_key_value_heads=1,
+                head_dim=64,
+                global_head_dim=128,
+                attention_k_eq_v=True,
+                attention_bias=False,
+                sliding_window=128,
+                enable_moe_block=True,
+                num_experts=8,
+                top_k_experts=2,
+                moe_intermediate_size=128,
+                hidden_size_per_layer_input=0,
+                use_cache=False,
+            ),
+            vision_config=Gemma4VisionConfig(
+                hidden_size=64,
+                intermediate_size=128,
+                num_hidden_layers=1,
+                num_attention_heads=2,
+                num_key_value_heads=2,
+                head_dim=32,
+            ),
+        )
+
+        # Full 30L remains 100% untouched.
+        full_unchanged = bench.truncate_model_config_for_shallow_layers(
+            full_cfg.to_dict(), 30, model_profile="gemma4"
+        )
+        assert full_unchanged["text_config"]["num_hidden_layers"] == 30
+        assert full_unchanged["text_config"]["num_kv_shared_layers"] == 12
+
+        # Shallow L = 1, 2, 4, 6, 10, 12, 18 all preserve valid KV-sharing invariants and
+        # construct real Gemma4TextModel & Gemma4ForConditionalGenerationWithSparseSFTLoss on meta.
+        for target_l in (1, 2, 4, 6, 10, 12, 18):
+            trunc_dict = bench.truncate_model_config_for_shallow_layers(
+                full_cfg.to_dict(), target_l, model_profile="gemma4"
+            )
+            lt = trunc_dict["text_config"]["layer_types"]
+            k = trunc_dict["text_config"]["num_kv_shared_layers"]
+            assert len(lt) == target_l
+            if target_l >= 2:
+                assert lt[-1] == "full_attention"
+                assert "sliding_attention" in lt
+            full_indices = [idx for idx, t in enumerate(lt) if t == "full_attention"]
+            if len(full_indices) <= 1:
+                assert k == 0, f"L={target_l} with <=1 full_attention must clamp num_kv_shared_layers to 0"
+            else:
+                assert k > 0
+                assert set(lt[target_l - k :]) <= set(lt[: target_l - k])
+
+            trunc_hf = bench._truncate_hf_config_for_shallow_layers(
+                full_cfg, target_l, model_profile="gemma4"
+            )
+            assert "_invrl_is_shallow" not in trunc_hf.to_dict()
+            assert trunc_hf.text_config.num_hidden_layers == target_l
+            assert trunc_hf.text_config.num_kv_shared_layers == k
+            # Must not raise ValueError in kv_sharing_modes or Gemma4TextModel.__init__.
+            modes = trunc_hf.text_config.kv_sharing_modes
+            assert len(modes) == target_l
+            if target_l in (1, 2, 4, 6, 12):
+                with no_init_weights(), init_empty_weights():
+                    text_mod = Gemma4TextModel(trunc_hf.text_config)
+                    vlm_mod = Gemma4ForConditionalGenerationWithSparseSFTLoss(trunc_hf)
+                assert len(text_mod.layers) == target_l
+                assert len(vlm_mod.model.language_model.layers) == target_l
+
+        # Verify periodic interleaving even when input schedule clumps full_attention at tail.
+        clumped_30l = ["sliding_attention"] * 25 + ["full_attention"] * 5
+        interleaved_12l = bench._proportionally_truncate_layer_types(clumped_30l, 12)
+        assert [i for i, t in enumerate(interleaved_12l) if t == "full_attention"] == [5, 11]
+        clumped_cfg = copy.deepcopy(full_cfg.to_dict())
+        clumped_cfg["text_config"]["layer_types"] = clumped_30l
+        clumped_12l = bench.truncate_model_config_for_shallow_layers(
+            clumped_cfg, 12, model_profile="gemma4"
+        )
+        assert clumped_12l["text_config"]["layer_types"] == interleaved_12l
+        assert clumped_12l["text_config"]["num_kv_shared_layers"] == 5
+
+    def test_p0_c3_gemma4_meta_module_uses_explicit_is_shallow_and_strict_census_signature(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from transformers.models.gemma4.configuration_gemma4 import (
+            Gemma4Config,
+            Gemma4TextConfig,
+            Gemma4VisionConfig,
+        )
+
+        from invariant_kernel.integrations.transformers.gemma4 import (
+            attention as gemma4_attention,
+            chunked_output as gemma4_chunked_output,
+            cute_swa_backward as gemma4_cute_swa_backward,
+            modeling as gemma4_modeling,
+        )
+
+        # Spoofed 30L text_config helper must be deleted.
+        assert not hasattr(bench, "_build_gemma4_shallow_validation_text_config")
+
+        monkeypatch.setattr(gemma4_attention, "prepare_gemma4_attention_backend", lambda *_a, **_kw: None)
+        monkeypatch.setattr(gemma4_attention, "apply_gemma4_attention_backend", lambda *_a, **_kw: None)
+        monkeypatch.setattr(gemma4_cute_swa_backward, "install_gemma4_cute_swa_backward", lambda *_a, **_kw: None)
+        monkeypatch.setattr(gemma4_chunked_output, "install_chunked_output", lambda *_a, **_kw: None)
+
+        def _make_gemma4_cfg(num_layers: int) -> Gemma4Config:
+            return Gemma4Config(
+                text_config=Gemma4TextConfig(
+                    vocab_size=1024,
+                    hidden_size=128,
+                    intermediate_size=256,
+                    num_hidden_layers=num_layers,
+                    num_kv_shared_layers=0,
+                    layer_types=[
+                        "full_attention" if (i + 1) % 6 == 0 or i == num_layers - 1 else "sliding_attention"
+                        for i in range(num_layers)
+                    ],
+                    num_attention_heads=4,
+                    num_key_value_heads=2,
+                    num_global_key_value_heads=1,
+                    head_dim=32,
+                    global_head_dim=64,
+                    attention_k_eq_v=True,
+                    attention_bias=False,
+                    sliding_window=64,
+                    enable_moe_block=True,
+                    num_experts=4,
+                    top_k_experts=2,
+                    moe_intermediate_size=64,
+                    hidden_size_per_layer_input=0,
+                    use_cache=False,
+                ),
+                vision_config=Gemma4VisionConfig(
+                    hidden_size=64,
+                    intermediate_size=128,
+                    num_hidden_layers=1,
+                    num_attention_heads=2,
+                    num_key_value_heads=2,
+                    head_dim=32,
+                ),
+            )
+
+        captured: list[tuple[int, dict[str, Any]]] = []
+
+        def _spy_prepare_with_strict_census(
+            model: Any,
+            *,
+            require_invariant_router: bool = False,
+            require_invariant_rms_norm: bool = False,
+            require_invariant_output_projection: bool = False,
+            require_invariant_rope: bool = False,
+            require_invariant_logprobs: bool = False,
+            require_invariant_moe: bool = False,
+            enable_training_optimizations: bool = False,
+            strict_census: bool = True,
+        ) -> Any:
+            captured.append(
+                (
+                    int(model.config.text_config.num_hidden_layers),
+                    {
+                        "require_invariant_router": require_invariant_router,
+                        "require_invariant_rms_norm": require_invariant_rms_norm,
+                        "require_invariant_output_projection": require_invariant_output_projection,
+                        "require_invariant_rope": require_invariant_rope,
+                        "require_invariant_logprobs": require_invariant_logprobs,
+                        "require_invariant_moe": require_invariant_moe,
+                        "enable_training_optimizations": enable_training_optimizations,
+                        "strict_census": strict_census,
+                    },
+                )
+            )
+            return model
+
+        monkeypatch.setattr(
+            gemma4_modeling, "prepare_gemma4_model_for_training", _spy_prepare_with_strict_census
+        )
+
+        # 1. Full-depth 35L Gemma 4 model is NOT misclassified as shallow (no `!= 30` hardcode!).
+        cfg_35l = _make_gemma4_cfg(35)
+        bench._build_gemma4_invariant_meta_module(cfg_35l, prepare_training=True)
+        assert captured[-1][0] == 35
+        assert captured[-1][1]["strict_census"] is True
+        assert captured[-1][1]["require_invariant_router"] is True
+
+        # 2. Shallow 4L truncated config passes strict_census=False WITHOUT spoofing a 30L text_config!
+        cfg_30l = _make_gemma4_cfg(30)
+        cfg_4l = bench._truncate_hf_config_for_shallow_layers(cfg_30l, 4, model_profile="gemma4")
+        bench._build_gemma4_invariant_meta_module(cfg_4l, prepare_training=True)
+        assert captured[-1][0] == 4
+        assert captured[-1][1]["strict_census"] is False
+        assert captured[-1][1]["require_invariant_router"] is False
+
+        # 3. Explicit is_shallow=False overrides even a truncated config; is_shallow=True forces shallow.
+        bench._build_gemma4_invariant_meta_module(cfg_4l, prepare_training=True, is_shallow=False)
+        assert captured[-1][1]["strict_census"] is True
+        bench._build_gemma4_invariant_meta_module(cfg_35l, prepare_training=True, is_shallow=True)
+        assert captured[-1][0] == 35
+        assert captured[-1][1]["strict_census"] is False
+
+        # 4. Legacy prepare_gemma4_model_for_training without strict_census kwarg stays compatible.
+        legacy_calls: list[dict[str, Any]] = []
+
+        def _spy_prepare_legacy(
+            model: Any,
+            *,
+            require_invariant_router: bool = False,
+            require_invariant_rms_norm: bool = False,
+            require_invariant_output_projection: bool = False,
+            require_invariant_rope: bool = False,
+            require_invariant_logprobs: bool = False,
+            require_invariant_moe: bool = False,
+            enable_training_optimizations: bool = False,
+        ) -> Any:
+            legacy_calls.append(
+                {
+                    "layers": int(model.config.text_config.num_hidden_layers),
+                    "require_invariant_router": require_invariant_router,
+                    "enable_training_optimizations": enable_training_optimizations,
+                }
+            )
+            return model
+
+        monkeypatch.setattr(gemma4_modeling, "prepare_gemma4_model_for_training", _spy_prepare_legacy)
+        bench._build_gemma4_invariant_meta_module(cfg_35l, prepare_training=True, is_shallow=False)
+        assert legacy_calls == [
+            {"layers": 35, "require_invariant_router": True, "enable_training_optimizations": True}
+        ]
+
+    def test_p1_c4_deepseek_v41_shallow_proportional_schedule_and_real_meta_init(self) -> None:
+        from transformers.initialization import no_init_weights
+        from veomni.models.checkpoint.weights import init_empty_weights
+
+        from invariant_kernel.integrations.transformers.deepseek_v41.modeling import (
+            DeepseekV41Config,
+            DeepseekV41Model,
+        )
+
+        full_cfg = DeepseekV41Config()
+        full_dict = full_cfg.to_dict()
+
+        # Full 40L must remain 100% unchanged.
+        unchanged = bench.truncate_model_config_for_shallow_layers(
+            full_dict, 40, model_profile="deepseek_v41"
+        )
+        assert unchanged == full_dict
+        assert unchanged["text_config"]["compress_ratios"] == [0, 0] + [2] * 18 + [1] * 20
+        assert unchanged["text_config"]["kv_source_layer_ids"] == [2, 8, 14, 20]
+        assert unchanged["text_config"]["index_source_layer_ids"] == [2, 8, 14, 20, 24, 28, 32, 36]
+        assert unchanged["text_config"]["candidate_source_layer_id"] == 20
+
+        # L=2 avoids 100% SWA skew ([0, 0]) and exercises both ratio=2 and ratio=1 CSA2.
+        d2 = bench.truncate_model_config_for_shallow_layers(
+            full_dict, 2, model_profile="deepseek_v41"
+        )
+        tc2 = d2["text_config"]
+        assert tc2["compress_ratios"] == [2, 1]
+        assert tc2["kv_source_layer_ids"] == [0, 1]
+        assert tc2["index_source_layer_ids"] == [0, 1]
+        assert tc2["candidate_source_layer_id"] == 1
+
+        # L=4 and L=6 cover SWA (0), ratio=2, ratio=1, Level-1 candidate source, and Level-2 consumer.
+        d4 = bench.truncate_model_config_for_shallow_layers(
+            full_dict, 4, model_profile="deepseek_v41"
+        )
+        tc4 = d4["text_config"]
+        assert tc4["compress_ratios"] == [0, 2, 1, 1]
+        assert tc4["kv_source_layer_ids"] == [1, 2]
+        assert tc4["index_source_layer_ids"] == [1, 2, 3]
+        assert tc4["candidate_source_layer_id"] == 2
+        assert tc4["engram_layer_ids"] == [1]
+        assert len(tc4["engram_num_embeddings"]) == 1
+
+        d6 = bench.truncate_model_config_for_shallow_layers(
+            full_dict, 6, model_profile="deepseek_v41"
+        )
+        tc6 = d6["text_config"]
+        assert tc6["compress_ratios"] == [0, 2, 2, 1, 1, 1]
+        assert tc6["kv_source_layer_ids"] == [1, 3]
+        assert tc6["index_source_layer_ids"] == [1, 3, 4]
+        assert tc6["candidate_source_layer_id"] == 3
+        assert tc6["engram_layer_ids"] == [1]
+
+        # Real meta-device DeepseekV41Model instantiation across L=1, 2, 4, 6 verifies every
+        # Compressor / Indexer / candidate-block / FLOPs invariant end-to-end.
+        prev_flops = 0.0
+        for target_l in (1, 2, 4, 6):
+            trunc_hf = bench._truncate_hf_config_for_shallow_layers(
+                full_cfg, target_l, model_profile="deepseek_v41"
+            )
+            rtc = trunc_hf.text_config
+            assert rtc.num_hidden_layers == target_l
+            assert len(rtc.compress_ratios) == target_l
+            assert set(rtc.kv_source_layer_ids) <= set(rtc.index_source_layer_ids)
+            assert trunc_hf.compress_ratios == rtc.compress_ratios
+            assert trunc_hf.kv_source_layer_ids == rtc.kv_source_layer_ids
+            assert trunc_hf.index_source_layer_ids == rtc.index_source_layer_ids
+            assert trunc_hf.candidate_source_layer_id == rtc.candidate_source_layer_id
+
+            with no_init_weights(), init_empty_weights():
+                model = DeepseekV41Model(trunc_hf)
+            assert len(model.layers) == target_l
+
+            # Verify sequential KV/index ratio consistency across every layer (matching forward).
+            active_kv_ratio: int | None = None
+            active_idx_ratio: int | None = None
+            cand_produced = False
+            saw_cand_src = False
+            saw_cand_use = False
+            saw_r2_wgate = False
+            for idx, layer in enumerate(model.layers):
+                attn = layer.attn
+                ratio = attn.compress_ratio
+                if ratio > 0:
+                    if attn.is_kv_source:
+                        assert attn.compressor is not None
+                        active_kv_ratio = ratio
+                        if ratio >= 2:
+                            assert attn.compressor.wgate is not None
+                            saw_r2_wgate = True
+                    if attn.is_index_source:
+                        assert attn.indexer is not None
+                        assert active_kv_ratio == ratio
+                        active_idx_ratio = ratio
+                        if attn.indexer.is_candidate_source:
+                            cand_produced = True
+                            saw_cand_src = True
+                        if attn.indexer.uses_candidates:
+                            assert cand_produced
+                            saw_cand_use = True
+                    assert active_kv_ratio == ratio
+                    assert active_idx_ratio == ratio
+
+            if target_l in (4, 6):
+                assert set(rtc.compress_ratios) == {0, 2, 1}
+                assert saw_r2_wgate is True
+                assert saw_cand_src is True
+                assert saw_cand_use is True
+
+            flops_info = bench.compute_active_flops_per_token(
+                trunc_hf.to_dict(), 4096
+            )
+            assert flops_info["effective_flops_per_token"] > prev_flops
+            prev_flops = float(flops_info["effective_flops_per_token"])
+
+
+class TestGemma4ShallowPerLayerConfigRemap:
+    def test_gemma4_shallow_truncation_remaps_per_layer_config_by_layer_type(self) -> None:
+        """Gemma 4 shallow truncation must remap original full_attention per_layer_config entries."""
+        full_cfg = _make_full_geometry_gemma4_hf_config()
+        full_dict = full_cfg.to_dict()
+        orig_plc = full_dict["text_config"]["per_layer_config"]
+        assert set(orig_plc.keys()) == {"05", "11", "17", "23", "29"}
+        assert orig_plc["05"]["num_key_value_heads"] == 2
+        assert orig_plc["05"]["head_dim"] == 512
+
+        # Dict-level truncation maps original '05' full_attention entry onto new '03'.
+        trunc_dict = bench.truncate_model_config_for_shallow_layers(
+            full_dict, 4, model_profile="gemma4"
+        )
+        tc4 = trunc_dict["text_config"]
+        assert tc4["layer_types"] == [
+            "sliding_attention",
+            "sliding_attention",
+            "sliding_attention",
+            "full_attention",
+        ]
+        assert set(tc4["per_layer_config"].keys()) == {"03"}
+        assert tc4["per_layer_config"]["03"]["num_key_value_heads"] == 2
+        assert tc4["per_layer_config"]["03"]["head_dim"] == 512
+
+        # Real Gemma4Config round-trip preserves layer 3 (head_dim=512, kv_heads=2, k_eq_v=True)
+        # and sliding layers 0..2 (head_dim=256, kv_heads=8).
+        trunc_hf = bench._truncate_hf_config_for_shallow_layers(
+            full_cfg, 4, model_profile="gemma4"
+        )
+        assert trunc_hf.text_config.num_hidden_layers == 4
+        assert trunc_hf.text_config.per_layer_config[3].num_key_value_heads == 2
+        assert trunc_hf.text_config.per_layer_config[3].head_dim == 512
+        assert trunc_hf.text_config.per_layer_config[3].attention_k_eq_v is True
+        for sliding_idx in (0, 1, 2):
+            assert trunc_hf.text_config.per_layer_config[sliding_idx].num_key_value_heads == 8
+            assert trunc_hf.text_config.per_layer_config[sliding_idx].head_dim == 256
+
+        # R3-P1-19: Gemma 4 config omitting explicit layer_types still materializes
+        # truncated layer_types and remaps per_layer_config['05'] -> '03'.
+        no_lt_dict = copy.deepcopy(full_dict)
+        no_lt_dict["text_config"].pop("layer_types", None)
+        trunc_no_lt = bench.truncate_model_config_for_shallow_layers(
+            no_lt_dict, 4, model_profile="gemma4"
+        )
+        tc_no_lt = trunc_no_lt["text_config"]
+        assert tc_no_lt["layer_types"] == [
+            "sliding_attention",
+            "sliding_attention",
+            "sliding_attention",
+            "full_attention",
+        ]
+        assert set(tc_no_lt["per_layer_config"].keys()) == {"03"}
+        assert tc_no_lt["per_layer_config"]["03"]["num_key_value_heads"] == 2
+        assert tc_no_lt["per_layer_config"]["03"]["head_dim"] == 512

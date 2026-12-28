@@ -844,10 +844,13 @@ def build_vllm_engine_plan(
 
     if arm == "invariant":
         if model_profile == "qwen35":
+            from invariant_kernel.integrations.vllm.qwen3_5.cache_config import (
+                supports_mamba_cache_mode,
+            )
+
             engine_kwargs.update(
                 {
                     "block_size": 128,
-                    "mamba_cache_mode": "align",
                     "mamba_ssm_cache_dtype": "float32",
                     "prefix_match_unit": 128,
                     "compilation_config": qwen35_invariant_compilation_config(
@@ -856,6 +859,8 @@ def build_vllm_engine_plan(
                     ),
                 }
             )
+            if supports_mamba_cache_mode():
+                engine_kwargs["mamba_cache_mode"] = "align"
             if multimodal:
                 engine_kwargs["mm_device_do_normalize"] = False
             runtime_env.update(

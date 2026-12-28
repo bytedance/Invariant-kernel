@@ -1,0 +1,280 @@
+# Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
+# SPDX-License-Identifier: MIT
+
+# Inkling-2-Small (594B-A19B MoE + Hybrid 40L SWA / 8L Global Attention + ShortConv + Block AttnRes + ViT)
+# kernel benchmark campaign.
+# Launch:
+#   .venv/bin/python -m tools.kernel_benchmark campaign --config tools/kernel_benchmark/campaigns/inkling2.toml [--tier fast|full] [--canary-plus1]
+# Paths are local execution settings, not public requirements. Relative results_dir is under repo_root (auto-resolved from checkout).
+
+[campaign]
+name = "inkling2_small_594b"
+tier = "full"
+runs_dir = "${KBENCH_ROOT}/inkling2/runs"
+manifests_dir = "${KBENCH_ROOT}/inkling2/manifests"
+artifact_dir = "${KBENCH_ROOT}/inkling2/artifacts"
+results_dir = "results/kernel_benchmark/inkling2"
+cache_dir = "${KBENCH_ROOT}/inkling2/cache"
+log_dir = "${KBENCH_ROOT}/inkling2/logs"
+cell_timeout_s = 7200
+live_window_s = 1800
+max_retries = 1
+retry_statuses = ["gpu_contended", "timeout"]
+retry_errors = ["need at least three finite positive device samples"]
+gpu_wait_s = 30
+aa_expect = "unresolved"
+aa_band = [0.985, 1.015]
+known_2x_band = [0.475, 0.525]
+fast_adaptive_rounds = 1
+fast_adaptive_band = [0.97, 1.03]
+fast_adaptive_ci_width = 0.015
+fast_max_rounds = 6
+
+[env.golden]
+python = "${KBENCH_ROOT}/rl_v32/bin/python"
+imports = ["torch", "triton", "cutlass.cute", "quack.gemm_interface"]
+build = [
+  "export UV_PROJECT_ENVIRONMENT=${KBENCH_ROOT}/rl_v32 UV_CACHE_DIR=${KBENCH_ROOT}/uv-cache",
+  "cd <invariant-kernel checkout> && uv sync --frozen --extra kernels --extra training --extra rollout --extra rl --extra veomni --extra test --no-install-package deep-gemm --python 3.12",
+]
+
+[env.liger]
+python = "${KBENCH_ROOT}/rl_v32/bin/python"
+imports = ["torch", "triton", "liger_kernel.ops.rms_norm", "liger_kernel.ops.cross_entropy", "quack.rmsnorm", "quack.cross_entropy"]
+build = [
+  "export UV_PROJECT_ENVIRONMENT=${KBENCH_ROOT}/rl_v32 UV_CACHE_DIR=${KBENCH_ROOT}/uv-cache",
+  "cd <invariant-kernel checkout> && uv sync --frozen --extra kernels --extra training --extra rollout --extra rl --extra veomni --extra test --no-install-package deep-gemm --python 3.12",
+]
+
+[env.deepgemm]
+python = "${KBENCH_ROOT}/rl_v32/bin/python"
+imports = ["torch", "triton", "deep_gemm", "cutlass.cute", "quack.gemm_interface"]
+build = [
+  "bash tools/kernel_benchmark/campaigns/deepgemm-env-build.sh",
+]
+
+[env.sonicmoe]
+python = "${KBENCH_ROOT}/sonicmoe/bin/python"
+imports = ["torch", "triton", "cutlass.cute", "quack.gemm_interface", "sonicmoe.functional"]
+build = [
+  "# Optional external SonicMoE baseline venv (Python 3.12 + rl_v32 pins + sonic-moe @ 7396f3e6; isolated from rl_v32 because sonicmoe mutates quack configs on import).",
+]
+
+[env.rl_v32]
+python = "${KBENCH_ROOT}/rl_v32/bin/python"
+imports = ["torch", "triton", "cutlass.cute", "deep_gemm", "liger_kernel.ops.rms_norm", "liger_kernel.ops.cross_entropy", "quack.rmsnorm", "quack.cross_entropy"]
+build = [
+  "export UV_PROJECT_ENVIRONMENT=${KBENCH_ROOT}/rl_v32 UV_CACHE_DIR=${KBENCH_ROOT}/uv-cache",
+  "cd <invariant-kernel checkout> && uv sync --frozen --extra kernels --extra training --extra rollout --extra rl --extra veomni --extra test --no-install-package deep-gemm --python 3.12",
+]
+
+[env.flashinfer]
+python = "${KBENCH_ROOT}/rl_v32/bin/python"
+imports = ["torch", "triton", "cutlass.cute", "flashinfer.decode", "flashinfer.fused_moe"]
+build = [
+  "export UV_PROJECT_ENVIRONMENT=${KBENCH_ROOT}/rl_v32 UV_CACHE_DIR=${KBENCH_ROOT}/uv-cache",
+  "cd <invariant-kernel checkout> && uv sync --frozen --extra kernels --extra training --extra rollout --extra rl --extra veomni --extra test --no-install-package deep-gemm --python 3.12",
+]
+
+[env.vllm]
+python = "${KBENCH_ROOT}/rl_v32/bin/python"
+imports = ["torch", "triton", "vllm._custom_ops"]
+build = [
+  "bash tools/init_rl_node.sh --help  # Unified Python 3.12 runtime environment.",
+]
+
+# Enabled family (`inkling2_rms_norm`) runs in `[env.rl_v32]` and is registered in
+# `tools/kernel_benchmark/registry.py`. Remaining Inkling-2-Small custom families stay
+# `enabled = false` until their dedicated OSS baseline adapters are wired.
+
+[[family]]
+name = "inkling2_rms_norm"
+family = "rms_norm"
+model = "inkling2"
+enabled = true
+candidate_env = "rl_v32"
+baseline_env = "rl_v32"
+baseline = "liger_rms"
+baselines = ["liger_rms", "quack_rms"]
+baseline_name = "Liger-Kernel / Dao-AILab QuACK"
+baseline_package = "liger-kernel"
+concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 320, 384, 512]
+runs_dir = "${KBENCH_ROOT}/inkling2/runs/rms_norm"
+manifests_dir = "${KBENCH_ROOT}/inkling2/manifests/rms_norm"
+results_dir = "results/kernel_benchmark/inkling2/rms_norm"
+tier = "full"
+rounds = "auto"
+max_output_bytes = 17179869184
+controls = ["aa", "known_2x"]
+controls_first = true
+
+[[family]]
+name = "inkling2_swa_attention"
+family = "sliding_attention"
+model = "inkling2"
+enabled = false
+candidate_env = "flashinfer"
+baseline_env = "flashinfer"
+baseline = "flex_inkling2_swa"
+baseline_name = "FlexAttention / Triton SWA (40L, W=1024, 48Q/8KV GQA=6, D=128, d_rel=16, rel_extent=1024, sinks+gate)"
+baseline_package = "torch"
+runs_dir = "${KBENCH_ROOT}/inkling2/runs/swa_attention"
+manifests_dir = "${KBENCH_ROOT}/inkling2/manifests/swa_attention"
+results_dir = "results/kernel_benchmark/inkling2/swa_attention"
+tier = "full"
+rounds = "auto"
+max_output_bytes = 17179869184
+controls = ["aa", "known_2x"]
+controls_first = true
+
+[[family]]
+name = "inkling2_full_attention"
+family = "attention"
+model = "inkling2"
+enabled = false
+candidate_env = "flashinfer"
+baseline_env = "flashinfer"
+baseline = "flex_inkling2_full"
+baseline_name = "FlexAttention / Triton Global Full Attention (8L, 48Q/8KV GQA=6, D=128, d_rel=16, tau n_floor=8192)"
+baseline_package = "torch"
+runs_dir = "${KBENCH_ROOT}/inkling2/runs/full_attention"
+manifests_dir = "${KBENCH_ROOT}/inkling2/manifests/full_attention"
+results_dir = "results/kernel_benchmark/inkling2/full_attention"
+tier = "full"
+rounds = "auto"
+max_output_bytes = 17179869184
+controls = ["aa", "known_2x"]
+controls_first = true
+
+[[family]]
+name = "inkling2_sconv"
+family = "sconv"
+model = "inkling2"
+enabled = false
+candidate_env = "rl_v32"
+baseline_env = "rl_v32"
+baseline = "causal_conv1d_sconv"
+baseline_name = "causal_conv1d / PyTorch ShortConv (static + dynamic k=4, C=1024/4608)"
+baseline_package = "torch"
+runs_dir = "${KBENCH_ROOT}/inkling2/runs/sconv"
+manifests_dir = "${KBENCH_ROOT}/inkling2/manifests/sconv"
+results_dir = "results/kernel_benchmark/inkling2/sconv"
+tier = "full"
+rounds = "auto"
+max_output_bytes = 17179869184
+controls = ["aa", "known_2x"]
+controls_first = true
+
+[[family]]
+name = "inkling2_attn_res"
+family = "attn_res"
+model = "inkling2"
+enabled = false
+candidate_env = "rl_v32"
+baseline_env = "rl_v32"
+baseline = "torch_attn_res"
+baseline_name = "PyTorch Block AttnRes (N<=9, H=4608, fused RMSNorm)"
+baseline_package = "torch"
+runs_dir = "${KBENCH_ROOT}/inkling2/runs/attn_res"
+manifests_dir = "${KBENCH_ROOT}/inkling2/manifests/attn_res"
+results_dir = "results/kernel_benchmark/inkling2/attn_res"
+tier = "full"
+rounds = "auto"
+max_output_bytes = 17179869184
+controls = ["aa", "known_2x"]
+controls_first = true
+
+[[family]]
+name = "inkling2_moe_route"
+family = "moe_route"
+model = "inkling2"
+enabled = false
+candidate_env = "rl_v32"
+baseline_env = "rl_v32"
+baseline = "torch_inkling2_route"
+baseline_name = "PyTorch Router (E=384, H=4608, K=8 sigmoid+bias log-space _sum8)"
+baseline_package = "torch"
+runs_dir = "${KBENCH_ROOT}/inkling2/runs/moe_route"
+manifests_dir = "${KBENCH_ROOT}/inkling2/manifests/moe_route"
+results_dir = "results/kernel_benchmark/inkling2/moe_route"
+tier = "full"
+rounds = "auto"
+max_output_bytes = 17179869184
+controls = ["aa", "known_2x"]
+controls_first = true
+
+[[family]]
+name = "inkling2_moe"
+family = "moe"
+model = "inkling2"
+enabled = false
+candidate_env = "deepgemm"
+baseline_env = "deepgemm"
+baseline = "sonic_moe"
+baseline_name = "SonicMoE / FlashInfer TRTLLM MoE (E=384, E_local=48, K=8, H=4608, I=2304, SiTU gate_cap=4/up_cap=25)"
+baseline_package = "sonic-moe"
+runs_dir = "${KBENCH_ROOT}/inkling2/runs/moe"
+manifests_dir = "${KBENCH_ROOT}/inkling2/manifests/moe"
+results_dir = "results/kernel_benchmark/inkling2/moe"
+tier = "full"
+rounds = "auto"
+max_output_bytes = 17179869184
+controls = ["aa", "known_2x"]
+controls_first = true
+
+[[family]]
+name = "inkling2_linear"
+family = "linear"
+model = "inkling2"
+enabled = false
+candidate_env = "deepgemm"
+baseline_env = "deepgemm"
+baseline = "cublas_linear"
+baseline_name = "cuBLAS / DeepGEMM Dense BF16 Linears (H=4608 q/k/v/r/gate/o/wr_du)"
+baseline_package = "torch"
+runs_dir = "${KBENCH_ROOT}/inkling2/runs/linear"
+manifests_dir = "${KBENCH_ROOT}/inkling2/manifests/linear"
+results_dir = "results/kernel_benchmark/inkling2/linear"
+tier = "full"
+rounds = "auto"
+max_output_bytes = 17179869184
+controls = ["aa", "known_2x"]
+controls_first = true
+
+[[family]]
+name = "inkling2_vision"
+family = "vision"
+model = "inkling2"
+enabled = false
+candidate_env = "rl_v32"
+baseline_env = "rl_v32"
+baseline = "torch_inkling2_vit"
+baseline_name = "PyTorch Frozen Perception Encoder ViT (23L, H=1024, 16H, D=64, 2x2 merge)"
+baseline_package = "torch"
+runs_dir = "${KBENCH_ROOT}/inkling2/runs/vision"
+manifests_dir = "${KBENCH_ROOT}/inkling2/manifests/vision"
+results_dir = "results/kernel_benchmark/inkling2/vision"
+tier = "full"
+rounds = "auto"
+max_output_bytes = 17179869184
+controls = ["aa", "known_2x"]
+controls_first = true
+
+[[family]]
+name = "inkling2_selected_head"
+family = "selected_head"
+model = "inkling2"
+enabled = false
+candidate_env = "rl_v32"
+baseline_env = "rl_v32"
+baseline = "liger_fused_ce"
+baseline_name = "Liger-Kernel / QuACK Fused CE (V=200058, H=4608, FP32 softcap=30.0)"
+baseline_package = "liger-kernel"
+runs_dir = "${KBENCH_ROOT}/inkling2/runs/selected_head"
+manifests_dir = "${KBENCH_ROOT}/inkling2/manifests/selected_head"
+results_dir = "results/kernel_benchmark/inkling2/selected_head"
+tier = "full"
+rounds = "auto"
+max_output_bytes = 17179869184
+controls = ["aa", "known_2x"]
+controls_first = true

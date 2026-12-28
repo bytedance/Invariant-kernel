@@ -535,8 +535,15 @@ class TestCheckpointDetectionAndDryRun:
         assert bms["geo3k_test"]["multimodal"] is True
         assert bms["geo3k_test"]["engine_kwargs"]["mm_device_do_normalize"] is False
         assert bms["geo3k_test"]["engine_kwargs"]["mm_processor_cache_gb"] == 0
+        from invariant_kernel.integrations.vllm.qwen3_5.cache_config import (
+            supports_mamba_cache_mode,
+        )
+
         assert bms["aime24"]["engine_kwargs"]["block_size"] == 128
-        assert bms["aime24"]["engine_kwargs"]["mamba_cache_mode"] == "align"
+        if supports_mamba_cache_mode():
+            assert bms["aime24"]["engine_kwargs"]["mamba_cache_mode"] == "align"
+        else:
+            assert "mamba_cache_mode" not in bms["aime24"]["engine_kwargs"]
         assert bms["aime24"]["runtime_env"]["VLLM_BATCH_INVARIANT"] == "1"
         assert bms["aime24"]["runtime_env"]["VLLM_PLUGINS"] == "invariant_kernel"
         assert bms["aime24"]["runtime_env"]["VLLM_WORKER_MULTIPROC_METHOD"] == "spawn"

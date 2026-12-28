@@ -737,7 +737,7 @@ def test_leaf_campaign_dry_run_and_run(monkeypatch, tmp_path, family, controls):
         return {"returncode": 0, "timed_out": False}
 
     host = camp.Host(execute=execute, smi=lambda: {0: [], 1: []}, sleep=lambda s: None, now=lambda: clock[0],
-                     revision=lambda repo: "rev", run_command=lambda *a, **k: (0, ""))
+                     revision=lambda repo: "rev", run_command=lambda *a, **k: (0, ""), environ={})
     path = leaf_toml(tmp_path, family)
     args = lambda **kw: argparse.Namespace(**{**dict(config=str(path), family=None, gpus=None, dry_run=False, controls_only=False,
                                                     report_only=False, report_output=None, accept_pin_changes=False), **kw})
@@ -1475,7 +1475,7 @@ def test_attention_campaign_dry_run_without_gpu_and_run(monkeypatch, tmp_path):
         return {"returncode": 0, "timed_out": False}
 
     host = camp.Host(execute=execute, smi=lambda: {0: [], 1: []}, sleep=lambda s: None, now=lambda: clock[0],
-                     revision=lambda repo: "rev", run_command=lambda *a, **k: (0, ""))
+                     revision=lambda repo: "rev", run_command=lambda *a, **k: (0, ""), environ={})
     path = attention_toml(tmp_path, 'lengths = [1024, 16384]\nconcurrencies = [1, 128]\nkv_lengths = [512, 131072]')
     args = lambda **kw: argparse.Namespace(**{**dict(config=str(path), family=None, gpus=None, dry_run=False, controls_only=False,
                                                     report_only=False, report_output=None, accept_pin_changes=False), **kw})

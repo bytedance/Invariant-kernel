@@ -5,15 +5,15 @@
 # Turnkey 1-command pure-VeOmni RL experiment suite runner (default 4 active arms:
 # native_veomni, invariant_veomni, native_veomni_tis, native_veomni_sc; plus opt-in
 # FP8 W8A8 arm via --arms):
-#   Arm 1:     native_veomni        (stock vLLM 0.32.0 + VeOmni 0.1.12 native kernels)
+#   Arm 1:     native_veomni        (stock vLLM 0.35.0 + VeOmni 0.1.15 native kernels)
 #   Arm 2:     invariant_veomni     (batch-invariant SM100 vLLM + VeOmni)
 #   Arm 2-FP8: invariant_veomni_fp8 (SM100 FP8 W8A8 batch-invariant VeOmni + vLLM)
 #   Arm 3:     native_veomni_tis    (native VeOmni + Token-TIS rollout correction)
 #   Arm 4:     native_veomni_sc     (native VeOmni + Score Centering, Top-K=128)
 #
 # Supported models: qwen35 (1x8 B200), qwen4_35b (1x8 B200), qwen38 (4x8 B200 Ray cluster),
-# glm5 (8x8 B200 Ray cluster).
-# Gemma 4 is intentionally excluded (VeOmni 0.1.12 does not support gemma4),
+# glm5 (8x8 B200 Ray cluster), inkling2 (4x8 B200 Ray cluster), deepseek_v41 (4x8 B200 Ray cluster).
+# Gemma 4 is intentionally excluded (VeOmni 0.1.15 does not support gemma4),
 # and no HF-backend baseline arm is included.
 
 set -euo pipefail
@@ -47,7 +47,7 @@ Turnkey pure-VeOmni RL experiment runner (default 4 active arms: native_veomni,
 invariant_veomni, native_veomni_tis, native_veomni_sc; opt-in: invariant_veomni_fp8).
 
 Required / core options:
-  --model <qwen35|qwen38|qwen4_35b|glm5>
+  --model <qwen35|qwen38|qwen4_35b|glm5|inkling2|deepseek_v41>
                               Target model (default: qwen35; gemma4 unsupported by VeOmni)
   --dataset <geo3k|dapo|dapo17k|mmr1|mmr1_rl>
                               Target RL dataset (default: geo3k)
@@ -202,14 +202,14 @@ while (($#)); do
   esac
 done
 
-# Validate model (pure-VeOmni suite supports qwen35, qwen38, qwen4_35b, and glm5).
+# Validate model (pure-VeOmni suite supports qwen35, qwen38, qwen4_35b, glm5, inkling2, and deepseek_v41).
 case "$model" in
-  qwen35|qwen38|qwen4_35b|glm5) ;;
+  qwen35|qwen38|qwen4_35b|glm5|inkling2|deepseek_v41) ;;
   gemma4)
-    die "unsupported --model 'gemma4': VeOmni 0.1.12 does not support gemma4; pure-VeOmni suite supports only qwen35, qwen38, qwen4_35b, and glm5"
+    die "unsupported --model 'gemma4': VeOmni does not support gemma4; pure-VeOmni suite supports only qwen35, qwen38, qwen4_35b, glm5, inkling2, and deepseek_v41"
     ;;
   *)
-    die "unsupported --model '$model' (expected: qwen35, qwen38, qwen4_35b, glm5)"
+    die "unsupported --model '$model' (expected: qwen35, qwen38, qwen4_35b, glm5, inkling2, deepseek_v41)"
     ;;
 esac
 
@@ -264,10 +264,12 @@ datasets_root="$(realpath -m "$datasets_root")"
 output_root="$(realpath -m "$output_root")"
 
 case "$model" in
-  qwen35)    model_dir_name="Qwen3.5-35B-A3B" ;;
-  qwen38)    model_dir_name="Qwen3.8-Flash-Next" ;;
-  qwen4_35b) model_dir_name="Qwen4-35B-A3B" ;;
-  glm5)      model_dir_name="GLM-5.3-BF16" ;;
+  qwen35)       model_dir_name="Qwen3.5-35B-A3B" ;;
+  qwen38)       model_dir_name="Qwen3.8-Flash-Next" ;;
+  qwen4_35b)    model_dir_name="Qwen4-35B-A3B" ;;
+  glm5)         model_dir_name="GLM-5.3-BF16" ;;
+  inkling2)     model_dir_name="Inkling-2-Small-MXFP8" ;;
+  deepseek_v41) model_dir_name="DeepSeek-V4.1-Flash-1214" ;;
 esac
 model_dir="$models_root/$model_dir_name"
 dataset_dir="$datasets_root/$init_dataset"
@@ -293,6 +295,24 @@ case "${model}:${dataset_tag}" in
     ;;
   glm5:geo3k|glm5:mmr1_rl)
     die "unsupported model/dataset combination 'glm5:${dataset_tag}' (GLM-5.3 is text-only; use --dataset dapo or dapo17k)"
+    ;;
+  inkling2:geo3k)
+    recipe_rel="configs/rl/recipes/inkling2_small_geo3k_fp8_32gpu.yaml"
+    ;;
+  inkling2:dapo)
+    recipe_rel="configs/rl/recipes/inkling2_small_dapo_fp8_32gpu.yaml"
+    ;;
+  inkling2:mmr1_rl)
+    die "unsupported model/dataset combination 'inkling2:mmr1_rl' (no inkling2_mmr1_rl recipe)"
+    ;;
+  deepseek_v41:geo3k)
+    recipe_rel="configs/rl/recipes/deepseek_v41_geo3k_fp8_32gpu.yaml"
+    ;;
+  deepseek_v41:dapo)
+    recipe_rel="configs/rl/recipes/deepseek_v41_dapo_fp8_32gpu.yaml"
+    ;;
+  deepseek_v41:mmr1_rl)
+    die "unsupported model/dataset combination 'deepseek_v41:mmr1_rl' (no deepseek_v41_mmr1_rl recipe)"
     ;;
 esac
 recipe_path="$repo_root/$recipe_rel"

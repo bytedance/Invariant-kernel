@@ -133,7 +133,8 @@ def apply_cache_env(
         paths.aot_dir.mkdir(parents=True, exist_ok=True)
     applied: dict[str, str] = {}
     for key, default_val in paths.env_vars.items():
-        if force_cache_root or not os.environ.get(key):
+        force = force_cache_root or (force_aot_dir and key == "XDG_CACHE_HOME")
+        if force or not os.environ.get(key):
             os.environ[key] = default_val
         applied[key] = os.environ[key]
         if create_dirs and (key == "XDG_CACHE_HOME" or key.endswith(("_DIR", "_PATH", "_ROOT"))):
@@ -794,7 +795,9 @@ def _precompile_qwen35_moe(device: Any, *, forward_only: bool) -> dict[str, Any]
     _ = sm100_cast_expert_weights_bf16(w13[:4].float().contiguous(), w2[:4].float().contiguous())
     del x64, scalar_out, gate64, up64
 
-    fwd_ms = (1, 64, 512, 2048, 4096, 8192, 32768)
+    # Cover every reachable gemma4_sort_v2_scan_cu_kernel BLOCK_T constexpr (2, 4, 8, 16, 32)
+    # at tpb=64 (m<=2048) plus the large-M tpb=128 schedule (m>=4096).
+    fwd_ms = (1, 64, 256, 512, 1024, 2048, 4096, 8192, 32768)
     for m in fwd_ms:
         x = _bf16_randn(device, (m, h), scale=0.02)
         ids, weights = _make_moe_routes(device, m, e, k)
@@ -850,7 +853,10 @@ def _precompile_qwen35_fp8(device: Any, *, forward_only: bool) -> dict[str, Any]
         qwen35_fp8_complete_moe_parts,
     )
 
-    sm100_fp8_linear_cute_prepare(device)
+    if forward_only:
+        sm100_fp8_linear_cute_prepare(device, forward_only=True)
+    else:
+        sm100_fp8_linear_cute_prepare(device)
     sm100_fp8_small_m_cute_prepare(device)
     _get_sm100_act_quant_packed_runner()
     for in_f32 in ((False,) if forward_only else (False, True)):
@@ -1751,7 +1757,7 @@ def _qwen4_profile(slug: str) -> _Qwen4PrecompileProfile:
                 (12288, h), (9856, h), (8192, h), (4096, h), (10240, h), (2048, h), (512, h), (h, 4096), (h, 512),
             ),
             vision_tp=2,
-            moe_fwd_ms=(1, 64, 512, 2048, 4096, 8192, 32768),
+            moe_fwd_ms=(1, 64, 256, 512, 1024, 2048, 4096, 8192, 32768),
             moe_bwd_ms=(1024, 2048, 4096, 8192, 16384),
             q4_dg_shapes=(
                 (12288, h), (8192, h), (4096, h), (64, h), (32, h), (9856, h), (640, h),
@@ -2185,7 +2191,10 @@ def _precompile_qwen38_fp8(
 
     p = profile or _qwen4_profile("qwen38")
     is_q4 = p.slug == "qwen4_35b"
-    sm100_fp8_linear_cute_prepare(device)
+    if forward_only:
+        sm100_fp8_linear_cute_prepare(device, forward_only=True)
+    else:
+        sm100_fp8_linear_cute_prepare(device)
     sm100_fp8_small_m_cute_prepare(device)
     if not is_q4:
         from invariant_kernel.kernels.common.moe.ep_all2all import (
@@ -3108,6 +3117,7 @@ def _precompile_glm5_linear(device: Any, *, forward_only: bool) -> dict[str, Any
         sm100_fp8_linear_forward,
     )
     from invariant_kernel.kernels.common.fp8.quant import (
+        FP8_BWD_SCALE_FLOOR,
         _get_sm100_act_quant_packed_runner,
         _get_sm100_weight_quant_runner,
         fp8_quantize_weight_128x128,
@@ -3122,7 +3132,7 @@ def _precompile_glm5_linear(device: Any, *, forward_only: bool) -> dict[str, Any
         allow_vllm_vendored=True,
         require_bf16_gemm_nt=True,
     )
-    sm100_fp8_linear_cute_prepare(device)
+    sm100_fp8_linear_cute_prepare(device, forward_only=forward_only)
     sm100_fp8_tp_tree_cute_prepare(
         device,
         tp_sizes=(2, 4, 8),
@@ -3151,6 +3161,8 @@ def _precompile_glm5_linear(device: Any, *, forward_only: bool) -> dict[str, Any
         del x, w, out
 
     _get_sm100_act_quant_packed_runner()
+    if not forward_only:
+        _get_sm100_act_quant_packed_runner(amax_floor=FP8_BWD_SCALE_FLOOR)
     for in_f32 in ((False,) if forward_only else (False, True)):
         _get_sm100_weight_quant_runner(in_f32)
     _get_sm100_weight_quant_runner(False, use_256ld=True)
@@ -3224,12 +3236,20 @@ def _precompile_glm5_moe(device: Any, *, forward_only: bool) -> dict[str, Any]:
         sm100_fp8_swiglu_moe_forward,
         sm100_fp8_swiglu_moe_forward_routed,
     )
-    from invariant_kernel.kernels.common.fp8.quant import fp8_quantize_weight_128x128
+    from invariant_kernel.kernels.common.fp8.moe_backward import (
+        sm100_fp8_moe_backward_cute_prepare,
+    )
+    from invariant_kernel.kernels.common.fp8.quant import (
+        FP8_BWD_SCALE_FLOOR,
+        fp8_quantize_weight_128x128,
+    )
     from invariant_kernel.kernels.common.fp8.small_m_cute import (
         sm100_fp8_small_m_cute_prepare,
     )
     from invariant_kernel.kernels.common.moe.ep_all2all import (
+        _get_sm100_ep_remote_leaf_reduce_k8_runner,
         _get_sm100_ep_stream_runner,
+        _get_sm100_ep_wait_admit_runner,
         _get_sm100_fp8_ep_gather_prequant_a1_runner,
         _get_sm100_fp8_ep_quant_pack_local_runner,
         _get_sm100_fp8_ep_quant_scatter_a1_runner,
@@ -3255,9 +3275,14 @@ def _precompile_glm5_moe(device: Any, *, forward_only: bool) -> dict[str, Any]:
     _patch_quack_sm100()
     for has_src_idx in (False, True):
         _get_sm100_ep_stream_runner(has_src_idx)
+    for lpr in (1, 2):
+        _get_sm100_ep_remote_leaf_reduce_k8_runner(lpr)
+    _get_sm100_ep_wait_admit_runner()
     _get_sm100_fp8_ep_swiglu_quant_runner()
     _get_sm100_fp8_ep_quant_scatter_a1_runner()
     _get_sm100_fp8_ep_quant_pack_local_runner()
+    if not forward_only:
+        _get_sm100_fp8_ep_quant_pack_local_runner(amax_floor=FP8_BWD_SCALE_FLOOR)
     _get_sm100_fp8_ep_gather_prequant_a1_runner()
 
     h = GLM5_HIDDEN_SIZE  # 6144
@@ -3287,7 +3312,10 @@ def _precompile_glm5_moe(device: Any, *, forward_only: bool) -> dict[str, Any]:
     w2 = _bf16_randn(device, (local_e, h, inter), scale=0.02)
     _ = sm100_cast_expert_weights_bf16(w13[:4].float().contiguous(), w2[:4].float().contiguous())
 
-    fwd_ms = (1, 64, 512, 2048)
+    # Cover every reachable gemma4_sort_v2_scan_cu_kernel BLOCK_T constexpr
+    # (2, 4, 8, 16, 32) at tpb=64 (m<=2048: n_tiles=1, 4, 8, 16, 32) plus the
+    # large-M tpb=128 schedule (m=4096 > 2048) used during batched prefill.
+    fwd_ms = (1, 64, 256, 512, 1024, 2048, 4096)
     for m in fwd_ms:
         x = _bf16_randn(device, (m, h), scale=0.02)
         ids, weights = _make_moe_routes(device, m, local_e, k)
@@ -3313,6 +3341,7 @@ def _precompile_glm5_moe(device: Any, *, forward_only: bool) -> dict[str, Any]:
     _get_swiglu_quant_runner()
     if not forward_only:
         _get_swiglu_quant_fc1_runner()
+        sm100_fp8_moe_backward_cute_prepare(device)
     _get_combine_k8_runner()
 
     w13_q, w13_s = fp8_quantize_weight_128x128(w13, use_ue8m0=True)
@@ -3423,12 +3452,22 @@ def _precompile_glm5_norm_rope(device: Any, *, forward_only: bool) -> dict[str, 
     widths = (6144, 2048, 512)
     for width in widths:
         w = _bf16_randn(device, (width,))
-        for rows in (1, 64, 512):
+        # For width=512, sm100_rms_norm_forward dispatches _sm100_rms_norm_block_2d_direct
+        # across (BLOCK_R=2/4/8, ALIGNED=True/False) and GLM-5 passes both contiguous
+        # tensors and the strided compressed_kv[..., :512] view (row_stride=576).
+        rms_rows = (1, 2, 3, 64, 512, 513, 4096, 4097) if width == 512 else (1, 64, 512)
+        for rows in rms_rows:
             x = _bf16_randn(device, (rows, width))
             _ = sm100_rms_norm_forward(
                 x, w, 1e-5, zero_centered=False, use_rsqrt=True, use_gemma_sum=True
             )
             del x
+            if width == 512:
+                x_kv = _bf16_randn(device, (rows, 576))
+                _ = sm100_rms_norm_forward(
+                    x_kv[..., :512], w, 1e-5, zero_centered=False, use_rsqrt=True, use_gemma_sum=True
+                )
+                del x_kv
         if not forward_only:
             # Warm BOTH BF16 and FP32 master-weight RMSNorm backward (including SM100
             # CuTe rms_norm_cute_bwd for widths 512 and 2048 used in VeOmni FSDP2).
@@ -3531,13 +3570,15 @@ def _precompile_glm5_indexer(device: Any, *, forward_only: bool) -> dict[str, An
     top_k = GLM5_INDEXER_DEFAULT_TOPK
     block_size = 64
 
-    # Warm paged K-cache writer + contiguous prefill/train + paged decode & chunked prefill.
+    # Warm paged K-cache writer (both BLOCK_R=1 for T<32 decode and BLOCK_R=16 for T>=32 prefill)
+    # + contiguous prefill/train + paged decode & chunked prefill.
     n_blocks = 36
     k_cache = torch.zeros((n_blocks, block_size, d_idx), dtype=torch.bfloat16, device=device)
-    k_write = _bf16_randn(device, (64, d_idx), scale=0.02)
-    slots = torch.arange(64, dtype=torch.int32, device=device)
-    glm5_indexer_write_k_cache(k_write, k_cache, slots)
-    del k_write, slots
+    for t_w in (1, 64):
+        k_write = _bf16_randn(device, (t_w, d_idx), scale=0.02)
+        slots = torch.arange(t_w, dtype=torch.int32, device=device)
+        glm5_indexer_write_k_cache(k_write, k_cache, slots)
+        del k_write, slots
 
     for t in (64, 2049):
         q = _bf16_randn(device, (t, h_idx, d_idx), scale=0.02)
@@ -3586,7 +3627,9 @@ def _precompile_glm5_sparse_mla(device: Any, *, forward_only: bool) -> dict[str,
         _BATCHED_PROJ_QUACK_SPECS,
         _get_batched_proj_lean_cute_kernel,
         _get_batched_proj_quack_cute_kernel,
+        _get_sparse_mla_bwd_cute_kernel,
         _get_sparse_mla_cute_kernel,
+        _get_sparse_mla_fp8_recomp_cute_kernel,
         _get_sparse_mla_merge_cute_kernel,
         glm5_mla_absorb_q,
         glm5_mla_project_v,
@@ -3679,6 +3722,8 @@ def _precompile_glm5_sparse_mla(device: Any, *, forward_only: bool) -> dict[str,
     del q_pf, qpe_pf, bt_pf, slens_pf, qsl_pf, topk_pf, base_topk, kv_cache
 
     if not forward_only:
+        _get_sparse_mla_bwd_cute_kernel()
+        _get_sparse_mla_fp8_recomp_cute_kernel()
         t_bwd = 64
         q_nope = _bf16_randn(device, (t_bwd, h, d_nope), scale=0.02, requires_grad=True)
         q_pe = _bf16_randn(device, (t_bwd, h, d_rope), scale=0.02, requires_grad=True)
@@ -3734,6 +3779,1595 @@ def _precompile_glm5_logprob(device: Any, *, forward_only: bool) -> dict[str, An
             for dtype in (torch.bfloat16, torch.float32):
                 logits = torch.randn((rows, vocab_size), dtype=dtype, device=device)
                 _ = selected_logprob_logits_vjp(logits, labels, grad_sel)
+                _ = selected_logprob_logits_vjp_fast(logits, labels, grad_sel)
+                _ = selected_logprob_tempered_vjp_fast(logits, labels, grad_sel, temps)
+                del logits
+            if rows == 4:
+                probs = torch.rand((rows, vocab_size), dtype=torch.float32, device=device)
+                for out_dtype in (torch.bfloat16, torch.float32):
+                    _ = selected_logprob_first_order_vjp(probs, labels, grad_sel, out_dtype)
+                del probs
+            del labels, grad_sel, temps
+
+    aux_metrics = _warm_selected_logprob_aux_suite(
+        device,
+        vocab_size,
+        max_contiguous_4=True,
+        tempered=(False, True),
+        forward_only=forward_only,
+    )
+    return {"vocab_size": vocab_size, "forward_only": forward_only, "aux_metrics": aux_metrics}
+
+
+# ---------------------------------------------------------------------------
+# Inkling-2-Small suites
+# ---------------------------------------------------------------------------
+
+
+def _precompile_inkling2_linear(device: Any, *, forward_only: bool) -> dict[str, Any]:
+    import torch
+
+    from invariant_kernel.kernels.common.dist_p2p import (
+        _get_sm100_p2p_allreduce_runner,
+        launch_tree_reduce,
+    )
+    from invariant_kernel.kernels.common.fp8.linear import (
+        sm100_fp8_linear_cute_prepare,
+        sm100_fp8_linear_forward,
+    )
+    from invariant_kernel.kernels.common.fp8.quant import (
+        FP8_BWD_SCALE_FLOOR,
+        _get_sm100_act_quant_packed_runner,
+        _get_sm100_weight_quant_runner,
+        fp8_quantize_weight_128x128,
+    )
+    from invariant_kernel.kernels.common.fp8.tp_tree_cute import (
+        sm100_fp8_tp_tree_cute_prepare,
+    )
+    from invariant_kernel.integrations.transformers.inkling2.modeling import (
+        _INKLING2_SM100_DISPATCH_BY_NK,
+        _load_inkling2_sm100_deep_gemm,
+    )
+    from invariant_kernel.integrations.vllm.inkling2.attention import (
+        _INKLING2_VLLM_SM100_DISPATCH_BY_NK,
+    )
+    from invariant_kernel.kernels.common.linear.deep_gemm_loader import load_deep_gemm
+    from invariant_kernel.kernels.inkling2.router import precompile_inkling2_router_sm100
+
+    dg = load_deep_gemm(
+        consumer_label="Inkling-2 linear",
+        allow_vllm_vendored=True,
+        require_bf16_gemm_nt=True,
+    )
+    unique_dense_specs, _, _ = _warm_linear_dispatch_tables(
+        device,
+        (
+            *_INKLING2_SM100_DISPATCH_BY_NK.items(),
+            *_INKLING2_VLLM_SM100_DISPATCH_BY_NK.items(),
+        ),
+        _load_inkling2_sm100_deep_gemm,
+        deepgemm_keys=("dg_nk",),
+    )
+    router_aot = precompile_inkling2_router_sm100(device=device, forward_only=forward_only)
+    sm100_fp8_linear_cute_prepare(device, forward_only=forward_only)
+    sm100_fp8_tp_tree_cute_prepare(
+        device,
+        tp_sizes=(2, 4, 8),
+        include_f32_weight=not forward_only,
+    )
+
+    m_probe = 64
+    bf16_shapes: tuple[tuple[int, int], ...] = (
+        (6144, 4608),     # q_proj / gate_attn full (48 * 128)
+        (768, 4608),      # q_proj / gate_attn TP=8; r_proj full (48 * 16)
+        (1024, 4608),     # k_proj / v_proj full (8 * 128)
+        (128, 4608),      # k_proj / v_proj TP=8 (1 * 128)
+        (128, 4608),      # r_proj TP=8 padded 96 -> 128
+        (4608, 6144),     # o_proj full
+        (4608, 768),      # o_proj TP=8 (K_leaf=768, N=4608)
+        (64, 4608),       # wr_du / attn_sink_proj padded 32/48 -> 64
+        (384, 4608),      # MoE router gate (E=384)
+        (200064, 4608),   # lm_head full (64-aligned)
+        (25024, 4608),    # lm_head TP=8 shard (64-aligned)
+    )
+    for n_out, k_in in dict.fromkeys(bf16_shapes):
+        x = _bf16_randn(device, (m_probe, k_in), scale=0.02)
+        w = _bf16_randn(device, (n_out, k_in), scale=0.02)
+        out = torch.empty((m_probe, n_out), dtype=torch.bfloat16, device=device)
+        dg.bf16_gemm_nt(x, w, out, compiled_dims="nk")
+        del x, w, out
+
+    _get_sm100_act_quant_packed_runner()
+    if not forward_only:
+        _get_sm100_act_quant_packed_runner(amax_floor=FP8_BWD_SCALE_FLOOR)
+    for in_f32 in ((False,) if forward_only else (False, True)):
+        _get_sm100_weight_quant_runner(in_f32)
+    _get_sm100_weight_quant_runner(False, use_256ld=True)
+
+    fp8_shapes: tuple[tuple[int, int], ...] = (
+        (6144, 4608),     # q_proj / gate_attn full
+        (1024, 4608),     # k_proj / v_proj full
+        (768, 4608),      # q_proj / gate_attn TP=8
+        (4608, 6144),     # o_proj full
+        (4608, 768),      # o_proj TP=8
+    )
+    for n_out, k_in in fp8_shapes:
+        w = _bf16_randn(device, (n_out, k_in), scale=0.02)
+        w_q, w_s = fp8_quantize_weight_128x128(w, use_ue8m0=True)
+        for m_p in (64, 512):
+            x = _bf16_randn(device, (m_p, k_in), scale=0.02)
+            _ = sm100_fp8_linear_forward(x, w_q, w_s, use_ue8m0=True)
+            del x
+        del w, w_q, w_s
+
+    p2p_ar_world_sizes, p2p_ar_protocols = (8,), (0, 1, 2, 3)
+    p2p_ar_modes = ((False, False), (True, False), (False, True))
+    p2p_ar_variants = 0
+    for ws in p2p_ar_world_sizes:
+        for rank in range(ws):
+            for protocol in p2p_ar_protocols:
+                num_threads = 1024 if protocol == 3 else 512
+                for has_residual, has_pre_addend in p2p_ar_modes:
+                    _get_sm100_p2p_allreduce_runner(
+                        ws,
+                        rank,
+                        num_threads=num_threads,
+                        protocol=protocol,
+                        has_residual=has_residual,
+                        has_pre_addend=has_pre_addend,
+                    )
+                    p2p_ar_variants += 1
+        reduced = torch.empty((64, 4608), dtype=torch.bfloat16, device=device)
+        launch_tree_reduce(_bf16_randn(device, (ws, 64, 4608)), reduced)
+        del reduced
+
+    return {
+        "bf16_deepgemm_shapes": [list(s) for s in bf16_shapes],
+        "bf16_cute_specs": unique_dense_specs,
+        "router_sm100_aot": router_aot,
+        "fp8_linear_shapes": [list(s) for s in fp8_shapes],
+        "p2p_allreduce_world_sizes": list(p2p_ar_world_sizes),
+        "p2p_allreduce_variants": p2p_ar_variants,
+        "forward_only": forward_only,
+    }
+
+
+def _precompile_inkling2_moe(device: Any, *, forward_only: bool) -> dict[str, Any]:
+    import torch
+
+    from invariant_kernel.kernels.common.fp8.moe import (
+        _get_combine_k8_runner,
+        _get_prep_a1_runner,
+        _get_swiglu_quant_fc1_runner,
+        _get_swiglu_quant_runner,
+        sm100_fp8_swiglu_moe_forward,
+        sm100_fp8_swiglu_moe_forward_routed,
+    )
+    from invariant_kernel.kernels.common.fp8.moe_backward import (
+        sm100_fp8_moe_backward_cute_prepare,
+    )
+    from invariant_kernel.kernels.common.fp8.quant import (
+        FP8_BWD_SCALE_FLOOR,
+        fp8_quantize_weight_128x128,
+    )
+    from invariant_kernel.kernels.common.fp8.small_m_cute import (
+        sm100_fp8_small_m_cute_prepare,
+    )
+    from invariant_kernel.kernels.common.moe.ep_all2all import (
+        _get_sm100_ep_remote_leaf_reduce_k8_runner,
+        _get_sm100_ep_stream_runner,
+        _get_sm100_ep_wait_admit_runner,
+        _get_sm100_fp8_ep_gather_prequant_a1_runner,
+        _get_sm100_fp8_ep_quant_pack_local_runner,
+        _get_sm100_fp8_ep_quant_scatter_a1_runner,
+        _get_sm100_fp8_ep_swiglu_quant_runner,
+    )
+    from invariant_kernel.kernels.common.moe.sm100_swiglu import (
+        INKLING2_GATE_SOFTCAP,
+        INKLING2_UP_SOFTCAP,
+        _patch_quack_sm100,
+        sm100_cast_expert_weights_bf16,
+        sm100_swiglu_moe_forward,
+        sm100_swiglu_moe_forward_with_state,
+    )
+    from invariant_kernel.kernels.common.moe.sm100_swiglu_backward import (
+        sm100_swiglu_moe_backward_from_state,
+    )
+    from invariant_kernel.kernels.inkling2.moe import inkling2_moe_forward
+    from invariant_kernel.kernels.inkling2.router import inkling2_moe_router
+
+    _patch_quack_sm100()
+    for has_src_idx in (False, True):
+        _get_sm100_ep_stream_runner(has_src_idx)
+    for lpr in (1, 2):
+        _get_sm100_ep_remote_leaf_reduce_k8_runner(lpr)
+    _get_sm100_ep_wait_admit_runner()
+    _get_sm100_fp8_ep_swiglu_quant_runner()
+    _get_sm100_fp8_ep_swiglu_quant_runner(INKLING2_GATE_SOFTCAP, INKLING2_UP_SOFTCAP)
+    _get_sm100_fp8_ep_quant_scatter_a1_runner()
+    _get_sm100_fp8_ep_quant_pack_local_runner()
+    if not forward_only:
+        _get_sm100_fp8_ep_quant_pack_local_runner(amax_floor=FP8_BWD_SCALE_FLOOR)
+    _get_sm100_fp8_ep_gather_prequant_a1_runner()
+
+    h = 4608
+    inter = 2304
+    num_experts = 384
+    local_e = 48  # EP=8 local shard of E=384
+    k = 8
+
+    # Warm Inkling-2-Small sigmoid+bias log-space router (E=384, H=4608, K=8).
+    router_w = _bf16_randn(device, (num_experts, h), scale=0.02)
+    router_bias = torch.zeros((num_experts,), dtype=torch.float32, device=device)
+    for t in (1, 64, 512):
+        _ = inkling2_moe_router(_bf16_randn(device, (t, h), scale=0.02), router_w, router_bias)
+    del router_w, router_bias
+
+    # BF16 routed MoE (E_local=48, H=4608, I=2304, K=8, SiTU gate_cap=4/up_cap=25).
+    w13 = _bf16_randn(device, (local_e, 2 * inter, h), scale=0.02)
+    w2 = _bf16_randn(device, (local_e, h, inter), scale=0.02)
+    _ = sm100_cast_expert_weights_bf16(w13[:4].float().contiguous(), w2[:4].float().contiguous())
+
+    # Cover every reachable gemma4_sort_v2_scan_cu_kernel BLOCK_T constexpr
+    # (2, 4, 8, 16, 32) at tpb=64 (m<=2048: n_tiles=1, 4, 8, 16, 32) plus the
+    # large-M tpb=128 schedule (m=4096 > 2048) used during batched prefill.
+    fwd_ms = (1, 64, 256, 512, 1024, 2048, 4096)
+    for m in fwd_ms:
+        x = _bf16_randn(device, (m, h), scale=0.02)
+        ids, weights = _make_moe_routes(device, m, local_e, k)
+        _ = inkling2_moe_forward(x, w13, w2, weights, ids, fp8_w8a8=False)
+        _ = sm100_swiglu_moe_forward(x, w13, w2, weights, ids)
+        del x, ids, weights
+
+    bwd_ms: tuple[int, ...] = ()
+    if not forward_only:
+        bwd_ms = (512, 2048)
+        for m in bwd_ms:
+            x = _bf16_randn(device, (m, h), scale=0.02)
+            dy = _bf16_randn(device, (m, h), scale=0.02)
+            ids, weights_f32 = _make_moe_routes(device, m, local_e, k)
+            _, state = sm100_swiglu_moe_forward_with_state(
+                x, w13, w2, weights_f32.to(torch.bfloat16), ids
+            )
+            _warm_swiglu_bwd_needs(
+                state, dy, sm100_swiglu_moe_backward_from_state, include_partial_needs=(m == 2048)
+            )
+            del x, dy, ids, weights_f32, state
+
+    sm100_fp8_small_m_cute_prepare(device)
+    sm100_fp8_small_m_cute_prepare(
+        device,
+        gate_softcap=INKLING2_GATE_SOFTCAP,
+        up_softcap=INKLING2_UP_SOFTCAP,
+    )
+    for use_prequant in (False, True):
+        for sort_mode in (0, 1, 2):
+            _get_prep_a1_runner(use_prequant=use_prequant, sort_mode=sort_mode)
+    _get_swiglu_quant_runner()
+    _get_swiglu_quant_runner(INKLING2_GATE_SOFTCAP, INKLING2_UP_SOFTCAP)
+    if not forward_only:
+        _get_swiglu_quant_fc1_runner()
+        _get_swiglu_quant_fc1_runner(INKLING2_GATE_SOFTCAP, INKLING2_UP_SOFTCAP)
+        sm100_fp8_moe_backward_cute_prepare(
+            device,
+            situ_softcaps=((INKLING2_GATE_SOFTCAP, INKLING2_UP_SOFTCAP),),
+        )
+    _get_combine_k8_runner()
+
+    w13_q, w13_s = fp8_quantize_weight_128x128(w13, use_ue8m0=True)
+    w2_q, w2_s = fp8_quantize_weight_128x128(w2, use_ue8m0=True)
+    del w13, w2
+
+    fp8_moe_ms = (1, 32, 64, 512, 2048)
+    for m in fp8_moe_ms:
+        x = _bf16_randn(device, (m, h), scale=0.02)
+        ids, weights = _make_moe_routes(device, m, local_e, k)
+        _ = inkling2_moe_forward(
+            x,
+            w13_q,
+            w2_q,
+            weights,
+            ids,
+            fp8_w8a8=True,
+            use_ue8m0=True,
+            gate_up_scale=w13_s,
+            down_scale=w2_s,
+        )
+        _ = sm100_fp8_swiglu_moe_forward(x, w13_q, w13_s, w2_q, w2_s, weights, ids, use_ue8m0=True)
+        del x, ids, weights
+    for m in (1, 32, 64):
+        x = _bf16_randn(device, (m, h), scale=0.02)
+        ids_ep, weights_ep = _make_moe_routes(device, m, num_experts, k)
+        _ = sm100_fp8_swiglu_moe_forward(
+            x,
+            w13_q,
+            w13_s,
+            w2_q,
+            w2_s,
+            weights_ep,
+            ids_ep,
+            use_ue8m0=True,
+            expert_offset=0,
+            num_total_experts=num_experts,
+        )
+        del x, ids_ep, weights_ep
+    for n_recv in (512, 2048):
+        x_r = _bf16_randn(device, (n_recv, h), scale=0.02)
+        ids_r, _ = _make_moe_routes(device, n_recv, local_e, 1)
+        _ = sm100_fp8_swiglu_moe_forward_routed(
+            x_r, w13_q, w13_s, w2_q, w2_s, ids_r, use_ue8m0=True, mask_invalid=False
+        )
+        del x_r, ids_r
+    del w13_q, w13_s, w2_q, w2_s
+
+    return {
+        "num_experts": num_experts,
+        "local_e": local_e,
+        "hidden_size": h,
+        "moe_intermediate_size": inter,
+        "forward_m_buckets": list(fwd_ms),
+        "backward_m_buckets": list(bwd_ms),
+        "fp8_moe_m_buckets": list(fp8_moe_ms),
+        "forward_only": forward_only,
+    }
+
+
+def _precompile_inkling2_norm_attn_res(device: Any, *, forward_only: bool) -> dict[str, Any]:
+    import torch
+
+    from invariant_kernel.kernels.common.rms_norm import (
+        SM100_RMS_NORM_WIDTHS,
+        precompile_sm100_rms_norm_4608,
+        sm100_rms_norm_backward,
+        sm100_rms_norm_forward,
+    )
+    from invariant_kernel.kernels.inkling2.attn_res import inkling2_attn_res
+    from invariant_kernel.kernels.inkling2.spec import INKLING2_SMALL_SPEC, RMS_NORM_EPS
+
+    cute_rms_4608_count = precompile_sm100_rms_norm_4608(device=device)
+    h = INKLING2_SMALL_SPEC.hidden_size  # 4608
+    warmed_rms: list[int] = []
+    if h in SM100_RMS_NORM_WIDTHS:
+        warmed_rms.append(h)
+        w = _bf16_randn(device, (h,))
+        for rows in (1, 64, 512):
+            x = _bf16_randn(device, (rows, h))
+            _ = sm100_rms_norm_forward(
+                x, w, RMS_NORM_EPS, zero_centered=False, use_rsqrt=True, use_gemma_sum=True
+            )
+            del x
+        if not forward_only:
+            w_f32 = torch.randn((h,), dtype=torch.float32, device=device)
+            for w_bwd in (w, w_f32):
+                for rows in (16, 512):
+                    x, dy = _bf16_randn(device, (rows, h)), _bf16_randn(device, (rows, h))
+                    for need_w in (True, False):
+                        _ = sm100_rms_norm_backward(
+                            x,
+                            dy,
+                            w_bwd,
+                            RMS_NORM_EPS,
+                            needs_input_grad=True,
+                            needs_weight_grad=need_w,
+                            zero_centered=False,
+                            round_weight_to_input=False,
+                        )
+                    del x, dy
+            del w_f32
+        del w
+
+    # Warm Block AttnRes SM100 CuTe AOT across all N=1..9 sources (48L uses 8 blocks + 1 partial),
+    # Q=1 (with/without addend) & Q=3 (layer attn norm), and BF16/FP32 norm weights.
+    attn_res_ns = tuple(range(1, 10))
+    for n_src in attn_res_ns:
+        q_w1 = torch.randn((h,), dtype=torch.float32, device=device) * 0.02
+        q_w3 = torch.randn((3, h), dtype=torch.float32, device=device) * 0.02
+        nw_bf16 = _bf16_randn(device, (h,))
+        nw_f32 = torch.randn((h,), dtype=torch.float32, device=device)
+        nw3_bf16 = _bf16_randn(device, (3, h))
+        nw3_f32 = torch.randn((3, h), dtype=torch.float32, device=device)
+        srcs64 = [_bf16_randn(device, (64, h), scale=0.05) for _ in range(n_src)]
+        add64 = _bf16_randn(device, (64, h), scale=0.05)
+        for nw_1, nw_3 in ((nw_bf16, nw3_bf16), (nw_f32, nw3_f32)):
+            for use_add in (False, True):
+                add_t = add64 if use_add else None
+                for q_pre in (False, True):
+                    if not forward_only and not q_pre:
+                        s_g = [s.detach().clone().requires_grad_(True) for s in srcs64]
+                        q_g = q_w1.detach().clone().requires_grad_(True)
+                        nw_g = nw_1.detach().clone().requires_grad_(True)
+                        a_g = (
+                            add_t.detach().clone().requires_grad_(True)
+                            if add_t is not None
+                            else None
+                        )
+                        y = inkling2_attn_res(
+                            s_g, q_g, nw_g, last_addend=a_g, query_prescaled=q_pre
+                        )
+                        y.backward(torch.ones_like(y))
+                        del s_g, q_g, nw_g, a_g, y
+                    else:
+                        _ = inkling2_attn_res(
+                            srcs64, q_w1, nw_1, last_addend=add_t, query_prescaled=q_pre
+                        )
+            for q_pre in (False, True):
+                if not forward_only and not q_pre:
+                    s_g = [s.detach().clone().requires_grad_(True) for s in srcs64]
+                    q_g = q_w3.detach().clone().requires_grad_(True)
+                    nw_g = nw_3.detach().clone().requires_grad_(True)
+                    y = inkling2_attn_res(s_g, q_g, nw_g, query_prescaled=q_pre)
+                    y.backward(torch.ones_like(y))
+                    del s_g, q_g, nw_g, y
+                else:
+                    _ = inkling2_attn_res(srcs64, q_w3, nw_3, query_prescaled=q_pre)
+        del q_w1, q_w3, nw_bf16, nw_f32, nw3_bf16, nw3_f32, srcs64, add64
+
+    return {
+        "rms_widths": warmed_rms,
+        "cute_rms_4608_binaries": cute_rms_4608_count,
+        "attn_res_ns": list(attn_res_ns),
+        "hidden_size": h,
+        "forward_only": forward_only,
+    }
+
+
+def _precompile_inkling2_sconv(device: Any, *, forward_only: bool) -> dict[str, Any]:
+    import torch
+
+    from invariant_kernel.kernels.inkling2.sconv import (
+        inkling2_dynamic_sconv_paged,
+        inkling2_dynamic_sconv_varlen,
+        inkling2_dynamic_sconv_with_proj,
+        inkling2_dynamic_tap_proj,
+        inkling2_static_sconv_paged,
+        inkling2_static_sconv_varlen,
+    )
+
+    block_size = 16
+    num_blocks = 8
+    num_heads = 8
+    head_dim = 128
+
+    # Static ShortConv varlen (C=1024 KV/value streams, C=4608 hidden stream; BF16 & FP32 weights;
+    # with/without fused residual+addend) & paged.
+    static_channels = (1024, 4608)
+    for ch in static_channels:
+        for w_dtype in (torch.bfloat16, torch.float32):
+            w = torch.randn((ch, 4), dtype=w_dtype, device=device) * 0.1
+            for t in (1, 64, 512):
+                req_g = not forward_only and t == 64
+                x = _bf16_randn(device, (t, ch), scale=0.05, requires_grad=req_g)
+                w_run = w.detach().clone().requires_grad_(req_g) if req_g else w
+                cu = torch.tensor([0, t], dtype=torch.int32, device=device)
+                y = inkling2_static_sconv_varlen(x, w_run, cu_seqlens=cu)
+                if req_g:
+                    y.backward(torch.ones_like(y))
+                if t == 64 and ch == 4608:
+                    add_t = _bf16_randn(device, (t, ch), scale=0.05)
+                    res_t = _bf16_randn(device, (t, ch), scale=0.05)
+                    _ = inkling2_static_sconv_varlen(
+                        x.detach(), w, cu_seqlens=cu, addend=add_t, residual=res_t
+                    )
+                    del add_t, res_t
+                del x, w_run, cu, y
+            del w
+
+    # Paged static + dynamic ShortConv over InklingConvState cache [B, H=8, block_size=16, D=1024].
+    sconv_cache = torch.zeros(
+        (num_blocks, num_heads, block_size, 1024), dtype=torch.bfloat16, device=device
+    )
+    w_kv_static = _bf16_randn(device, (1024, 4), scale=0.1)
+    w_kv_dyn = _bf16_randn(device, (4, 1024), scale=0.1)
+    w_dyn_proj = _bf16_randn(device, (32, 4608), scale=0.02)
+    bt = torch.arange(num_blocks, dtype=torch.int32, device=device).unsqueeze(0)
+    for t in (1, 64):
+        x_kv = _bf16_randn(device, (t, 1024), scale=0.05)
+        x_h = _bf16_randn(device, (t, 4608), scale=0.05)
+        pos = torch.arange(t, dtype=torch.int32, device=device)
+        seq_idx = torch.zeros((t,), dtype=torch.int32, device=device)
+        slots = torch.arange(t, dtype=torch.int32, device=device)
+        q_start = torch.tensor([0, t], dtype=torch.int32, device=device)
+        _ = inkling2_static_sconv_paged(
+            x_kv, w_kv_static, sconv_cache, pos, bt, seq_idx, slots, q_start, stream_offset=0, stream_width=head_dim
+        )
+        dyn = inkling2_dynamic_tap_proj(x_h, w_dyn_proj)
+        _ = inkling2_dynamic_sconv_paged(
+            x_kv, w_kv_dyn, dyn, sconv_cache, pos, bt, seq_idx, slots, q_start,
+            stream_offset=head_dim, stream_width=head_dim, head_dim=head_dim,
+        )
+        cu = torch.tensor([0, t], dtype=torch.int32, device=device)
+        _ = inkling2_dynamic_sconv_varlen(x_kv, w_kv_dyn, dyn, cu_seqlens=cu, head_dim=head_dim)
+        if not forward_only and t == 64:
+            for w_dyn_dt in (torch.bfloat16, torch.float32):
+                x_kv_g = x_kv.detach().clone().requires_grad_(True)
+                x_h_g = x_h.detach().clone().requires_grad_(True)
+                w_dyn_g = w_kv_dyn.to(w_dyn_dt).detach().clone().requires_grad_(True)
+                y_dyn = inkling2_dynamic_sconv_with_proj(
+                    x_kv_g, x_h_g, w_dyn_g, w_dyn_proj, cu_seqlens=cu, head_dim=head_dim
+                )
+                y_dyn.backward(torch.ones_like(y_dyn))
+                del x_kv_g, x_h_g, w_dyn_g, y_dyn
+        del x_kv, x_h, pos, seq_idx, slots, q_start, dyn, cu
+    del sconv_cache, w_kv_static, w_kv_dyn, w_dyn_proj, bt
+
+    return {
+        "static_channels": list(static_channels),
+        "dynamic_channels": 1024,
+        "head_dim": head_dim,
+        "forward_only": forward_only,
+    }
+
+
+def _precompile_inkling2_attention(device: Any, *, forward_only: bool) -> dict[str, Any]:
+    import torch
+
+    from invariant_kernel.kernels.inkling2.attention import (
+        allocate_inkling2_decode_workspace,
+        inkling2_attention,
+        inkling2_attention_decode_paged,
+        inkling2_attention_forward_paged,
+        inkling2_attention_forward_varlen,
+        precompile_inkling2_attention_cute,
+    )
+    from invariant_kernel.kernels.inkling2.prologue import inkling2_attention_prologue
+    from invariant_kernel.kernels.inkling2.spec import D, D_REL, GQA, REL_EXTENT, W_SWA
+
+    cute_attn_counts = precompile_inkling2_attention_cute(
+        device=device,
+        page_sizes=(16, 64, 256),
+        include_otf_rel=True,
+        include_bwd=(not forward_only),
+    )
+
+    # Warm both TP=8 local (6Q/1KV) and full (48Q/8KV) head layouts, local SWA + global full,
+    # covering BOTH materialized rel_logits and Wave-2 zero-mRel/mDRel OTF (r_eff, rel_proj).
+    page_size = 64
+    head_configs = ((6, 1), (48, 8))
+    for hq, hkv in head_configs:
+        q_scale = torch.ones((hq, D), dtype=torch.bfloat16, device=device)
+        r_scale = torch.ones((hq, D_REL), dtype=torch.bfloat16, device=device)
+        rel_proj = _bf16_randn(device, (D_REL, REL_EXTENT), scale=0.02)
+        rel_proj_colmajor = rel_proj.transpose(0, 1).contiguous().transpose(0, 1)
+
+        for is_local in (True, False):
+            # Varlen prefill/training forward + tiled prologue (materialized & OTF).
+            for t in (64, 257):
+                q_in = _bf16_randn(device, (t, hq, D), scale=0.05)
+                k_in = _bf16_randn(device, (t, hkv, D), scale=0.05)
+                v_in = _bf16_randn(device, (t, hkv, D), scale=0.05)
+                r_in = _bf16_randn(device, (t, hq, D_REL), scale=0.05)
+                gate = _bf16_randn(device, (t, hq, D), scale=0.05)
+                sinks_t = torch.zeros((t, hq), dtype=torch.bfloat16, device=device)
+                pos = torch.arange(t, dtype=torch.int32, device=device)
+                cu = torch.tensor([0, t], dtype=torch.int32, device=device)
+                for materialize_rel in (True, False):
+                    q, k, v, rel_or_r, _ = inkling2_attention_prologue(
+                        q_in,
+                        k_in,
+                        v_in,
+                        r_in,
+                        q_scale,
+                        r_scale,
+                        rel_proj,
+                        pos,
+                        is_full_layer=not is_local,
+                        materialize_rel_logits=materialize_rel,
+                    )
+                    _ = inkling2_attention_forward_varlen(
+                        q,
+                        k,
+                        v,
+                        rel_or_r if materialize_rel else None,
+                        sinks_t,
+                        gate,
+                        r_eff=None if materialize_rel else rel_or_r,
+                        rel_proj=None if materialize_rel else rel_proj,
+                        cu_seqlens_q=cu,
+                        cu_seqlens_k=cu,
+                        max_seqlen_q=t,
+                        is_local=is_local,
+                        window_size=W_SWA,
+                    )
+                    del q, k, v, rel_or_r
+                del q_in, k_in, v_in, r_in, gate, sinks_t, pos, cu
+
+            # Paged prefill + paged decode (single-CTA & split-KV) on TP=8 (6Q/1KV) head slice
+            # for both materialized and OTF (zero-copy col-major rel_proj view).
+            if hq == 6:
+                kv_len = 1089
+                n_pages = (kv_len + page_size - 1) // page_size
+                k_cache = _bf16_randn(device, (n_pages, page_size, hkv, D), scale=0.05)
+                v_cache = _bf16_randn(device, (n_pages, page_size, hkv, D), scale=0.05)
+                bt = torch.arange(n_pages, dtype=torch.int32, device=device).unsqueeze(0)
+                seq_k = torch.tensor([kv_len], dtype=torch.int32, device=device)
+
+                q_pf = _bf16_randn(device, (64, hq, D), scale=0.05)
+                rel_pf = _bf16_randn(device, (64, hq, REL_EXTENT), scale=0.02)
+                r_eff_pf = _bf16_randn(device, (64, hq, D_REL), scale=0.05)
+                sinks_pf = torch.zeros((64, hq), dtype=torch.bfloat16, device=device)
+                gate_pf = _bf16_randn(device, (64, hq, D), scale=0.05)
+                cu_pf = torch.tensor([0, 64], dtype=torch.int32, device=device)
+                for use_otf in (False, True):
+                    _ = inkling2_attention_forward_paged(
+                        q_pf,
+                        k_cache,
+                        v_cache,
+                        None if use_otf else rel_pf,
+                        sinks_pf,
+                        bt,
+                        seq_k,
+                        gate_pf,
+                        r_eff=r_eff_pf if use_otf else None,
+                        rel_proj=rel_proj_colmajor if use_otf else None,
+                        cu_seqlens_q=cu_pf,
+                        max_seqlen_q=64,
+                        is_local=is_local,
+                        window_size=W_SWA,
+                    )
+                del q_pf, rel_pf, r_eff_pf, sinks_pf, gate_pf, cu_pf
+
+                q_dec = _bf16_randn(device, (1, hq, D), scale=0.05)
+                rel_dec = _bf16_randn(device, (1, hq, REL_EXTENT), scale=0.02)
+                r_eff_dec = _bf16_randn(device, (1, hq, D_REL), scale=0.05)
+                sinks_dec = torch.zeros((1, hq), dtype=torch.bfloat16, device=device)
+                gate_dec = _bf16_randn(device, (1, hq, D), scale=0.05)
+                ws = allocate_inkling2_decode_workspace(
+                    1, hq, kv_len, device=device, head_dim=D, is_local=is_local, window_size=W_SWA
+                )
+                for use_otf in (False, True):
+                    for force_split in (False, True):
+                        _ = inkling2_attention_decode_paged(
+                            q_dec,
+                            k_cache,
+                            v_cache,
+                            None if use_otf else rel_dec,
+                            sinks_dec,
+                            bt,
+                            seq_k,
+                            gate_dec,
+                            r_eff=r_eff_dec if use_otf else None,
+                            rel_proj=rel_proj_colmajor if use_otf else None,
+                            is_local=is_local,
+                            window_size=W_SWA,
+                            max_kv_len=kv_len,
+                            workspace=ws,
+                            force_split=force_split,
+                        )
+                del q_dec, rel_dec, r_eff_dec, sinks_dec, gate_dec, ws, k_cache, v_cache, bt, seq_k
+
+            # Warm differentiable prologue + attention backward on BOTH 6Q/1KV and 48Q/8KV
+            # (Triton HQ_C=6/48 preprocess, L2-clip & materialized fallback bwd + SM100 CuTe OTF bwd).
+            if not forward_only:
+                t_bwd = 128
+                cu_b = torch.tensor([0, 64, t_bwd], dtype=torch.int32, device=device)
+                pos_b = torch.arange(t_bwd, dtype=torch.int32, device=device)
+                for materialize_rel in (True, False):
+                    q_raw_b = _bf16_randn(device, (t_bwd, hq, D), scale=0.05, requires_grad=True)
+                    k_raw_b = _bf16_randn(device, (t_bwd, hkv, D), scale=0.05, requires_grad=True)
+                    v_raw_b = _bf16_randn(device, (t_bwd, hkv, D), scale=0.05, requires_grad=True)
+                    r_raw_b = _bf16_randn(device, (t_bwd, hq, D_REL), scale=0.05, requires_grad=True)
+                    qs_b = q_scale.detach().clone().requires_grad_(True)
+                    rs_b = r_scale.detach().clone().requires_grad_(True)
+                    rp_b = rel_proj.detach().clone().requires_grad_(True)
+                    sinks_b = torch.zeros((t_bwd, hq), dtype=torch.bfloat16, device=device, requires_grad=True)
+                    gate_b = _bf16_randn(device, (t_bwd, hq, D), scale=0.05, requires_grad=True)
+                    q_b, k_b, v_b, rel_or_r_b, _ = inkling2_attention_prologue(
+                        q_raw_b,
+                        k_raw_b,
+                        v_raw_b,
+                        r_raw_b,
+                        qs_b,
+                        rs_b,
+                        rp_b,
+                        pos_b,
+                        is_full_layer=not is_local,
+                        materialize_rel_logits=materialize_rel,
+                    )
+                    out_b = inkling2_attention(
+                        q_b,
+                        k_b,
+                        v_b,
+                        rel_or_r_b if materialize_rel else None,
+                        sinks_b,
+                        gate_b,
+                        r_eff=None if materialize_rel else rel_or_r_b,
+                        rel_proj=None if materialize_rel else rp_b,
+                        cu_seqlens_q=cu_b,
+                        cu_seqlens_k=cu_b,
+                        max_seqlen_q=64,
+                        max_seqlen_k=64,
+                        is_local=is_local,
+                        window_size=W_SWA,
+                    )
+                    out_b.backward(torch.ones_like(out_b))
+                    del q_raw_b, k_raw_b, v_raw_b, r_raw_b, qs_b, rs_b, rp_b, sinks_b, gate_b
+                    del q_b, k_b, v_b, rel_or_r_b, out_b
+                del cu_b, pos_b
+
+        del q_scale, r_scale, rel_proj, rel_proj_colmajor
+
+    return {
+        "head_configs": [list(c) for c in head_configs],
+        "head_dim": D,
+        "cute_attn_binaries": cute_attn_counts,
+        "otf_rel_warmed": True,
+        "gqa": GQA,
+        "window_size": W_SWA,
+        "forward_only": forward_only,
+    }
+
+
+def _precompile_inkling2_vision(device: Any, *, forward_only: bool) -> dict[str, Any]:
+    del forward_only  # Perception Encoder ViT is frozen in RL (inference-only).
+    import torch
+
+    from invariant_kernel.kernels.inkling2.vision import (
+        build_inkling2_vit_metadata,
+        inkling2_vit_attention_varlen,
+        inkling2_vit_bias_gelu_exact,
+        inkling2_vit_layernorm,
+        inkling2_vit_layerscale_residual_add,
+        inkling2_vit_linear,
+        prewarm_inkling2_vit_sm100_fa4,
+    )
+
+    _ = build_inkling2_vit_metadata([[1, 16, 16]], device=device)
+    vit_shapes: tuple[tuple[int, int], ...] = (
+        (1024, 1200),
+        (1024, 1024),
+        (3072, 1024),
+        (4096, 1024),
+        (1024, 4096),
+        (4096, 4096),
+        (4608, 4096),
+    )
+    for n_out, k_in in vit_shapes:
+        x = _bf16_randn(device, (64, k_in), scale=0.02)
+        w = _bf16_randn(device, (n_out, k_in), scale=0.02)
+        _ = inkling2_vit_linear(x, w)
+        del x, w
+
+    ln_w = _bf16_randn(device, (1024,))
+    ln_b = _bf16_randn(device, (1024,))
+    gamma = _bf16_randn(device, (1024,), scale=0.1)
+    for t in (65, 257):
+        x = _bf16_randn(device, (t, 1024), scale=0.05)
+        u = _bf16_randn(device, (t, 1024), scale=0.05)
+        _ = inkling2_vit_layernorm(x, ln_w, ln_b)
+        _ = inkling2_vit_layerscale_residual_add(x, u, gamma)
+        _ = inkling2_vit_bias_gelu_exact(_bf16_randn(device, (t, 4096), scale=0.05))
+        q = _bf16_randn(device, (t, 16, 64), scale=0.05)
+        k = _bf16_randn(device, (t, 16, 64), scale=0.05)
+        v = _bf16_randn(device, (t, 16, 64), scale=0.05)
+        cu = torch.tensor([0, t], dtype=torch.int32, device=device)
+        _ = inkling2_vit_attention_varlen(q, k, v, cu, max_seqlen=t)
+        del x, u, q, k, v, cu
+    warmed_fa4_regimes = prewarm_inkling2_vit_sm100_fa4(device)
+    del ln_w, ln_b, gamma
+
+    return {
+        "vit_linear_shapes": [list(s) for s in vit_shapes],
+        "vit_heads": 16,
+        "vit_head_dim": 64,
+        "vit_fa4_regimes": list(warmed_fa4_regimes),
+    }
+
+
+def _precompile_inkling2_logprob(device: Any, *, forward_only: bool) -> dict[str, Any]:
+    import torch
+
+    from invariant_kernel.integrations.transformers.inkling2.chunked_output import (
+        INKLING2_HEAD_BWD_VOCAB_ALIGN,
+        align_inkling2_vocab_dim,
+    )
+    from invariant_kernel.kernels.common.logprob.selected_backward import (
+        selected_logprob_first_order_vjp,
+    )
+    from invariant_kernel.kernels.common.logprob.sm100_selected import (
+        INKLING2_LOGIT_SOFTCAP,
+        INKLING2_VOCAB_SIZE,
+        apply_sm100_fp32_softcap,
+        launch_sm100_selected_logprobs,
+        launch_sm100_selected_softcap_vjp_bf16_padded,
+        launch_sm100_tempered_selected_logprobs,
+    )
+    from invariant_kernel.kernels.common.logprob.softmax_backward import (
+        selected_logprob_logits_vjp_fast,
+        selected_logprob_tempered_vjp_fast,
+    )
+
+    vocab_size = INKLING2_VOCAB_SIZE  # 200058
+    vocab_pad = align_inkling2_vocab_dim(vocab_size, INKLING2_HEAD_BWD_VOCAB_ALIGN)  # 200064
+    for rows in (1, 4, 16, 128, 4097):
+        logits = _bf16_randn(device, (rows, vocab_size))
+        ids = torch.randint(0, vocab_size, (rows,), dtype=torch.int64, device=device)
+        temps = torch.ones((rows,), dtype=torch.float32, device=device)
+        out_lp = torch.empty((rows,), dtype=torch.float32, device=device)
+        launch_sm100_selected_logprobs(
+            logits,
+            ids,
+            out_lp,
+            num_token_ids=1,
+            max_contiguous_4=True,
+            scalar_topk=True,
+            softcap=INKLING2_LOGIT_SOFTCAP,
+        )
+        launch_sm100_selected_logprobs(
+            logits,
+            ids,
+            out_lp,
+            num_token_ids=1,
+            max_contiguous_4=True,
+            scalar_topk=True,
+            softcap=None,
+        )
+        launch_sm100_tempered_selected_logprobs(
+            logits, ids, temps, out_lp, softcap=INKLING2_LOGIT_SOFTCAP
+        )
+        del logits, ids, temps, out_lp
+
+    logits_sc = torch.randn((4, vocab_pad), dtype=torch.float32, device=device)
+    _ = apply_sm100_fp32_softcap(logits_sc, INKLING2_LOGIT_SOFTCAP, out=logits_sc)
+    del logits_sc
+
+    if not forward_only:
+        for rows in (4, 128):
+            labels = torch.randint(0, vocab_size, (rows,), dtype=torch.int64, device=device)
+            grad_sel = torch.randn((rows,), dtype=torch.float32, device=device)
+            temps = torch.ones((rows,), dtype=torch.float32, device=device)
+            for dtype in (torch.bfloat16, torch.float32):
+                logits = torch.randn((rows, vocab_size), dtype=dtype, device=device)
+                _ = selected_logprob_logits_vjp_fast(logits, labels, grad_sel)
+                _ = selected_logprob_tempered_vjp_fast(logits, labels, grad_sel, temps)
+                del logits
+            z_pad = torch.randn((rows, vocab_pad), dtype=torch.float32, device=device)
+            apply_sm100_fp32_softcap(z_pad, INKLING2_LOGIT_SOFTCAP, out=z_pad)
+            z_view = z_pad[:, :vocab_size]
+            dz_pad = torch.empty((rows, vocab_pad), dtype=torch.bfloat16, device=device)
+            launch_sm100_selected_softcap_vjp_bf16_padded(
+                z_view,
+                labels,
+                grad_sel,
+                dz_pad,
+                softcap=INKLING2_LOGIT_SOFTCAP,
+                temperatures=None,
+            )
+            launch_sm100_selected_softcap_vjp_bf16_padded(
+                z_view,
+                labels,
+                grad_sel,
+                dz_pad,
+                softcap=INKLING2_LOGIT_SOFTCAP,
+                temperatures=temps,
+            )
+            del z_pad, z_view, dz_pad
+            if rows == 4:
+                probs = torch.rand((rows, vocab_size), dtype=torch.float32, device=device)
+                for out_dtype in (torch.bfloat16, torch.float32):
+                    _ = selected_logprob_first_order_vjp(probs, labels, grad_sel, out_dtype)
+                del probs
+            del labels, grad_sel, temps
+
+    return {
+        "vocab_size": vocab_size,
+        "vocab_pad": vocab_pad,
+        "final_logit_softcap": INKLING2_LOGIT_SOFTCAP,
+        "forward_only": forward_only,
+    }
+
+
+# ---------------------------------------------------------------------------
+# DeepSeek-V4.1-Flash suites
+# ---------------------------------------------------------------------------
+
+
+def _precompile_deepseek_v41_linear(device: Any, *, forward_only: bool) -> dict[str, Any]:
+    import torch
+
+    from invariant_kernel.kernels.common.dist_p2p import (
+        _get_sm100_p2p_allreduce_runner,
+        launch_tree_reduce,
+    )
+    from invariant_kernel.kernels.common.fp8.backward import sm100_fp8_linear_backward
+    from invariant_kernel.kernels.common.fp8.linear import (
+        sm100_fp8_linear_cute_prepare,
+        sm100_fp8_linear_forward,
+    )
+    from invariant_kernel.kernels.common.fp8.quant import (
+        FP8_BWD_SCALE_FLOOR,
+        _get_sm100_act_quant_packed_runner,
+        _get_sm100_weight_quant_runner,
+        fp8_quantize_weight_128x128,
+    )
+    from invariant_kernel.kernels.common.fp8.tp_tree_cute import (
+        sm100_fp8_tp_tree_cute_prepare,
+    )
+    from invariant_kernel.kernels.common.linear.deep_gemm_loader import load_deep_gemm
+    from invariant_kernel.kernels.deepseek_v41.ep_tree import (
+        dsv41_bf16_row_parallel_tree_forward,
+        dsv41_fp8_row_parallel_tree_forward,
+    )
+    from invariant_kernel.kernels.deepseek_v41.spec import DEEPSEEK_V41_FLASH_SPEC
+
+    dg = load_deep_gemm(
+        consumer_label="DeepSeek-V4.1 linear",
+        allow_vllm_vendored=True,
+        require_bf16_gemm_nt=True,
+    )
+    sm100_fp8_linear_cute_prepare(device, forward_only=forward_only)
+    sm100_fp8_tp_tree_cute_prepare(
+        device,
+        tp_sizes=(2, 4, 8),
+        include_f32_weight=not forward_only,
+    )
+    spec = DEEPSEEK_V41_FLASH_SPEC
+    h = spec.hidden_size                                    # 5120
+    v = spec.vocab_size                                     # 129280
+    q_lora = spec.q_lora_rank                               # 1280
+    head_dim = spec.head_dim                                # 512
+    o_lora_total = spec.o_groups * spec.o_lora_rank         # 8192
+    inter = spec.moe_intermediate_size                      # 2304
+    engram_in = 24 * 256                                    # 6144
+    engram_out = h * 5                                      # 25600
+    m_probe = 64
+    bf16_shapes: tuple[tuple[int, int], ...] = (
+        (v, h),                                             # lm_head full (129280, 5120)
+        (v // 8, h),                                        # lm_head TP=8 (16160, 5120)
+        (q_lora, h),                                        # attention.wq_a (1280, 5120)
+        (64 * head_dim, q_lora),                            # attention.wq_b full (32768, 1280)
+        (8 * head_dim, q_lora),                             # attention.wq_b TP=8 / indexer.wq_b full (4096, 1280)
+        (512, q_lora),                                      # indexer.wq_b TP=8 (512, 1280)
+        (128, head_dim),                                    # indexer.wk (128, 512)
+        (head_dim, h),                                      # attention.wkv SWA (512, 5120)
+        (spec.o_lora_rank, 4096),                           # attention.wo_a per-group (1024, 4096)
+        (h, o_lora_total),                                  # attention.wo_b full (5120, 8192)
+        (h, o_lora_total // 2),                             # attention.wo_b TP=2 (5120, 4096)
+        (h, o_lora_total // 4),                             # attention.wo_b TP=4 (5120, 2048)
+        (h, o_lora_total // 8),                             # attention.wo_b TP=8 (5120, 1024)
+        (engram_out, engram_in),                            # engram.wkv full (25600, 6144)
+        (engram_out // 8, engram_in),                       # engram.wkv TP=8 (3200, 6144)
+        (2 * inter, h),                                     # shared_experts.{gate,up}_proj packed (4608, 5120)
+        (inter, h),                                         # shared_experts.{w1,w3} training (2304, 5120)
+        (h, inter),                                         # shared_experts.w2 (5120, 2304)
+        (h, 9216),                                          # aligner.w1 (5120, 9216)
+        (h, h),                                             # aligner.w2 (5120, 5120)
+        (3072, 1024),                                       # vision.wqkv (3072, 1024)
+        (1024, 1024),                                       # vision.wo (1024, 1024)
+        (5632, 1024),                                       # vision.w1 (5632, 1024)
+        (1024, 2816),                                       # vision.w2 (1024, 2816)
+    )
+    for n_out, k_in in bf16_shapes:
+        m_list = (
+            (m_probe, 1024, 2048, 2560, 4096)
+            if (n_out == v and k_in == h)
+            else (m_probe,)
+        )
+        w = _bf16_randn(device, (n_out, k_in), scale=0.02)
+        for m_cur in m_list:
+            x = _bf16_randn(device, (m_cur, k_in), scale=0.02)
+            out = torch.empty((m_cur, n_out), dtype=torch.bfloat16, device=device)
+            dg.bf16_gemm_nt(x, w, out, compiled_dims="nk")
+            del x, out
+        del w
+
+    _get_sm100_act_quant_packed_runner()
+    if not forward_only:
+        _get_sm100_act_quant_packed_runner(amax_floor=FP8_BWD_SCALE_FLOOR)
+    for in_f32 in ((False,) if forward_only else (False, True)):
+        _get_sm100_weight_quant_runner(in_f32)
+    _get_sm100_weight_quant_runner(False, use_256ld=True)
+
+    fp8_shapes: tuple[tuple[int, int], ...] = (
+        (q_lora, h),                                        # attention.wq_a (1280, 5120)
+        (64 * head_dim, q_lora),                            # attention.wq_b full (32768, 1280)
+        (8 * head_dim, q_lora),                             # attention.wq_b TP=8 / indexer.wq_b full (4096, 1280)
+        (512, q_lora),                                      # indexer.wq_b TP=8 (512, 1280)
+        (128, head_dim),                                    # indexer.wk (128, 512)
+        (head_dim, h),                                      # attention.wkv SWA (512, 5120)
+        (spec.o_lora_rank, 4096),                           # attention.wo_a per-group (1024, 4096)
+        (h, o_lora_total),                                  # attention.wo_b full (5120, 8192)
+        (h, o_lora_total // 2),                             # attention.wo_b TP=2 (5120, 4096)
+        (h, o_lora_total // 4),                             # attention.wo_b TP=4 (5120, 2048)
+        (h, o_lora_total // 8),                             # attention.wo_b TP=8 (5120, 1024)
+        (engram_out, engram_in),                            # engram.wkv full (25600, 6144)
+        (engram_out // 8, engram_in),                       # engram.wkv TP=8 (3200, 6144)
+        (2 * inter, h),                                     # shared_experts.{gate,up}_proj packed (4608, 5120)
+        (inter, h),                                         # shared_experts.{w1,w3} training (2304, 5120)
+        (h, inter),                                         # shared_experts.w2 (5120, 2304)
+        (h, 9216),                                          # aligner.w1 (5120, 9216)
+        (h, h),                                             # aligner.w2 (5120, 5120)
+        (3072, 1024),                                       # vision.wqkv (3072, 1024)
+        (1024, 1024),                                       # vision.wo (1024, 1024)
+        (5632, 1024),                                       # vision.w1 (5632, 1024)
+        (1024, 2816),                                       # vision.w2 (1024, 2816)
+    )
+    for n_out, k_in in fp8_shapes:
+        if n_out % 128 != 0 or k_in % 128 != 0:
+            continue
+        w = _bf16_randn(device, (n_out, k_in), scale=0.02)
+        w_q, w_s = fp8_quantize_weight_128x128(w, use_ue8m0=True)
+        for m_p in (64, 512):
+            x = _bf16_randn(device, (m_p, k_in), scale=0.02)
+            _ = sm100_fp8_linear_forward(x, w_q, w_s, use_ue8m0=True)
+            if not forward_only and m_p == 512:
+                dy = _bf16_randn(device, (m_p, n_out), scale=0.02)
+                _ = sm100_fp8_linear_backward(dy, x, w, need_x=True, need_w=True, force_fp8=True)
+                del dy
+            del x
+        del w, w_q, w_s
+
+    # Warm wave-quantized SFT M buckets for narrow-N FP8 linears (wkv 512x5120, wq_a 1280x5120)
+    # so dynamic packed T in [32K..78K] never triggers mid-training DeepGEMM BLOCK_M compiles.
+    if not forward_only:
+        for n_out, k_in in ((head_dim, h), (q_lora, h)):
+            w = _bf16_randn(device, (n_out, k_in), scale=0.02)
+            w_q, w_s = fp8_quantize_weight_128x128(w, use_ue8m0=True)
+            for m_sft in (32768, 48000, 50000, 52224, 65536, 77824, 78848):
+                x = _bf16_randn(device, (m_sft, k_in), scale=0.02)
+                _ = sm100_fp8_linear_forward(x, w_q, w_s, use_ue8m0=True)
+                del x
+            del w, w_q, w_s
+
+    # Exercise canonical TP={2, 4, 8} row-parallel tree wrappers (FP8 & BF16).
+    x_tree = _bf16_randn(device, (64, o_lora_total), scale=0.02)
+    w_tree = _bf16_randn(device, (h, o_lora_total), scale=0.02)
+    for leaves in (2, 4, 8):
+        _ = dsv41_fp8_row_parallel_tree_forward(x_tree, w_tree, tp_tree_leaves=leaves)
+        _ = dsv41_bf16_row_parallel_tree_forward(x_tree, w_tree, tp_tree_leaves=leaves)
+    del x_tree, w_tree
+
+    p2p_ar_world_sizes, p2p_ar_protocols = (8,), (0, 1, 2, 3)
+    p2p_ar_modes = ((False, False), (True, False), (False, True))
+    p2p_ar_variants = 0
+    for ws in p2p_ar_world_sizes:
+        for rank in range(ws):
+            for protocol in p2p_ar_protocols:
+                num_threads = 1024 if protocol == 3 else 512
+                for has_residual, has_pre_addend in p2p_ar_modes:
+                    _get_sm100_p2p_allreduce_runner(
+                        ws,
+                        rank,
+                        num_threads=num_threads,
+                        protocol=protocol,
+                        has_residual=has_residual,
+                        has_pre_addend=has_pre_addend,
+                    )
+                    p2p_ar_variants += 1
+        reduced = torch.empty((64, h), dtype=torch.bfloat16, device=device)
+        launch_tree_reduce(_bf16_randn(device, (ws, 64, h)), reduced)
+        del reduced
+
+    return {
+        "hidden_size": h,
+        "bf16_deepgemm_shapes": [list(s) for s in bf16_shapes],
+        "fp8_deepgemm_shapes": [list(s) for s in fp8_shapes],
+        "p2p_allreduce_variants": p2p_ar_variants,
+        "forward_only": forward_only,
+    }
+
+
+def _precompile_deepseek_v41_moe(device: Any, *, forward_only: bool) -> dict[str, Any]:
+    import torch
+
+    from invariant_kernel.kernels.common.fp8.moe import (
+        _get_combine_k6_runner,
+        _get_prep_a1_runner,
+        _get_swiglu_quant_fc1_runner,
+        _get_swiglu_quant_runner,
+        fp8_moe_prepare_expert_weights,
+        sm100_fp8_swiglu_moe_forward,
+        sm100_fp8_swiglu_moe_forward_routed,
+    )
+    from invariant_kernel.kernels.common.fp8.moe_backward import (
+        sm100_fp8_moe_backward_cute_prepare,
+        sm100_fp8_swiglu_moe_backward,
+    )
+    from invariant_kernel.kernels.common.fp8.quant import FP8_BWD_SCALE_FLOOR
+    from invariant_kernel.kernels.common.fp8.shared_expert import (
+        _get_pack_shared_gate_up_sm100_runner,
+        fp8_shared_silu_mul_quant_packed_ue8m0,
+    )
+    from invariant_kernel.kernels.common.fp8.small_m_cute import (
+        sm100_fp8_small_m_cute_prepare,
+    )
+    from invariant_kernel.kernels.common.moe.ep_all2all import (
+        _get_sm100_ep_remote_leaf_reduce_k6_runner,
+        _get_sm100_ep_stream_runner,
+        _get_sm100_ep_wait_admit_runner,
+        _get_sm100_fp8_ep_gather_prequant_a1_runner,
+        _get_sm100_fp8_ep_quant_pack_local_runner,
+        _get_sm100_fp8_ep_quant_scatter_a1_runner,
+        _get_sm100_fp8_ep_swiglu_quant_runner,
+    )
+    from invariant_kernel.kernels.deepseek_v41.ep_tree import dsv41_combine_k6_ep_tree
+    from invariant_kernel.kernels.deepseek_v41.spec import DEEPSEEK_V41_FLASH_SPEC
+
+    spec = DEEPSEEK_V41_FLASH_SPEC
+    h = spec.hidden_size              # 5120
+    inter = spec.moe_intermediate_size  # 2304
+    num_e = spec.n_routed_experts     # 384
+    k = spec.num_experts_per_tok      # 6
+    lim = float(spec.swiglu_limit)    # 10.0
+    local_e = num_e // 8              # 48 (EP=8 local shard)
+
+    for has_src_idx in (False, True):
+        _get_sm100_ep_stream_runner(has_src_idx)
+    for lpr in (1, 2):
+        _get_sm100_ep_remote_leaf_reduce_k6_runner(lpr)
+    _get_sm100_ep_wait_admit_runner()
+    _get_sm100_fp8_ep_swiglu_quant_runner(swiglu_limit=lim)
+    _get_sm100_fp8_ep_quant_scatter_a1_runner()
+    _get_sm100_fp8_ep_quant_pack_local_runner()
+    if not forward_only:
+        _get_sm100_fp8_ep_quant_pack_local_runner(amax_floor=FP8_BWD_SCALE_FLOOR)
+    _get_sm100_fp8_ep_gather_prequant_a1_runner()
+
+    for use_prequant in (False, True):
+        for sort_mode in (0, 1):
+            _get_prep_a1_runner(use_prequant=use_prequant, sort_mode=sort_mode)
+    _get_swiglu_quant_runner(swiglu_limit=lim)
+    _get_swiglu_quant_fc1_runner(swiglu_limit=lim)
+    _get_combine_k6_runner()
+    _get_pack_shared_gate_up_sm100_runner()
+
+    small_m_info = sm100_fp8_small_m_cute_prepare(device, swiglu_limit=lim)
+
+    # Canonical K=6 EP-tree combine across leaves in (2, 4, 8), with & without inv_perm and shared_leaves.
+    y_comb = _bf16_randn(device, (64 * k, h), scale=0.02)
+    ids_comb, w_comb = _make_moe_routes(device, 64, num_e, k)
+    inv_comb = torch.arange(64 * k, dtype=torch.int32, device=device)
+    for leaves in (2, 4, 8):
+        sh_comb = _bf16_randn(device, (leaves, 64, h), scale=0.02)
+        for sh in (None, sh_comb):
+            _ = dsv41_combine_k6_ep_tree(
+                y_comb, None, ids_comb, w_comb, num_experts=num_e, ep_tree_leaves=leaves, shared_leaves=sh
+            )
+            _ = dsv41_combine_k6_ep_tree(
+                y_comb, inv_comb, ids_comb, w_comb, num_experts=num_e, ep_tree_leaves=leaves, shared_leaves=sh
+            )
+        del sh_comb
+    del y_comb, ids_comb, w_comb, inv_comb
+
+    # Shared expert clamped SwiGLU + UE8M0 quant (I=512 CuTe & I=2304 Triton across
+    # all three Triton BLOCK_M buckets: m<=16 -> 1, m<=256 -> 4, m>256 -> 8).
+    for sh_i in (512, inter):
+        for sh_m in (1, 64, 512):
+            _ = fp8_shared_silu_mul_quant_packed_ue8m0(
+                _bf16_randn(device, (sh_m, 2 * sh_i), scale=2.0), swiglu_limit=lim
+            )
+
+    # Pure-FP8 routed MoE forward (EP=8 local shard E=48, K=6, H=5120, I=2304, swiglu_limit=10.0).
+    w13 = _bf16_randn(device, (local_e, 2 * inter, h), scale=0.02)
+    w2 = _bf16_randn(device, (local_e, h, inter), scale=0.02)
+    (w13_q, w13_s), (w2_q, w2_s) = fp8_moe_prepare_expert_weights(w13, w2, use_ue8m0=True)
+    for m_p in (1, 16, 128):
+        x = _bf16_randn(device, (m_p, h), scale=0.5)
+        ids_p, w_p = _make_moe_routes(device, m_p, local_e, k)
+        _ = sm100_fp8_swiglu_moe_forward(
+            x, w13_q, w13_s, w2_q, w2_s, w_p, ids_p, ep_tree_leaves=8, swiglu_limit=lim
+        )
+        _ = sm100_fp8_swiglu_moe_forward_routed(
+            x, w13_q, w13_s, w2_q, w2_s, ids_p, swiglu_limit=lim
+        )
+        del x, ids_p, w_p
+    del w13, w2, w13_q, w13_s, w2_q, w2_s
+
+    if not forward_only:
+        sm100_fp8_moe_backward_cute_prepare(device, swiglu_limits=(lim,))
+        # Authentic EP=8 local-shard DeepSeek-V4.1 geometry: (48, 4608, 5120) / (48, 5120, 2304).
+        w13_b = _bf16_randn(device, (local_e, 2 * inter, h), scale=0.02)
+        w2_b = _bf16_randn(device, (local_e, h, inter), scale=0.02)
+        x_b = _bf16_randn(device, (64, h), scale=0.5)
+        dy_b = _bf16_randn(device, (64, h), scale=0.5)
+        ids_b, w_b = _make_moe_routes(device, 64, local_e, k)
+        _ = sm100_fp8_swiglu_moe_backward(
+            x_b, w13_b, w2_b, w_b, dy_b, ids_b, swiglu_limit=lim
+        )
+        del w13_b, w2_b, x_b, dy_b, ids_b, w_b
+
+    return {
+        "local_experts": local_e,
+        "top_k": k,
+        "hidden": h,
+        "intermediate": inter,
+        "swiglu_limit": lim,
+        "small_m_cute": small_m_info,
+        "forward_only": forward_only,
+    }
+
+
+def _precompile_deepseek_v41_norm_rope_router(device: Any, *, forward_only: bool) -> dict[str, Any]:
+    import torch
+
+    from invariant_kernel.kernels.common.rms_norm import (
+        sm100_rms_norm_backward,
+        sm100_rms_norm_forward,
+    )
+    from invariant_kernel.kernels.deepseek_v41.router_rope import (
+        DSV41_HIDDEN_SIZE,
+        DSV41_NUM_EXPERTS,
+        DSV41_ROPE_DIM,
+        dsv41_build_dual_rope_caches,
+        dsv41_interleaved_rope,
+        dsv41_noaux_tc_routing,
+        dsv41_router_logits,
+        dsv41_topk_router,
+    )
+
+    for width, eps in ((5120, 1e-20), (1280, 1e-20), (512, 1e-20), (128, 1e-20)):
+        w = _bf16_randn(device, (width,), scale=0.05)
+        # Warm all _sm100_rms_norm_block_2d_direct (BLOCK_R, num_warps, EVICT_W, ALIGNED)
+        # dispatch buckets for H<=512 so B=1..512 decode/prefill never JIT mid-step.
+        rms_rows = (
+            (1, 2, 3, 64, 65, 512, 513, 4096, 4097)
+            if width <= 512
+            else (1, 64, 512)
+        )
+        for rows in rms_rows:
+            x = _bf16_randn(device, (rows, width), scale=0.5)
+            _ = sm100_rms_norm_forward(x, w, eps, zero_centered=False)
+            if not forward_only and rows == 64:
+                dy = _bf16_randn(device, (rows, width), scale=0.5)
+                _ = sm100_rms_norm_backward(
+                    x,
+                    dy,
+                    w.float(),
+                    eps,
+                    needs_input_grad=True,
+                    needs_weight_grad=True,
+                    zero_centered=False,
+                )
+                del dy
+            del x
+        del w
+
+    _, yarn_cs = dsv41_build_dual_rope_caches(max_position_embeddings=2048, device=device)
+    for heads in (64, 8, 1):
+        for inv in (False, True):
+            for pos_dtype in (torch.int64, torch.int32):
+                pos = torch.arange(64, dtype=pos_dtype, device=device)
+                shape = (64, heads, DSV41_ROPE_DIM) if heads > 1 else (64, DSV41_ROPE_DIM)
+                x = _bf16_randn(device, shape, scale=0.5)
+                if not forward_only and pos_dtype is torch.int64:
+                    x.requires_grad_(True)
+                    y = dsv41_interleaved_rope(x, pos, yarn_cs, inverse=inv)
+                    y.backward(_bf16_randn(device, shape, scale=0.5))
+                else:
+                    _ = dsv41_interleaved_rope(x, pos, yarn_cs, inverse=inv)
+                del x, pos
+    del yarn_cs
+
+    w_bf16 = _bf16_randn(device, (DSV41_NUM_EXPERTS, DSV41_HIDDEN_SIZE), scale=0.02)
+    w_fp32 = w_bf16.float()
+    bias = torch.randn((DSV41_NUM_EXPERTS,), dtype=torch.float32, device=device) * 0.05
+    bias_vl = torch.randn((DSV41_NUM_EXPERTS,), dtype=torch.float32, device=device) * 0.05
+    for t in (1, 64, 512, 2048, 8192):
+        x = _bf16_randn(device, (t, DSV41_HIDDEN_SIZE), scale=0.1)
+        img_mask = (torch.arange(t, device=device) % 3) == 0
+        for w_in in (w_bf16, w_fp32):
+            logits, topk_w, _ = dsv41_topk_router(x, w_in, bias, bias_vl, img_mask)
+            if t in (64, 2048) and w_in is w_bf16:
+                _ = dsv41_noaux_tc_routing(logits, bias, None, None)
+                _ = dsv41_noaux_tc_routing(logits, None, None, None)
+            del logits, topk_w
+        del x, img_mask
+    if not forward_only:
+        xg = _bf16_randn(device, (64, DSV41_HIDDEN_SIZE), scale=0.1).requires_grad_(True)
+        wg = w_fp32.clone().requires_grad_(True)
+        im = (torch.arange(64, device=device) % 2) == 0
+        _, tw, _ = dsv41_topk_router(xg, wg, bias, bias_vl, im)
+        tw.sum().backward()
+        del xg, wg, im, tw
+    _ = dsv41_router_logits(_bf16_randn(device, (64, DSV41_HIDDEN_SIZE), scale=0.1), w_bf16)
+    del w_bf16, w_fp32, bias, bias_vl
+
+    return {
+        "rms_widths": [5120, 1280, 512, 128],
+        "rope_dim": DSV41_ROPE_DIM,
+        "router_experts": DSV41_NUM_EXPERTS,
+        "forward_only": forward_only,
+    }
+
+
+def _precompile_deepseek_v41_sparse_mqa(device: Any, *, forward_only: bool) -> dict[str, Any]:
+    from invariant_kernel.kernels.deepseek_v41.sparse_mqa import (
+        precompile_deepseek_v41_sparse_mqa_cute,
+    )
+
+    return precompile_deepseek_v41_sparse_mqa_cute(device=device, forward_only=forward_only)
+
+
+def _precompile_deepseek_v41_indexer(device: Any, *, forward_only: bool) -> dict[str, Any]:
+    import torch
+
+    from invariant_kernel.kernels.deepseek_v41.compressor import (
+        dsv41_compressor_forward,
+        dsv41_compressor_linear,
+        round_compress_kv_fp4,
+        round_index_act_fp4,
+        round_window_kv_fp8,
+    )
+    from invariant_kernel.kernels.deepseek_v41.indexer import (
+        dsv41_indexer_scores_and_topk_contiguous,
+        dsv41_indexer_student_scores,
+        dsv41_indexer_write_k_cache,
+        precompile_deepseek_v41_indexer_cute,
+    )
+
+    with torch.cuda.device(device):
+        indexer_compiled = precompile_deepseek_v41_indexer_cute(tp_sizes=(1, 2, 4, 8))
+        # Warm paged K-cache writer (_dsv41_write_k_cache_kernel) for both BLOCK_R=1 (T<32)
+        # and BLOCK_R=16 (T>=32) so first paged KV extension never triggers mid-inference JIT.
+        k_cache_w = torch.zeros((16, 64, 128), dtype=torch.bfloat16, device=device)
+        for t_w in (1, 64):
+            k_w = _bf16_randn(device, (t_w, 128), scale=0.2)
+            slots_w = torch.arange(t_w, dtype=torch.int32, device=device)
+            dsv41_indexer_write_k_cache(k_w, k_cache_w, slots_w)
+            del k_w, slots_w
+        del k_cache_w
+        # Warm short-packed-doc _fill_short_topk_kernel (CAUSAL_DIRECT=False) + short slab topk.
+        q_idx = _bf16_randn(device, (256, 32, 128), scale=0.2)
+        k_idx = _bf16_randn(device, (256, 128), scale=0.2)
+        w_idx = torch.ones((256, 32), dtype=torch.float32, device=device)
+        cu_idx = torch.tensor([0, 128, 256], dtype=torch.int32, device=device)
+        _ = dsv41_indexer_scores_and_topk_contiguous(
+            q_idx,
+            k_idx,
+            w_idx,
+            top_k=512,
+            cu_seqlens_q=cu_idx,
+            cu_seqlens_k=cu_idx,
+        )
+        del q_idx, k_idx, w_idx, cu_idx
+
+        # Warm long-packed-doc two-level candidate source (_dsv41_block_amax_pin_kernel) +
+        # candidate-pruned Level-2 consumer (_dsv41_cand_blocks_valid_count_kernel) in
+        # SFT's pack_uint16=False & compress_ratio=2 geometry so no Triton/CuTe compiles slip
+        # into Steps 2..N on dynamic multimodal packed lengths.
+        t_long_q = 4608
+        t_long_k = t_long_q // 2
+        q_long = _bf16_randn(device, (t_long_q, 32, 128), scale=0.2)
+        k_long = _bf16_randn(device, (t_long_k, 128), scale=0.2)
+        w_long = torch.ones((t_long_q, 32), dtype=torch.float32, device=device)
+        cu_long_q = torch.tensor([0, 256, t_long_q], dtype=torch.int32, device=device)
+        cu_long_k = torch.tensor([0, 128, t_long_k], dtype=torch.int32, device=device)
+        q_pos_long = torch.cat(
+            (
+                torch.arange(256, dtype=torch.int32, device=device),
+                torch.arange(t_long_q - 256, dtype=torch.int32, device=device),
+            )
+        )
+        _, _, cands_long = dsv41_indexer_scores_and_topk_contiguous(
+            q_long,
+            k_long,
+            w_long,
+            top_k=512,
+            compress_ratio=2,
+            cu_seqlens_q=cu_long_q,
+            cu_seqlens_k=cu_long_k,
+            q_positions=q_pos_long,
+            is_candidate_source=True,
+            candidate_topk_blocks=128,
+            candidate_block_size=16,
+            max_seqlen_k=t_long_k - 128,
+            pack_uint16=False,
+        )
+        _ = dsv41_indexer_scores_and_topk_contiguous(
+            q_long,
+            k_long,
+            w_long,
+            top_k=512,
+            compress_ratio=2,
+            cu_seqlens_q=cu_long_q,
+            cu_seqlens_k=cu_long_k,
+            q_positions=q_pos_long,
+            is_candidate_source=False,
+            candidate_topk_blocks=128,
+            candidate_block_size=16,
+            candidate_blocks=cands_long,
+            max_seqlen_k=t_long_k - 128,
+            pack_uint16=False,
+        )
+        del q_long, k_long, w_long, cu_long_q, cu_long_k, q_pos_long, cands_long
+
+    # Warm all 3 SM100 compressor linear tile specs (L_64x64, LT_128x128, Q_256x256) + pooling + kv_round.
+    wkv = _bf16_randn(device, (512, 5120), scale=0.02)
+    wgate = _bf16_randn(device, (512, 5120), scale=0.02)
+    norm_w = torch.ones((512,), dtype=torch.bfloat16, device=device)
+    for m_p in (16, 512, 2049):
+        x = _bf16_randn(device, (m_p, 5120), scale=0.2)
+        _ = dsv41_compressor_linear(x, wkv)
+        if m_p == 512:
+            _ = dsv41_compressor_linear(x, wkv.float())
+            _ = dsv41_compressor_forward(x, wkv, wgate, norm_w, ratio=2)
+            _ = dsv41_compressor_forward(x, wkv, None, norm_w, ratio=1)
+        del x
+    del wkv, wgate, norm_w
+
+    kv_probe = _bf16_randn(device, (64, 512), scale=0.5)
+    _ = round_window_kv_fp8(kv_probe)
+    _ = round_compress_kv_fp4(kv_probe)
+    _ = round_index_act_fp4(_bf16_randn(device, (64, 128), scale=0.5))
+    del kv_probe
+
+    if not forward_only:
+        x_c = _bf16_randn(device, (64, 5120), scale=0.2).requires_grad_(True)
+        wkv_c = _bf16_randn(device, (512, 5120), scale=0.02).requires_grad_(True)
+        wgate_c = _bf16_randn(device, (512, 5120), scale=0.02).requires_grad_(True)
+        norm_c = torch.ones((512,), dtype=torch.bfloat16, device=device, requires_grad=True)
+        y_c2 = dsv41_compressor_forward(x_c, wkv_c, wgate_c, norm_c, ratio=2)
+        y_c2.sum().backward()
+        x_c.grad = wkv_c.grad = wgate_c.grad = norm_c.grad = None
+        y_c1 = dsv41_compressor_forward(x_c, wkv_c, None, norm_c, ratio=1)
+        y_c1.sum().backward()
+        del x_c, wkv_c, wgate_c, norm_c, y_c2, y_c1
+
+        q = _bf16_randn(device, (64, 32, 128), scale=0.2).requires_grad_(True)
+        k = _bf16_randn(device, (64, 128), scale=0.2).requires_grad_(True)
+        w = torch.ones((64, 32), dtype=torch.float32, device=device, requires_grad=True)
+        topk = torch.arange(64, dtype=torch.int32, device=device).unsqueeze(0).expand(64, 64).contiguous()
+        scores = dsv41_indexer_student_scores(q, k, w, topk)
+        scores.sum().backward()
+        del q, k, w, topk, scores
+
+    return {"indexer_cute_compiled": indexer_compiled, "forward_only": forward_only}
+
+
+def _precompile_deepseek_v41_mhc_engram_vision(device: Any, *, forward_only: bool) -> dict[str, Any]:
+    import torch
+
+    from invariant_kernel.kernels.deepseek_v41.engram import (
+        engram_fp8_lookup_dequant,
+        engram_gate,
+    )
+    from invariant_kernel.kernels.deepseek_v41.mhc import (
+        mhc_mixes,
+        mhc_post_expand,
+        mhc_pre_collapse,
+    )
+    from invariant_kernel.kernels.deepseek_v41.vision import (
+        compute_dsv41_vit_rope_cos_sin,
+        dsv41_aligner_forward,
+        dsv41_vit_apply_rope,
+        dsv41_vit_attention_varlen,
+        dsv41_vit_rms_norm,
+        dsv41_vit_swiglu,
+    )
+
+    # mHC (hc=4, H=5120, mix=24) across split-K (<=2048) & single-pass (>2048).
+    hc_fn_f32 = torch.randn((24, 4 * 5120), dtype=torch.float32, device=device) * 0.01
+    hc_fn_bf16 = hc_fn_f32.to(torch.bfloat16)
+    hc_scale = torch.ones((3,), dtype=torch.float32, device=device) * 0.01
+    hc_base = torch.zeros((24,), dtype=torch.float32, device=device)
+    for t in (1, 64, 2049):
+        x = _bf16_randn(device, (t, 4, 5120), scale=0.2)
+        for fn in (hc_fn_f32, hc_fn_bf16):
+            pre, post, comb = mhc_mixes(x, fn, hc_scale, hc_base)
+            if fn is hc_fn_f32 and t == 64:
+                y_pre = mhc_pre_collapse(x, pre)
+                _ = mhc_post_expand(y_pre, x, post, comb)
+                del y_pre
+            del pre, post, comb
+        del x
+    if not forward_only:
+        xg = _bf16_randn(device, (64, 4, 5120), scale=0.2).requires_grad_(True)
+        fg = hc_fn_f32.clone().requires_grad_(True)
+        sg = hc_scale.clone().requires_grad_(True)
+        bg = hc_base.clone().requires_grad_(True)
+        pre, post, comb = mhc_mixes(xg, fg, sg, bg)
+        yp = mhc_pre_collapse(xg, pre)
+        yo = mhc_post_expand(yp, xg, post, comb)
+        yo.sum().backward()
+        del xg, fg, sg, bg, pre, post, comb, yp, yo
+    del hc_fn_f32, hc_fn_bf16, hc_scale, hc_base
+
+    # Engram (FP8 1x32 UE8M0 lookup + signed-sqrt gate fwd & bwd).
+    tbl_q = torch.randint(-64, 64, (256, 256), dtype=torch.int8, device=device).to(torch.float8_e4m3fn)
+    tbl_s = torch.full((256, 8), 120, dtype=torch.uint8, device=device)
+    idx_e = torch.randint(0, 256, (64, 24), dtype=torch.int64, device=device)
+    _ = engram_fp8_lookup_dequant(idx_e, tbl_q, tbl_s)
+    del tbl_q, tbl_s, idx_e
+    h_e = _bf16_randn(device, (64, 4, 5120), scale=0.2)
+    k_e = _bf16_randn(device, (64, 4, 5120), scale=0.2)
+    v_e = _bf16_randn(device, (64, 5120), scale=0.2)
+    qw_e = torch.ones((4, 5120), dtype=torch.bfloat16, device=device)
+    kw_e = torch.ones((4, 5120), dtype=torch.bfloat16, device=device)
+    mask_e = (torch.arange(64, device=device) % 2) == 0
+    if not forward_only:
+        h_e.requires_grad_(True)
+        k_e.requires_grad_(True)
+        v_e.requires_grad_(True)
+        qw_e.requires_grad_(True)
+        kw_e.requires_grad_(True)
+        out_e = engram_gate(h_e, k_e, v_e, qw_e, kw_e, token_mask=mask_e)
+        out_e.sum().backward()
+        del out_e
+    else:
+        _ = engram_gate(h_e, k_e, v_e, qw_e, kw_e, token_mask=mask_e)
+    del h_e, k_e, v_e, qw_e, kw_e, mask_e
+
+    # Vision (32L ViT ops, D=1024, H=16, head_dim=64, inter=2816 + Aligner downsample=3).
+    grids = [(9, 9)]
+    n_tok = 81
+    cos_v, sin_v = compute_dsv41_vit_rope_cos_sin(9, 9, device=device)
+    q_v = _bf16_randn(device, (n_tok, 16, 64), scale=0.2)
+    k_v = _bf16_randn(device, (n_tok, 16, 64), scale=0.2)
+    q_v, k_v = dsv41_vit_apply_rope(q_v, k_v, cos_v, sin_v)
+    v_v = _bf16_randn(device, (n_tok, 16, 64), scale=0.2)
+    cu_v = torch.tensor([0, n_tok], dtype=torch.int32, device=device)
+    with torch.no_grad():
+        _ = dsv41_vit_attention_varlen(q_v, k_v, v_v, cu_v, max_seqlen=n_tok)
+        # Warm multi-image varlen SM100 FA4 (single pinned head_dim=64 FwdConfig):
+        # both B <= BIN_BATCH_SEARCH_THRESH (256) and B > 256 (use_cu_hint=True for video).
+        cu_v2 = torch.tensor([0, 36, n_tok], dtype=torch.int32, device=device)
+        _ = dsv41_vit_attention_varlen(q_v, k_v, v_v, cu_v2, max_seqlen=45)
+        q_v3 = _bf16_randn(device, (257, 16, 64), scale=0.2)
+        k_v3 = _bf16_randn(device, (257, 16, 64), scale=0.2)
+        v_v3 = _bf16_randn(device, (257, 16, 64), scale=0.2)
+        cu_v3 = torch.arange(0, 258, dtype=torch.int32, device=device)
+        _ = dsv41_vit_attention_varlen(q_v3, k_v3, v_v3, cu_v3, max_seqlen=1)
+        del cu_v2, q_v3, k_v3, v_v3, cu_v3
+    _ = dsv41_vit_rms_norm(
+        _bf16_randn(device, (n_tok, 1024), scale=0.2),
+        torch.ones((1024,), dtype=torch.bfloat16, device=device),
+    )
+    _ = dsv41_vit_swiglu(_bf16_randn(device, (n_tok, 2 * 2816), scale=0.2))
+    feat_v = _bf16_randn(device, (n_tok, 1024), scale=0.2)
+    w1_v = _bf16_randn(device, (5120, 1024 * 9), scale=0.02)
+    b1_v = torch.zeros((5120,), dtype=torch.bfloat16, device=device)
+    w2_v = _bf16_randn(device, (5120, 5120), scale=0.02)
+    b2_v = torch.zeros((5120,), dtype=torch.bfloat16, device=device)
+    if not forward_only:
+        w1_v.requires_grad_(True)
+        w2_v.requires_grad_(True)
+        al_out = dsv41_aligner_forward(feat_v, grids, w1_v, b1_v, w2_v, b2_v)
+        al_out.sum().backward()
+        del al_out
+    else:
+        _ = dsv41_aligner_forward(feat_v, grids, w1_v, b1_v, w2_v, b2_v)
+    del cos_v, sin_v, q_v, k_v, v_v, cu_v, feat_v, w1_v, b1_v, w2_v, b2_v
+
+    return {"mhc_hc": 4, "engram_hidden": 5120, "vit_hidden": 1024, "forward_only": forward_only}
+
+
+def _precompile_deepseek_v41_logprob(device: Any, *, forward_only: bool) -> dict[str, Any]:
+    import torch
+
+    from invariant_kernel.kernels.common.logprob.selected_backward import (
+        selected_logprob_first_order_vjp,
+    )
+    from invariant_kernel.kernels.common.logprob.sm100_selected import (
+        launch_sm100_selected_logprobs,
+        launch_sm100_tempered_selected_logprobs,
+    )
+    from invariant_kernel.kernels.common.logprob.softmax_backward import (
+        selected_logprob_logits_vjp_fast,
+        selected_logprob_tempered_vjp_fast,
+    )
+    from invariant_kernel.kernels.deepseek_v41.spec import DEEPSEEK_V41_FLASH_SPEC
+
+    vocab_size = DEEPSEEK_V41_FLASH_SPEC.vocab_size  # 129280
+    for rows in (1, 4, 16, 128, 4097):
+        logits = _bf16_randn(device, (rows, vocab_size))
+        ids = torch.randint(0, vocab_size, (rows,), dtype=torch.int64, device=device)
+        temps = torch.ones((rows,), dtype=torch.float32, device=device)
+        out_lp = torch.empty((rows,), dtype=torch.float32, device=device)
+        launch_sm100_selected_logprobs(
+            logits, ids, out_lp, num_token_ids=1, max_contiguous_4=True, scalar_topk=True
+        )
+        launch_sm100_selected_logprobs(
+            logits, ids.unsqueeze(1), out_lp.unsqueeze(1), num_token_ids=1, max_contiguous_4=False, scalar_topk=False
+        )
+        launch_sm100_tempered_selected_logprobs(logits, ids, temps, out_lp)
+        del logits, ids, temps, out_lp
+
+    if not forward_only:
+        for rows in (4, 128):
+            labels = torch.randint(0, vocab_size, (rows,), dtype=torch.int64, device=device)
+            grad_sel = torch.randn((rows,), dtype=torch.float32, device=device)
+            temps = torch.ones((rows,), dtype=torch.float32, device=device)
+            for dtype in (torch.bfloat16, torch.float32):
+                logits = torch.randn((rows, vocab_size), dtype=dtype, device=device)
                 _ = selected_logprob_logits_vjp_fast(logits, labels, grad_sel)
                 _ = selected_logprob_tempered_vjp_fast(logits, labels, grad_sel, temps)
                 del logits
@@ -3820,6 +5454,30 @@ MODEL_PRECOMPILE_SPECS: dict[str, ModelPrecompileSpec] = {
             ("logprob", _precompile_glm5_logprob),
         ),
     ),
+    "inkling2": ModelPrecompileSpec(
+        name="inkling2",
+        suites=(
+            ("linear", _precompile_inkling2_linear),
+            ("moe", _precompile_inkling2_moe),
+            ("norm_attn_res", _precompile_inkling2_norm_attn_res),
+            ("sconv", _precompile_inkling2_sconv),
+            ("attention", _precompile_inkling2_attention),
+            ("vision", _precompile_inkling2_vision),
+            ("logprob", _precompile_inkling2_logprob),
+        ),
+    ),
+    "deepseek_v41": ModelPrecompileSpec(
+        name="deepseek_v41",
+        suites=(
+            ("linear", _precompile_deepseek_v41_linear),
+            ("moe", _precompile_deepseek_v41_moe),
+            ("norm_rope_router", _precompile_deepseek_v41_norm_rope_router),
+            ("sparse_mqa", _precompile_deepseek_v41_sparse_mqa),
+            ("indexer", _precompile_deepseek_v41_indexer),
+            ("mhc_engram_vision", _precompile_deepseek_v41_mhc_engram_vision),
+            ("logprob", _precompile_deepseek_v41_logprob),
+        ),
+    ),
 }
 
 MODEL_SUITES: dict[str, tuple[str, ...]] = {
@@ -3830,6 +5488,8 @@ GEMMA4_SUITES: tuple[str, ...] = MODEL_SUITES["gemma4"]
 QWEN38_SUITES: tuple[str, ...] = MODEL_SUITES["qwen38"]
 QWEN4_35B_SUITES: tuple[str, ...] = MODEL_SUITES["qwen4_35b"]
 GLM5_SUITES: tuple[str, ...] = MODEL_SUITES["glm5"]
+INKLING2_SUITES: tuple[str, ...] = MODEL_SUITES["inkling2"]
+DEEPSEEK_V41_SUITES: tuple[str, ...] = MODEL_SUITES["deepseek_v41"]
 _SUITE_RUNNERS: dict[tuple[str, str], Callable[..., dict[str, Any]]] = {
     (model_name, suite_name): runner
     for model_name, spec in MODEL_PRECOMPILE_SPECS.items()
@@ -3874,7 +5534,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--aot-dir",
         default=None,
-        help=f"CuTe AOT cache directory (default: <cache-root>/invariant_kernel/cute_aot or {DEFAULT_AOT_DIR}).",
+        help=f"CuTe AOT cache directory (default: $XDG_CACHE_HOME/invariant_kernel/cute_aot or {DEFAULT_AOT_DIR}).",
     )
     parser.add_argument(
         "--cache-root",

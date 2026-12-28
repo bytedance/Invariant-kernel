@@ -46,6 +46,8 @@ FP8_MOE_CANDIDATE_FP32SCALE: str = "qwen35_fp8_moe_fp32scale"
 FP8_MOE_BF16_INVARIANT: str = "qwen35_bf16_moe"
 FP8_MOE_GLM5_CANDIDATE: str = "glm5_fp8_moe"
 FP8_MOE_GLM5_BF16_INVARIANT: str = "glm5_bf16_moe"
+FP8_MOE_DSV41_CANDIDATE: str = "dsv41_fp8_moe"
+FP8_MOE_DSV41_UNCLAMPED: str = "dsv41_fp8_moe_unclamped"
 FP8_MOE_OSS_SONIC: str = "oss_sonic_bf16_moe"
 FP8_MOE_OSS_VLLM_FP8: str = "oss_vllm_deepgemm_fp8_moe"
 FP8_MOE_OSS_VEOMNI_FP8: str = "oss_veomni_deepgemm_fp8_moe"
@@ -66,6 +68,11 @@ FP8_MOE_GLM5_PROVIDERS: tuple[str, ...] = (
     FP8_MOE_OSS_VEOMNI_FP8,
 )
 
+FP8_MOE_DSV41_PROVIDERS: tuple[str, ...] = (
+    FP8_MOE_DSV41_CANDIDATE,
+    FP8_MOE_DSV41_UNCLAMPED,
+)
+
 FP8_MOE_ALL_PROVIDERS: tuple[str, ...] = (
     FP8_MOE_CANDIDATE,
     FP8_MOE_CANDIDATE_UE8M0,
@@ -73,6 +80,8 @@ FP8_MOE_ALL_PROVIDERS: tuple[str, ...] = (
     FP8_MOE_BF16_INVARIANT,
     FP8_MOE_GLM5_CANDIDATE,
     FP8_MOE_GLM5_BF16_INVARIANT,
+    FP8_MOE_DSV41_CANDIDATE,
+    FP8_MOE_DSV41_UNCLAMPED,
     FP8_MOE_OSS_SONIC,
     FP8_MOE_OSS_VLLM_FP8,
     FP8_MOE_OSS_VEOMNI_FP8,
@@ -155,14 +164,51 @@ GLM5_FP8_MOE_SHAPES: dict[str, dict[str, Any]] = {
     },
 }
 
+DSV41_FP8_MOE_SHAPES: dict[str, dict[str, Any]] = {
+    "routed": {
+        "hidden": 5120,
+        "experts": 384,
+        "top_k": 6,
+        "intermediate": 2304,
+        "swiglu_limit": 10.0,
+        "count": 40,
+        "has_shared_expert": False,
+        "w13": [384, 4608, 5120],
+        "w2": [384, 5120, 2304],
+        "role": "DeepSeek-V4.1 full routed SwiGLU experts (E=384, H=5120, I=2304, top_k=6, swiglu_limit=10.0; 40 layers)",
+        "sources": [
+            "src/invariant_kernel/kernels/deepseek_v41/spec.py (DEEPSEEK_V41_FLASH_SPEC)",
+            "src/invariant_kernel/kernels/common/fp8/moe.py (sm100_fp8_swiglu_moe_forward)",
+        ],
+    },
+    "routed_ep8": {
+        "hidden": 5120,
+        "experts": 48,
+        "top_k": 6,
+        "intermediate": 2304,
+        "swiglu_limit": 10.0,
+        "count": 40,
+        "has_shared_expert": False,
+        "w13": [48, 4608, 5120],
+        "w2": [48, 5120, 2304],
+        "role": "DeepSeek-V4.1 EP=8 local routed SwiGLU experts (E_local=48, H=5120, I=2304, top_k=6, swiglu_limit=10.0; 40 layers)",
+        "sources": [
+            "src/invariant_kernel/kernels/deepseek_v41/spec.py (DEEPSEEK_V41_FLASH_SPEC)",
+            "src/invariant_kernel/kernels/common/fp8/moe.py (sm100_fp8_swiglu_moe_forward)",
+        ],
+    },
+}
+
 FP8_MOE_MODEL_SHAPES: dict[str, dict[str, dict[str, Any]]] = {
     "qwen35": FP8_MOE_SHAPES,
     "glm5": GLM5_FP8_MOE_SHAPES,
+    "deepseek_v41": DSV41_FP8_MOE_SHAPES,
 }
 
 FP8_MOE_MODEL_PROVIDERS: dict[str, tuple[str, ...]] = {
     "qwen35": FP8_MOE_PROVIDERS,
     "glm5": FP8_MOE_GLM5_PROVIDERS,
+    "deepseek_v41": FP8_MOE_DSV41_PROVIDERS,
 }
 
 _FP8_COMMON = "invariant_kernel.kernels.common.fp8"
@@ -188,6 +234,8 @@ def provider_modules(provider: str, case: dict[str, Any]) -> tuple[str, ...]:
         FP8_MOE_CANDIDATE_UE8M0,
         FP8_MOE_CANDIDATE_FP32SCALE,
         FP8_MOE_GLM5_CANDIDATE,
+        FP8_MOE_DSV41_CANDIDATE,
+        FP8_MOE_DSV41_UNCLAMPED,
     ):
         base = (f"{_FP8_COMMON}.moe", f"{_FP8_COMMON}.quant", "deep_gemm")
         if instance == "complete":
@@ -491,7 +539,11 @@ def bind_fp8_moe(
         FP8_MOE_CANDIDATE_UE8M0,
         FP8_MOE_CANDIDATE_FP32SCALE,
         FP8_MOE_GLM5_CANDIDATE,
+        FP8_MOE_DSV41_CANDIDATE,
+        FP8_MOE_DSV41_UNCLAMPED,
     ):
+        swiglu_limit = 10.0 if provider == FP8_MOE_DSV41_CANDIDATE else 0.0
+        use_fp8_bwd = provider in (FP8_MOE_DSV41_CANDIDATE, FP8_MOE_DSV41_UNCLAMPED)
         if not use_ue8m0:
             raise Unsupported(
                 "SM100 DeepGEMM FP8 W8A8 MoE requires UE8M0 hardware scales (use_ue8m0=True)"
@@ -510,13 +562,17 @@ def bind_fp8_moe(
                 )
                 run = lambda: (
                     sm100_fp8_swiglu_moe_forward(
-                        x, w13_q, w13_s, w2_q, w2_s, weights, ids, use_ue8m0=use_ue8m0
+                        x, w13_q, w13_s, w2_q, w2_s, weights, ids,
+                        use_ue8m0=use_ue8m0, swiglu_limit=swiglu_limit,
                     ),
                 )
                 call = "sm100_fp8_swiglu_moe_forward"
             elif mode == "F_training":
                 run = lambda: (
-                    sm100_fp8_swiglu_moe_autograd(x, w13, w2, weights, ids, use_ue8m0=use_ue8m0),
+                    sm100_fp8_swiglu_moe_autograd(
+                        x, w13, w2, weights, ids,
+                        use_ue8m0=use_ue8m0, fp8_backward=use_fp8_bwd, swiglu_limit=swiglu_limit,
+                    ),
                 )
                 call = "sm100_fp8_swiglu_moe_autograd (F_training)"
             else:
@@ -527,12 +583,17 @@ def bind_fp8_moe(
                     wt_r = weights.detach().requires_grad_(True)
                     with torch.enable_grad():
                         y = sm100_fp8_swiglu_moe_autograd(
-                            x_r, w13_r, w2_r, wt_r, ids, use_ue8m0=use_ue8m0
+                            x_r, w13_r, w2_r, wt_r, ids,
+                            use_ue8m0=use_ue8m0, fp8_backward=use_fp8_bwd, swiglu_limit=swiglu_limit,
                         )
                         dx, dw13, dw2, droute = torch.autograd.grad(y, (x_r, w13_r, w2_r, wt_r), dy)
                     return (y.detach(), dx.detach(), dw13.detach(), dw2.detach(), droute.detach())
 
-                call = "sm100_fp8_swiglu_moe_autograd (F+B, STE BF16 backward)"
+                call = (
+                    "sm100_fp8_swiglu_moe_autograd (F+B, SM100 FP8 backward)"
+                    if use_fp8_bwd
+                    else "sm100_fp8_swiglu_moe_autograd (F+B, STE BF16 backward)"
+                )
         else:
             from invariant_kernel.kernels.common.fp8.quant import fp8_quantize_weight_128x128
             from invariant_kernel.kernels.qwen35.moe_fp8 import (

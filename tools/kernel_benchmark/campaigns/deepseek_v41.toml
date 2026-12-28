@@ -1,0 +1,247 @@
+# Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
+# SPDX-License-Identifier: MIT
+
+# DeepSeek-V4.1-Flash (`deepseek-ai/DeepSeek-V4.1-Flash-1214`, 40L CSA2 Sparse MQA + Two-Level
+# Indexer + 4-stream mHC + Engram + Dual Interleaved RoPE + VL Top-6 Router + Pure-FP8 MoE)
+# kernel benchmark campaign.
+# Launch:
+#   python -m tools.kernel_benchmark campaign \
+#     --config tools/kernel_benchmark/campaigns/deepseek_v41.toml [--tier fast|full] [--canary-plus1]
+# Paths are local execution settings, not public requirements. Relative results_dir is under repo_root.
+# `python = "auto"` resolves to the invoking Python 3.12 virtualenv (override with --venv/--python,
+# $KBENCH_VENV, or $KBENCH_PYTHON).
+
+[campaign]
+name = "deepseek_v41_flash"
+tier = "full"
+runs_dir = "${KBENCH_ROOT}/deepseek_v41/runs"
+manifests_dir = "${KBENCH_ROOT}/deepseek_v41/manifests"
+artifact_dir = "${KBENCH_ROOT}/deepseek_v41/artifacts"
+results_dir = "results/kernel_benchmark/deepseek_v41"
+cache_dir = "${KBENCH_ROOT}/deepseek_v41/cache"
+log_dir = "${KBENCH_ROOT}/deepseek_v41/logs"
+cell_timeout_s = 7200
+live_window_s = 1800
+max_retries = 1
+retry_statuses = ["gpu_contended", "timeout"]
+retry_errors = ["need at least three finite positive device samples"]
+gpu_wait_s = 30
+aa_expect = "unresolved"
+aa_band = [0.985, 1.015]
+known_2x_band = [0.475, 0.525]
+fast_adaptive_rounds = 1
+fast_adaptive_band = [0.97, 1.03]
+fast_adaptive_ci_width = 0.015
+fast_max_rounds = 6
+
+[env.rl_v32]
+python = "auto"
+imports = [
+  "torch",
+  "triton",
+  "cutlass.cute",
+  "deep_gemm",
+  "tilelang",
+  "liger_kernel.ops.rms_norm",
+  "liger_kernel.ops.cross_entropy",
+  "quack.rmsnorm",
+  "quack.cross_entropy",
+]
+build = [
+  "bash tools/init_rl_node.sh --help  # Unified Python 3.12 vLLM 0.35.0 + VeOmni + TileLang runtime (override with --venv/--python or KBENCH_PYTHON).",
+]
+
+[[family]]
+name = "deepseek_v41_rms_norm"
+family = "rms_norm"
+model = "deepseek_v41"
+enabled = true
+candidate_env = "rl_v32"
+baseline_env = "rl_v32"
+baseline = "liger_rms"
+baselines = ["liger_rms", "quack_rms"]
+baseline_name = "Liger-Kernel / Dao-AILab QuACK"
+baseline_package = "liger-kernel"
+lengths = [1024, 4096, 8192, 16384, 32768, 65536, 131072, 262144]
+concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 320, 384, 512]
+runs_dir = "${KBENCH_ROOT}/deepseek_v41/runs/rms_norm"
+manifests_dir = "${KBENCH_ROOT}/deepseek_v41/manifests/rms_norm"
+results_dir = "results/kernel_benchmark/deepseek_v41/rms_norm"
+tier = "full"
+rounds = "auto"
+max_output_bytes = 17179869184
+controls = ["aa", "known_2x"]
+controls_first = true
+
+[[family]]
+name = "deepseek_v41_selected_head"
+family = "selected_head"
+model = "deepseek_v41"
+enabled = true
+candidate_env = "rl_v32"
+baseline_env = "rl_v32"
+baseline = "liger_fused_ce"
+baselines = ["liger_fused_ce", "quack_fused_ce"]
+baseline_name = "Liger-Kernel / Dao-AILab QuACK"
+baseline_package = "liger-kernel"
+lengths = [1024, 4096, 8192, 16384, 32768, 65536, 131072]
+concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 320, 384, 512]
+runs_dir = "${KBENCH_ROOT}/deepseek_v41/runs/selected_head"
+manifests_dir = "${KBENCH_ROOT}/deepseek_v41/manifests/selected_head"
+results_dir = "results/kernel_benchmark/deepseek_v41/selected_head"
+tier = "full"
+rounds = "auto"
+max_output_bytes = 17179869184
+controls = ["aa", "known_2x"]
+controls_first = true
+
+[[family]]
+name = "deepseek_v41_sparse_mqa"
+family = "sparse_mqa"
+model = "deepseek_v41"
+enabled = true
+candidate_env = "rl_v32"
+baseline_env = "rl_v32"
+baseline = "veomni_tilelang_sparse_mqa"
+baseline_name = "VeOmni TileLang Sparse MQA"
+baseline_package = "tilelang"
+lengths = [1024, 4096, 8192, 16384, 32768, 65536]
+concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 320, 384, 512]
+kv_lengths = [512, 4096, 8192, 16384, 32768, 65536]
+runs_dir = "${KBENCH_ROOT}/deepseek_v41/runs/sparse_mqa"
+manifests_dir = "${KBENCH_ROOT}/deepseek_v41/manifests/sparse_mqa"
+results_dir = "results/kernel_benchmark/deepseek_v41/sparse_mqa"
+tier = "full"
+rounds = "auto"
+max_output_bytes = 25769803776
+controls = ["aa", "known_2x"]
+controls_first = true
+
+[[family]]
+name = "deepseek_v41_indexer"
+family = "indexer"
+model = "deepseek_v41"
+enabled = true
+candidate_env = "rl_v32"
+baseline_env = "rl_v32"
+baseline = "veomni_tilelang_indexer"
+baseline_name = "VeOmni TileLang Two-Level Indexer"
+baseline_package = "tilelang"
+lengths = [1024, 4096, 8192, 16384, 32768, 65536]
+concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 320, 384, 512]
+kv_lengths = [512, 4096, 8192, 16384, 32768, 65536]
+runs_dir = "${KBENCH_ROOT}/deepseek_v41/runs/indexer"
+manifests_dir = "${KBENCH_ROOT}/deepseek_v41/manifests/indexer"
+results_dir = "results/kernel_benchmark/deepseek_v41/indexer"
+tier = "full"
+rounds = "auto"
+max_output_bytes = 25769803776
+controls = ["aa", "known_2x"]
+controls_first = true
+
+[[family]]
+name = "deepseek_v41_mhc"
+family = "mhc"
+model = "deepseek_v41"
+enabled = true
+candidate_env = "rl_v32"
+baseline_env = "rl_v32"
+baseline = "veomni_triton_mhc"
+baseline_name = "VeOmni Triton mHC"
+baseline_package = "triton"
+lengths = [1024, 4096, 8192, 16384, 32768, 65536]
+concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 320, 384, 512]
+runs_dir = "${KBENCH_ROOT}/deepseek_v41/runs/mhc"
+manifests_dir = "${KBENCH_ROOT}/deepseek_v41/manifests/mhc"
+results_dir = "results/kernel_benchmark/deepseek_v41/mhc"
+tier = "full"
+rounds = "auto"
+max_output_bytes = 17179869184
+controls = ["aa", "known_2x"]
+controls_first = true
+
+[[family]]
+name = "deepseek_v41_engram"
+family = "engram"
+model = "deepseek_v41"
+enabled = true
+candidate_env = "rl_v32"
+baseline_env = "rl_v32"
+baseline = "torch_dsv41_engram"
+baseline_name = "PyTorch FP32 Engram Gate"
+baseline_package = "torch"
+lengths = [1024, 4096, 8192, 16384, 32768, 65536]
+concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 320, 384, 512]
+runs_dir = "${KBENCH_ROOT}/deepseek_v41/runs/engram"
+manifests_dir = "${KBENCH_ROOT}/deepseek_v41/manifests/engram"
+results_dir = "results/kernel_benchmark/deepseek_v41/engram"
+tier = "full"
+rounds = "auto"
+max_output_bytes = 17179869184
+controls = ["aa", "known_2x"]
+controls_first = true
+
+[[family]]
+name = "deepseek_v41_rope"
+family = "rope"
+model = "deepseek_v41"
+enabled = true
+candidate_env = "rl_v32"
+baseline_env = "rl_v32"
+baseline = "torch_dsv41_rope"
+baseline_name = "PyTorch FP32 Dual Interleaved RoPE-64"
+baseline_package = "torch"
+lengths = [1024, 4096, 8192, 16384, 32768, 65536, 131072, 262144]
+concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 320, 384, 512]
+runs_dir = "${KBENCH_ROOT}/deepseek_v41/runs/rope"
+manifests_dir = "${KBENCH_ROOT}/deepseek_v41/manifests/rope"
+results_dir = "results/kernel_benchmark/deepseek_v41/rope"
+tier = "full"
+rounds = "auto"
+max_output_bytes = 17179869184
+controls = ["aa", "known_2x"]
+controls_first = true
+
+[[family]]
+name = "deepseek_v41_moe_route"
+family = "moe_route"
+model = "deepseek_v41"
+enabled = true
+candidate_env = "rl_v32"
+baseline_env = "rl_v32"
+baseline = "torch_dsv41_route"
+baseline_name = "PyTorch FP32 VL sqrtsoftplus Top-6 Router"
+baseline_package = "torch"
+lengths = [1024, 4096, 8192, 16384, 32768, 65536, 131072, 262144]
+concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 320, 384, 512]
+runs_dir = "${KBENCH_ROOT}/deepseek_v41/runs/moe_route"
+manifests_dir = "${KBENCH_ROOT}/deepseek_v41/manifests/moe_route"
+results_dir = "results/kernel_benchmark/deepseek_v41/moe_route"
+tier = "full"
+rounds = "auto"
+max_output_bytes = 17179869184
+controls = ["aa", "known_2x"]
+controls_first = true
+
+[[family]]
+name = "deepseek_v41_moe"
+family = "moe"
+model = "deepseek_v41"
+enabled = true
+candidate_env = "rl_v32"
+baseline_env = "rl_v32"
+baseline = "dsv41_fp8_moe_unclamped"
+baselines = ["dsv41_fp8_moe_unclamped"]
+baseline_name = "SM100 Pure-FP8 MoE (swiglu_limit=0.0)"
+baseline_package = "deep-gemm"
+lengths = [1024, 4096, 8192, 16384, 32768, 65536]
+concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 320, 384, 512]
+routings = ["uniform", "skewed"]
+runs_dir = "${KBENCH_ROOT}/deepseek_v41/runs/moe"
+manifests_dir = "${KBENCH_ROOT}/deepseek_v41/manifests/moe"
+results_dir = "results/kernel_benchmark/deepseek_v41/moe"
+tier = "full"
+rounds = "auto"
+max_output_bytes = 25769803776
+controls = ["aa", "known_2x"]
+controls_first = true

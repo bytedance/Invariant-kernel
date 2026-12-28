@@ -15,8 +15,8 @@ import tempfile
 from . import registry
 
 PREFILL_LENGTHS = (1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 163840, 196608, 262144, 327680, 393216, 458752, 524288)
-# vLLM CUDA-graph capture sizes <= 256 (decode batches are padded to one of these); also vLLM benchmark_moe batch sizes.
-CONCURRENCIES = (1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256)
+# vLLM CUDA-graph capture sizes <= 512 (decode batches are padded to one of these); also vLLM benchmark_moe batch sizes.
+CONCURRENCIES = (1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 320, 384, 512)
 # Decode follows the vLLM kernel-benchmark convention: hot L2 (no eviction sweep). Cold-L2 graph difference is
 # nonlinear at ~2 us (known-2x read 0.5605); hot reads 0.5002. MoE decode still rotates weight copies, so expert
 # weights are not re-hit across calls (vLLM's benchmark varies routing per iteration for the same effect).
@@ -36,7 +36,8 @@ KV_LENGTHS = registry.KV_LENGTHS            # the inherited axis; one model's ow
 # required cells from the full axis, never from a run.
 TIERS = ("fast", "full")
 FAST_PREFILL_LENGTHS = (1024, 4096, 8192, 16384, 32768, 65536, 131072, 262144, 327680, 393216, 524288)  # subset of PREFILL_LENGTHS
-FAST_CONCURRENCIES = (1, 8, 128, 256)                                                   # subset of CONCURRENCIES
+# Decode kernel cells execute in microseconds; `--tier fast` runs the full 16-point decode concurrency ladder (1..512).
+FAST_CONCURRENCIES = (1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 320, 384, 512)  # full decode concurrency axis
 FAST_KV_LENGTHS = (512, 4096, 8192, 16384, 32768, 65536, 131072, 262144)                # subset of the inherited KV axis
 FAST_MOE_PREFILL_LENGTHS = (1024, 4096, 8192, 16384, 32768, 65536, 98304)               # subset of MOE_PREFILL_LENGTHS (its cap excludes >=131072)
 PROVIDERS = {"gemma_rms", "liger_rms", "quack_rms",
@@ -69,7 +70,17 @@ PROVIDERS = {"gemma_rms", "liger_rms", "quack_rms",
              "qwen38_route", "qwen38_route_twice", "torch_qwen38_route", "vllm_route",
              "qwen38_qk_gate", "qwen38_qk_gate_twice", "torch_qwen38_qk_gate",
              "glm5_rms", "glm5_rms_twice",
-             "glm5_selected_head", "glm5_selected_head_twice"}
+             "glm5_selected_head", "glm5_selected_head_twice",
+             "inkling2_rms", "inkling2_rms_twice",
+             "dsv41_rms", "dsv41_rms_twice",
+             "dsv41_selected_head", "dsv41_selected_head_twice",
+             "dsv41_sparse_mqa", "dsv41_sparse_mqa_twice", "veomni_tilelang_sparse_mqa",
+             "dsv41_indexer", "dsv41_indexer_twice", "veomni_tilelang_indexer",
+             "dsv41_mhc", "dsv41_mhc_twice", "veomni_triton_mhc",
+             "dsv41_engram", "dsv41_engram_twice", "torch_dsv41_engram",
+             "dsv41_rope", "dsv41_rope_twice", "torch_dsv41_rope",
+             "dsv41_route", "dsv41_route_twice", "torch_dsv41_route",
+             "dsv41_fp8_moe", "dsv41_fp8_moe_twice", "dsv41_fp8_moe_unclamped"}
 MODES = ("F_inference", "F_training", "B", "F+B")
 TRAINING_MODES = ("F_training", "B", "F+B")      # training only: no decode phase
 OUTPUT_NAMES = {"F_inference": ("y",), "F_training": ("y",), "B": ("dx", "dw"), "F+B": ("y", "dx", "dw")}
@@ -83,7 +94,8 @@ MOE_INFER_BASELINES = (*MOE_BASELINES, "trtllm_moe")   # F_inference adds FlashI
 MOE_BASELINE_SLUG = {"sonic_moe": "sonic", "sonic_moe_public": "sonicpub",
                      "trtllm_moe": "trtllm",
                      "flashinfer_cutlass_moe": "ficutlass", "qwen35_moe": "self", "gemma4_moe": "self",
-                     "qwen38_moe": "self"}   # self: harness controls
+                     "qwen38_moe": "self",
+                     "dsv41_fp8_moe": "self", "dsv41_fp8_moe_unclamped": "unclamped"}   # self: harness controls
 ROUTINGS = ("uniform", "skewed")
 MOE_PREFILL_LENGTHS = (1024, 2048, 4096, 8192, 16384, 32768, 65536, 98304)
 MOE_NOT_APPLICABLE_LENGTHS = (131072, 163840, 196608, 262144, 327680, 393216, 458752, 524288)
@@ -94,7 +106,8 @@ MOE_ZIPF_EXPONENT = 1.0
 DROUTE_DTYPE = {"qwen35_moe": "torch.bfloat16", "qwen38_moe": "torch.bfloat16", "gemma4_moe": "torch.float32",
                 "sonic_moe": "torch.float32", "sonic_moe_public": "torch.float32",
                 "trtllm_moe": "torch.float32",
-                "flashinfer_cutlass_moe": "torch.float32"}
+                "flashinfer_cutlass_moe": "torch.float32",
+                "dsv41_fp8_moe": "torch.float32", "dsv41_fp8_moe_unclamped": "torch.float32"}
 QWEN35_RMS_CANDIDATES = registry.ENTRIES[("rms_norm", "qwen35")]["candidates"]   # per mode; see the registry entry
 BACKWARD_VARIANT = {"qwen35_rms": "default"}
 # Native dW dtype per provider (training master weight is FP32; Liger and QuACK keep W.dtype). Fidelity is
@@ -104,6 +117,8 @@ RMS_BASELINES = ("liger_rms", QUACK_RMS_BASELINE)
 DW_DTYPE = {"qwen35_rms": "torch.float32",
             "qwen38_rms": "torch.float32", "gemma_rms": "torch.float32",
             "glm5_rms": "torch.float32",
+            "inkling2_rms": "torch.float32",
+            "dsv41_rms": "torch.float32",
             "liger_rms": "torch.float32", QUACK_RMS_BASELINE: "torch.float32"}
 RESOURCE_REVIEW_BYTES = 150 << 30
 # What a lower bound never covers. Families with their own workspaces name them in `registry.ENTRIES`.

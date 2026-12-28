@@ -88,6 +88,11 @@ def build_parser():
                       help="overwrite manifests whose source pins changed (their completed runs become stale)")
     camp.add_argument("--tier", choices=TIERS, default=None,
                       help="override family tier across selected families (fast = representative subset + fast mode; full = full matrix; isolates output dirs when differing from config tier)")
+    camp.add_argument("--phase", choices=("prefill", "decode"), default=None,
+                      help="restrict campaign execution to one phase (e.g. decode for incremental concurrency expansion) "
+                           "without isolating/clobbering existing runs-dir")
+    camp.add_argument("--concurrencies", type=int, nargs="+", default=None,
+                      help="override decode concurrencies for incremental runs (e.g. --phase decode --concurrencies 320 384 512)")
     camp.add_argument("--runs-dir", default=None,
                       help="override campaign runs root directory (rebases per-family runs_dir subdirs)")
     camp.add_argument("--manifests-dir", default=None,
@@ -95,8 +100,14 @@ def build_parser():
     camp.add_argument("--results-dir", default=None,
                       help="override campaign results root directory (rebases per-family results_dir subdirs)")
     camp.add_argument("--kbench-root", default=None,
-                      help="override ${KBENCH_ROOT} across campaign TOML paths "
+                      help="override ${KBENCH_ROOT} root across campaign TOML paths "
                            "(defaults to $KBENCH_ROOT or ~/.cache/invariant_kernel/kbench)")
+    camp.add_argument("--venv", default=None,
+                      help="override the unified runtime virtualenv path (e.g. .venv or ${KBENCH_ROOT}/rl_v35; "
+                           "defaults to $KBENCH_VENV)")
+    camp.add_argument("--python", default=None,
+                      help="override the unified runtime python interpreter path (or 'auto' for current interpreter; "
+                           "defaults to $KBENCH_PYTHON or $KBENCH_VENV/bin/python)")
     camp.add_argument("--fast-adaptive-rounds", type=int, default=None,
                       help="override fast_adaptive_rounds for tier='fast' cells (>=1; default 1 round in fast-probe)")
     camp.add_argument("--fast-adaptive-ci-width", type=float, default=None,

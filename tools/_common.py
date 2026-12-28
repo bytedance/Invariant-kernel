@@ -379,6 +379,9 @@ def pin_local_rank_ib_hca(
     nnodes: int = 1,
     ep_size: int = 1,
     ib_root: Path | None = None,
+    min_nchannels: int | None = None,
+    ib_qps_per_connection: int | None = None,
+    nccl_proto: str | None = None,
 ) -> str | None:
     """Bind each local GPU rank 1-to-1 to its own active RDMA HCA under multi-node EP.
 
@@ -431,8 +434,16 @@ def pin_local_rank_ib_hca(
         chosen = active_hcas[phys_idx]
 
     env["NCCL_IB_HCA"] = chosen
-    env.setdefault("NCCL_MIN_NCHANNELS", "8")
-    env.setdefault("NCCL_IB_QPS_PER_CONNECTION", "8")
+    if min_nchannels is not None:
+        env["NCCL_MIN_NCHANNELS"] = str(int(min_nchannels))
+    else:
+        env.setdefault("NCCL_MIN_NCHANNELS", "8")
+    if ib_qps_per_connection is not None:
+        env["NCCL_IB_QPS_PER_CONNECTION"] = str(int(ib_qps_per_connection))
+    else:
+        env.setdefault("NCCL_IB_QPS_PER_CONNECTION", "8")
+    if nccl_proto is not None:
+        env["NCCL_PROTO"] = str(nccl_proto)
     return chosen
 
 
@@ -623,7 +634,15 @@ def extract_subprocess_error(
 # Shared Standalone Benchmark, Provenance & Manifest Helpers
 # ---------------------------------------------------------------------------
 
-VALID_MODEL_PROFILES: tuple[str, ...] = ("qwen35", "gemma4", "qwen38", "qwen4_35b", "glm5")
+VALID_MODEL_PROFILES: tuple[str, ...] = (
+    "qwen35",
+    "gemma4",
+    "qwen38",
+    "qwen4_35b",
+    "glm5",
+    "inkling2",
+    "deepseek_v41",
+)
 
 
 def resolve_model_profile(model: str | None, requested_profile: str) -> str:
@@ -636,8 +655,12 @@ def resolve_model_profile(model: str | None, requested_profile: str) -> str:
             )
         return requested_profile
     lowered = (model or "").strip().lower()
+    if any(tok in lowered for tok in ("deepseek_v41", "deepseek-v4.1", "deepseek-v41", "dsv41")):
+        return "deepseek_v41"
     if any(tok in lowered for tok in ("glm5", "glm-5", "glm_5", "glm_moe_dsa")):
         return "glm5"
+    if any(tok in lowered for tok in ("inkling2", "inkling-2", "inkling_2")):
+        return "inkling2"
     if any(tok in lowered for tok in ("gemma4", "gemma-4", "gemma_4")):
         return "gemma4"
     if any(tok in lowered for tok in ("qwen38", "qwen3.8", "qwen3_8", "qwen4_exp", "qwen4-exp")):

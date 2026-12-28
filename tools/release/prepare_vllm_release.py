@@ -39,7 +39,7 @@ from tools._common import find_repo_root, sha256_file as _sha256  # noqa: E402
 ROOT = find_repo_root(__file__)
 PATCH_MANIFEST = ROOT / "patches" / "manifest.toml"
 PROVENANCE = ROOT / "provenance" / "sources.toml"
-VLLM_LOCAL_VERSION = "0.32.0+batchinvariant1"
+VLLM_LOCAL_VERSION = "0.35.0+batchinvariant1"
 _COMMAND_LOG_DIR: Path | None = None
 _COMMAND_INDEX = 0
 

@@ -1,7 +1,6 @@
 # Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
 # SPDX-License-Identifier: MIT
-# Gemma 4 26B-A4B kernel benchmark campaign (default tier="full"; pass `--tier fast` for the fast loop).
-# Launch (auto-falls back to `<repo_root>/.venv/bin/python` when `${KBENCH_ROOT}/rl_v32/bin/python` is absent):
+# Gemma 4 26B-A4B kernel benchmark campaign (default tier="full"; pass `--tier fast` for the fast loop). Launch:
 #   .venv/bin/python -m tools.kernel_benchmark campaign --config tools/kernel_benchmark/campaigns/gemma4.toml [--tier fast|full]
 # Paths are local execution settings, not public requirements. Relative results_dir is under repo_root (auto-resolved from checkout).
 
@@ -44,7 +43,6 @@ imports = [
   "quack.rotary",
 ]
 build = [
-  "cd <invariant-kernel checkout> && bash tools/init_rl_node.sh --step env  # Creates .venv (auto-fallback when ${KBENCH_ROOT}/rl_v32 is absent)",
   "export UV_PROJECT_ENVIRONMENT=${KBENCH_ROOT}/rl_v32 UV_CACHE_DIR=${KBENCH_ROOT}/uv-cache",
   "cd <invariant-kernel checkout> && uv sync --frozen --extra kernels --extra training --extra rollout --extra rl --extra veomni --extra test --no-install-package deep-gemm --python 3.12",
 ]
@@ -60,7 +58,6 @@ build = [
 python = "${KBENCH_ROOT}/rl_v32/bin/python"
 imports = ["torch", "triton", "flash_attn.cute.interface", "flashinfer.prefill", "flashinfer.decode", "flashinfer.fused_moe"]
 build = [
-  "cd <invariant-kernel checkout> && bash tools/init_rl_node.sh --step env  # Creates .venv (auto-fallback when ${KBENCH_ROOT}/rl_v32 is absent)",
   "export UV_PROJECT_ENVIRONMENT=${KBENCH_ROOT}/rl_v32 UV_CACHE_DIR=${KBENCH_ROOT}/uv-cache",
   "cd <invariant-kernel checkout> && uv sync --frozen --extra kernels --extra training --extra rollout --extra rl --extra veomni --extra test --no-install-package deep-gemm --python 3.12",
 ]
@@ -69,17 +66,14 @@ build = [
 python = "${KBENCH_ROOT}/sonicmoe/bin/python"
 imports = ["torch", "triton", "quack.gemm_interface", "sonicmoe.functional"]
 build = [
-  "export UV_PROJECT_ENVIRONMENT=${KBENCH_ROOT}/sonicmoe UV_CACHE_DIR=${KBENCH_ROOT}/uv-cache",
-  "cd <invariant-kernel checkout> && uv sync --frozen --extra kernels --extra test --no-install-project --no-install-package deep-gemm --no-editable --link-mode copy --python 3.12",
-  "git clone --filter=blob:none https://github.com/Dao-AILab/sonic-moe.git ${KBENCH_ROOT}/sonicmoe-src && git -C ${KBENCH_ROOT}/sonicmoe-src checkout --detach 7396f3e6",
-  "uv pip install --python ${KBENCH_ROOT}/sonicmoe/bin/python --no-build-isolation --no-deps ${KBENCH_ROOT}/sonicmoe-src",
+  "# Optional external SonicMoE baseline venv (Python 3.12 + rl_v32 pins + sonic-moe @ 7396f3e6; isolated from rl_v32 because sonicmoe mutates quack configs on import).",
 ]
 
 [env.vllm]
 python = "${KBENCH_ROOT}/rl_v32/bin/python"
 imports = ["torch", "triton", "vllm._custom_ops"]
 build = [
-  "bash tools/init_rl_node.sh --step env  # Unified Python 3.12 vLLM 0.32.0 runtime environment (.venv or ${KBENCH_ROOT}/rl_v32).",
+  "bash tools/init_rl_node.sh --help  # Unified Python 3.12 vLLM 0.35.0 runtime environment (${KBENCH_ROOT}/rl_v32; override with --venv/--python or KBENCH_VENV).",
 ]
 
 [[family]]
@@ -93,7 +87,7 @@ baseline = "liger_add_norm"
 baselines = ["liger_add_norm", "quack_add_norm"]
 baseline_name = "Liger-Kernel / Dao-AILab QuACK"
 baseline_package = "liger-kernel"
-concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256]
+concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 320, 384, 512]
 runs_dir = "${KBENCH_ROOT}/gemma4/runs/fused_add_norm"
 manifests_dir = "${KBENCH_ROOT}/gemma4/manifests/fused_add_norm"
 results_dir = "results/kernel_benchmark/gemma4/fused_add_norm"
@@ -114,7 +108,7 @@ baseline_env = "liger"
 baseline = "liger_geglu"
 baseline_name = "Liger-Kernel"
 baseline_package = "liger-kernel"
-concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256]
+concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 320, 384, 512]
 runs_dir = "${KBENCH_ROOT}/gemma4/runs/gated_gelu"
 manifests_dir = "${KBENCH_ROOT}/gemma4/manifests/gated_gelu"
 results_dir = "results/kernel_benchmark/gemma4/gated_gelu"
@@ -135,7 +129,7 @@ baseline = "liger_rope"
 baselines = ["liger_rope", "quack_rope"]
 baseline_name = "Liger-Kernel / Dao-AILab QuACK"
 baseline_package = "liger-kernel"
-concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256]
+concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 320, 384, 512]
 runs_dir = "${KBENCH_ROOT}/gemma4/runs/rope"
 manifests_dir = "${KBENCH_ROOT}/gemma4/manifests/rope"
 results_dir = "results/kernel_benchmark/gemma4/rope"
@@ -153,9 +147,9 @@ enabled = true
 candidate_env = "liger"
 baseline_env = "liger"
 baseline = "quack_topk"
-baseline_name = "Dao-AILab QuACK 0.6.5 (topk) / PyTorch Gemma4Router (projection)"
+baseline_name = "Dao-AILab QuACK 0.6.4 (topk) / PyTorch Gemma4Router (projection)"
 baseline_package = "quack-kernels"
-concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256]
+concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 320, 384, 512]
 runs_dir = "${KBENCH_ROOT}/gemma4/runs/moe_route"
 manifests_dir = "${KBENCH_ROOT}/gemma4/manifests/moe_route"
 results_dir = "results/kernel_benchmark/gemma4/moe_route"
@@ -176,7 +170,7 @@ baseline_env = "liger"
 baseline = "liger_fused_ce"
 baseline_name = "Liger-Kernel"
 baseline_package = "liger-kernel"
-concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256]
+concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 320, 384, 512]
 runs_dir = "${KBENCH_ROOT}/gemma4/runs/selected_head"
 manifests_dir = "${KBENCH_ROOT}/gemma4/manifests/selected_head"
 results_dir = "results/kernel_benchmark/gemma4/selected_head"
@@ -197,7 +191,7 @@ baseline = "liger_rms"
 baselines = ["liger_rms", "quack_rms"]
 baseline_name = "Liger-Kernel / Dao-AILab QuACK"
 baseline_package = "liger-kernel"
-concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256]
+concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 320, 384, 512]
 runs_dir = "${KBENCH_ROOT}/gemma4/runs/rms_norm"
 manifests_dir = "${KBENCH_ROOT}/gemma4/manifests/rms_norm"
 results_dir = "results/kernel_benchmark/gemma4/rms_norm"
@@ -217,7 +211,7 @@ baseline_env = "flashinfer"
 baseline = "flashinfer_swa_prefill"
 baseline_name = "FlashInfer 0.7.0 (rollout) / cuDNN 9.20 (F_training) / PyTorch flex_attention (B, F+B)"
 baseline_package = "flashinfer-python"
-concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256]
+concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 320, 384, 512]
 runs_dir = "${KBENCH_ROOT}/gemma4/runs/sliding_attention"
 manifests_dir = "${KBENCH_ROOT}/gemma4/manifests/sliding_attention"
 results_dir = "results/kernel_benchmark/gemma4/sliding_attention"
@@ -237,7 +231,7 @@ baseline_env = "deepgemm"
 baseline = "cublas_linear"
 baseline_name = "cuBLAS"
 baseline_package = "torch"
-concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256]
+concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 320, 384, 512]
 runs_dir = "${KBENCH_ROOT}/gemma4/runs/linear"
 manifests_dir = "${KBENCH_ROOT}/gemma4/manifests/linear"
 results_dir = "results/kernel_benchmark/gemma4/linear"
@@ -258,7 +252,7 @@ baseline = "sonic_moe"
 baseline_name = "SonicMoE 7396f3e6"
 baseline_package = "sonic-moe"
 baselines = ["sonic_moe", "sonic_moe_public"]
-concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256]
+concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 320, 384, 512]
 runs_dir = "${KBENCH_ROOT}/gemma4/runs/moe"
 manifests_dir = "${KBENCH_ROOT}/gemma4/manifests/moe"
 results_dir = "results/kernel_benchmark/gemma4/moe"
@@ -281,7 +275,7 @@ baseline_name = "FlashInfer 0.7.0 cutlass_fused_moe"
 baseline_package = "flashinfer-python"
 modes = ["F_inference"]
 baselines = ["flashinfer_cutlass_moe"]
-concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256]
+concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 320, 384, 512]
 runs_dir = "${KBENCH_ROOT}/gemma4/runs/moe_infer"
 manifests_dir = "${KBENCH_ROOT}/gemma4/manifests/moe_infer"
 results_dir = "results/kernel_benchmark/gemma4/moe_infer"
@@ -301,7 +295,7 @@ baseline_env = "flashinfer"
 baseline = "flashinfer_gemma4_prefill"
 baseline_name = "FlashInfer 0.7.0 trtllm-gen (rollout) / PyTorch SDPA EFFICIENT_ATTENTION (train)"
 baseline_package = "flashinfer-python"
-concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256]
+concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 320, 384, 512]
 runs_dir = "${KBENCH_ROOT}/gemma4/runs/attention"
 manifests_dir = "${KBENCH_ROOT}/gemma4/manifests/attention"
 results_dir = "results/kernel_benchmark/gemma4/attention"

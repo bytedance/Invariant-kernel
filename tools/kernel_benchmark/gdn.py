@@ -99,7 +99,7 @@ GDN_SHAPES = {
                         "gdn_chunk_synced_state.py:1177, gdn_ops.py:1141 _GdnNativeConvAutograd.forward) and `causal_conv1d_update` (decode: "
                         "gdn_chunk_synced_state.py:1707), FLA `causal_conv1d_bwd` (B: transformers/qwen3_5/native_backward.py:18) -- and a vLLM/HF baseline "
                         "calls the same programs, so a ratio would be 1 by construction. vLLM is also not installed in any kbench interpreter "
-                        "(`rollout` extra, vllm==0.32.0)"),
+                        "(`rollout` extra, vllm==0.28.0)"),
         "sources": [f"{_G}/chunk_synced_state.py:1177 (causal_conv1d_fn), :1707 (causal_conv1d_update)",
                     f"{_G}/ops.py:1141 _GdnNativeConvAutograd (HF training forward, vLLM kernel)",
                     f"{_I}/transformers/qwen3_5/native_backward.py:18 native_conv_vjp (FLA causal_conv1d_bwd), :41 gdn_native_conv_fla_backward"]},
@@ -959,4 +959,4 @@ def baseline_blurb(baseline, runs, found, fam):
         return (f"Baseline: QwenLM/FlashQLA {version}{tl_note} (`flash_qla_gdn`: SM100 TileLang fused chunk_gated_delta_rule "
                 "with native GVA + auto_cp + FLA Triton gate/beta fwd/bwd).")
     return ("Baseline: vLLM Triton `fused_sigmoid_gating_delta_rule_update` (`vllm_gdn`; vendored in the repo under "
-            "kernels/gdn/fla/fused_sigmoid_gating.py, vLLM Triton decode path), out-of-place final state.")
+            "kernels/gdn/fla/fused_sigmoid_gating.py, vLLM 0.28.0 Triton decode path), out-of-place final state.")

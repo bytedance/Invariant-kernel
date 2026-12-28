@@ -61,6 +61,8 @@ recreate=0
 kernels_only=0
 vllm_base_wheel=""
 vllm_source_build=0
+vllm_source_build_explicit=0
+vllm_source_build_auto_reason=""
 resume_vllm_wheel_sha256=""
 skip_release_build=0
 model_local_source=""
@@ -72,20 +74,20 @@ usage() {
   cat <<'EOF'
 Usage: bash tools/init_rl_node.sh [options]
 
-One-command, idempotent new-node bootstrap for VeRL 0.9.1 V1 + VeOmni 0.1.12 +
-vLLM 0.32.0 on SM100/B200 (env -> assets -> precompile -> verify).
+One-command, idempotent new-node bootstrap for VeRL 0.10.0 V1 + VeOmni 0.1.15 +
+vLLM 0.35.0 on SM100/B200 (env -> assets -> precompile -> verify).
 
 Supported RL arms (Step 4 verify & launch):
-  - native_veomni      Arm 1: Native VeOmni + stock vLLM 0.32.0 baseline
-  - invariant_veomni   Arm 2 (VeOmni): Batch-invariant VeOmni + invariant vLLM (qwen35, qwen38, qwen4_35b, glm5)
+  - native_veomni      Arm 1: Native VeOmni + stock vLLM 0.35.0 baseline
+  - invariant_veomni   Arm 2 (VeOmni): Batch-invariant VeOmni + invariant vLLM (qwen35, qwen38, qwen4_35b, glm5, inkling2, deepseek_v41)
   - invariant_veomni_fp8
-                       Arm 2-FP8 (VeOmni): SM100 FP8 W8A8 batch-invariant VeOmni + vLLM (qwen35, qwen38, qwen4_35b, glm5)
+                       Arm 2-FP8 (VeOmni): SM100 FP8 W8A8 batch-invariant VeOmni + vLLM (qwen35, qwen38, qwen4_35b, glm5, inkling2, deepseek_v41)
   - invariant_hf       Arm 2 (HF/FSDP2): Batch-invariant HF/FSDP2 + invariant vLLM (gemma4, qwen38)
-  - native_veomni_tis  Arm 3: Native VeOmni + stock vLLM 0.32.0 + Token-TIS rollout correction
-  - native_veomni_sc   Arm 4: Native VeOmni + stock vLLM 0.32.0 + Score Centering (Top-K=128)
+  - native_veomni_tis  Arm 3: Native VeOmni + stock vLLM 0.35.0 + Token-TIS rollout correction
+  - native_veomni_sc   Arm 4: Native VeOmni + stock vLLM 0.35.0 + Score Centering (Top-K=128)
 
 Core options:
-  --model <qwen35|gemma4|qwen38|qwen4_35b|glm5>
+  --model <qwen35|gemma4|qwen38|qwen4_35b|glm5|inkling2|deepseek_v41>
                               Target model profile (default: qwen35).
   --dataset <geo3k|dapo17k|mmr1_rl>
                               Target RL dataset preset (default: geo3k; alias: mmr1 -> mmr1_rl).
@@ -97,7 +99,7 @@ Core options:
                               Inductor, QuACK, DeepGEMM, FA4, vLLM, W&B, Ray
                               (default: ${CACHE_ROOT:-~/.cache/invariant_kernel/rl_cache}).
   --kernels-only              Bootstrap standalone SM100 kernels only ([kernels] +
-                              patched DeepGEMM + invariant_kernel wheel), skipping
+                              patched DeepGEMM + invariant-kernel wheel), skipping
                               vLLM, VeRL/VeOmni extras, model/dataset assets, and
                               RL verify.
   --dry-run                   Validate arguments and print the exact execution
@@ -126,8 +128,10 @@ Additional options:
   --artifact-dir PATH         Logs/wheels/provenance directory for Step 1 release build
                               (default: <cache-root>/node_init/<UTC timestamp>).
   --recreate                  Move an existing virtualenv aside before rebuilding Step 1.
-  --vllm-base-wheel PATH      Reuse an existing verified official vLLM 0.32.0 wheel.
-  --vllm-source-build         Compile patched vLLM from source (skip official wheel install).
+  --vllm-base-wheel PATH      Reuse an existing verified official vLLM 0.35.0 wheel.
+  --vllm-source-build         Compile patched vLLM from source (skip official wheel install;
+                              auto-enabled on R580 / driver < 590 / CUDA < 13.2 hosts due to
+                              PTX 9.2 kernels in PyPI vllm==0.35.0).
   --resume-vllm-wheel-sha256 HASH
                               Resume a completed vLLM source-build wheel stage.
   --skip-release-build        Skip tools/release/prepare_vllm_release.py if patched wheels are
@@ -146,9 +150,6 @@ Examples:
 
   # Run a single stage only
   bash tools/init_rl_node.sh --model qwen35 --step precompile --gpu 0
-
-  # Standalone SM100 kernels install (skipping vLLM/VeRL/VeOmni and RL assets)
-  bash tools/init_rl_node.sh --kernels-only
 EOF
 }
 
@@ -293,6 +294,7 @@ while (($#)); do
       ;;
     --vllm-source-build)
       vllm_source_build=1
+      vllm_source_build_explicit=1
       shift
       ;;
     --resume-vllm-wheel-sha256)
@@ -327,8 +329,8 @@ while (($#)); do
 done
 
 case "$model" in
-  qwen35|gemma4|qwen38|qwen4_35b|glm5) ;;
-  *) die "unsupported --model '$model' (expected: qwen35, gemma4, qwen38, qwen4_35b, glm5)" ;;
+  qwen35|gemma4|qwen38|qwen4_35b|glm5|inkling2|deepseek_v41) ;;
+  *) die "unsupported --model '$model' (expected: qwen35, gemma4, qwen38, qwen4_35b, glm5, inkling2, deepseek_v41)" ;;
 esac
 
 case "$dataset" in
@@ -392,11 +394,11 @@ log_dir="$effective_artifact_dir/logs"
 
 recorded_fla_repo="$default_fla_repo"
 recorded_fla_revision="$default_fla_revision"
-pinned_torch="2.13.0"
-pinned_transformers="5.19.0"
-pinned_vllm="0.32.0"
-pinned_verl="0.9.1"
-pinned_veomni="0.1.12"
+pinned_torch="2.14.0"
+pinned_transformers="5.27.1"
+pinned_vllm="0.35.0"
+pinned_verl="0.10.0"
+pinned_veomni="0.1.15"
 pinned_transfer_queue="0.1.12"
 pinned_liger_kernel="0.8.5"
 if [[ -n "$host_probe_python" && -x "$host_probe_python" ]]; then
@@ -415,11 +417,11 @@ fla_rev = fla_cfg.get("revision") or env.get("fla_revision") or sys.argv[3]
 print(
     fla_repo,
     fla_rev,
-    env.get("torch", "2.13.0"),
-    upstream.get("transformers", {}).get("version", "5.19.0"),
-    upstream.get("vllm", {}).get("version", "0.32.0"),
-    upstream.get("verl", {}).get("version", "0.9.1"),
-    upstream.get("veomni", {}).get("version", "0.1.12"),
+    env.get("torch", "2.14.0"),
+    upstream.get("transformers", {}).get("version", "5.27.1"),
+    upstream.get("vllm", {}).get("version", "0.35.0"),
+    upstream.get("verl", {}).get("version", "0.10.0"),
+    upstream.get("veomni", {}).get("version", "0.1.15"),
     env.get("transferqueue", "0.1.12"),
     env.get("liger_kernel", "0.8.5"),
 )
@@ -447,6 +449,14 @@ case "$model" in
     ;;
   glm5)
     model_dir_name="GLM-5.3-BF16"
+    checkpoint_verifier=""
+    ;;
+  inkling2)
+    model_dir_name="Inkling-2-Small-MXFP8"
+    checkpoint_verifier=""
+    ;;
+  deepseek_v41)
+    model_dir_name="DeepSeek-V4.1-Flash-1214"
     checkpoint_verifier=""
     ;;
 esac
@@ -500,6 +510,26 @@ else
       ;;
     glm5:geo3k|glm5:mmr1_rl)
       die "unsupported model/dataset combination 'glm5:${dataset}' (GLM-5.3 is text-only; use --dataset dapo17k)"
+      ;;
+    inkling2:geo3k)
+      recipe_rel="configs/rl/recipes/inkling2_small_geo3k_fp8_32gpu.yaml"
+      ;;
+    inkling2:dapo17k)
+      recipe_rel="configs/rl/recipes/inkling2_small_dapo_fp8_32gpu.yaml"
+      ;;
+    inkling2:mmr1_rl)
+      recipe_rel="configs/rl/recipes/inkling2_small_geo3k_fp8_32gpu.yaml"
+      recipe_dataset_override=1
+      ;;
+    deepseek_v41:geo3k)
+      recipe_rel="configs/rl/recipes/deepseek_v41_geo3k_fp8_32gpu.yaml"
+      ;;
+    deepseek_v41:dapo17k)
+      recipe_rel="configs/rl/recipes/deepseek_v41_dapo_fp8_32gpu.yaml"
+      ;;
+    deepseek_v41:mmr1_rl)
+      recipe_rel="configs/rl/recipes/deepseek_v41_geo3k_fp8_32gpu.yaml"
+      recipe_dataset_override=1
       ;;
   esac
   recipe_path="$repo_root/$recipe_rel"
@@ -645,6 +675,10 @@ precompile_supports_model() {
     grep -Eq "choices=\([^)]*\"$1\"" "$repo_root/tools/precompile_kernels.py"
 }
 
+prepare_assets_supports_model() {
+  grep -Eq "^[[:space:]]*\"$1\"[[:space:]]*:[[:space:]]*ModelPreset\(" "$repo_root/tools/prepare_rl_assets.py"
+}
+
 export_cache_env() {
   export XDG_CACHE_HOME="$cache_root"
   export TRITON_CACHE_DIR="$cache_root/triton"
@@ -664,15 +698,17 @@ export_cache_env() {
 print_launch_commands() {
   local run_tag="${model}_${dataset}"
   local out_base="${OUTPUT_ROOT:-./outputs}"
-  local arm2_label="Batch-Invariant VeOmni + SM100 invariant vLLM 0.32.0"
+  local arm2_label="Batch-Invariant VeOmni + SM100 invariant vLLM 0.35.0"
   if [[ "$recipe_default_arm" == "invariant_hf" ]]; then
-    arm2_label="Batch-Invariant HF/FSDP2 + SM100 invariant vLLM 0.32.0"
+    arm2_label="Batch-Invariant HF/FSDP2 + SM100 invariant vLLM 0.35.0"
+  elif [[ "$recipe_default_arm" == "invariant_veomni_fp8" ]]; then
+    arm2_label="SM100 FP8 W8A8 Batch-Invariant VeOmni + invariant vLLM 0.35.0"
   fi
   local nccl_prefix=""
   local topology_label="single-node 8xB200"
-  if [[ "$model" != "qwen38" && "$model" != "glm5" ]]; then
+  if [[ "$model" != "qwen38" && "$model" != "glm5" && "$model" != "inkling2" && "$model" != "deepseek_v41" ]]; then
     nccl_prefix="env -u NCCL_TUNER_CONFIG_PATH -u NCCL_DEBUG_SUBSYS NCCL_NET=Socket NCCL_IB_DISABLE=1 "
-  elif [[ "$model" == "qwen38" ]]; then
+  elif [[ "$model" == "qwen38" || "$model" == "inkling2" || "$model" == "deepseek_v41" ]]; then
     topology_label="4x8 B200 Ray cluster"
   elif [[ "$model" == "glm5" ]]; then
     topology_label="8x8 B200 Ray cluster"
@@ -681,7 +717,7 @@ print_launch_commands() {
 
 Ready-to-run ${topology_label} RL launch commands (${model} / ${dataset}):
 
-  # Arm 1: Native VeOmni baseline (stock vLLM 0.32.0 + VeOmni native kernels)
+  # Arm 1: Native VeOmni baseline (stock vLLM 0.35.0 + VeOmni native kernels)
   ${nccl_prefix}RAY_TMPDIR=$cache_root/ray_tmp \\
     $env_python -m entry.rl.main launch \\
       --recipe $recipe_rel \\
@@ -699,7 +735,7 @@ Ready-to-run ${topology_label} RL launch commands (${model} / ${dataset}):
       --data-dir $dataset_dir \\
       --output-dir $out_base/${run_tag}_${recipe_default_arm}
 
-  # Arm 3: Native VeOmni + stock vLLM 0.32.0 + Token-level Truncated IS (Token-TIS)
+  # Arm 3: Native VeOmni + stock vLLM 0.35.0 + Token-level Truncated IS (Token-TIS)
   ${nccl_prefix}RAY_TMPDIR=$cache_root/ray_tmp \\
     $env_python -m entry.rl.main launch \\
       --recipe $recipe_rel \\
@@ -712,7 +748,7 @@ EOF
     cat <<EOF
 
   # Arm 2-FP8 (GLM-5.3 primary; use configs/rl/recipes/glm5_dapo_fp8_32gpu.yaml for 4x8 B200):
-  # SM100 FP8 W8A8 batch-invariant VeOmni + vLLM 0.32.0
+  # SM100 FP8 W8A8 batch-invariant VeOmni + vLLM 0.35.0
   RAY_TMPDIR=$cache_root/ray_tmp \\
     $env_python -m entry.rl.main launch \\
       --recipe configs/rl/recipes/glm5_dapo_fp8.yaml \\
@@ -759,15 +795,13 @@ for pkg, prefix in expected.items():
         print(f"  [OK]      package {pkg}=={ver}")
 
 # Verify patched vLLM compatibility seams from patches/vllm/0001-Add-Gemma4-plugin-compatibility-seams.patch
-# rather than trusting version string prefixes alone (stock vllm==0.32.0 also starts with 0.32.0).
+# rather than trusting version string prefixes alone (stock vllm==0.35.0 also starts with 0.35.0).
 patch_markers = {
     "vllm/compilation/backends.py": "FXGraphCacheMiss",
     "vllm/compilation/compiler_interface.py": "standalone-cache-scope-v2",
     "vllm/model_executor/models/gemma4.py": '@PluggableLayer.register("gemma4_decoder_layer")',
     "vllm/model_executor/models/gemma4_mm.py": '@PluggableLayer.register("gemma4_conditional_generation")',
     "vllm/multimodal/processing/context.py": "preserve_float32_fields",
-    "vllm/v1/sample/ops/topk_topp_sampler.py": "_compute_processed_logprobs",
-    "vllm/v1/sample/sampler.py": "is_exact_gemma4_candidate_active",
     "vllm/v1/worker/gpu/sample/logprob.py": "is_exact_gemma4_candidate_active",
 }
 try:
@@ -781,7 +815,7 @@ try:
         print(f"  [WARN]    vllm lacks patched compatibility seam(s): {', '.join(missing_seams)}")
         bad.append("vllm-patches")
     else:
-        print("  [OK]      vllm patched compatibility seams verified (8/8)")
+        print("  [OK]      vllm patched compatibility seams verified (6/6)")
 except metadata.PackageNotFoundError:
     pass
 
@@ -1032,8 +1066,46 @@ fi
 # Step 1: env
 # ---------------------------------------------------------------------------
 
+detect_host_driver_cuda_ptx_guard() {
+  # Official PyPI vllm==0.35.0 cu132 wheels embed 2,537 PTX 9.2 kernels that fail
+  # with cudaErrorUnsupportedPtxVersion on R580 drivers (< 590 / CUDA < 13.2, max PTX 9.1).
+  # Auto-enable --vllm-source-build when neither --vllm-source-build nor --vllm-base-wheel
+  # is explicitly provided.
+  if ((vllm_source_build != 0 || skip_release_build != 0)) || [[ -n "$vllm_base_wheel" ]]; then
+    return 0
+  fi
+  command -v nvidia-smi >/dev/null 2>&1 || return 0
+
+  local driver_ver="" driver_major=0 cuda_ver="" cuda_major=0 cuda_minor=0
+  driver_ver="$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -n 1 | tr -d '[:space:]' || true)"
+  if [[ "$driver_ver" =~ ^([0-9]+)\. ]]; then
+    driver_major="${BASH_REMATCH[1]}"
+  fi
+
+  local smi_header=""
+  smi_header="$(nvidia-smi 2>/dev/null | head -n 6 || true)"
+  if [[ "$smi_header" =~ CUDA[[:space:]]+Version:[[:space:]]*([0-9]+)\.([0-9]+) ]]; then
+    cuda_major="${BASH_REMATCH[1]}"
+    cuda_minor="${BASH_REMATCH[2]}"
+    cuda_ver="${cuda_major}.${cuda_minor}"
+  fi
+
+  if ((driver_major > 0 && driver_major < 590)); then
+    vllm_source_build=1
+    vllm_source_build_auto_reason="host NVIDIA driver ${driver_ver} (< 590 / max PTX < 9.2)"
+  elif ((cuda_major > 0 && (cuda_major < 13 || (cuda_major == 13 && cuda_minor < 2)))); then
+    vllm_source_build=1
+    vllm_source_build_auto_reason="host NVIDIA CUDA ${cuda_ver} (< 13.2 / max PTX < 9.2)"
+  fi
+}
+
 step_env() {
   section "Step 1/4 (env): Frozen Python 3.12 virtualenv + patched DeepGEMM/vLLM + pinned FLA"
+
+  detect_host_driver_cuda_ptx_guard
+  if [[ -n "$vllm_source_build_auto_reason" ]]; then
+    log "auto-enabling --vllm-source-build: ${vllm_source_build_auto_reason} (PyPI vllm==${pinned_vllm} embeds PTX 9.2 kernels incompatible with R580 max PTX 9.1)"
+  fi
 
   if ((dry_run == 0)); then
     if [[ -n "$python_bin" ]]; then
@@ -1076,6 +1148,7 @@ step_env() {
   #   2) locked vLLM base wheel download (curl)
   #   3) pinned flash-linear-attention git clone/fetch
   local need_vllm_prefetch=0
+  local vllm_lock_git_source=0
   local locked_vllm_url="" locked_vllm_sha="" locked_vllm_size="" locked_vllm_filename=""
   local downloaded_wheel=""
   if ((skip_release_build == 0 && vllm_source_build == 0)) && [[ -z "$vllm_base_wheel" ]]; then
@@ -1105,16 +1178,29 @@ wheels = [
     w for w in packages[0].get("wheels", ())
     if "manylinux_2_28_x86_64" in w["url"] and "cp38-abi3" in w["url"]
 ]
-if len(wheels) != 1:
+if len(wheels) == 1:
+    w = wheels[0]
+    print(w["url"], w["hash"].removeprefix("sha256:"), w["size"], Path(urlsplit(w["url"]).path).name)
+elif not wheels and "git" in packages[0].get("source", {}):
+    print("__GIT_SOURCE__ - 0 -")
+else:
     raise SystemExit("exact x86_64 vLLM base wheel absent from uv.lock")
-w = wheels[0]
-print(w["url"], w["hash"].removeprefix("sha256:"), w["size"], Path(urlsplit(w["url"]).path).name)
 PY
       )
+      if [[ "$locked_vllm_url" == "__GIT_SOURCE__" ]]; then
+        need_vllm_prefetch=0
+        vllm_lock_git_source=1
+        locked_vllm_url=""
+        locked_vllm_sha=""
+        locked_vllm_size=""
+        locked_vllm_filename=""
+      fi
     else
       locked_vllm_filename="vllm-${pinned_vllm}-cp38-abi3-manylinux_2_28_x86_64.whl"
     fi
-    downloaded_wheel="$effective_artifact_dir/inputs/$locked_vllm_filename"
+    if ((need_vllm_prefetch)); then
+      downloaded_wheel="$effective_artifact_dir/inputs/$locked_vllm_filename"
+    fi
   fi
 
   local need_fla_action="none"
@@ -1153,6 +1239,10 @@ PY
       run_cmd curl --fail --location --retry 3 --output "$downloaded_wheel" "$locked_vllm_url"
     elif ((need_vllm_prefetch)); then
       log "[dry-run] prefetch locked vLLM base wheel -> $downloaded_wheel"
+    elif ((vllm_lock_git_source)); then
+      log "[dry-run] vLLM pinned to git source in uv.lock (no precompiled base wheel prefetch; source build)"
+    elif ((vllm_source_build)); then
+      log "[dry-run] vLLM source build enabled (skipping precompiled PyPI base wheel prefetch)"
     fi
     if [[ "$need_fla_action" == "clone" ]]; then
       run_cmd git clone --filter=blob:none "$recorded_fla_repo" "$fla_source"
@@ -1222,7 +1312,7 @@ PY
   if ((skip_release_build)); then
     need_release_build=0
     log "skipping tools/release/prepare_vllm_release.py (--skip-release-build)"
-  elif ((dry_run == 0 && recreate == 0 && vllm_source_build == 0)) && [[ -x "$env_python" ]]; then
+  elif ((dry_run == 0 && recreate == 0 && vllm_source_build_explicit == 0)) && [[ -x "$env_python" ]]; then
     if verify_patched_vllm_and_packages 0 >/dev/null 2>&1; then
       need_release_build=0
       log "patched vLLM, deep-gemm, and invariant-kernel already installed in $venv_dir (skipping wheel rebuild)"
@@ -1234,7 +1324,7 @@ PY
     if [[ -n "$resume_vllm_wheel_sha256" ]]; then
       release_build_args+=(--resume-vllm-wheel-sha256 "$resume_vllm_wheel_sha256")
     fi
-    if ((vllm_source_build)); then
+    if ((vllm_source_build || vllm_lock_git_source)); then
       log "vLLM source build mode enabled (no precompiled base wheel)"
     elif [[ -n "$vllm_base_wheel" ]]; then
       release_build_args+=(--vllm-base-wheel "$(realpath -m "$vllm_base_wheel")")
@@ -1262,19 +1352,29 @@ wheels = [
     w for w in packages[0].get("wheels", ())
     if "manylinux_2_28_x86_64" in w["url"] and "cp38-abi3" in w["url"]
 ]
-if len(wheels) != 1:
+if len(wheels) == 1:
+    w = wheels[0]
+    print(w["url"], w["hash"].removeprefix("sha256:"), w["size"], Path(urlsplit(w["url"]).path).name)
+elif not wheels and "git" in packages[0].get("source", {}):
+    print("__GIT_SOURCE__ - 0 -")
+else:
     raise SystemExit("exact x86_64 vLLM base wheel absent from uv.lock")
-w = wheels[0]
-print(w["url"], w["hash"].removeprefix("sha256:"), w["size"], Path(urlsplit(w["url"]).path).name)
 PY
         )
-        downloaded_wheel="$effective_artifact_dir/inputs/$locked_vllm_filename"
-        log "downloading locked official vLLM base wheel ($locked_vllm_filename)"
-        curl --fail --location --retry 3 --output "$downloaded_wheel" "$locked_vllm_url"
-        [[ "$(sha256_file "$downloaded_wheel")" == "$locked_vllm_sha" ]] || die "vLLM base wheel SHA-256 mismatch"
-        [[ "$(stat -c '%s' "$downloaded_wheel")" == "$locked_vllm_size" ]] || die "vLLM base wheel size mismatch"
+        if [[ "$locked_vllm_url" == "__GIT_SOURCE__" ]]; then
+          vllm_lock_git_source=1
+          log "vLLM pinned to git source in uv.lock (source build; no precompiled base wheel)"
+        else
+          downloaded_wheel="$effective_artifact_dir/inputs/$locked_vllm_filename"
+          log "downloading locked official vLLM base wheel ($locked_vllm_filename)"
+          curl --fail --location --retry 3 --output "$downloaded_wheel" "$locked_vllm_url"
+          [[ "$(sha256_file "$downloaded_wheel")" == "$locked_vllm_sha" ]] || die "vLLM base wheel SHA-256 mismatch"
+          [[ "$(stat -c '%s' "$downloaded_wheel")" == "$locked_vllm_size" ]] || die "vLLM base wheel size mismatch"
+        fi
       fi
-      release_build_args+=(--vllm-base-wheel "$downloaded_wheel")
+      if ((vllm_lock_git_source == 0)); then
+        release_build_args+=(--vllm-base-wheel "$downloaded_wheel")
+      fi
     fi
 
     local build_frontends=(
@@ -1498,22 +1598,33 @@ step_assets() {
   local assets_pythonpath="$repo_root/src:$repo_root${PYTHONPATH:+:$PYTHONPATH}"
 
   # 2a. Model checkpoint download/staging + SHA verification
-  local model_args=(
-    env "PYTHONPATH=$assets_pythonpath"
-    "${_assets_py_cmd[@]}" "$repo_root/tools/prepare_rl_assets.py"
-    model "$model"
-    --root-dir "$models_root"
-  )
-  if [[ -n "$model_local_source" ]]; then
-    model_args+=(--local-source "$model_local_source")
+  if prepare_assets_supports_model "$model"; then
+    local model_args=(
+      env "PYTHONPATH=$assets_pythonpath"
+      "${_assets_py_cmd[@]}" "$repo_root/tools/prepare_rl_assets.py"
+      model "$model"
+      --root-dir "$models_root"
+    )
+    if [[ -n "$model_local_source" ]]; then
+      model_args+=(--local-source "$model_local_source")
+    fi
+    if ((model_symlink)); then
+      model_args+=(--symlink)
+    fi
+    if ((offline || model_symlink)); then
+      model_args+=(--offline)
+    fi
+    run_cmd "${model_args[@]}"
+  elif [[ -n "$model_local_source" ]]; then
+    run_cmd mkdir -p "$models_root"
+    if ((model_symlink)); then
+      run_cmd ln -sfn "$(realpath -m "$model_local_source")" "$model_dir"
+    else
+      log "note: tools/prepare_rl_assets.py has no Hub preset for '$model'; copy or pass --model-symlink to stage $model_local_source -> $model_dir"
+    fi
+  else
+    log "note: tools/prepare_rl_assets.py has no Hub preset for '$model'; stage or symlink checkpoint manually into $model_dir"
   fi
-  if ((model_symlink)); then
-    model_args+=(--symlink)
-  fi
-  if ((offline || model_symlink)); then
-    model_args+=(--offline)
-  fi
-  run_cmd "${model_args[@]}"
 
   # 2b. Exact repository checkpoint verifier
   local receipt_dir="$cache_root/provenance"

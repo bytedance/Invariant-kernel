@@ -33,7 +33,7 @@ def test_import_has_no_torch_or_gpu_side_effects():
 
 def test_confirmed_matrix_and_swa_reduction():
     assert PREFILL_LENGTHS == (1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 163840, 196608, 262144, 327680, 393216, 458752, 524288)
-    assert CONCURRENCIES == (1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256)
+    assert CONCURRENCIES == (1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 320, 384, 512)
     prefill = [c for c in matrix("attention", phase="prefill", model="gemma4", mode="F_inference")
                if c["support"] != "not_applicable"]
     assert len(prefill) == len(PREFILL_LENGTHS) and all(c["concurrency"] == 1 for c in prefill)
@@ -54,7 +54,7 @@ def test_fast_tier_is_a_pinned_subset_of_the_full_axis():
     axis moves the representative set instead of leaving a stale literal behind."""
     assert TIERS == ("fast", "full")
     assert FAST_PREFILL_LENGTHS == (1024, 4096, 8192, 16384, 32768, 65536, 131072, 262144, 327680, 393216, 524288)
-    assert FAST_CONCURRENCIES == (1, 8, 128, 256)
+    assert FAST_CONCURRENCIES == (1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 320, 384, 512)
     assert FAST_KV_LENGTHS == (512, 4096, 8192, 16384, 32768, 65536, 131072, 262144)
     assert FAST_MOE_PREFILL_LENGTHS == (1024, 4096, 8192, 16384, 32768, 65536, 98304)  # the single-call cap excludes >=131072
     for fast, full in ((FAST_PREFILL_LENGTHS, PREFILL_LENGTHS),
@@ -62,7 +62,9 @@ def test_fast_tier_is_a_pinned_subset_of_the_full_axis():
         assert fast == fast_subset(full) and 3 <= len(fast) < len(full)
         assert set(fast) <= set(full)                           # never a point the full matrix does not require
         assert fast[0] == min(full) and fast[-1] == max(full)   # both extremes, so the minimum is tier-invariant
-    assert 3 <= len(FAST_CONCURRENCIES) < len(CONCURRENCIES)
+    assert len(FAST_CONCURRENCIES) == 16
+    assert 3 <= len(FAST_CONCURRENCIES) <= len(CONCURRENCIES)
+    assert FAST_CONCURRENCIES == CONCURRENCIES
     assert set(FAST_CONCURRENCIES) <= set(CONCURRENCIES)
     assert FAST_CONCURRENCIES[0] == min(CONCURRENCIES) and FAST_CONCURRENCIES[-1] == max(CONCURRENCIES)
     assert tier_axes("rms_norm", tier="fast")["concurrencies"] == FAST_CONCURRENCIES
@@ -95,14 +97,18 @@ def test_a_fast_run_is_partial_progress_on_the_full_matrix():
             fast = list(matrix(family, phase=phase, model=model, tier="fast"))
             where = f"{family}/{model} {phase}"
             assert {c["cell_id"] for c in fast} <= {c["cell_id"] for c in full}, where
-            assert 0 < len(fast) < len(full), where
+            if phase == "prefill":
+                assert 0 < len(fast) < len(full), where
+            else:
+                # Decode runs the full 16-point concurrency axis (1..512) under fast; KV-swept families still narrow KV.
+                assert 0 < len(fast) <= len(full), where
             # A declaration covering a whole axis states something about the family, not about one point, and
             # fast keeps every axis's minimum, so those are identical at both tiers. A per-point declaration
             # (a resource ceiling, the MoE cap) only exists where it is visited, so fast carries fewer.
             scoped = [sorted(c["cell_id"] for c in cells if c.get("scope") == "all") for cells in (full, fast)]
             assert scoped[0] == scoped[1], where
             whole_axis += len(scoped[0])
-    assert whole_axis == 218
+    assert whole_axis == 238
 
 
 def test_coverage_is_owed_the_full_matrix_whatever_tier_ran():
@@ -880,7 +886,7 @@ def world(tmp_path, script=None, busy=None, **extra):
 
     smi = lambda: {g: list(p) for g, p in (busy or {0: [], 1: [], 2: []}).items()}
     host = camp.Host(execute=execute, smi=smi, sleep=lambda s: None, now=lambda: clock[0], revision=lambda repo: "rev",
-                     run_command=lambda *a, **k: (0, ""))
+                     run_command=lambda *a, **k: (0, ""), environ={})
 
     def fake_sync(cfg_, fam_, host_, log, *, write, accept_changes=False):
         out = Path(fam_["manifests_dir"])
@@ -1067,7 +1073,7 @@ def test_gpu_selection_skips_busy_gpus_and_sets_per_gpu_cache_env(monkeypatch, t
     env = calls[0]["env"]
     assert env["TRITON_CACHE_DIR"] == f"{tmp_path}/cache/triton-gpu0" and env["CUTE_DSL_CACHE_DIR"] == f"{tmp_path}/cache/cute-gpu0"
     assert calls[0]["timeout"] == 7200
-    engine = camp.Campaign(camp.load_config(tmp_path / "c.toml"), camp.Host(smi=lambda: {0: [], 1: [9]}), lambda m: None)
+    engine = camp.Campaign(camp.load_config(tmp_path / "c.toml"), camp.Host(smi=lambda: {0: [], 1: [9]}, environ={}), lambda m: None)
     assert engine.select_gpus(None) == [0]
     with pytest.raises(camp.CampaignError):
         engine.select_gpus([5])
@@ -1764,7 +1770,7 @@ def moe_world(monkeypatch, tmp_path, *, precheck_passes=True, **toml):
         return {"returncode": 0, "timed_out": False}
 
     host = camp.Host(execute=execute, smi=lambda: {0: [], 1: []}, sleep=lambda s: None, now=lambda: clock[0],
-                     revision=lambda repo: "rev", run_command=lambda *a, **k: (0, ""))
+                     revision=lambda repo: "rev", run_command=lambda *a, **k: (0, ""), environ={})
     return moe_campaign_toml(tmp_path, **toml), host, calls
 
 
@@ -2371,7 +2377,7 @@ def linear_world(monkeypatch, tmp_path, **toml):
         return {"returncode": 0, "timed_out": False}
 
     host = camp.Host(execute=execute, smi=lambda: {0: [], 1: []}, sleep=lambda s: None, now=lambda: clock[0],
-                     revision=lambda repo: "rev", run_command=lambda *a, **k: (0, ""))
+                     revision=lambda repo: "rev", run_command=lambda *a, **k: (0, ""), environ={})
     return linear_campaign_toml(tmp_path, **toml), host, calls
 
 
@@ -3318,7 +3324,7 @@ def gdn_world(monkeypatch, tmp_path, **toml):
         return {"returncode": 0, "timed_out": False}
 
     host = camp.Host(execute=execute, smi=lambda: {0: [], 1: []}, sleep=lambda s: None, now=lambda: clock[0],
-                     revision=lambda repo: "rev", run_command=lambda *a, **k: (0, ""))
+                     revision=lambda repo: "rev", run_command=lambda *a, **k: (0, ""), environ={})
     return gdn_campaign_toml(tmp_path, **toml), host, calls
 
 
@@ -3882,7 +3888,8 @@ def test_runner_memory_aggregation_zero_guards_and_adaptive_fast_rounds(tmp_path
     assert rep1["memory"]["baseline_active_peak_bytes"] == 4 * 1024 * 1024
     assert rep1["memory"]["active_peak_ratio"] == pytest.approx(0.5)
     assert rep1["memory"]["active_peak_delta_bytes"] == -2 * 1024 * 1024
-    assert camp.classify(tmp_path / "runs/fast_win", None, {"live_window_s": 60}, 0)["kind"] == "complete"
+    assert camp.classify(tmp_path / "runs/fast_win", {"manifest": m1}, {"live_window_s": 60}, 0)["kind"] == "complete"
+    assert camp.classify(tmp_path / "runs/fast_win", None, {"live_window_s": 60}, 0)["kind"] == "stale"
     assert len(scan_runs(tmp_path / "runs")) == 1
 
     # 2. Close ratio inside [0.97, 1.03] (1.01) -> runs full 4 rounds
@@ -4131,7 +4138,7 @@ env_vars = {{FAM_TAG = "FULL"}}
     monkeypatch.setattr(camp, "sync_manifests", fake_sync)
     monkeypatch.setattr(camp, "check_envs", lambda *a, **k: None)
     host = camp.Host(execute=execute, smi=lambda: {0: [], 1: []}, sleep=lambda s: None, now=lambda: 1_800_000_000.0,
-                     revision=lambda repo: "rev", run_command=lambda *a, **k: (0, ""))
+                     revision=lambda repo: "rev", run_command=lambda *a, **k: (0, ""), environ={})
     args = argparse.Namespace(config=str(toml), family=None, gpus=None, dry_run=False, controls_only=False,
                               report_only=False, report_output=None, accept_pin_changes=False)
     lines = []
@@ -4251,7 +4258,7 @@ results_dir = "{tmp_path}/res_moe"
     monkeypatch.setattr(camp, "sync_manifests", fake_sync)
     monkeypatch.setattr(camp, "check_envs", lambda *a, **k: None)
     host = camp.Host(execute=execute, smi=lambda: {0: [], 1: []}, sleep=lambda s: None, now=lambda: 1_800_000_000.0,
-                     revision=lambda repo: "rev", run_command=lambda *a, **k: (0, ""))
+                     revision=lambda repo: "rev", run_command=lambda *a, **k: (0, ""), environ={})
     args = argparse.Namespace(config=str(toml), family=None, gpus=None, dry_run=False, controls_only=False,
                               report_only=False, report_output=None, accept_pin_changes=False,
                               no_fast_adaptive=True, fast_adaptive_rounds=None)
@@ -4279,6 +4286,7 @@ def test_d11_d13_d15_cache_env_isolation_and_linear_gdn_mmap_digest_parity(monke
     dummy = object.__new__(camp.Campaign)
     dummy.cfg = {"campaign": {"repo_root": str(Path(__file__).resolve().parents[2])}}
     dummy.camp = {"cache_dir": "/tmp/kbench_test_cache"}
+    dummy.host = camp.Host(environ={})
     env = dummy.gpu_env(gpu=5, fam={"name": "qwen35_attention"})
     for key in (
         "FLASHINFER_WORKSPACE_BASE",
@@ -4345,23 +4353,17 @@ def test_campaign_load_config_kbench_root_env_and_cli_override(monkeypatch, tmp_
     toml_path = BENCH_DIR / "campaigns" / "gemma4.toml"
     monkeypatch.delenv("KBENCH_ROOT", raising=False)
     default_cfg = camp.load_config(toml_path)
-    default_root = camp._resolve_kbench_root()
-    assert default_cfg["campaign"]["runs_dir"] == f"{default_root}/gemma4/runs"
-    assert default_cfg["campaign"]["cache_dir"] == f"{default_root}/gemma4/cache"
-    assert default_cfg["env"]["liger"]["python"] == camp._resolve_default_env_python(
-        f"{default_root}/rl_v32/bin/python", kbench_root=default_root, repo_root=camp.ROOT
-    )
+    assert default_cfg["campaign"]["runs_dir"] == f"{camp._resolve_kbench_root()}/gemma4/runs"
+    assert default_cfg["campaign"]["cache_dir"] == f"{camp._resolve_kbench_root()}/gemma4/cache"
+    assert default_cfg["env"]["liger"]["python"] == f"{camp._resolve_kbench_root()}/rl_v32/bin/python"
 
     env_root = tmp_path / "env_kbench"
     monkeypatch.setenv("KBENCH_ROOT", str(env_root))
     env_cfg = camp.load_config(toml_path)
-    expected_env_py = camp._resolve_default_env_python(
-        f"{env_root}/rl_v32/bin/python", kbench_root=str(env_root), repo_root=camp.ROOT
-    )
     assert env_cfg["campaign"]["runs_dir"] == f"{env_root}/gemma4/runs"
     assert env_cfg["campaign"]["cache_dir"] == f"{env_root}/gemma4/cache"
-    assert env_cfg["env"]["liger"]["python"] == expected_env_py
-    assert env_cfg["env"]["vllm"]["python"] == expected_env_py
+    assert env_cfg["env"]["liger"]["python"] == f"{env_root}/rl_v32/bin/python"
+    assert env_cfg["env"]["vllm"]["python"] == f"{env_root}/rl_v32/bin/python"
     assert env_cfg["families"][0]["runs_dir"].startswith(f"{env_root}/gemma4/runs/")
 
     cli_root = tmp_path / "cli_kbench"
@@ -4371,37 +4373,37 @@ def test_campaign_load_config_kbench_root_env_and_cli_override(monkeypatch, tmp_
     assert args.kbench_root == str(cli_root)
     cli_cfg = camp.load_config(toml_path, kbench_root=args.kbench_root)
     assert cli_cfg["campaign"]["runs_dir"] == f"{cli_root}/gemma4/runs"
-    assert cli_cfg["env"]["liger"]["python"] == camp._resolve_default_env_python(
-        f"{cli_root}/rl_v32/bin/python", kbench_root=str(cli_root), repo_root=camp.ROOT
-    )
+    assert cli_cfg["env"]["liger"]["python"] == f"{cli_root}/rl_v32/bin/python"
     assert cli_cfg["families"][0]["manifests_dir"].startswith(f"{cli_root}/gemma4/manifests/")
 
-    # Verify automatic fallback to <repo_root>/.venv/bin/python when ${KBENCH_ROOT}/rl_v32/bin/python is absent.
-    fake_repo = tmp_path / "fake_repo"
-    fake_venv_py = fake_repo / ".venv" / "bin" / "python"
-    fake_venv_py.parent.mkdir(parents=True)
-    fake_venv_py.write_text("#!/bin/sh\n", encoding="utf-8")
-    fake_venv_py.chmod(0o755)
-    fallback_toml = tmp_path / "fallback.toml"
-    fallback_toml.write_text(
-        f'[campaign]\nrepo_root = "{fake_repo}"\n'
-        + toml_path.read_text().split("[campaign]\n", 1)[1],
-        encoding="utf-8",
-    )
-    fb_root = tmp_path / "missing_rl_v32_root"
-    fb_cfg = camp.load_config(fallback_toml, kbench_root=str(fb_root))
-    assert fb_cfg["env"]["liger"]["python"] == str(fake_venv_py)
-    assert fb_cfg["env"]["vllm"]["python"] == str(fake_venv_py)
-    # Isolated external baseline envs (e.g. sonicmoe) keep their dedicated venv path.
-    assert fb_cfg["env"]["sonicmoe"]["python"] == f"{fb_root}/sonicmoe/bin/python"
+    # --venv / --python and $KBENCH_VENV / $KBENCH_PYTHON redirect unified envs while leaving isolated envs intact.
+    venv_path = tmp_path / "venv_unified"
+    monkeypatch.setenv("KBENCH_VENV", str(venv_path))
+    monkeypatch.delenv("KBENCH_ROOT", raising=False)
+    monkeypatch.delenv("KBENCH_PYTHON", raising=False)
+    venv_cfg = camp.load_config(toml_path)
+    assert venv_cfg["env"]["liger"]["python"] == f"{venv_path}/bin/python"
+    assert venv_cfg["env"]["vllm"]["python"] == f"{venv_path}/bin/python"
+    assert venv_cfg["env"]["sonicmoe"]["python"] == f"{camp._resolve_kbench_root()}/sonicmoe/bin/python"
 
-    # When ${KBENCH_ROOT}/rl_v32/bin/python exists, it takes precedence over .venv.
-    rl_v32_py = fb_root / "rl_v32" / "bin" / "python"
-    rl_v32_py.parent.mkdir(parents=True)
-    rl_v32_py.write_text("#!/bin/sh\n", encoding="utf-8")
-    rl_v32_py.chmod(0o755)
-    prefer_cfg = camp.load_config(fallback_toml, kbench_root=str(fb_root))
-    assert prefer_cfg["env"]["liger"]["python"] == str(rl_v32_py)
+    cli_py = tmp_path / "custom_v35" / "bin" / "python"
+    args_py = build_parser().parse_args(
+        ["campaign", "--config", str(toml_path), "--python", str(cli_py)]
+    )
+    assert args_py.python == str(cli_py)
+    py_cfg = camp.load_config(toml_path, python=args_py.python)
+    assert py_cfg["env"]["liger"]["python"] == str(cli_py)
+    assert py_cfg["env"]["sonicmoe"]["python"] == f"{camp._resolve_kbench_root()}/sonicmoe/bin/python"
+
+    # deepseek_v41.toml uses `python = "auto"`, resolving to the active venv python without
+    # dereferencing uv symlinks, while still honoring explicit --python / --venv overrides.
+    monkeypatch.delenv("KBENCH_VENV", raising=False)
+    monkeypatch.delenv("KBENCH_PYTHON", raising=False)
+    dsv41_toml = BENCH_DIR / "campaigns" / "deepseek_v41.toml"
+    dsv41_cfg = camp.load_config(dsv41_toml)
+    assert dsv41_cfg["env"]["rl_v32"]["python"] == os.path.abspath(sys.executable)
+    dsv41_override = camp.load_config(dsv41_toml, python=str(cli_py))
+    assert dsv41_override["env"]["rl_v32"]["python"] == str(cli_py)
 
 
 def test_decomposed_memory_gate_saved_transient_const_chunk_inplace_and_tail_blowup(tmp_path):
@@ -4557,3 +4559,1047 @@ def test_decomposed_memory_gate_saved_transient_const_chunk_inplace_and_tail_blo
                 cand_out=512 * mib, base_out=512 * mib)
     rep7 = camp.render_report(cfg, fam)
     assert "saved_state 2/2 (100.00%); transient 0/2 (0.00%); tail max_M series 0/1 (0.00%)" in rep7
+
+
+def test_decode_concurrency_512_adapters_and_expected_outputs_across_all_families():
+    """All registered (family, model) decode adapters accept concurrencies 320/384/512 with valid outputs/measurements."""
+    assert CONCURRENCIES == (1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 320, 384, 512)
+    assert FAST_CONCURRENCIES == CONCURRENCIES
+    for fam, mod in sorted(registry.GENERATES):
+        entry = registry.entry(fam, mod)
+        cells = list(matrix(fam, phase="decode", model=mod, concurrencies=(320, 384, 512)))
+        runnable = [c for c in cells if c.get("support") != "not_applicable"]
+        assert runnable, f"{mod}/{fam} has no runnable decode cells at 320/384/512"
+        assert {c["concurrency"] for c in runnable} == {320, 384, 512}, f"{mod}/{fam}"
+        mhook = registry.hook(entry, "measurement")
+        for cell in runnable:
+            outs = expected_outputs(cell, cell["candidate"])
+            assert outs, f"{mod}/{fam}/{cell['cell_id']} returned empty expected_outputs"
+            meas = {
+                "cache_policy": "hot", "rounds": cell["rounds"], "samples": 31, "warmup": 7,
+                "invocations_per_sample": "auto", "target_sample_ms": 10.0, "timeout_s": 600,
+                "bootstrap_draws": 5000, "cv_limit": 0.05, "drift_limit": 0.05, "l2_bytes": 0, "flush_bytes": 0,
+            }
+            if mhook is not None:
+                mhook(cell, meas)
+            assert 1 <= meas.get("input_copies", 1) <= 1024, (mod, fam, cell["cell_id"], meas)
+
+
+def test_campaign_incremental_phase_decode_and_resumed_fast_l0_summary(tmp_path, monkeypatch):
+    """Incremental `--phase decode --concurrencies` preserves manifests, report.md, fast_l0_summary, and Wave 1 payload."""
+    from _kbench_helpers import stub_full_site_and_fla
+    import tools.kernel_benchmark.__main__ as kb_main
+    from tools.kernel_benchmark import scorecard as kb_scorecard
+    from tools import run_release_qualification as rr
+
+    stub_full_site_and_fla(tmp_path, monkeypatch)
+
+    toml = tmp_path / "inc.toml"
+    toml.write_text(f"""
+[campaign]
+name = "inc"
+repo_root = "{camp.ROOT}"
+runs_dir = "{tmp_path}/runs"
+manifests_dir = "{tmp_path}/manifests"
+artifact_dir = "{tmp_path}/art"
+results_dir = "{tmp_path}/results"
+cache_dir = "{tmp_path}/cache"
+log_dir = "{tmp_path}/logs"
+gpu_wait_s = 0
+[env.e]
+python = "{sys.executable}"
+[[family]]
+name = "qwen35_rms"
+family = "rms_norm"
+model = "qwen35"
+candidate_env = "e"
+modes = ["F_inference"]
+instances = ["hidden"]
+lengths = [1024]
+concurrencies = [1, 256, 320, 384, 512]
+tier = "fast"
+""")
+
+    # 1. CLI parses --phase decode and --concurrencies cleanly, filtering without directory isolation.
+    parsed = kb_main.build_parser().parse_args([
+        "campaign", "--config", str(toml), "--tier", "fast", "--phase", "decode",
+        "--concurrencies", "320", "384", "512", "--dry-run",
+    ])
+    assert parsed.phase == "decode"
+    assert parsed.concurrencies == [320, 384, 512]
+
+    cfg_dec = camp.load_config(toml, tier="fast", phase="decode", concurrencies=[320, 384, 512])
+    fam_dec = cfg_dec["families"][0]
+    assert fam_dec["phases"] == ["decode"]
+    dec_cells = camp.select_cells(fam_dec)
+    assert all(c["phase"] == "decode" for c in dec_cells)
+    assert {c["concurrency"] for c in dec_cells} == {320, 384, 512}
+    # Does NOT clobber/suffix runs_dir when --phase decode is used.
+    cfg_base = camp.load_config(toml, tier="fast")
+    assert fam_dec["runs_dir"] == cfg_base["families"][0]["runs_dir"]
+
+    # 2. End-to-end campaign_main incremental `--tier fast --phase decode --concurrencies 320 384 512`:
+    #    First sync real manifests via dry-run=False and pre-populate completed prefill-1024 +
+    #    decode-1 + decode-256 cells WITHOUT a pre-existing fast_l0_summary.json (testing legacy
+    #    runs_dir seeding as well!).
+    fam_base = cfg_base["families"][0]
+    runs_dir = Path(fam_base["runs_dir"])
+    manifests_dir = Path(fam_base["manifests_dir"])
+    results_dir = Path(fam_base["results_dir"])
+    runs_dir.mkdir(parents=True, exist_ok=True)
+
+    def _valid_ratio(val: float) -> dict:
+        return {
+            "candidate_over_baseline": val,
+            "confidence_95": [round(val - 0.01, 4), round(val + 0.01, 4)],
+            "resolution": "candidate_faster",
+            "candidate_process_medians_ms": [val * 0.1],
+            "baseline_process_medians_ms": [0.1],
+            "process_pairs": 1,
+        }
+
+    executed_cell_ids = []
+
+    def _fake_fast_probe_exec(cmd, log, timeout, env=None):
+        del log, timeout, env
+        spec = json.loads(Path(cmd[cmd.index("--spec") + 1]).read_text())
+        out_path = Path(cmd[cmd.index("--output") + 1])
+        # fast-probe writes to batch summary, never clobbering runs_dir/fast_l0_summary.json.
+        assert out_path != runs_dir / "fast_l0_summary.json"
+        batch_summaries = []
+        for item in spec["cells"]:
+            cid = item["cell_id"]
+            executed_cell_ids.append(cid)
+            m = json.loads(Path(item["manifest_path"]).read_text())
+            cdir = runs_dir / cid
+            cdir.mkdir(parents=True, exist_ok=True)
+            write_json(cdir / "manifest.json", m)
+            write_json(cdir / "report.json", {
+                "schema_version": 1,
+                "manifest_sha256": digest(m),
+                "status": "diagnostic_complete",
+                "validation": "full_output_round0",
+                "failures": [],
+                "pairs": [{"round": 0, "fidelity": None}],
+                "ratio": _valid_ratio(0.80),
+            })
+            batch_summaries.append({"cell_id": cid, "status": "diagnostic_complete", "ratio": 0.80})
+        write_json(out_path, {
+            "schema_version": 1, "family": fam_base["name"], "passed": True,
+            "total_cells": len(batch_summaries), "done_cells": len(batch_summaries),
+            "failed_cells": 0, "cells": batch_summaries,
+        })
+        return {"returncode": 0, "timed_out": False}
+
+    def _fake_run_command(cmd, env=None, timeout=60):
+        del env, timeout
+        if "import torch" in " ".join(cmd):
+            return 0, json.dumps({"ok": True, "torch": "2.10", "cuda": "12.8", "gpu": "B200"})
+        return 0, "ok"
+
+    host = camp.Host(
+        execute=_fake_fast_probe_exec,
+        smi=lambda: {0: []},
+        run_command=_fake_run_command,
+        sleep=lambda _s: None,
+        now=lambda: 1000.0,
+        revision=lambda _r: "test-rev",
+        environ={},
+    )
+
+    # Generate canonical manifests first and pre-populate prior passing prefill-1024 + decode-1/256.
+    sources_init, index_init, _ = camp.sync_manifests(cfg_base, fam_base, host, lambda _m: None, write=True)
+    prior_ids = {
+        "qwen35-rms-hidden-finf-prefill-1024",
+        "qwen35-rms-hidden-finf-decode-1",
+        "qwen35-rms-hidden-finf-decode-256",
+    }
+    for cid in prior_ids:
+        m = json.loads(Path(sources_init[cid]).read_text())
+        cdir = runs_dir / cid
+        cdir.mkdir(parents=True, exist_ok=True)
+        write_json(cdir / "manifest.json", m)
+        write_json(cdir / "report.json", {
+            "schema_version": 1,
+            "manifest_sha256": digest(m),
+            "status": "diagnostic_complete",
+            "validation": "full_output_round0",
+            "failures": [],
+            "pairs": [{"round": 0, "fidelity": None}],
+            "ratio": _valid_ratio(0.75),
+        })
+    assert not (runs_dir / "fast_l0_summary.json").exists()
+
+    # Run incremental `--tier fast --phase decode --concurrencies 320 384 512` via campaign_main!
+    dec_args = kb_main.build_parser().parse_args([
+        "campaign", "--config", str(toml), "--tier", "fast",
+        "--phase", "decode", "--concurrencies", "320", "384", "512", "--gpus", "0",
+    ])
+    logs: list[str] = []
+    rc_dec = camp.campaign_main(dec_args, host=host, stdout=logs.append)
+    assert rc_dec == 0
+    # Only the 3 NEW decode concurrencies (320, 384, 512) ran; prior passing cells were NOT re-run!
+    assert sorted(executed_cell_ids) == [
+        "qwen35-rms-hidden-finf-decode-320",
+        "qwen35-rms-hidden-finf-decode-384",
+        "qwen35-rms-hidden-finf-decode-512",
+    ]
+
+    # (a) manifests_dir/index.json and queue.txt preserve ALL unfiltered cells (identical to index_init, not truncated)!
+    idx_after = json.loads((manifests_dir / "index.json").read_text())
+    init_ids = {e["cell_id"] for e in index_init["cells"]}
+    after_ids = {e["cell_id"] for e in idx_after["cells"]}
+    assert after_ids == init_ids
+    assert {
+        "qwen35-rms-hidden-finf-prefill-1024",
+        "qwen35-rms-hidden-finf-decode-1",
+        "qwen35-rms-hidden-finf-decode-256",
+        "qwen35-rms-hidden-finf-decode-320",
+        "qwen35-rms-hidden-finf-decode-384",
+        "qwen35-rms-hidden-finf-decode-512",
+    }.issubset(after_ids)
+    queue_lines = [ln.strip() for ln in (manifests_dir / "queue.txt").read_text().splitlines() if ln.strip()]
+    assert len(queue_lines) == len(idx_after["cells"])
+
+    # (b) results_dir/report.md retains BOTH infer_prefill AND all 5 infer_decode cells!
+    report_md = (results_dir / "report.md").read_text()
+    parsed_rep = kb_scorecard.parse_report_markdown(report_md, model_hint="qwen35", family_hint="rms_norm")
+    assert len(parsed_rep["infer_prefill_ratios"]) == 1
+    assert len(parsed_rep["infer_decode_ratios"]) == 5
+    assert parsed_rep["measured"] == 6
+    assert parsed_rep["failed"] == 0
+
+    # (c) Merged fast_l0_summary.json retains ALL 6 cells (3 prior seeded from report.json + 3 new)!
+    merged = json.loads((runs_dir / "fast_l0_summary.json").read_text())
+    assert merged["passed"] is True
+    assert merged["total_cells"] == 6
+    assert merged["done_cells"] == 6
+    assert merged["failed_cells"] == 0
+    by_id = {c["cell_id"]: c for c in merged["cells"]}
+    assert by_id["qwen35-rms-hidden-finf-prefill-1024"]["ratio"] == pytest.approx(0.75)
+    assert by_id["qwen35-rms-hidden-finf-decode-256"]["ratio"] == pytest.approx(0.75)
+    assert by_id["qwen35-rms-hidden-finf-decode-512"]["ratio"] == pytest.approx(0.80)
+
+    # (d) synthesize_wave1_kernel_payload sees all 6 cells with 0 failures and valid geomean!
+    synth = rr.synthesize_wave1_kernel_payload(
+        {
+            "kind": "kernel_benchmark_fast",
+            "model_id": "qwen35",
+            "campaign_config": str(toml),
+            "runs_dir": str(runs_dir.parent),
+            "results_dir": str(results_dir.parent),
+        }
+    )
+    assert synth is not None
+    assert synth["passed"] is True
+    assert synth["failed_cells"] == 0
+    assert synth["total_cells"] == 6
+    assert synth["done_cells"] == 6
+    assert synth["family_geomeans"]
+    expected_gm = round((0.75**3 * 0.80**3) ** (1.0 / 6.0), 4)
+    assert next(iter(synth["family_geomeans"].values())) == pytest.approx(expected_gm, abs=1e-3)
+
+    # (e) Re-running the full family via campaign_main now skips all 6 cells!
+    executed_cell_ids.clear()
+    full_args = kb_main.build_parser().parse_args([
+        "campaign", "--config", str(toml), "--tier", "fast", "--gpus", "0",
+    ])
+    rc_full = camp.campaign_main(full_args, host=host, stdout=logs.append)
+    assert rc_full == 0
+    assert executed_cell_ids == []
+    merged_full = json.loads((runs_dir / "fast_l0_summary.json").read_text())
+    assert merged_full["passed"] is True
+    assert merged_full["total_cells"] == 6
+    assert merged_full["done_cells"] == 6
+
+
+def test_run_fast_families_propagates_worker_thread_exception(tmp_path):
+    """Unhandled exceptions inside run_fast_families worker threads propagate cleanly (no silent rc=0)."""
+    toml = tmp_path / "boom.toml"
+    toml.write_text(f"""
+[campaign]
+name = "boom"
+repo_root = "{camp.ROOT}"
+runs_dir = "{tmp_path}/runs"
+manifests_dir = "{tmp_path}/manifests"
+artifact_dir = "{tmp_path}/art"
+results_dir = "{tmp_path}/results"
+cache_dir = "{tmp_path}/cache"
+log_dir = "{tmp_path}/logs"
+gpu_wait_s = 0
+[env.e]
+python = "{sys.executable}"
+[[family]]
+name = "qwen35_rms"
+family = "rms_norm"
+model = "qwen35"
+candidate_env = "e"
+modes = ["F_inference"]
+instances = ["hidden"]
+lengths = [1024]
+concurrencies = [512]
+tier = "fast"
+""")
+    cfg = camp.load_config(toml, tier="fast")
+    fam = cfg["families"][0]
+    manifests_dir = Path(fam["manifests_dir"])
+    manifests_dir.mkdir(parents=True, exist_ok=True)
+    m = qwen_manifest(
+        mode="F_inference", instance="hidden", provider="qwen35_rms",
+        phase="decode", length=1, concurrency=512,
+    )
+    cid = "qwen35-rms-hidden-finf-decode-512"
+    mpath = manifests_dir / f"{cid}.json"
+    write_json(mpath, m)
+
+    def _boom_exec(cmd, log, timeout, env=None):
+        del cmd, log, timeout, env
+        raise RuntimeError("simulated worker boom")
+
+    host = camp.Host(
+        execute=_boom_exec,
+        smi=lambda: {0: []},
+        run_command=lambda *a, **k: (0, ""),
+        sleep=lambda _s: None,
+        now=lambda: 1000.0,
+        revision=lambda _r: "test-rev",
+        environ={},
+    )
+    engine = camp.Campaign(cfg, host, lambda _msg: None)
+    with pytest.raises(RuntimeError, match="simulated worker boom"):
+        engine.run_fast_families(
+            [{
+                "fam": fam,
+                "sources": {cid: mpath},
+                "controls": [],
+                "cells": [{"cell_id": cid, "manifest": str(mpath), "rows": 512, "rounds": 1}],
+            }],
+            gpus=[0],
+        )
+
+
+def test_p0_1_campaign_select_gpus_and_gpu_env_enforce_cuda_visible_devices_bounds(tmp_path):
+    """P0-1: select_gpus() and gpu_env() strictly respect --gpus and outer CUDA_VISIBLE_DEVICES."""
+    cfg = camp.load_config(campaign_toml(tmp_path))
+    all_idle = lambda: {g: [] for g in range(8)}
+
+    # 1. Outer CUDA_VISIBLE_DEVICES="2,5" bounds gpus=None to [2, 5] even when 0..7 are idle.
+    host_restricted = camp.Host(smi=all_idle, environ={"CUDA_VISIBLE_DEVICES": "2,5"})
+    eng = camp.Campaign(cfg, host_restricted, lambda _m: None)
+    assert eng.select_gpus(None) == [2, 5]
+    assert eng.gpu_env(2)["CUDA_VISIBLE_DEVICES"] == "2"
+    assert eng.gpu_env(5)["CUDA_VISIBLE_DEVICES"] == "5"
+    with pytest.raises(camp.CampaignError, match="outside"):
+        eng.gpu_env(0)
+
+    # 2. Requesting --gpus outside CUDA_VISIBLE_DEVICES fails closed.
+    with pytest.raises(camp.CampaignError, match="outside authorized CUDA_VISIBLE_DEVICES"):
+        eng.select_gpus([0, 2])
+
+    # 3. Narrowing via --gpus 5 further restricts gpu_env() to {5}.
+    assert eng.select_gpus([5]) == [5]
+    assert eng.gpu_env(5)["CUDA_VISIBLE_DEVICES"] == "5"
+    with pytest.raises(camp.CampaignError, match="outside selected/authorized GPUs"):
+        eng.gpu_env(2)
+
+    # 4. Empty CUDA_VISIBLE_DEVICES="" (strict host) and NoDevFiles/-1 authorize 0 GPUs.
+    for empty_val in ("", "NoDevFiles", "-1"):
+        eng_empty = camp.Campaign(cfg, camp.Host(smi=all_idle, environ={"CUDA_VISIBLE_DEVICES": empty_val}), lambda _m: None)
+        with pytest.raises(camp.CampaignError, match="outside authorized CUDA_VISIBLE_DEVICES"):
+            eng_empty.gpu_env(0)
+        assert eng_empty.select_gpus(None) == []
+        with pytest.raises(camp.CampaignError, match="outside authorized CUDA_VISIBLE_DEVICES"):
+            eng_empty.select_gpus([0])
+        with pytest.raises(camp.CampaignError, match="outside selected/authorized GPUs"):
+            eng_empty.gpu_env(0)
+
+    # 5. Unparseable CUDA_VISIBLE_DEVICES token fails closed rather than silently falling back.
+    eng_bad = camp.Campaign(cfg, camp.Host(smi=all_idle, environ={"CUDA_VISIBLE_DEVICES": "GPU-deadbeef"}), lambda _m: None)
+    with pytest.raises(camp.CampaignError, match="unsupported CUDA_VISIBLE_DEVICES"):
+        eng_bad.select_gpus(None)
+
+    # 6. End-to-end campaign_main with gpus=None under CUDA_VISIBLE_DEVICES="3" touches ONLY GPU 3.
+    used_gpus: list[str] = []
+    e2e_dir = tmp_path / "e2e"
+    e2e_dir.mkdir()
+    cfg2, fam2, host2, calls2, fake_sync2, _ = world(e2e_dir, busy={0: [], 1: [], 2: [], 3: []})
+    host2.environ = {"CUDA_VISIBLE_DEVICES": "3"}
+    orig_exec = host2.execute
+
+    def _spy_exec(cmd, log, timeout, env=None):
+        used_gpus.append(str((env or {}).get("CUDA_VISIBLE_DEVICES")))
+        return orig_exec(cmd, log, timeout, env=env)
+
+    host2.execute = _spy_exec
+    orig_sync = camp.sync_manifests
+    orig_check = camp.check_envs
+    camp.sync_manifests = fake_sync2
+    camp.check_envs = lambda *a, **k: None
+    try:
+        args = argparse.Namespace(
+            config=str(tmp_path / "e2e/c.toml"), family=None, gpus=None, dry_run=False,
+            controls_only=False, report_only=False, report_output=None, accept_pin_changes=False,
+        )
+        assert camp.campaign_main(args, host=host2, stdout=lambda _m: None) == 0
+    finally:
+        camp.sync_manifests = orig_sync
+        camp.check_envs = orig_check
+    assert used_gpus and set(used_gpus) == {"3"}
+
+
+def test_p0_6_and_p1_5_fast_l0_summary_expected_coverage_manifest_validation_and_no_resurrection(tmp_path, monkeypatch):
+    """P0-6 & P1-5: fast_l0_summary records TOML expected coverage, classifies against manifests, and never resurrects deleted cells."""
+    import shutil
+    from _kbench_helpers import stub_full_site_and_fla
+    import tools.kernel_benchmark.__main__ as kb_main
+
+    stub_full_site_and_fla(tmp_path, monkeypatch)
+
+    toml = tmp_path / "two_fam.toml"
+    toml.write_text(f"""
+[campaign]
+name = "two_fam"
+repo_root = "{camp.ROOT}"
+runs_dir = "{tmp_path}/runs"
+manifests_dir = "{tmp_path}/manifests"
+artifact_dir = "{tmp_path}/art"
+results_dir = "{tmp_path}/results"
+cache_dir = "{tmp_path}/cache"
+log_dir = "{tmp_path}/logs"
+gpu_wait_s = 0
+[env.e]
+python = "{sys.executable}"
+[[family]]
+name = "fam_a"
+family = "rms_norm"
+model = "qwen35"
+candidate_env = "e"
+modes = ["F_inference"]
+instances = ["hidden"]
+lengths = [1024]
+concurrencies = [1, 2, 4]
+tier = "fast"
+runs_dir = "{tmp_path}/runs/fam_a"
+manifests_dir = "{tmp_path}/manifests/fam_a"
+results_dir = "{tmp_path}/results/fam_a"
+[[family]]
+name = "fam_b"
+family = "rms_norm"
+model = "qwen35"
+candidate_env = "e"
+modes = ["F_inference"]
+instances = ["q_norm_rollout"]
+lengths = [1024]
+concurrencies = [1]
+tier = "fast"
+runs_dir = "{tmp_path}/runs/fam_b"
+manifests_dir = "{tmp_path}/manifests/fam_b"
+results_dir = "{tmp_path}/results/fam_b"
+""")
+
+    def _ratio_obj(val: float) -> dict:
+        return {
+            "candidate_over_baseline": val,
+            "confidence_95": [val - 0.01, val + 0.01],
+            "resolution": "candidate_faster",
+            "candidate_process_medians_ms": [val],
+            "baseline_process_medians_ms": [1.0],
+            "process_pairs": 1,
+        }
+
+    def _fake_exec(cmd, log, timeout, env=None):
+        del log, timeout, env
+        spec = json.loads(Path(cmd[cmd.index("--spec") + 1]).read_text())
+        out_path = Path(cmd[cmd.index("--output") + 1])
+        runs_dir = Path(spec["runs_dir"])
+        for item in spec["cells"]:
+            cid = item["cell_id"]
+            m = json.loads(Path(item["manifest_path"]).read_text())
+            cdir = runs_dir / cid
+            cdir.mkdir(parents=True, exist_ok=True)
+            write_json(cdir / "manifest.json", m)
+            write_json(cdir / "report.json", {
+                "schema_version": 1,
+                "manifest_sha256": digest(m),
+                "status": "diagnostic_complete",
+                "validation": "full_output_round0",
+                "failures": [],
+                "pairs": [{"round": 0, "fidelity": None}],
+                "ratio": _ratio_obj(0.85),
+            })
+        write_json(out_path, {"schema_version": 1, "passed": True})
+        return {"returncode": 0, "timed_out": False}
+
+    host = camp.Host(
+        execute=_fake_exec,
+        smi=lambda: {0: []},
+        run_command=lambda *a, **k: (0, "ok"),
+        sleep=lambda _s: None,
+        now=lambda: 1000.0,
+        revision=lambda _r: "rev1",
+        environ={},
+    )
+
+    # 1. Partial decode-only slice of fam_a (3 of 4 cells in fam_a; 0 of 2 in fam_b; expected_total_cells=6).
+    args_dec = kb_main.build_parser().parse_args([
+        "campaign", "--config", str(toml), "--family", "fam_a", "--tier", "fast",
+        "--phase", "decode", "--gpus", "0",
+    ])
+    assert camp.campaign_main(args_dec, host=host, stdout=lambda _m: None) == 0
+    s_a_path = tmp_path / "runs/fam_a/fast_l0_summary.json"
+    s_a = json.loads(s_a_path.read_text())
+    assert s_a["expected_total_cells"] == 6
+    assert s_a["expected_families"] == ["fam_a", "fam_b"]
+    assert s_a["total_cells"] == 4
+    assert s_a["expected_cells"] == 4
+    assert s_a["collected_cells"] == 3
+    assert s_a["done_cells"] == 3
+    assert s_a["missing_cells"] == 1
+    assert s_a["coverage_complete"] is False
+    assert s_a["passed"] is False
+    assert s_a["campaign_coverage_complete"] is False
+    assert s_a["families"]["fam_a"]["expected_cells"] == 4
+    assert s_a["families"]["fam_a"]["collected_cells"] == 3
+    assert s_a["families"]["fam_b"]["expected_cells"] == 2
+    assert s_a["families"]["fam_b"]["collected_cells"] == 0
+
+    # 2. Complete fam_a prefill cell too -> fam_a becomes 4/4 complete, campaign still incomplete (fam_b 0/2).
+    args_a_all = kb_main.build_parser().parse_args([
+        "campaign", "--config", str(toml), "--family", "fam_a", "--tier", "fast", "--gpus", "0",
+    ])
+    assert camp.campaign_main(args_a_all, host=host, stdout=lambda _m: None) == 0
+    s_a_full = json.loads(s_a_path.read_text())
+    assert s_a_full["total_cells"] == 4
+    assert s_a_full["collected_cells"] == 4
+    assert s_a_full["coverage_complete"] is True
+    assert s_a_full["passed"] is True
+    assert s_a_full["campaign_coverage_complete"] is False
+
+    # 3. P1-5: Tamper with prefill raw manifest.json (simulating stale run after --accept-pin-changes)
+    #    and re-run --phase decode -> stale prefill cell MUST NOT count as complete!
+    prefill_cid = "qwen35-rms-hidden-finf-prefill-1024"
+    prefill_dir = tmp_path / "runs/fam_a" / prefill_cid
+    stale_m = json.loads((prefill_dir / "manifest.json").read_text())
+    stale_m["seed"] += 99
+    write_json(prefill_dir / "manifest.json", stale_m)
+    stale_rep = json.loads((prefill_dir / "report.json").read_text())
+    stale_rep["manifest_sha256"] = digest(stale_m)
+    write_json(prefill_dir / "report.json", stale_rep)
+    assert camp.campaign_main(args_dec, host=host, stdout=lambda _m: None) == 0
+    s_a_stale = json.loads(s_a_path.read_text())
+    assert s_a_stale["collected_cells"] == 3
+    assert s_a_stale["stale_cells"] == 1
+    assert s_a_stale["coverage_complete"] is False
+    assert s_a_stale["passed"] is False
+    assert prefill_cid not in {c["cell_id"] for c in s_a_stale["cells"]}
+
+    # 4. P1-5: Delete raw report.json of decode-4 (and remove decode-2 dir entirely) while
+    #    fast_l0_summary.json still references them, then run --phase decode --concurrencies 1:
+    #    NEITHER deleted cell may be resurrected as diagnostic_complete!
+    del_rep_cid = "qwen35-rms-hidden-finf-decode-4"
+    del_dir_cid = "qwen35-rms-hidden-finf-decode-2"
+    (tmp_path / "runs/fam_a" / del_rep_cid / "report.json").unlink()
+    shutil.rmtree(tmp_path / "runs/fam_a" / del_dir_cid)
+    args_dec1 = kb_main.build_parser().parse_args([
+        "campaign", "--config", str(toml), "--family", "fam_a", "--tier", "fast",
+        "--phase", "decode", "--concurrencies", "1", "--gpus", "0",
+    ])
+    assert camp.campaign_main(args_dec1, host=host, stdout=lambda _m: None) == 0
+    s_a_del = json.loads(s_a_path.read_text())
+    assert s_a_del["collected_cells"] == 1
+    assert s_a_del["done_cells"] == 1
+    assert s_a_del["missing_cells"] == 1
+    complete_ids = {c["cell_id"] for c in s_a_del["cells"] if c.get("status") == "diagnostic_complete"}
+    assert complete_ids == {"qwen35-rms-hidden-finf-decode-1"}
+    assert del_dir_cid not in {c["cell_id"] for c in s_a_del["cells"]}
+    assert s_a_del["coverage_complete"] is False
+    assert s_a_del["passed"] is False
+
+    # Also remove the reportless orphan dir before running full healing sweep (since age < live_window_s
+    # marks an orphan dir without report.json as in_progress to avoid racing live workers).
+    shutil.rmtree(tmp_path / "runs/fam_a" / del_rep_cid)
+
+    # 5. Run full two-family campaign -> heals stale & missing cells and marks campaign_coverage_complete=True!
+    args_both = kb_main.build_parser().parse_args([
+        "campaign", "--config", str(toml), "--tier", "fast", "--gpus", "0",
+    ])
+    assert camp.campaign_main(args_both, host=host, stdout=lambda _m: None) == 0
+    s_a_done = json.loads(s_a_path.read_text())
+    s_b_done = json.loads((tmp_path / "runs/fam_b/fast_l0_summary.json").read_text())
+    for s in (s_a_done, s_b_done):
+        assert s["coverage_complete"] is True
+        assert s["campaign_coverage_complete"] is True
+        assert s["passed"] is True
+        assert s["expected_total_cells"] == 6
+        assert s["collected_total_cells"] == 6
+        assert s["families"]["fam_a"]["collected_cells"] == 4
+        assert s["families"]["fam_b"]["collected_cells"] == 2
+
+
+def test_p1_6_canary_plus1_propagates_worker_exceptions_checks_rc_timeout_and_rejects_stale_report(tmp_path):
+    """P1-6: multi-GPU canary workers propagate exceptions, reject nonzero rc/timeout, and unlink stale reports."""
+    toml = tmp_path / "canary2.toml"
+    toml.write_text(f"""
+[campaign]
+name = "canary2"
+repo_root = "{camp.ROOT}"
+runs_dir = "{tmp_path}/runs"
+manifests_dir = "{tmp_path}/manifests"
+artifact_dir = "{tmp_path}/art"
+results_dir = "{tmp_path}/results"
+cache_dir = "{tmp_path}/cache"
+log_dir = "{tmp_path}/logs"
+gpu_wait_s = 0
+[env.e]
+python = "{sys.executable}"
+imports = ["math"]
+[[family]]
+name = "fam_one"
+family = "rms_norm"
+model = "qwen35"
+candidate_env = "e"
+modes = ["F_inference"]
+runs_dir = "{tmp_path}/runs/fam_one"
+manifests_dir = "{tmp_path}/manifests/fam_one"
+results_dir = "{tmp_path}/results/fam_one"
+[[family]]
+name = "fam_two"
+family = "rms_norm"
+model = "qwen35"
+candidate_env = "e"
+modes = ["F_inference"]
+runs_dir = "{tmp_path}/runs/fam_two"
+manifests_dir = "{tmp_path}/manifests/fam_two"
+results_dir = "{tmp_path}/results/fam_two"
+""")
+
+    def _canary_args(gpus="0,1", family=None):
+        return argparse.Namespace(
+            config=str(toml), family=family, gpus=gpus, dry_run=False, controls_only=False,
+            report_only=False, report_output=None, accept_pin_changes=False, tier=None,
+            runs_dir=None, manifests_dir=None, results_dir=None,
+            canary_plus1=True, canary_threshold=1.25,
+        )
+
+    # 1. Multi-GPU worker exception propagates out of campaign_main (never swallowed by daemon thread).
+    def _boom_exec(cmd, out_log, timeout, env=None):
+        del out_log, timeout
+        if (env or {}).get("CUDA_VISIBLE_DEVICES") == "1":
+            raise RuntimeError("simulated canary gpu1 crash")
+        spec = json.loads(Path(cmd[cmd.index("--spec") + 1]).read_text())
+        meas = {p["pair_id"]: {"base_ms": 0.2, "plus1_ms": 0.21} for p in spec["pairs"]}
+        v = camp.evaluate_canary_plus1(spec["pairs"], meas, threshold=spec["threshold"])
+        v["run_id"] = spec["run_id"]
+        v["measurements"] = meas
+        write_json(cmd[cmd.index("--output") + 1], v)
+        return {"returncode": 0, "timed_out": False}
+
+    host_boom = camp.Host(
+        execute=_boom_exec, smi=lambda: {0: [], 1: []},
+        run_command=lambda *a, **k: (0, ""), revision=lambda _r: "rev", environ={},
+    )
+    with pytest.raises(RuntimeError, match="simulated canary gpu1 crash"):
+        camp.campaign_main(_canary_args(), host=host_boom, stdout=lambda _m: None)
+
+    # 2. Stale passing canary_plus1_report.json on disk MUST be cleaned before execution so a
+    #    failing probe that writes nothing returns exit_code=1 and fails the report.
+    cfg_c = camp.load_config(toml, canary_plus1=True)
+    fam1 = cfg_c["families"][0]
+    fam1_runs = Path(fam1["runs_dir"])
+    fam1_runs.mkdir(parents=True, exist_ok=True)
+    stale_pairs = camp.canary_plus1_pairs(fam1)
+    stale_meas = {p["pair_id"]: {"base_ms": 0.2, "plus1_ms": 0.2} for p in stale_pairs}
+    stale_verdict = camp.evaluate_canary_plus1(stale_pairs, stale_meas, threshold=1.25)
+    stale_verdict["measurements"] = stale_meas
+    write_json(fam1_runs / "canary_plus1_report.json", stale_verdict)
+    assert stale_verdict["passed"] is True
+
+    host_fail_no_out = camp.Host(
+        execute=lambda cmd, log, timeout, env=None: {"returncode": 1, "timed_out": False},
+        smi=lambda: {0: []}, run_command=lambda *a, **k: (0, ""), revision=lambda _r: "rev", environ={},
+    )
+    assert camp.campaign_main(_canary_args(gpus="0", family="fam_one"), host=host_fail_no_out, stdout=lambda _m: None) == 1
+    rep_after_fail = json.loads((fam1_runs / "canary_plus1_report.json").read_text())
+    assert rep_after_fail["passed"] is False
+    assert rep_after_fail["subprocess_returncode"] == 1
+
+    # 3. Probe writes passing JSON and then exits with nonzero rc OR timed_out=True -> FAIL!
+    for res_override in ({"returncode": -11, "timed_out": False}, {"returncode": 0, "timed_out": True}):
+        def _exec_post_crash(cmd, out_log, timeout, env=None, _ov=res_override):
+            del out_log, timeout, env
+            spec = json.loads(Path(cmd[cmd.index("--spec") + 1]).read_text())
+            meas = {p["pair_id"]: {"base_ms": 0.2, "plus1_ms": 0.2} for p in spec["pairs"]}
+            v = camp.evaluate_canary_plus1(spec["pairs"], meas, threshold=spec["threshold"])
+            v["run_id"] = spec["run_id"]
+            v["measurements"] = meas
+            write_json(cmd[cmd.index("--output") + 1], v)
+            return dict(_ov)
+
+        host_crash = camp.Host(
+            execute=_exec_post_crash, smi=lambda: {0: []},
+            run_command=lambda *a, **k: (0, ""), revision=lambda _r: "rev", environ={},
+        )
+        assert camp.campaign_main(_canary_args(gpus="0", family="fam_one"), host=host_crash, stdout=lambda _m: None) == 1
+        rep_crash = json.loads((fam1_runs / "canary_plus1_report.json").read_text())
+        assert rep_crash["passed"] is False
+
+    # 4. Probe writes mismatched run_id -> rejected as stale!
+    def _exec_wrong_run_id(cmd, out_log, timeout, env=None):
+        del out_log, timeout, env
+        spec = json.loads(Path(cmd[cmd.index("--spec") + 1]).read_text())
+        meas = {p["pair_id"]: {"base_ms": 0.2, "plus1_ms": 0.2} for p in spec["pairs"]}
+        v = camp.evaluate_canary_plus1(spec["pairs"], meas, threshold=spec["threshold"])
+        v["run_id"] = "stale-prior-run-id"
+        v["measurements"] = meas
+        write_json(cmd[cmd.index("--output") + 1], v)
+        return {"returncode": 0, "timed_out": False}
+
+    host_stale_id = camp.Host(
+        execute=_exec_wrong_run_id, smi=lambda: {0: []},
+        run_command=lambda *a, **k: (0, ""), revision=lambda _r: "rev", environ={},
+    )
+    assert camp.campaign_main(_canary_args(gpus="0", family="fam_one"), host=host_stale_id, stdout=lambda _m: None) == 1
+    assert json.loads((fam1_runs / "canary_plus1_report.json").read_text())["passed"] is False
+
+
+def test_p2_1_explicit_nonstandard_decode_concurrency_planned_and_zero_cell_filter_rejected(tmp_path):
+    """P2-1: explicit --concurrencies 3 is preserved through _unfiltered_family/axis_kw; empty filters fail closed."""
+    import tools.kernel_benchmark.__main__ as kb_main
+
+    # 1. Exact Codex reproduction against qwen35.toml: --tier fast --phase decode --concurrencies 3 --dry-run
+    q35_toml = BENCH_DIR / "campaigns" / "qwen35.toml"
+    args_c3 = kb_main.build_parser().parse_args([
+        "campaign", "--config", str(q35_toml), "--family", "qwen35_rms_norm",
+        "--tier", "fast", "--phase", "decode", "--concurrencies", "3", "--dry-run",
+    ])
+    lines: list[str] = []
+    rc = camp.campaign_main(args_c3, host=camp.Host(revision=lambda _r: "rev"), stdout=lines.append)
+    assert rc == 0
+    text = "\n".join(lines)
+    assert "[qwen35_rms_norm] plan fast-probe L0 sweep: 10 cells in 1 process, {'run': 10}" in text
+    assert "qwen35-rms-hidden-finf-decode-3" in text
+
+    # 2. Family with explicit superset concurrencies in TOML + --tier fast --concurrencies 3
+    toml_sup = tmp_path / "sup.toml"
+    all_concs = list(camp.FAST_CONCURRENCIES)
+    toml_sup.write_text(f"""
+[campaign]
+name = "sup"
+repo_root = "{camp.ROOT}"
+runs_dir = "{tmp_path}/runs"
+manifests_dir = "{tmp_path}/manifests"
+artifact_dir = "{tmp_path}/art"
+results_dir = "{tmp_path}/results"
+cache_dir = "{tmp_path}/cache"
+log_dir = "{tmp_path}/logs"
+[env.e]
+python = "{sys.executable}"
+[[family]]
+name = "q35_rms"
+family = "rms_norm"
+model = "qwen35"
+candidate_env = "e"
+modes = ["F_inference"]
+instances = ["hidden"]
+lengths = [1024]
+concurrencies = {all_concs}
+tier = "fast"
+""")
+    cfg_sup = camp.load_config(toml_sup, tier="fast", phase="decode", concurrencies=[3])
+    fam_sup = cfg_sup["families"][0]
+    unfilt_sup = camp._unfiltered_family(fam_sup)
+    assert 3 in camp.axis_kw(unfilt_sup)["concurrencies"]
+    args_sup = kb_main.build_parser().parse_args([
+        "campaign", "--config", str(toml_sup), "--tier", "fast",
+        "--phase", "decode", "--concurrencies", "3", "--dry-run",
+    ])
+    lines_sup: list[str] = []
+    assert camp.campaign_main(args_sup, host=camp.Host(revision=lambda _r: "rev"), stdout=lines_sup.append) == 0
+    assert any("plan fast-probe L0 sweep: 1 cells in 1 process, {'run': 1}" in ln for ln in lines_sup)
+    assert any("qwen35-rms-hidden-finf-decode-3" in ln for ln in lines_sup)
+
+    # 3. Explicit --phase decode on a prefill-only family fails closed instead of silently planning 0 cells.
+    po_dir = tmp_path / "po"
+    po_dir.mkdir()
+    toml_prefill_only = campaign_toml(po_dir)
+    args_empty = kb_main.build_parser().parse_args([
+        "campaign", "--config", str(toml_prefill_only), "--phase", "decode", "--dry-run",
+    ])
+    with pytest.raises(camp.CampaignError, match="resolved 0 executable cells"):
+        camp.campaign_main(args_empty, host=camp.Host(revision=lambda _r: "rev"), stdout=lambda _m: None)
+
+
+def test_r2_p0_5_p1_4_source_none_stale_sibling_pin_drift_and_partial_validation_preserved(tmp_path, monkeypatch):
+    """R2-P0-5 & R2-P1-4: classify(source=None) is stale, sibling pin drift stays stale, partial_validation never qualifies."""
+    from _kbench_helpers import stub_full_site_and_fla
+    import tools.kernel_benchmark.__main__ as kb_main
+
+    stub_full_site_and_fla(tmp_path, monkeypatch)
+
+    toml = tmp_path / "r2_two_fam.toml"
+    toml.write_text(f"""
+[campaign]
+name = "r2_two_fam"
+repo_root = "{camp.ROOT}"
+runs_dir = "{tmp_path}/runs"
+manifests_dir = "{tmp_path}/manifests"
+artifact_dir = "{tmp_path}/art"
+results_dir = "{tmp_path}/results"
+cache_dir = "{tmp_path}/cache"
+log_dir = "{tmp_path}/logs"
+gpu_wait_s = 0
+[env.e]
+python = "{sys.executable}"
+[[family]]
+name = "fam_a"
+family = "rms_norm"
+model = "qwen35"
+candidate_env = "e"
+modes = ["F_inference"]
+instances = ["hidden"]
+lengths = [1024]
+concurrencies = [1]
+tier = "fast"
+runs_dir = "{tmp_path}/runs/fam_a"
+manifests_dir = "{tmp_path}/manifests/fam_a"
+results_dir = "{tmp_path}/results/fam_a"
+[[family]]
+name = "fam_b"
+family = "rms_norm"
+model = "qwen35"
+candidate_env = "e"
+modes = ["F_inference"]
+instances = ["q_norm_rollout"]
+lengths = [1024]
+concurrencies = [1]
+tier = "fast"
+runs_dir = "{tmp_path}/runs/fam_b"
+manifests_dir = "{tmp_path}/manifests/fam_b"
+results_dir = "{tmp_path}/results/fam_b"
+""")
+
+    validation_by_cid: dict[str, str] = {}
+
+    def _ratio_obj(val: float) -> dict:
+        return {
+            "candidate_over_baseline": val,
+            "confidence_95": [val - 0.01, val + 0.01],
+            "resolution": "candidate_faster",
+            "candidate_process_medians_ms": [val],
+            "baseline_process_medians_ms": [1.0],
+            "process_pairs": 1,
+        }
+
+    def _fake_exec(cmd, log, timeout, env=None):
+        del log, timeout, env
+        spec = json.loads(Path(cmd[cmd.index("--spec") + 1]).read_text())
+        out_path = Path(cmd[cmd.index("--output") + 1])
+        runs_dir = Path(spec["runs_dir"])
+        for item in spec["cells"]:
+            cid = item["cell_id"]
+            m = json.loads(Path(item["manifest_path"]).read_text())
+            cdir = runs_dir / cid
+            cdir.mkdir(parents=True, exist_ok=True)
+            write_json(cdir / "manifest.json", m)
+            val_mode = validation_by_cid.get(cid, "full_output_round0")
+            rep = {
+                "schema_version": 1,
+                "manifest_sha256": digest(m),
+                "status": "diagnostic_complete",
+                "validation": val_mode,
+                "failures": [],
+                "pairs": [{"round": 0, "fidelity": None}],
+                "ratio": _ratio_obj(0.85),
+            }
+            if val_mode != "full_output_round0":
+                rep["validation_reason"] = "round-0 outputs exceed max_output_bytes; timing kept"
+            write_json(cdir / "report.json", rep)
+        write_json(out_path, {"schema_version": 1, "passed": True})
+        return {"returncode": 0, "timed_out": False}
+
+    host = camp.Host(
+        execute=_fake_exec,
+        smi=lambda: {0: []},
+        run_command=lambda *a, **k: (0, "ok"),
+        sleep=lambda _s: None,
+        now=lambda: 1000.0,
+        revision=lambda _r: "rev1",
+        environ={},
+    )
+
+    # 1. Run full campaign first -> both fam_a and fam_b complete cleanly.
+    args_all = kb_main.build_parser().parse_args([
+        "campaign", "--config", str(toml), "--tier", "fast", "--gpus", "0",
+    ])
+    assert camp.campaign_main(args_all, host=host, stdout=lambda _m: None) == 0
+    s_a_path = tmp_path / "runs/fam_a/fast_l0_summary.json"
+    assert json.loads(s_a_path.read_text())["campaign_coverage_complete"] is True
+
+    # 2. Direct classify(source=None) MUST classify a completed cell as stale, never complete!
+    cid_a = "qwen35-rms-hidden-finf-prefill-1024"
+    st_none = camp.classify(tmp_path / "runs/fam_a" / cid_a, None, {"live_window_s": 1800, "retry_statuses": [], "retry_errors": []}, 1000.0)
+    assert st_none["kind"] == "stale"
+    assert "missing current source manifest" in st_none["reason"]
+
+    # 3. R2-P1-4: Simulate stale sibling-family manifest after pin change (fam_b manifest + run both carry
+    #    an outdated pin SHA-256 while current source differs), then resume ONLY --family fam_a!
+    cid_b = "qwen35-rms-q_norm_rollout-finf-prefill-1024"
+    for p_json in (
+        tmp_path / "manifests/fam_b" / f"{cid_b}.json",
+        tmp_path / "runs/fam_b" / cid_b / "manifest.json",
+    ):
+        obj = json.loads(p_json.read_text())
+        first_pin_key = next(iter(obj["arms"]["candidate"]["files"]))
+        obj["arms"]["candidate"]["files"][first_pin_key] = "0" * 64
+        write_json(p_json, obj)
+    rep_b_path = tmp_path / "runs/fam_b" / cid_b / "report.json"
+    rep_b = json.loads(rep_b_path.read_text())
+    rep_b["manifest_sha256"] = digest(json.loads((tmp_path / "runs/fam_b" / cid_b / "manifest.json").read_text()))
+    write_json(rep_b_path, rep_b)
+
+    args_a_only = kb_main.build_parser().parse_args([
+        "campaign", "--config", str(toml), "--family", "fam_a", "--tier", "fast", "--gpus", "0",
+    ])
+    assert camp.campaign_main(args_a_only, host=host, stdout=lambda _m: None) == 0
+    s_a_after_pin = json.loads(s_a_path.read_text())
+    assert s_a_after_pin["coverage_complete"] is True
+    assert s_a_after_pin["families"]["fam_b"]["coverage_complete"] is False
+    assert s_a_after_pin["families"]["fam_b"]["stale_cells"] >= 1
+    assert s_a_after_pin["campaign_coverage_complete"] is False
+
+    # Also test deleting sibling manifest completely -> still stale, never complete!
+    (tmp_path / "manifests/fam_b" / f"{cid_b}.json").unlink()
+    assert camp.campaign_main(args_a_only, host=host, stdout=lambda _m: None) == 0
+    s_a_after_del = json.loads(s_a_path.read_text())
+    assert s_a_after_del["families"]["fam_b"]["coverage_complete"] is False
+    assert s_a_after_del["families"]["fam_b"]["stale_cells"] >= 1
+    assert s_a_after_del["campaign_coverage_complete"] is False
+
+    # 4. R2-P0-5: partial_validation cell MUST NOT classify as complete, MUST preserve partial_validation
+    #    in fast_l0_summary.json, and MUST fail coverage_complete / passed / campaign exit code!
+    import shutil
+    shutil.rmtree(tmp_path / "runs/fam_a" / cid_a)
+    validation_by_cid[cid_a] = "partial_validation"
+    rc_partial = camp.campaign_main(args_a_only, host=host, stdout=lambda _m: None)
+    assert rc_partial == 1
+    st_partial = camp.classify(
+        tmp_path / "runs/fam_a" / cid_a,
+        tmp_path / "manifests/fam_a" / f"{cid_a}.json",
+        {"live_window_s": 1800, "retry_statuses": [], "retry_errors": []},
+        1000.0,
+    )
+    assert st_partial["kind"] == "terminal"
+    assert st_partial["status"] == "partial_validation"
+    assert st_partial["partial"] is True
+
+    s_a_partial = json.loads(s_a_path.read_text())
+    assert s_a_partial["passed"] is False
+    assert s_a_partial["coverage_complete"] is False
+    assert s_a_partial["partial_validation_cells"] == 1
+    assert s_a_partial["done_cells"] == 1
+    assert s_a_partial["failed_cells"] == 1
+    by_cid = {c["cell_id"]: c for c in s_a_partial["cells"]}
+    assert by_cid[cid_a]["status"] == "partial_validation"
+    assert by_cid[cid_a]["validation"] == "partial_validation"
+    assert by_cid[cid_a]["partial_validation"] is True
+
+
+def test_r2_p1_1_empty_cuda_visible_devices_fail_closed_independent_of_smi_identity(monkeypatch, tmp_path):
+    """R2-P1-1: explicit empty CUDA_VISIBLE_DEVICES='' fails closed even with a custom non-nvidia_smi callback."""
+    cfg = camp.load_config(campaign_toml(tmp_path))
+    custom_smi = lambda: {0: [], 1: []}
+    assert custom_smi is not camp.nvidia_smi
+
+    # Host inherits os.environ (environ=None) while CUDA_VISIBLE_DEVICES="" is explicitly set.
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    assert camp._authorized_gpus_from_env() == []
+    eng = camp.Campaign(cfg, camp.Host(smi=custom_smi, environ=None), lambda _m: None)
+    assert eng.select_gpus(None) == []
+    with pytest.raises(camp.CampaignError, match="outside authorized CUDA_VISIBLE_DEVICES"):
+        eng.select_gpus([0])
+    with pytest.raises(camp.CampaignError, match="outside"):
+        eng.gpu_env(0)
+
+
+def test_r2_p1_5_canary_report_only_preserves_subprocess_failure_and_requires_run_id(tmp_path):
+    """R2-P1-5: --report-only never rehabilitates nonzero rc/timeout canary receipts, and missing run_id fails."""
+    toml = tmp_path / "canary_r2.toml"
+    toml.write_text(f"""
+[campaign]
+name = "canary_r2"
+repo_root = "{camp.ROOT}"
+runs_dir = "{tmp_path}/runs"
+manifests_dir = "{tmp_path}/manifests"
+artifact_dir = "{tmp_path}/art"
+results_dir = "{tmp_path}/results"
+cache_dir = "{tmp_path}/cache"
+log_dir = "{tmp_path}/logs"
+gpu_wait_s = 0
+[env.e]
+python = "{sys.executable}"
+imports = ["math"]
+[[family]]
+name = "fam_one"
+family = "rms_norm"
+model = "qwen35"
+candidate_env = "e"
+modes = ["F_inference"]
+runs_dir = "{tmp_path}/runs/fam_one"
+manifests_dir = "{tmp_path}/manifests/fam_one"
+results_dir = "{tmp_path}/results/fam_one"
+""")
+
+    def _args(*, report_only: bool = False):
+        return argparse.Namespace(
+            config=str(toml), family="fam_one", gpus="0", dry_run=False, controls_only=False,
+            report_only=report_only, report_output=None, accept_pin_changes=False, tier=None,
+            runs_dir=None, manifests_dir=None, results_dir=None,
+            canary_plus1=True, canary_threshold=1.25,
+        )
+
+    # 1. Probe writes valid measurements (ratio=1.02 <= 1.25) but exits rc=-11 or times out ->
+    #    subsequent --report-only MUST keep verdict=FAIL and return rc=1!
+    for res_override in ({"returncode": -11, "timed_out": False}, {"returncode": 0, "timed_out": True}):
+        def _exec_subproc_fail(cmd, out_log, timeout, env=None, _ov=res_override):
+            del out_log, timeout, env
+            spec = json.loads(Path(cmd[cmd.index("--spec") + 1]).read_text())
+            meas = {p["pair_id"]: {"base_ms": 0.2, "plus1_ms": 0.204} for p in spec["pairs"]}
+            v = camp.evaluate_canary_plus1(spec["pairs"], meas, threshold=spec["threshold"])
+            v["run_id"] = spec["run_id"]
+            v["measurements"] = meas
+            write_json(cmd[cmd.index("--output") + 1], v)
+            return dict(_ov)
+
+        host_fail = camp.Host(
+            execute=_exec_subproc_fail, smi=lambda: {0: []},
+            run_command=lambda *a, **k: (0, ""), revision=lambda _r: "rev", environ={},
+        )
+        assert camp.campaign_main(_args(report_only=False), host=host_fail, stdout=lambda _m: None) == 1
+        # Re-evaluating with --report-only MUST NOT erase the subprocess failure!
+        assert camp.campaign_main(_args(report_only=True), host=host_fail, stdout=lambda _m: None) == 1
+        cfg_c = camp.load_config(toml, canary_plus1=True)
+        fam1 = cfg_c["families"][0]
+        verdict_ro = camp.evaluate_canary_plus1_runs(fam1, fam1["runs_dir"], threshold=1.25)
+        assert verdict_ro["passed"] is False
+        assert verdict_ro.get("subprocess_error")
+        md_ro = (Path(fam1["results_dir"]) / "canary_plus1_report.md").read_text()
+        assert "**FAIL**" in md_ro
+        assert "subprocess error:" in md_ro
+
+    # 2. Probe writes valid measurements WITHOUT run_id -> rejected as missing/stale run_id!
+    def _exec_missing_run_id(cmd, out_log, timeout, env=None):
+        del out_log, timeout, env
+        spec = json.loads(Path(cmd[cmd.index("--spec") + 1]).read_text())
+        meas = {p["pair_id"]: {"base_ms": 0.2, "plus1_ms": 0.204} for p in spec["pairs"]}
+        v = camp.evaluate_canary_plus1(spec["pairs"], meas, threshold=spec["threshold"])
+        v["measurements"] = meas
+        # Deliberately omit v["run_id"]
+        write_json(cmd[cmd.index("--output") + 1], v)
+        return {"returncode": 0, "timed_out": False}
+
+    host_no_id = camp.Host(
+        execute=_exec_missing_run_id, smi=lambda: {0: []},
+        run_command=lambda *a, **k: (0, ""), revision=lambda _r: "rev", environ={},
+    )
+    assert camp.campaign_main(_args(report_only=False), host=host_no_id, stdout=lambda _m: None) == 1
+    assert camp.campaign_main(_args(report_only=True), host=host_no_id, stdout=lambda _m: None) == 1

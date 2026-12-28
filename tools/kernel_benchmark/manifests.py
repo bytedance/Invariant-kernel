@@ -184,6 +184,24 @@ GLM5_RMS_CONTROLS = (
     {"tag": "2x", "control": "known_2x", "mode": "F+B", "n": 65536, "phase": "prefill", "instance": "hidden"},
     {"tag": "aa", "control": "aa", "mode": "F+B", "n": 1024, "phase": "prefill", "instance": "q_a_layernorm"},
     {"tag": "2x", "control": "known_2x", "mode": "F_inference", "n": 65536, "phase": "prefill", "instance": "kv_a_layernorm"})
+# Inkling-2-Small standard SM100 RMSNorm (hidden width 4608, eps=1e-6).
+INKLING2_RMS_CONTROLS = (
+    {"tag": "aa", "control": "aa", "mode": "F_inference", "n": 1024, "phase": "prefill", "instance": "hidden"},
+    {"tag": "2x", "control": "known_2x", "mode": "F_inference", "n": 65536, "phase": "prefill", "instance": "hidden"},
+    {"tag": "aa", "control": "aa", "mode": "F_inference", "n": 1, "phase": "decode", "instance": "hidden"},
+    {"tag": "2x", "control": "known_2x", "mode": "F_inference", "n": 16384, "phase": "prefill", "instance": "hidden"},
+    {"tag": "aa", "control": "aa", "mode": "F+B", "n": 1024, "phase": "prefill", "instance": "hidden"},
+    {"tag": "2x", "control": "known_2x", "mode": "F+B", "n": 65536, "phase": "prefill", "instance": "hidden"})
+# DeepSeek-V4.1-Flash standard SM100 RMSNorm (widths 5120, 1280, 512, 128; eps=1e-20).
+DSV41_RMS_CONTROLS = (
+    {"tag": "aa", "control": "aa", "mode": "F_inference", "n": 1024, "phase": "prefill", "instance": "hidden"},
+    {"tag": "2x", "control": "known_2x", "mode": "F_inference", "n": 65536, "phase": "prefill", "instance": "hidden"},
+    {"tag": "aa", "control": "aa", "mode": "F_inference", "n": 1, "phase": "decode", "instance": "hidden"},
+    {"tag": "2x", "control": "known_2x", "mode": "F_inference", "n": 16384, "phase": "prefill", "instance": "hidden"},
+    {"tag": "aa", "control": "aa", "mode": "F+B", "n": 1024, "phase": "prefill", "instance": "hidden"},
+    {"tag": "2x", "control": "known_2x", "mode": "F+B", "n": 65536, "phase": "prefill", "instance": "hidden"},
+    {"tag": "aa", "control": "aa", "mode": "F+B", "n": 1024, "phase": "prefill", "instance": "q_norm"},
+    {"tag": "2x", "control": "known_2x", "mode": "F_inference", "n": 65536, "phase": "prefill", "instance": "kv_norm"})
 
 
 def rms_template(*, model, mode, instance):
@@ -201,7 +219,7 @@ def rms_template(*, model, mode, instance):
 def rms_fidelity(cell, m):
     if cell["mode"] in ("B", "F+B") and "dw" in contract.output_names(m["case"]):
         # dW sums `rows` terms in a different tree per arm; its MAE limit grows with sqrt(rows).
-        scale = 5e-3 if cell.get("model") in ("gemma4", "qwen38", "glm5") else 1e-5
+        scale = 5e-3 if cell.get("model") in ("gemma4", "qwen38", "glm5", "inkling2", "deepseek_v41") else 1e-5
         m["fidelity"]["dw_mae"] = max(m["fidelity"]["mae"], scale * math.sqrt(cell["rows"]))
 
 

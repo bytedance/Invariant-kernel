@@ -289,6 +289,8 @@ class TestModelPresetsAndHfConfigParsing:
             "qwen38_flash_next",
             "qwen4_35b",
             "gemma4_26b",
+            "deepseek_v41",
+            "deepseek_v41_tierb_6l",
         }
         assert set(MODEL_PRESETS.keys()) == expected_models
         expected_hws = {
@@ -301,7 +303,7 @@ class TestModelPresetsAndHfConfigParsing:
 
         for model_name, model in MODEL_PRESETS.items():
             for hw_name, hw in HARDWARE_PRESETS.items():
-                n_gpus = 32 if model_name == "glm5_744b" else 8
+                n_gpus = 32 if model_name in {"glm5_744b", "deepseek_v41"} else 8
                 pred = predict_sft_step(
                     model=model,
                     hw=hw,

@@ -155,6 +155,105 @@ def test_cli_dry_run_and_materialize_generic_llama_config(tmp_path: Path) -> Non
     assert any(p.suffix == ".safetensors" for p in out_dir.iterdir())
 
 
+def test_shrink_and_slice_deepseek_v41_representative_6l(tmp_path: Path) -> None:
+    import struct
+
+    cfg = {
+        "architectures": ["DeepseekV41ForCausalLM"],
+        "model_type": "deepseek_v41",
+        "quantization_config": {"quant_method": "fp8", "expert_dtype": "fp4"},
+        "text_config": {
+            "model_type": "deepseek_v41_text",
+            "num_hidden_layers": 40,
+            "num_nextn_predict_layers": 3,
+            "compress_ratios": [0, 0] + [2] * 18 + [1] * 20 + [0, 0, 0],
+            "kv_source_layer_ids": [2, 8, 14, 20],
+            "index_source_layer_ids": [2, 8, 14, 20, 24, 28, 32, 36],
+            "candidate_source_layer_id": 20,
+            "engram_layer_ids": [1, 14],
+            "engram_num_embeddings": [384006168, 384016682],
+            "dspark_target_layer_ids": [37, 38, 39],
+        },
+        "vision_config": {"num_hidden_layers": 32, "hidden_size": 1024},
+    }
+
+    shrunk = shrink_config_dict(cfg, layer_ids=[0, 1, 2, 3, 20, 24], strip_quantization=False)
+    tc = shrunk["text_config"]
+    assert tc["num_hidden_layers"] == 6
+    assert tc["compress_ratios"] == [0, 0, 2, 2, 1, 1]
+    assert tc["kv_source_layer_ids"] == [2, 4]
+    assert tc["index_source_layer_ids"] == [2, 4, 5]
+    assert tc["candidate_source_layer_id"] == 4
+    assert tc["engram_layer_ids"] == [1]
+    assert tc["engram_num_embeddings"] == [384006168]
+    assert tc["num_nextn_predict_layers"] == 0
+    assert tc["dspark_target_layer_ids"] == []
+    assert shrunk["quantization_config"]["expert_dtype"] == "fp4"
+
+    # Build a synthetic sharded safetensors checkpoint and slice [0, 1, 2, 3, 20, 24] -> [0..5].
+    src_dir = tmp_path / "src_dsv41"
+    src_dir.mkdir()
+    (src_dir / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    (src_dir / "tokenizer.json").write_text("{}\n", encoding="utf-8")
+    (src_dir / "encoding").mkdir()
+    (src_dir / "encoding" / "encoding.py").write_text("# stub\n", encoding="utf-8")
+
+    def _write_raw_shard(path: Path, tensors: dict[str, tuple[str, list[int], bytes]]) -> None:
+        hdr = {}
+        off = 0
+        payload = bytearray()
+        for k, (dt, sh, raw) in tensors.items():
+            hdr[k] = {"dtype": dt, "shape": sh, "data_offsets": [off, off + len(raw)]}
+            off += len(raw)
+            payload.extend(raw)
+        hb = json.dumps(hdr, separators=(",", ":")).encode("utf-8")
+        path.write_bytes(struct.pack("<Q", len(hb)) + hb + bytes(payload))
+
+    shard1_tensors = {
+        "embed.weight": ("BF16", [2, 2], b"\x01\x02\x03\x04\x05\x06\x07\x08"),
+        "layers.0.attn.w": ("F8_E4M3", [4], b"\x10\x11\x12\x13"),
+        "layers.1.engram.embed.scale": ("F8_E8M0", [2], b"\x7f\x80"),
+        "layers.20.attn.w": ("F8_E4M3", [4], b"\x20\x21\x22\x23"),
+        "layers.24.attn.w": ("F8_E4M3", [4], b"\x30\x31\x32\x33"),
+        "layers.5.attn.w": ("F8_E4M3", [4], b"\x99\x99\x99\x99"),
+        "mtp.0.attn.w": ("F8_E4M3", [4], b"\xaa\xaa\xaa\xaa"),
+    }
+    _write_raw_shard(src_dir / "model-00001-of-00001.safetensors", shard1_tensors)
+    (src_dir / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "metadata": {"total_size": sum(len(v[2]) for v in shard1_tensors.values())},
+                "weight_map": {k: "model-00001-of-00001.safetensors" for k in shard1_tensors},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    out_dir = tmp_path / "out_tierb_6l"
+    proc = _run_builder(
+        "--from-config",
+        str(src_dir),
+        "--layer-ids",
+        "0,1,2,3,20,24",
+        "--slice-from-checkpoint",
+        "--output-dir",
+        str(out_dir),
+    )
+    assert proc.returncode == 0, proc.stderr
+    idx = json.loads((out_dir / "model.safetensors.index.json").read_text(encoding="utf-8"))
+    wm = idx["weight_map"]
+    assert set(wm.keys()) == {
+        "embed.weight",
+        "layers.0.attn.w",
+        "layers.1.engram.embed.scale",
+        "layers.4.attn.w",
+        "layers.5.attn.w",
+    }
+    assert idx["metadata"]["total_size"] == 8 + 4 + 2 + 4 + 4
+    assert (out_dir / "encoding" / "encoding.py").is_file()
+    assert (out_dir / "tokenizer.json").is_file()
+
+
 def test_qwen38_save_ckpt_unpads_ple_ngram_shards_and_casts_bf16_except_a_log(
     tmp_path: Path,
 ) -> None:

@@ -260,6 +260,10 @@ _FULL_STUB_MODULES = (
     "flash_qla/ops/gated_delta_rule/chunk/blackwell/kkt_solve.py",
     "flash_qla/ops/gated_delta_rule/chunk/blackwell/prepare_h.py",
     "flash_qla/utils/math.py",
+    "veomni/ops/kernels/dsa/vendor/tilelang_sparse_mla.py",
+    "veomni/ops/kernels/dsa/indexer/deepseek_v41/tilelang.py",
+    "veomni/ops/kernels/dsa/vendor/tilelang_indexer_bwd.py",
+    "veomni/ops/kernels/mhc/vendor/triton_mhc.py",
 )
 
 _FLA_STUB_MODULES = (

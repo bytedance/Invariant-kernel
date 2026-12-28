@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 
 # GLM-5.3 (`zai-org/GLM-5.3-BF16`, 744B MoE + MLA + DSA IndexShare) kernel benchmark campaign.
-# Launch (auto-falls back to `<repo_root>/.venv/bin/python` when `${KBENCH_ROOT}/rl_v32/bin/python` is absent):
+# Launch:
 #   .venv/bin/python -m tools.kernel_benchmark campaign --config tools/kernel_benchmark/campaigns/glm5.toml [--tier fast|full] [--canary-plus1]
 # Standalone FP8 W8A8 adapters also accept `model="glm5"` via `tools.kernel_benchmark.{fp8_linear,fp8_moe}`.
 # Paths are local execution settings, not public requirements. Relative results_dir is under repo_root (auto-resolved from checkout).
@@ -34,7 +34,6 @@ fast_max_rounds = 6
 python = "${KBENCH_ROOT}/rl_v32/bin/python"
 imports = ["torch", "triton", "cutlass.cute", "quack.gemm_interface"]
 build = [
-  "cd <invariant-kernel checkout> && bash tools/init_rl_node.sh --step env  # Creates .venv (auto-fallback when ${KBENCH_ROOT}/rl_v32 is absent)",
   "export UV_PROJECT_ENVIRONMENT=${KBENCH_ROOT}/rl_v32 UV_CACHE_DIR=${KBENCH_ROOT}/uv-cache",
   "cd <invariant-kernel checkout> && uv sync --frozen --extra kernels --extra training --extra rollout --extra rl --extra veomni --extra test --no-install-package deep-gemm --python 3.12",
 ]
@@ -43,7 +42,6 @@ build = [
 python = "${KBENCH_ROOT}/rl_v32/bin/python"
 imports = ["torch", "triton", "liger_kernel.ops.rms_norm", "liger_kernel.ops.cross_entropy", "quack.rmsnorm", "quack.cross_entropy"]
 build = [
-  "cd <invariant-kernel checkout> && bash tools/init_rl_node.sh --step env  # Creates .venv (auto-fallback when ${KBENCH_ROOT}/rl_v32 is absent)",
   "export UV_PROJECT_ENVIRONMENT=${KBENCH_ROOT}/rl_v32 UV_CACHE_DIR=${KBENCH_ROOT}/uv-cache",
   "cd <invariant-kernel checkout> && uv sync --frozen --extra kernels --extra training --extra rollout --extra rl --extra veomni --extra test --no-install-package deep-gemm --python 3.12",
 ]
@@ -59,17 +57,13 @@ build = [
 python = "${KBENCH_ROOT}/sonicmoe/bin/python"
 imports = ["torch", "triton", "cutlass.cute", "quack.gemm_interface", "sonicmoe.functional"]
 build = [
-  "export UV_PROJECT_ENVIRONMENT=${KBENCH_ROOT}/sonicmoe UV_CACHE_DIR=${KBENCH_ROOT}/uv-cache",
-  "cd <invariant-kernel checkout> && uv sync --frozen --extra kernels --extra test --no-install-project --no-install-package deep-gemm --no-editable --link-mode copy --python 3.12",
-  "git clone --filter=blob:none https://github.com/Dao-AILab/sonic-moe.git ${KBENCH_ROOT}/sonicmoe-src && git -C ${KBENCH_ROOT}/sonicmoe-src checkout --detach 7396f3e6",
-  "uv pip install --python ${KBENCH_ROOT}/sonicmoe/bin/python --no-build-isolation --no-deps ${KBENCH_ROOT}/sonicmoe-src",
+  "# Optional external SonicMoE baseline venv (Python 3.12 + rl_v32 pins + sonic-moe @ 7396f3e6; isolated from rl_v32 because sonicmoe mutates quack configs on import).",
 ]
 
 [env.rl_v32]
 python = "${KBENCH_ROOT}/rl_v32/bin/python"
 imports = ["torch", "triton", "cutlass.cute", "deep_gemm", "liger_kernel.ops.rms_norm", "liger_kernel.ops.cross_entropy", "quack.rmsnorm", "quack.cross_entropy"]
 build = [
-  "cd <invariant-kernel checkout> && bash tools/init_rl_node.sh --step env  # Creates .venv (auto-fallback when ${KBENCH_ROOT}/rl_v32 is absent)",
   "export UV_PROJECT_ENVIRONMENT=${KBENCH_ROOT}/rl_v32 UV_CACHE_DIR=${KBENCH_ROOT}/uv-cache",
   "cd <invariant-kernel checkout> && uv sync --frozen --extra kernels --extra training --extra rollout --extra rl --extra veomni --extra test --no-install-package deep-gemm --python 3.12",
 ]
@@ -78,7 +72,6 @@ build = [
 python = "${KBENCH_ROOT}/rl_v32/bin/python"
 imports = ["torch", "triton", "cutlass.cute", "flashinfer.decode", "flashinfer.fused_moe"]
 build = [
-  "cd <invariant-kernel checkout> && bash tools/init_rl_node.sh --step env  # Creates .venv (auto-fallback when ${KBENCH_ROOT}/rl_v32 is absent)",
   "export UV_PROJECT_ENVIRONMENT=${KBENCH_ROOT}/rl_v32 UV_CACHE_DIR=${KBENCH_ROOT}/uv-cache",
   "cd <invariant-kernel checkout> && uv sync --frozen --extra kernels --extra training --extra rollout --extra rl --extra veomni --extra test --no-install-package deep-gemm --python 3.12",
 ]
@@ -87,7 +80,7 @@ build = [
 python = "${KBENCH_ROOT}/rl_v32/bin/python"
 imports = ["torch", "triton", "vllm._custom_ops"]
 build = [
-  "bash tools/init_rl_node.sh --step env  # Unified Python 3.12 vLLM 0.32.0 runtime environment (.venv or ${KBENCH_ROOT}/rl_v32).",
+  "bash tools/init_rl_node.sh --help  # Unified Python 3.12 vLLM 0.35.0 runtime environment (${KBENCH_ROOT}/rl_v32; override with --venv/--python or KBENCH_VENV).",
 ]
 
 # Enabled families (`glm5_rms_norm`, `glm5_selected_head`) run in `[env.rl_v32]` and are registered in
@@ -106,7 +99,7 @@ baseline = "liger_rms"
 baselines = ["liger_rms", "quack_rms"]
 baseline_name = "Liger-Kernel / Dao-AILab QuACK"
 baseline_package = "liger-kernel"
-concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256]
+concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 320, 384, 512]
 runs_dir = "${KBENCH_ROOT}/glm5/runs/rms_norm"
 manifests_dir = "${KBENCH_ROOT}/glm5/manifests/rms_norm"
 results_dir = "results/kernel_benchmark/glm5/rms_norm"
@@ -126,7 +119,7 @@ baseline_env = "flashinfer"
 baseline = "cudnn_dsa_indexer"
 baseline_name = "cuDNN DSA Indexer + torch.topk"
 baseline_package = "nvidia-cudnn-frontend"
-concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256]
+concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 320, 384, 512]
 runs_dir = "${KBENCH_ROOT}/glm5/runs/indexer"
 manifests_dir = "${KBENCH_ROOT}/glm5/manifests/indexer"
 results_dir = "results/kernel_benchmark/glm5/indexer"
@@ -146,7 +139,7 @@ baseline_env = "flashinfer"
 baseline = "flashmla_sparse"
 baseline_name = "FlashMLA / cuDNN Sparse MLA"
 baseline_package = "flashinfer-python"
-concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256]
+concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 320, 384, 512]
 runs_dir = "${KBENCH_ROOT}/glm5/runs/sparse_mla"
 manifests_dir = "${KBENCH_ROOT}/glm5/manifests/sparse_mla"
 results_dir = "results/kernel_benchmark/glm5/sparse_mla"
@@ -166,7 +159,7 @@ baseline_env = "golden"
 baseline = "torch_glm5_rope"
 baseline_name = "PyTorch interleaved RoPE-64 (theta=8M) + FP32 LayerNorm-128"
 baseline_package = "torch"
-concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256]
+concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 320, 384, 512]
 runs_dir = "${KBENCH_ROOT}/glm5/runs/rope"
 manifests_dir = "${KBENCH_ROOT}/glm5/manifests/rope"
 results_dir = "results/kernel_benchmark/glm5/rope"
@@ -186,7 +179,7 @@ baseline_env = "golden"
 baseline = "torch_glm5_route"
 baseline_name = "PyTorch FP32 NoAux-TC Sigmoid Router (E=256, K=8)"
 baseline_package = "torch"
-concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256]
+concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 320, 384, 512]
 runs_dir = "${KBENCH_ROOT}/glm5/runs/moe_route"
 manifests_dir = "${KBENCH_ROOT}/glm5/manifests/moe_route"
 results_dir = "results/kernel_benchmark/glm5/moe_route"
@@ -206,7 +199,7 @@ baseline_env = "deepgemm"
 baseline = "cublas_linear"
 baseline_name = "cuBLAS"
 baseline_package = "torch"
-concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256]
+concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 320, 384, 512]
 runs_dir = "${KBENCH_ROOT}/glm5/runs/linear"
 manifests_dir = "${KBENCH_ROOT}/glm5/manifests/linear"
 results_dir = "results/kernel_benchmark/glm5/linear"
@@ -226,7 +219,7 @@ baseline_env = "sonicmoe"
 baseline = "sonic_moe"
 baseline_name = "SonicMoE 7396f3e6"
 baseline_package = "sonic-moe"
-concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256]
+concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 320, 384, 512]
 runs_dir = "${KBENCH_ROOT}/glm5/runs/moe"
 manifests_dir = "${KBENCH_ROOT}/glm5/manifests/moe"
 results_dir = "results/kernel_benchmark/glm5/moe"
@@ -247,7 +240,7 @@ baseline = "liger_fused_ce"
 baselines = ["liger_fused_ce", "quack_fused_ce"]
 baseline_name = "Liger-Kernel / Dao-AILab QuACK"
 baseline_package = "liger-kernel"
-concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256]
+concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 320, 384, 512]
 runs_dir = "${KBENCH_ROOT}/glm5/runs/selected_head"
 manifests_dir = "${KBENCH_ROOT}/glm5/manifests/selected_head"
 results_dir = "results/kernel_benchmark/glm5/selected_head"

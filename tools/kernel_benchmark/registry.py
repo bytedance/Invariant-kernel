@@ -35,7 +35,9 @@ AXES = {"qwen35": {},    # max_position_embeddings 262144 covers the whole inher
         "gemma4": {},    # no sourced deviation; changing this axis means reading the Gemma 4 config first
         "qwen38": {},    # Qwen3.8-Flash-Next max_position_embeddings 262144 covers the inherited KV axis
         "qwen4_35b": {}, # Qwen4-35B-A3B max_position_embeddings 1048576 covers the inherited KV axis
-        "glm5": {}}      # GLM-5.3 max_position_embeddings 1048576 covers the inherited KV axis
+        "glm5": {},      # GLM-5.3 max_position_embeddings 1048576 covers the inherited KV axis
+        "inkling2": {},  # Inkling-2-Small max_position_embeddings 1048576 covers the inherited KV axis
+        "deepseek_v41": {}}  # DeepSeek-V4.1-Flash max_position_embeddings 1048576 covers the inherited KV axis
 KV_LENGTHS = AXES_INHERITED["kv_lengths"]   # the inherited axis; a model's own comes from `axes(model)`
 _TRAINING = ("F_training", "B", "F+B")      # == contract.TRAINING_MODES (checked by tests)
 ROUTE_E, ROUTE_K = 256, 8
@@ -335,6 +337,33 @@ GLM5_RMS_SHAPES = {
     "kv_a_layernorm": {"width": 512, "rows_per_token": 1, "count": 78, "eps": 1e-5, "sources": [
         f"{_S}/transformers/glm5/modeling.py (MLA kv_a_layernorm width kv_lora_rank=512, 78 layers)",
         f"{_K}/common/rms_norm.py (SM100_RMS_NORM_WIDTHS includes 512)"]},
+}
+
+
+# =========================================================================== Inkling-2-Small shape tables
+# Standard (zero_centered=False, eps=1e-6) SM100 RMSNorm instances of Inkling-2-Small (48 layers, H=4608).
+INKLING2_RMS_SHAPES = {
+    "hidden": {"width": 4608, "rows_per_token": 1, "count": 114, "eps": 1e-6, "sources": [
+        f"{_S}/veomni/inkling2_modeling.py (48L input/post-attn + AttnRes + final RMSNorm, hidden_size=4608, eps=1e-6)",
+        f"{_K}/common/rms_norm.py (SM100 standard RMSNorm width=4608)"]},
+}
+
+
+# =========================================================================== DeepSeek-V4.1-Flash shape tables
+# Standard (zero_centered=False, eps=1e-20) SM100 RMSNorm instances of DeepSeek-V4.1-Flash (40L, H=5120).
+DSV41_RMS_SHAPES = {
+    "hidden": {"width": 5120, "rows_per_token": 1, "count": 81, "eps": 1e-20, "sources": [
+        f"{_K}/deepseek_v41/spec.py (40L input_layernorm + post_attention_layernorm + final norm, H=5120, eps=1e-20)",
+        f"{_K}/common/rms_norm.py (SM100 standard RMSNorm width=5120)"]},
+    "q_norm": {"width": 1280, "rows_per_token": 1, "count": 40, "eps": 1e-20, "sources": [
+        f"{_K}/deepseek_v41/spec.py (q_lora_rank=1280, 40 attention layers, eps=1e-20)",
+        f"{_K}/common/rms_norm.py (SM100 standard RMSNorm width=1280)"]},
+    "kv_norm": {"width": 512, "rows_per_token": 1, "count": 44, "eps": 1e-20, "sources": [
+        f"{_K}/deepseek_v41/spec.py (head_dim=512, 40 attention kv_norm + 4 compressor norm, eps=1e-20)",
+        f"{_K}/common/rms_norm.py (SM100 standard RMSNorm width=512)"]},
+    "index_k_norm": {"width": 128, "rows_per_token": 1, "count": 8, "eps": 1e-20, "sources": [
+        f"{_K}/deepseek_v41/spec.py (index_head_dim=128, 8 indexer source layers, eps=1e-20)",
+        f"{_K}/common/rms_norm.py (SM100 standard RMSNorm width=128)"]},
 }
 
 
@@ -756,6 +785,148 @@ ENTRIES[("selected_head", "glm5")] = {
     "fidelity": "glm5_head:manifest_fidelity", "generate": "manifests:generate_cells",
     "controls": "glm5_head:HEAD_CONTROLS",
     "report_describe": "glm5_head:report_describe", "report_info": "glm5_head:report_info"}
+
+# Inkling-2-Small (594B-A19B MoE + Hybrid SWA/Global Attention + ShortConv + Block AttnRes, 48L, H=4608, V=200058).
+ENTRIES[("rms_norm", "inkling2")] = {
+    "priority": "P1", "shapes": INKLING2_RMS_SHAPES, "candidate": "inkling2_rms", "baseline": "liger_rms",
+    "candidates": {"F_inference": ("inkling2_rms",), "F_training": ("inkling2_rms",),
+                   "B": ("inkling2_rms",), "F+B": ("inkling2_rms",)},
+    "axes": ("phase", "mode", "lengths", "concurrencies", "baselines"), "cells": ("contract:model_rms_cells", ("inkling2",)),
+    "shape_note": "Inkling-2-Small standard SM100 RMSNorm instances: registry.INKLING2_RMS_SHAPES",
+    "shape_label": "registry.INKLING2_RMS_SHAPES",
+    "cell_id": "contract:cell_id", "validate_case": "contract:validate_rms_case",
+    "candidate_of": "contract:rms_candidate_of", "baseline_of": "contract:rms_baseline_of",
+    "output_names": "contract:rms_output_names",
+    "expected_outputs": "runner:rms_expected_outputs", "resource_parts": "contract:rms_resource_parts",
+    "provider_modules": "rms_norm:inkling2_rms_provider_modules", "bind": "rms_norm:bind_inkling2_rms", "prepare": "rms_norm:prepare",
+    "template": "manifests:rms_template", "fidelity": "manifests:rms_fidelity",
+    "report_describe": ("manifests:rms_report_describe", ("inkling2",)),
+    "generate": "manifests:generate_cells", "controls": "manifests:INKLING2_RMS_CONTROLS"}
+
+# DeepSeek-V4.1-Flash (40L CSA2 Sparse MQA + Two-Level Indexer + mHC + Engram + Dual RoPE + Pure-FP8 MoE, H=5120, V=129280).
+ENTRIES[("rms_norm", "deepseek_v41")] = {
+    "priority": "P1", "shapes": DSV41_RMS_SHAPES, "candidate": "dsv41_rms", "baseline": "liger_rms",
+    "candidates": {"F_inference": ("dsv41_rms",), "F_training": ("dsv41_rms",),
+                   "B": ("dsv41_rms",), "F+B": ("dsv41_rms",)},
+    "axes": ("phase", "mode", "lengths", "concurrencies", "baselines"),
+    "cells": ("contract:model_rms_cells", ("deepseek_v41",)),
+    "shape_note": "DeepSeek-V4.1-Flash standard SM100 RMSNorm instances: registry.DSV41_RMS_SHAPES",
+    "shape_label": "registry.DSV41_RMS_SHAPES",
+    "cell_id": "contract:cell_id", "validate_case": "contract:validate_rms_case",
+    "candidate_of": "contract:rms_candidate_of", "baseline_of": "contract:rms_baseline_of",
+    "output_names": "contract:rms_output_names",
+    "expected_outputs": "runner:rms_expected_outputs", "resource_parts": "contract:rms_resource_parts",
+    "provider_modules": "rms_norm:dsv41_rms_provider_modules", "bind": "rms_norm:bind_dsv41_rms", "prepare": "rms_norm:prepare",
+    "template": "manifests:rms_template", "fidelity": "manifests:rms_fidelity",
+    "report_describe": ("manifests:rms_report_describe", ("deepseek_v41",)),
+    "generate": "manifests:generate_cells", "controls": "manifests:DSV41_RMS_CONTROLS",
+}
+
+ENTRIES[("selected_head", "deepseek_v41")] = {
+    "priority": "P0", "shapes": "deepseek_v41_head:HEAD_SHAPES",
+    "candidate": "dsv41_selected_head", "baseline": "liger_fused_ce",
+    "axes": ("phase", "mode", "lengths", "concurrencies", "baselines"), "cells": "deepseek_v41_head:head_cells",
+    "shape_note": "DeepSeek-V4.1-Flash selected log-prob LM head (V=129280, H=5120, chunk=2048): deepseek_v41_head.HEAD_SHAPES",
+    "resource_caveat": "2048-row BF16 logit + FP32 softmax chunk buffers",
+    "cell_id": "deepseek_v41_head:head_cell_id", "validate_case": "deepseek_v41_head:validate_case",
+    "candidate_of": "deepseek_v41_head:candidate_of", "baseline_of": "deepseek_v41_head:baseline_of",
+    "output_names": "deepseek_v41_head:output_names",
+    "expected_outputs": "deepseek_v41_head:expected_outputs", "resource_parts": "deepseek_v41_head:resource_parts",
+    "provider_modules": "deepseek_v41_head:provider_modules", "prepare": "deepseek_v41_head:prepare",
+    "template": "deepseek_v41_head:template", "measurement": "deepseek_v41_head:measurement",
+    "fidelity": "deepseek_v41_head:manifest_fidelity", "generate": "manifests:generate_cells",
+    "controls": "deepseek_v41_head:HEAD_CONTROLS",
+    "report_describe": "deepseek_v41_head:report_describe", "report_info": "deepseek_v41_head:report_info",
+}
+
+ENTRIES[("sparse_mqa", "deepseek_v41")] = {
+    "default": True, "priority": "P0", "shapes": "deepseek_v41_attention:SPARSE_MQA_SHAPES",
+    "candidate": "dsv41_sparse_mqa", "baseline": "veomni_tilelang_sparse_mqa",
+    "axes": ("phase", "mode", "lengths", "concurrencies", "kv_lengths"),
+    "cells": "deepseek_v41_attention:mqa_cells",
+    "shape_note": "DeepSeek-V4.1-Flash CSA2/SWA Sparse MQA (H=64/8, D=512, K=640/128): deepseek_v41_attention.SPARSE_MQA_SHAPES",
+    "resource_caveat": "SM100 CuTe Pure-FP8 backward & VeOmni TileLang workspaces",
+    "cell_id": "deepseek_v41_attention:mqa_cell_id", "validate_case": "deepseek_v41_attention:mqa_validate_case",
+    "output_names": "deepseek_v41_attention:mqa_output_names",
+    "expected_outputs": "deepseek_v41_attention:mqa_expected_outputs",
+    "resource_parts": "deepseek_v41_attention:mqa_resource_parts",
+    "provider_modules": "deepseek_v41_attention:mqa_provider_modules",
+    "prepare": "deepseek_v41_attention:mqa_prepare", "template": "deepseek_v41_attention:mqa_template",
+    "measurement": "deepseek_v41_attention:mqa_measurement", "fidelity": "deepseek_v41_attention:mqa_manifest_fidelity",
+    "graph_exact_required": "deepseek_v41_attention:mqa_graph_exact_required",
+    "generate": "manifests:generate_cells", "controls": "deepseek_v41_attention:SPARSE_MQA_CONTROLS",
+    "describe_not_applicable": "manifests:describe_not_applicable",
+    "report_describe": "deepseek_v41_attention:mqa_report_describe",
+    "report_info": "deepseek_v41_attention:mqa_report_info",
+}
+
+ENTRIES[("indexer", "deepseek_v41")] = {
+    "default": True, "priority": "P0", "shapes": "deepseek_v41_attention:INDEXER_SHAPES",
+    "candidate": "dsv41_indexer", "baseline": "veomni_tilelang_indexer",
+    "axes": ("phase", "mode", "lengths", "concurrencies", "kv_lengths"),
+    "cells": "deepseek_v41_attention:idx_cells",
+    "shape_note": "DeepSeek-V4.1-Flash Two-Level Indexer (H=32, D=128, top_k=512, L1/L2/student): deepseek_v41_attention.INDEXER_SHAPES",
+    "resource_caveat": "bounded 208 MiB FP32 score slab & TileLang chunk buffers",
+    "cell_id": "deepseek_v41_attention:idx_cell_id", "validate_case": "deepseek_v41_attention:idx_validate_case",
+    "output_names": "deepseek_v41_attention:idx_output_names",
+    "expected_outputs": "deepseek_v41_attention:idx_expected_outputs",
+    "resource_parts": "deepseek_v41_attention:idx_resource_parts",
+    "provider_modules": "deepseek_v41_attention:idx_provider_modules",
+    "prepare": "deepseek_v41_attention:idx_prepare", "template": "deepseek_v41_attention:idx_template",
+    "measurement": "deepseek_v41_attention:idx_measurement", "fidelity": "deepseek_v41_attention:idx_manifest_fidelity",
+    "graph_exact_required": "deepseek_v41_attention:idx_graph_exact_required",
+    "generate": "manifests:generate_cells", "controls": "deepseek_v41_attention:INDEXER_CONTROLS",
+    "describe_not_applicable": "manifests:describe_not_applicable",
+    "report_describe": "deepseek_v41_attention:idx_report_describe",
+    "report_info": "deepseek_v41_attention:idx_report_info",
+}
+
+ENTRIES[("moe", "deepseek_v41")] = {
+    "priority": "P0", "shapes": "deepseek_v41_moe:DSV41_MOE_SHAPES",
+    "candidate": "dsv41_fp8_moe", "baseline": "dsv41_fp8_moe_unclamped",
+    "axes": ("phase", "mode", "lengths", "concurrencies", "routings", "baselines"),
+    "cells": "deepseek_v41_moe:moe_cells",
+    "shape_note": "DeepSeek-V4.1-Flash EP=8 Pure-FP8 MoE (E_local=48, K=6, H=5120, I=2304, swiglu_limit=10.0): deepseek_v41_moe.DSV41_MOE_SHAPES",
+    "resource_caveat": "DeepGEMM / SM100 CuTe small-M FP8 workspace & rotated expert weights",
+    "cell_id": "deepseek_v41_moe:moe_cell_id", "validate_case": "deepseek_v41_moe:validate_case",
+    "candidate_of": "deepseek_v41_moe:candidate_of", "baseline_of": "deepseek_v41_moe:baseline_of",
+    "output_names": "deepseek_v41_moe:output_names", "expected_outputs": "deepseek_v41_moe:expected_outputs",
+    "resource_parts": "deepseek_v41_moe:resource_parts", "provider_modules": "deepseek_v41_moe:provider_modules",
+    "prepare": "deepseek_v41_moe:prepare", "template": "deepseek_v41_moe:template",
+    "measurement": "deepseek_v41_moe:measurement", "fidelity": "deepseek_v41_moe:manifest_fidelity",
+    "graph_exact_required": "deepseek_v41_moe:graph_exact_required",
+    "generate": "manifests:generate_cells", "controls": "deepseek_v41_moe:MOE_CONTROLS",
+    "report_describe": "deepseek_v41_moe:report_describe", "report_info": "deepseek_v41_moe:report_info",
+}
+
+for _dsv_fam, (_dsv_prio, _dsv_cand, _dsv_base, _dsv_shapes, _dsv_default) in (
+    ("mhc", ("P0", "dsv41_mhc", "veomni_triton_mhc", "deepseek_v41_leaves:MHC_SHAPES", True)),
+    ("engram", ("P1", "dsv41_engram", "torch_dsv41_engram", "deepseek_v41_leaves:ENGRAM_SHAPES", True)),
+    ("rope", ("P1", "dsv41_rope", "torch_dsv41_rope", "deepseek_v41_leaves:ROPE_SHAPES", False)),
+    ("moe_route", ("P1", "dsv41_route", "torch_dsv41_route", "deepseek_v41_leaves:MOE_ROUTE_SHAPES", False)),
+):
+    _dsv_entry = {
+        "priority": _dsv_prio, "shapes": _dsv_shapes, "candidate": _dsv_cand, "baseline": _dsv_base,
+        "axes": ("phase", "mode", "lengths", "concurrencies"),
+        "cells": ("deepseek_v41_leaves:leaf_cells", (_dsv_fam,)),
+        "shape_note": f"DeepSeek-V4.1-Flash {_dsv_fam}: {_dsv_shapes}",
+        "cell_id": ("deepseek_v41_leaves:leaf_cell_id", (_dsv_fam,)),
+        "validate_case": "deepseek_v41_leaves:validate_case",
+        "output_names": "deepseek_v41_leaves:output_names",
+        "expected_outputs": "deepseek_v41_leaves:expected_outputs",
+        "resource_parts": "deepseek_v41_leaves:resource_parts",
+        "provider_modules": "deepseek_v41_leaves:provider_modules",
+        "prepare": "deepseek_v41_leaves:prepare",
+        "template": ("deepseek_v41_leaves:template", (_dsv_fam,)),
+        "fidelity": "deepseek_v41_leaves:manifest_fidelity",
+        "generate": "manifests:generate_cells",
+        "controls": ("deepseek_v41_leaves:CONTROLS", (_dsv_fam,)),
+        "report_describe": ("deepseek_v41_leaves:report_describe", (_dsv_fam,)),
+        "report_info": ("deepseek_v41_leaves:report_info", (_dsv_fam,)),
+    }
+    if _dsv_default:
+        _dsv_entry["default"] = True
+    ENTRIES[(_dsv_fam, "deepseek_v41")] = _dsv_entry
 
 
 # =========================================================================== Qwen4-35B-A3B shape tables

@@ -985,16 +985,15 @@ def test_qwen38_campaign_configs_valid_and_dry_run(tmp_path, monkeypatch):
         assert cfg["env"]["flashqla"]["imports"] == ["torch", "triton", "fla.modules.fused_norm_gate", "tilelang", "flash_qla"]
         assert cfg["campaign"]["aa_band"] == [0.985, 1.015]
         assert cfg["campaign"]["known_2x_band"] == [0.475, 0.525]
-        default_kbench = campaign._resolve_kbench_root()
-        assert cfg["campaign"]["runs_dir"].startswith(f"{default_kbench}/qwen38/")
-        assert cfg["campaign"]["log_dir"].startswith(f"{default_kbench}/qwen38/")
+        assert cfg["campaign"]["runs_dir"].startswith(f"{campaign._resolve_kbench_root()}/qwen38/")
+        assert cfg["campaign"]["log_dir"].startswith(f"{campaign._resolve_kbench_root()}/qwen38/")
         enabled = [f for f in cfg["families"] if f["enabled"]]
         assert [(f["name"], f["family"]) for f in enabled] == expected_sections
         for f in enabled:
             assert f["model"] == "qwen38"
             assert f["tier"] == expected_tier
             assert (f["family"], f["model"]) in campaign.SUPPORTED_FAMILIES
-            assert {192, 256}.issubset(set(f.get("concurrencies") or ()))
+            assert {192, 256, 320, 384, 512}.issubset(set(f.get("concurrencies") or ()))
             if f["name"] == "qwen38_moe_infer":
                 assert f["baseline"] == "trtllm_moe"
                 assert f["baselines"] == ["trtllm_moe"]
@@ -1004,16 +1003,20 @@ def test_qwen38_campaign_configs_valid_and_dry_run(tmp_path, monkeypatch):
                 assert f["baselines"] == ["fla_gdn", "vllm_gdn", "flash_qla_gdn"]
                 assert "FLA_DISABLE_BACKEND_DISPATCH" not in f.get("env_vars", {})
 
-    assert cfg["env"]["flashinfer"]["python"] == campaign._resolve_default_env_python(
-        f"{campaign._resolve_kbench_root()}/rl_v32/bin/python",
-        kbench_root=campaign._resolve_kbench_root(),
-        repo_root=campaign.ROOT,
-    )
+    assert cfg["env"]["flashinfer"]["python"] == f"{campaign._resolve_kbench_root()}/rl_v32/bin/python"
 
     # Run full dry-run over sandboxed qwen38.toml --tier fast and verify zero filesystem writes.
+    import sys
+
     sandbox_out = tmp_path / "qwen38_fast_sandbox"
     sandbox_toml = tmp_path / "qwen38_fast_sandbox.toml"
-    sandbox_toml.write_text(cfg_path.read_text().replace("${KBENCH_ROOT}/qwen38", str(sandbox_out)))
+    toml_text = cfg_path.read_text().replace("${KBENCH_ROOT}/qwen38", str(sandbox_out))
+    toml_text = re.sub(
+        r"\$\{KBENCH_ROOT\}/[^/\"]+/bin/python",
+        str(Path(sys.executable).resolve()),
+        toml_text,
+    )
+    sandbox_toml.write_text(toml_text)
     args = dry_run_args(sandbox_toml, tier="fast")
     lines = []
     assert campaign.campaign_main(args, host=host, stdout=lines.append) == 0

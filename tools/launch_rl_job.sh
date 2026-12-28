@@ -430,6 +430,7 @@ export_driver_env() {
   export PYTHONPATH="$repo_root/src:$repo_root${PYTHONPATH:+:$PYTHONPATH}"
   export PYTHONDONTWRITEBYTECODE=1
   export RAY_TMPDIR="$cache_root/ray_tmp"
+  export USE_HUB_KERNELS="${USE_HUB_KERNELS:-NO}"
   if [[ -n "${NCCL_TUNER_CONFIG_PATH+x}" ]]; then
     if [[ ! -f "$NCCL_TUNER_CONFIG_PATH" || "$NCCL_TUNER_CONFIG_PATH" == /usr/local/gib/* ]]; then
       unset NCCL_TUNER_CONFIG_PATH

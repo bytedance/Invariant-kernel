@@ -2,7 +2,7 @@
 # Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
 # SPDX-License-Identifier: MIT
 
-# Build/update the DeepGEMM benchmark interpreter on the unified Python 3.12 (`.venv` or `${KBENCH_ROOT}/rl_v32`) pins + the repo's patched DeepGEMM wheel (2.6.1+local).
+# Build/update the DeepGEMM benchmark interpreter on the unified Python 3.12 (`rl_v32`) pins + the repo's patched DeepGEMM wheel (2.6.1+local).
 # The stock `uv sync --extra kernels` (pristine upstream deep-gemm@559d79fb) fails against torch 2.13 (ATen needs C++20, setup.py uses -std=c++17);
 # patches/deep_gemm/0002 selects C++20 and 0003 fixes the build-helper import. Same method as
 # tools/release/prepare_vllm_release.py::_prepare_deep_gemm and docs/environment.md. CPU-only: nvcc compiles the host extension, no GPU is touched.

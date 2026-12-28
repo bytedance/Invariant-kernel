@@ -86,7 +86,7 @@ QWEN38_GDN_SHAPES = {
             "reuse",
             "reuse: Qwen3.8 conv calls stock vLLM `causal_conv1d_fn`/`causal_conv1d_update` in forward "
             "(transformers/qwen3_8/attention.py:466) and stock FLA `causal_conv1d_bwd` in backward "
-            "(transformers/qwen3_5/native_backward.py:21), identical to an OSS baseline; vLLM==0.32.0 is outside kbench envs",
+            "(transformers/qwen3_5/native_backward.py:21), identical to an OSS baseline; vLLM==0.29.0 is outside kbench envs",
         ),
         "sources": [f"{_HA}:466 (causal_conv1d)", "src/invariant_kernel/integrations/transformers/qwen3_5/native_backward.py:21 (native_conv_vjp -> FLA causal_conv1d_bwd)"],
     },

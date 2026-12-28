@@ -206,7 +206,7 @@ def test_gemma4_fast_campaign_config_and_dry_run_isolation(tmp_path, monkeypatch
         assert f_fast["baseline"] == f_full["baseline"]
         assert f_fast.get("baselines") == f_full.get("baselines")
         assert f_fast.get("modes") == f_full.get("modes")
-        assert {192, 256}.issubset(set(f_full.get("concurrencies") or ()))
+        assert {192, 256, 320, 384, 512}.issubset(set(f_full.get("concurrencies") or ()))
         assert (f_fast["family"], f_fast["model"]) in campaign.SUPPORTED_FAMILIES
         # Fast tier override MUST isolate all output directories from full tier (never clobber full runs/manifests/results).
         for key in ("runs_dir", "manifests_dir", "artifact_dir", "results_dir"):
@@ -231,10 +231,11 @@ def test_gemma4_fast_campaign_config_and_dry_run_isolation(tmp_path, monkeypatch
     sandbox_out = tmp_path / "gemma4_fast_sandbox"
     toml_text = (BENCH_DIR / "campaigns" / "gemma4.toml").read_text()
     toml_text = toml_text.replace("${KBENCH_ROOT}/gemma4", str(sandbox_out))
-    for env_name in ("rl_v32", "liger", "deepgemm", "flashinfer", "sonicmoe"):
-        toml_text = toml_text.replace(
-            f"${{KBENCH_ROOT}}/{env_name}/bin/python", str(Path(sys.executable).resolve())
-        )
+    toml_text = re.sub(
+        r"\$\{KBENCH_ROOT\}/[^/\"]+/bin/python",
+        str(Path(sys.executable).resolve()),
+        toml_text,
+    )
     sandbox_toml = tmp_path / "gemma4_fast_sandbox.toml"
     sandbox_toml.write_text(toml_text)
 

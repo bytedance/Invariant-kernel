@@ -1,0 +1,253 @@
+# Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
+# SPDX-License-Identifier: MIT
+
+"""CPU contract tests for ``tools/impact_test_selector.py``."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
+from tools.impact_test_selector import MODEL_FAMILIES, analyze_impact, format_text_report
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+@pytest.mark.contract
+def test_impact_vit_fa4_selects_exact_deepseek_v41_and_inkling2() -> None:
+    """Editing kernels/common/vit_fa4.py selects exact {deepseek_v41, inkling2} with zero hub leak."""
+    report = analyze_impact(REPO_ROOT, ["src/invariant_kernel/kernels/common/vit_fa4.py"])
+    assert report.requires_gpu_regression is True
+    assert report.status == "GPU_REGRESSION_REQUIRED"
+    assert report.touched_kernels is True
+    assert set(report.affected_models) == {"deepseek_v41", "inkling2"}
+
+    kernel_gpu_tests = set(report.layer1_gpu_tests.get("kernels", ()))
+    assert "tests/kernels/test_inkling2_vision.py" in kernel_gpu_tests
+    assert "tests/kernels/test_deepseek_v41_mhc_engram_vision.py" in kernel_gpu_tests
+    assert set(report.layer2_campaigns) == {
+        "tools/kernel_benchmark/campaigns/deepseek_v41.toml",
+        "tools/kernel_benchmark/campaigns/inkling2.toml",
+    }
+    assert any('pytest -m "gpu and not full and not e2e"' in c for c in report.commands["layer1_gpu_pytest"])
+
+
+@pytest.mark.contract
+def test_impact_fa4_producer_selects_exact_gemma4_and_qwen35() -> None:
+    """Editing kernels/common/fa4/producer.py selects exact {gemma4, qwen35} without cross-model leaks."""
+    report = analyze_impact(REPO_ROOT, ["src/invariant_kernel/kernels/common/fa4/producer.py"])
+    assert report.requires_gpu_regression is True
+    assert report.touched_kernels is True
+    assert set(report.affected_models) == {"gemma4", "qwen35"}
+    assert set(report.layer2_campaigns) == {
+        "tools/kernel_benchmark/campaigns/gemma4.toml",
+        "tools/kernel_benchmark/campaigns/qwen35.toml",
+    }
+
+
+@pytest.mark.contract
+def test_impact_vllm_symm_p2p_selects_exact_symm_p2p_models() -> None:
+    """Editing integrations/vllm/symm_p2p.py selects exact vLLM SymmP2P consumers (no gemma4/qwen35 leak)."""
+    report = analyze_impact(REPO_ROOT, ["src/invariant_kernel/integrations/vllm/symm_p2p.py"])
+    assert report.requires_gpu_regression is True
+    assert report.status == "GPU_REGRESSION_REQUIRED"
+    assert report.touched_integrations is True
+    assert report.touched_vllm is True
+    # Direct importers: deepseek_v41, glm5, inkling2 (ModelTPCommState) + qwen3_8 (SymmP2PAllReduce).
+    assert set(report.affected_models) == {"deepseek_v41", "glm5", "inkling2", "qwen38"}
+    assert set(report.layer3_vllm_models) == {"deepseek_v41", "glm5", "inkling2", "qwen38"}
+    vllm_gpu_tests = set(report.layer1_gpu_tests.get("vllm", ()))
+    assert "tests/vllm/test_deepseek_v41_vllm_invariant.py" in vllm_gpu_tests
+    assert "tests/vllm/test_glm5_vllm_invariant.py" in vllm_gpu_tests
+
+
+@pytest.mark.contract
+def test_impact_sm100_linear_core_selects_all_seven_models() -> None:
+    """Editing kernels/common/linear/sm100_core.py reaches all 7 supported model families."""
+    report = analyze_impact(REPO_ROOT, ["src/invariant_kernel/kernels/common/linear/sm100_core.py"])
+    assert report.requires_gpu_regression is True
+    assert set(report.affected_models) == set(MODEL_FAMILIES)
+
+
+@pytest.mark.contract
+def test_impact_subpackage_init_barrels_propagate_gdn_and_qwen38_qwen4() -> None:
+    """Single-family subpackage __init__.py barrels must propagate reverse imports normally."""
+    gdn_report = analyze_impact(REPO_ROOT, ["src/invariant_kernel/kernels/gdn/cute_bwd/fused_bwd.py"])
+    assert gdn_report.requires_gpu_regression is True
+    assert set(gdn_report.affected_models) == {"qwen35", "qwen38", "qwen4"}
+    assert sum(len(v) for v in gdn_report.layer1_gpu_tests.values()) >= 20
+
+    qsa_report = analyze_impact(REPO_ROOT, ["src/invariant_kernel/kernels/qwen38/qsa/backward/_bridge.py"])
+    assert qsa_report.requires_gpu_regression is True
+    assert set(qsa_report.affected_models) == {"qwen38", "qwen4"}
+    assert "tools/kernel_benchmark/campaigns/qwen4_35b.toml" in qsa_report.layer2_campaigns
+    assert sum(len(v) for v in qsa_report.layer1_gpu_tests.values()) >= 10
+
+
+@pytest.mark.contract
+def test_impact_public_facades_and_direct_hub_edits_require_gpu_regression() -> None:
+    """Public facades (ops/, vllm.py) and direct hub edits (plugin.py, gate1.py) require GPU regression."""
+    if (REPO_ROOT / "src" / "invariant_kernel" / "ops" / "gemma4.py").is_file():
+        ops_g4 = analyze_impact(REPO_ROOT, ["src/invariant_kernel/ops/gemma4.py"])
+        assert ops_g4.requires_gpu_regression is True
+        assert ops_g4.status == "GPU_REGRESSION_REQUIRED"
+        assert "gemma4" in ops_g4.affected_models
+        assert "tools/kernel_benchmark/campaigns/gemma4.toml" in ops_g4.layer2_campaigns
+
+    if (REPO_ROOT / "src" / "invariant_kernel" / "vllm.py").is_file():
+        vllm_facade = analyze_impact(REPO_ROOT, ["src/invariant_kernel/vllm.py"])
+        assert vllm_facade.requires_gpu_regression is True
+        assert vllm_facade.touched_vllm is True
+        assert set(vllm_facade.affected_models) == set(MODEL_FAMILIES)
+        assert len(vllm_facade.layer1_gpu_tests.get("vllm", ())) >= 5
+
+    plugin_report = analyze_impact(REPO_ROOT, ["src/invariant_kernel/integrations/vllm/plugin.py"])
+    assert plugin_report.requires_gpu_regression is True
+    assert set(plugin_report.affected_models) == set(MODEL_FAMILIES)
+    assert len(plugin_report.layer1_gpu_tests.get("vllm", ())) >= 5
+
+    gate1_report = analyze_impact(REPO_ROOT, ["src/invariant_kernel/integrations/verl/gate1.py"])
+    assert gate1_report.requires_gpu_regression is True
+    assert set(gate1_report.affected_models) == set(MODEL_FAMILIES)
+    assert len(gate1_report.layer4_rl_recipes) >= 20
+
+
+@pytest.mark.contract
+def test_impact_rl_model_config_selects_verl_tests_and_recipes() -> None:
+    """Editing configs/rl/models/deepseek_v41.yaml selects verl tests and deepseek_v41 RL recipes."""
+    report = analyze_impact(REPO_ROOT, ["configs/rl/models/deepseek_v41.yaml"])
+    assert report.touched_rl is True
+    assert report.affected_models == ("deepseek_v41",)
+    all_verl = set(report.layer1_gpu_tests.get("verl", ())) | set(report.cpu_impacted_tests.get("verl", ()))
+    assert "tests/verl/test_rl_entry_and_configs.py" in all_verl
+    assert "tests/verl/test_deepseek_v41_cross_stack_0ulp.py" in set(report.layer1_gpu_tests.get("verl", ()))
+    assert any("deepseek_v41" in r for r in report.layer4_rl_recipes)
+    assert report.requires_gpu_regression is True
+
+
+@pytest.mark.contract
+def test_impact_docs_only_requires_no_gpu_regression() -> None:
+    """Docs-only changes report CPU_ONLY_SUFFICIENT with requires_gpu_regression=False."""
+    report = analyze_impact(
+        REPO_ROOT,
+        ["docs/testing.md", "tools/README.md", "./.github/CODEOWNERS", ".gitignore"],
+    )
+    assert ".github/CODEOWNERS" in report.changed_files
+    assert ".gitignore" in report.changed_files
+    assert report.requires_gpu_regression is False
+    assert report.status == "CPU_ONLY_SUFFICIENT"
+    assert report.layer1_gpu_tests == {}
+    assert report.layer2_campaigns == ()
+    assert report.layer3_vllm_models == ()
+    assert report.layer3_sft_models == ()
+    assert report.layer4_rl_recipes == ()
+    assert "CPU_ONLY_SUFFICIENT" in format_text_report(report, commands_only=True)
+
+
+@pytest.mark.contract
+def test_impact_cli_standalone_json_without_tests_pythonpath() -> None:
+    """CLI runs standalone without PYTHONPATH=tests and emits valid JSON schema."""
+    has_parent = (
+        subprocess.run(
+            ["git", "rev-parse", "--verify", "HEAD~1"],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        ).returncode
+        == 0
+    )
+    base_ref = "HEAD~1" if has_parent else "HEAD"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "tools" / "impact_test_selector.py"),
+            "--base",
+            base_ref,
+            "--head",
+            "HEAD",
+            "--json",
+        ],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    payload = json.loads(proc.stdout)
+    assert payload["status"] in ("GPU_REGRESSION_REQUIRED", "CPU_ONLY_SUFFICIENT")
+    assert isinstance(payload["requires_gpu_regression"], bool)
+    assert isinstance(payload["commands"], dict)
+
+    all_proc = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "tools" / "impact_test_selector.py"),
+            "--all-models",
+            "--json",
+        ],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert all_proc.returncode == 0, all_proc.stderr
+    all_payload = json.loads(all_proc.stdout)
+    assert all_payload["status"] == "GPU_REGRESSION_REQUIRED"
+    assert all_payload["requires_gpu_regression"] is True
+    assert set(all_payload["affected_models"]) == set(MODEL_FAMILIES)
+
+
+@pytest.mark.contract
+def test_p2_7_impact_selector_all_models_uses_exact_arms_32g_topology_and_real_rl_smoke() -> None:
+    """P2-7 anti-regression: Layer 3 respects model arm/topology and Layer 4 separates validate vs launch smoke."""
+    from tools import impact_test_selector as its
+    from tools import run_release_qualification as rr
+
+    report = its.analyze_all_models(REPO_ROOT)
+
+    # 1. _MODEL_STANDALONE_SPECS stays 1:1 in sync with RELEASE_MODELS.
+    for spec in rr.RELEASE_MODELS:
+        fam_key = spec.impact_family
+        st = its._MODEL_STANDALONE_SPECS[fam_key]
+        assert st["vllm_arm"] == spec.vllm_arm
+        assert st["vllm_tp"] == spec.vllm_tp
+        assert st["sft_nnodes"] == spec.sft_nnodes
+        assert st["sft_nproc_per_node"] == spec.sft_nproc_per_node
+        assert st["sft_arm"] == spec.sft_arm
+        assert st["sft_fsdp_cpu_offload"] == spec.sft_fsdp_cpu_offload
+        assert st["rl_recipe"] == spec.rl_recipe
+        assert st["rl_arm"] == spec.rl_arm
+        assert st["rl_steps"] == spec.rl_steps
+
+    # 2. Layer 3 commands: deepseek_v41/glm5/inkling2 never request --arm both and use 4-node 32G SFT.
+    l3_cmds = report.commands["layer3_standalone"]
+    dsv_vllm = [c for c in l3_cmds if "bench_vllm_standalone.py" in c and "--model-profile deepseek_v41" in c]
+    assert len(dsv_vllm) == 1
+    assert "--arm invariant_fp8" in dsv_vllm[0]
+    assert "--arm both" not in dsv_vllm[0]
+    assert "--tp 8" in dsv_vllm[0]
+
+    for giant_prof in ("deepseek_v41", "inkling2", "glm5"):
+        sft_cmds = [
+            c
+            for c in l3_cmds
+            if "bench_veomni_train_standalone.py" in c and f"--model-profile {giant_prof}" in c
+        ]
+        assert len(sft_cmds) == 1
+        assert "--nnodes=4" in sft_cmds[0]
+        assert "--nnodes 4" in sft_cmds[0]
+        assert "--fsdp-cpu-offload" in sft_cmds[0]
+        assert "--include-optimizer-step" in sft_cmds[0]
+
+    # 3. Layer 4 separates config validation (layer4_rl_validate) from actual training launch smoke (layer4_rl_smoke).
+    assert "layer4_rl_validate" in report.commands
+    assert "layer4_rl_smoke" in report.commands
+    assert all("entry.rl.main validate" in c for c in report.commands["layer4_rl_validate"])
+    assert len(report.commands["layer4_rl_smoke"]) == 7
+    assert all("entry.rl.main launch" in c for c in report.commands["layer4_rl_smoke"])
+    assert all("entry.rl.main validate" not in c for c in report.commands["layer4_rl_smoke"])

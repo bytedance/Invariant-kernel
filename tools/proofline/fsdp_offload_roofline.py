@@ -108,6 +108,15 @@ class ModelProfile:
     num_kv_heads: int | None = None
     kv_lora_rank: int | None = None
     qk_rope_head_dim: int = 0
+    # Optional AttnRes, frozen vision, mixed MXFP8, and paged short-conv extensions (e.g. Inkling-2).
+    attn_res_blocks: int = 0
+    frozen_vision_params: float = 0.0
+    replicated_inference_params: float = 0.0
+    moe_quant_bytes_per_param: float | None = None
+    sconv_kernel_size: int = 0
+    # Optional mHC multi-stream residual & frozen emb_parallel Engram tables (e.g. DeepSeek-V4.1).
+    hc_mult: int = 1
+    frozen_sharded_engram_gib: float = 0.0
 
     def __post_init__(self) -> None:
         if self.total_params <= 0:
@@ -130,6 +139,12 @@ class ModelProfile:
             raise ValueError(
                 f"grad_ckpt_compute_mult must be > 0, got {self.grad_ckpt_compute_mult}"
             )
+        if self.hc_mult <= 0:
+            raise ValueError(f"hc_mult must be >= 1, got {self.hc_mult}")
+        if self.frozen_sharded_engram_gib < 0.0:
+            raise ValueError(
+                f"frozen_sharded_engram_gib must be >= 0, got {self.frozen_sharded_engram_gib}"
+            )
 
         if self.non_pow2_hidden is None:
             object.__setattr__(self, "non_pow2_hidden", _is_non_pow2(int(self.hidden_size)))
@@ -145,18 +160,25 @@ class ModelProfile:
 
         if self.hbm_gib_per_1k_tok is None:
             # First-principles activation slope under gradient checkpointing:
-            # L * H * 2B (BF16 layer inputs) + sparse indexer int32 topk indices (if any)
-            # + 1-layer backward recompute & chunked-logits overhead.
-            ckpt_hidden_gib = self.num_layers * self.hidden_size * 2.0 * 1000.0 / GIB
+            # (L * hc_mult + attn_res_blocks) * H * 2B (BF16 multi-stream mHC / layer inputs +
+            # deduplicated AttnRes block tuple) + sparse indexer int32 topk indices (if any) +
+            # 1-layer recompute & chunked-logits overhead.
+            ckpt_hidden_gib = (
+                (self.num_layers * self.hc_mult + self.attn_res_blocks)
+                * self.hidden_size
+                * 2.0
+                * 1000.0
+                / GIB
+            )
             indexer_topk_gib = (
                 self.indexer_full_layers * int(self.sparse_topk) * 4.0 * 1000.0 / GIB
                 if self.indexer_full_layers > 0 and self.sparse_topk
                 else 0.0
             )
-            if indexer_topk_gib > 0.0:
+            if indexer_topk_gib > 0.0 and self.hc_mult == 1:
                 est_slope = ckpt_hidden_gib + indexer_topk_gib
             else:
-                est_slope = ckpt_hidden_gib * 1.15
+                est_slope = ckpt_hidden_gib * 1.15 + indexer_topk_gib
             if self.grad_ckpt_compute_mult <= 1.05:
                 # Without activation checkpointing, intermediate activations grow ~4x.
                 est_slope *= 4.0
@@ -219,6 +241,22 @@ class ModelProfile:
         )
         embed_mult = 1 if tie_word_embeddings else 2
 
+        # --- Branch 0: DeepSeek-V4.1 CSA2 + mHC + Engram architectures ---
+        is_deepseek_v41 = model_type in {"deepseek_v41", "deepseek_v41_text"} or (
+            "hc_mult" in cfg and "engram_layer_ids" in cfg and "compress_ratios" in cfg
+        )
+        if is_deepseek_v41:
+            return cls._from_deepseek_v41_config(
+                cfg_dict=cfg_dict,
+                cfg=cfg,
+                name=inferred_name,
+                hidden_size=hidden_size,
+                vocab_size=vocab_size,
+                num_layers=num_layers,
+                num_attention_heads=num_attention_heads,
+                embed_mult=embed_mult,
+            )
+
         # --- Branch 1: MLA architectures (glm_moe_dsa, deepseek_v3) ---
         is_mla = (
             model_type in {"glm_moe_dsa", "deepseek_v3", "deepseek_v2"}
@@ -237,12 +275,19 @@ class ModelProfile:
 
         # --- Branch 2: Standard / Hybrid GQA + GDN / SWA + Dense/MoE ---
         head_dim = int(cfg.get("head_dim") or (hidden_size // num_attention_heads))
+        swa_head_dim = int(cfg.get("swa_head_dim") or head_dim)
         global_head_dim_raw = cfg.get("global_head_dim")
         global_head_dim = int(global_head_dim_raw) if global_head_dim_raw else None
-        sliding_window_raw = cfg.get("sliding_window")
+        sliding_window_raw = (
+            cfg.get("sliding_window")
+            if cfg.get("sliding_window") is not None
+            else cfg.get("sliding_window_size")
+        )
         sliding_window = int(sliding_window_raw) if sliding_window_raw else None
 
         layer_types = cfg.get("layer_types")
+        local_layer_ids_raw = cfg.get("local_layer_ids")
+        local_layer_id_set: set[int] = set()
         if isinstance(layer_types, list) and len(layer_types) == num_layers:
             num_full_attn = sum(
                 1 for lt in layer_types if lt in {"full_attention", "indexed_attention", "qwen_sparse_attention"}
@@ -252,6 +297,13 @@ class ModelProfile:
             # Fallback if unknown strings appear.
             if num_full_attn + num_swa + num_linear_attn == 0:
                 num_full_attn = num_layers
+        elif isinstance(local_layer_ids_raw, list):
+            local_layer_id_set = {
+                int(i) for i in local_layer_ids_raw if 0 <= int(i) < num_layers
+            }
+            num_swa = len(local_layer_id_set)
+            num_full_attn = num_layers - num_swa
+            num_linear_attn = 0
         else:
             num_full_attn = num_layers
             num_swa = 0
@@ -259,19 +311,24 @@ class ModelProfile:
 
         # Attention projection linear params.
         is_qwen35 = "qwen3_5" in model_type or (num_linear_attn > 0 and "linear_value_head_dim" in cfg)
+        is_inkling2 = "inkling2" in model_type or (
+            "d_rel" in cfg and "sconv_kernel_size" in cfg
+        )
         q_mult = 2 if is_qwen35 else 1  # Qwen3.5 uses gated Q projection (2x width).
 
         eff_global_dim = global_head_dim or head_dim
         full_kv_heads = int(cfg.get("num_global_key_value_heads") or num_kv_heads)
+        swa_q_heads = int(cfg.get("swa_num_attention_heads") or num_attention_heads)
+        swa_kv_heads = int(cfg.get("swa_num_key_value_heads") or num_kv_heads)
         full_attn_linear_N = hidden_size * (
             q_mult * num_attention_heads * eff_global_dim
             + 2 * full_kv_heads * eff_global_dim
             + num_attention_heads * eff_global_dim
         )
         swa_attn_linear_N = hidden_size * (
-            q_mult * num_attention_heads * head_dim
-            + 2 * num_kv_heads * head_dim
-            + num_attention_heads * head_dim
+            q_mult * swa_q_heads * swa_head_dim
+            + 2 * swa_kv_heads * swa_head_dim
+            + swa_q_heads * swa_head_dim
         )
 
         # GDN linear attention projection params (Qwen3.5 / Qwen3.8).
@@ -288,6 +345,57 @@ class ModelProfile:
             + num_swa * swa_attn_linear_N
             + num_linear_attn * gdn_linear_N
         )
+
+        # Inkling-2 extra attention, hybrid short-conv, RMSNorm, and Block AttnRes parameters.
+        sconv_kernel_size = int(cfg.get("sconv_kernel_size") or 0)
+        attn_res_block_size = int(cfg.get("n_layers_per_attn_res_block") or 0)
+        attn_res_blocks = (num_layers // attn_res_block_size) if attn_res_block_size > 0 else 0
+        replicated_extra_N = 0
+        if is_inkling2:
+            d_rel = int(cfg.get("d_rel") or 0)
+            rel_extent = int(cfg.get("rel_extent") or 0)
+            # gate_attn + wr_du + attn_sink_proj + rel_logits_proj + q/r L2-clip scales
+            full_extra = (
+                hidden_size * (num_attention_heads * eff_global_dim + num_attention_heads * d_rel + num_attention_heads)
+                + d_rel * rel_extent
+                + num_attention_heads * (eff_global_dim + d_rel)
+            )
+            swa_extra = (
+                hidden_size * (swa_q_heads * swa_head_dim + swa_q_heads * d_rel + swa_q_heads)
+                + d_rel * rel_extent
+                + swa_q_heads * (swa_head_dim + d_rel)
+            )
+            # ShortConvs: local layers use static k/v sconv; full layers use dynamic (static_w + weight_proj).
+            sconv_local_N = (
+                2 * swa_kv_heads * swa_head_dim * sconv_kernel_size
+                + 2 * hidden_size * sconv_kernel_size
+            )
+            sconv_full_N = (
+                2 * (full_kv_heads * eff_global_dim * sconv_kernel_size + full_kv_heads * sconv_kernel_size * hidden_size)
+                + 2 * hidden_size * sconv_kernel_size
+            )
+            # Norms: local (attn_norm + mlp_norm), full (q/k/v_input_norm + mlp_norm), embed_norm + final_norm.
+            norms_N = num_swa * 2 * hidden_size + num_full_attn * 4 * hidden_size + 2 * hidden_size
+            # Block AttnRes queries: layer 0 has no attn_query; full layers have 3 attn queries; all layers have 1 mlp_query + 1 output_query.
+            if num_layers > 0:
+                layer0_is_local = (0 in local_layer_id_set) if local_layer_id_set else (num_swa > 0)
+                if layer0_is_local:
+                    attn_res_q_N = (max(0, num_swa - 1) + 3 * num_full_attn + num_layers + 1) * hidden_size
+                else:
+                    attn_res_q_N = (num_swa + 3 * max(0, num_full_attn - 1) + num_layers + 1) * hidden_size
+            else:
+                attn_res_q_N = 0
+            attn_total_N += (
+                num_full_attn * (full_extra + sconv_full_N)
+                + num_swa * (swa_extra + sconv_local_N)
+                + norms_N
+                + attn_res_q_N
+            )
+            replicated_extra_N = (
+                num_layers * (2 * hidden_size * sconv_kernel_size + d_rel * rel_extent)
+                + norms_N
+                + attn_res_q_N
+            )
 
         # MLP / MoE parameters.
         dense_inter = int(cfg.get("intermediate_size") or 0)
@@ -352,6 +460,44 @@ class ModelProfile:
                 active_mlp_total += dense_part
                 all_mlp_total += dense_part
 
+        if is_inkling2 and num_moe_layers > 0:
+            router_bias_N = (num_moe_layers * num_experts) if cfg.get("use_gate_bias", False) else 0
+            active_mlp_total += router_bias_N
+            all_mlp_total += router_bias_N
+            replicated_extra_N += num_moe_layers * hidden_size * num_experts + router_bias_N
+
+        # Frozen vision tower params (e.g. Inkling-2 Perception Encoder ViT: replicated BF16 in rollout, zero grad/opt).
+        frozen_vision_N = 0
+        vision_cfg = cfg_dict.get("vision_config")
+        if is_inkling2 and isinstance(vision_cfg, dict):
+            hv = int(vision_cfg.get("hidden_size") or 0)
+            lv = int(vision_cfg.get("num_hidden_layers") or 0)
+            patch = int(vision_cfg.get("native_patch_size") or 0)
+            merge = int(vision_cfg.get("adapter_merge_size") or 2)
+            proj_h = int(vision_cfg.get("projection_hidden_dim") or 0)
+            grid = int(vision_cfg.get("posemb_grid_size") or 0)
+            mlp_h = int(round(hv * float(vision_cfg.get("mlp_ratio") or 4.0)))
+            if hv > 0 and lv > 0:
+                frozen_vision_N = (
+                    hv * patch * patch * 3
+                    + grid * grid * hv
+                    + 4 * hv
+                    + lv * (4 * hv * hv + 2 * mlp_h * hv + 11 * hv + mlp_h)
+                    + proj_h * (merge * merge * hv)
+                    + hidden_size * proj_h
+                )
+
+        # Mixed MXFP8 (e.g. E4M3 + 1/32 UE8M0 = 1.03125 B/param on MoE experts only, BF16 dense+ViT).
+        moe_quant_bytes_per_param: float | None = None
+        quant_cfg = cfg_dict.get("quantization_config") or cfg.get("quantization_config")
+        if isinstance(quant_cfg, dict) and num_experts > 0:
+            q_method = str(quant_cfg.get("quant_method") or "").lower()
+            scale_fmt = str(quant_cfg.get("scale_fmt") or "").lower()
+            wb = quant_cfg.get("weight_block_size")
+            group_k = int(wb[-1]) if isinstance(wb, list) and wb and int(wb[-1]) > 0 else 0
+            if q_method == "fp8" and scale_fmt == "ue8m0" and group_k > 0:
+                moe_quant_bytes_per_param = 1.0 + (1.0 / float(group_k))
+
         embed_lm_N = embed_mult * vocab_size * hidden_size
         active_trainable_N = attn_total_N + active_mlp_total + embed_lm_N
         total_N = attn_total_N + all_mlp_total + embed_lm_N
@@ -375,8 +521,8 @@ class ModelProfile:
             num_layers=num_layers,
             hidden_size=hidden_size,
             num_attention_heads=num_attention_heads,
-            q_head_dim=head_dim,
-            v_head_dim=head_dim,
+            q_head_dim=swa_head_dim if num_swa > 0 else head_dim,
+            v_head_dim=swa_head_dim if num_swa > 0 else head_dim,
             sparse_topk=sparse_topk,
             indexer_full_layers=indexer_full_layers,
             index_n_heads=index_n_heads,
@@ -384,12 +530,170 @@ class ModelProfile:
             attn_layers=num_full_attn,
             swa_layers=num_swa,
             sliding_window=sliding_window,
-            global_head_dim=global_head_dim if num_swa > 0 else None,
+            global_head_dim=eff_global_dim if num_swa > 0 else None,
             num_experts=num_experts,
             top_k_experts=top_k_experts,
             num_moe_layers=num_moe_layers,
             moe_expert_params=float(moe_expert_total),
             num_kv_heads=num_kv_heads,
+            attn_res_blocks=attn_res_blocks,
+            frozen_vision_params=float(frozen_vision_N),
+            replicated_inference_params=float(replicated_extra_N),
+            moe_quant_bytes_per_param=moe_quant_bytes_per_param,
+            sconv_kernel_size=sconv_kernel_size,
+        )
+
+    @classmethod
+    def _from_deepseek_v41_config(
+        cls,
+        *,
+        cfg_dict: dict[str, Any],
+        cfg: dict[str, Any],
+        name: str,
+        hidden_size: int,
+        vocab_size: int,
+        num_layers: int,
+        num_attention_heads: int,
+        embed_mult: int,
+    ) -> ModelProfile:
+        """Exact DeepSeek-V4.1 CSA2 Sparse MQA + mHC + frozen Engram + ViT parameter & HBM profile."""
+        head_dim = int(cfg.get("head_dim") or 512)
+        q_lora = int(cfg.get("q_lora_rank") or 1280)
+        o_lora = int(cfg.get("o_lora_rank") or 1024)
+        o_groups = max(1, int(cfg.get("o_groups") or 8))
+        moe_inter = int(cfg.get("moe_intermediate_size") or 2304)
+        n_routed = int(cfg.get("n_routed_experts") or 384)
+        top_k = int(cfg.get("num_experts_per_tok") or 6)
+        n_shared = int(cfg.get("n_shared_experts") or 1)
+        hc_mult = max(1, int(cfg.get("hc_mult") or 4))
+        sliding_window = int(cfg.get("sliding_window") or 128)
+        idx_heads = int(cfg.get("index_n_heads") or 32)
+        idx_dim = int(cfg.get("index_head_dim") or 128)
+        idx_topk = int(cfg.get("index_topk") or 512)
+        num_kv_heads = int(cfg.get("num_key_value_heads") or 1)
+
+        raw_cr = [int(r) for r in (cfg.get("compress_ratios") or ())][:num_layers]
+        if len(raw_cr) < num_layers:
+            raw_cr.extend([0] * (num_layers - len(raw_cr)))
+        kv_sources = [
+            int(i) for i in (cfg.get("kv_source_layer_ids") or ()) if 0 <= int(i) < num_layers
+        ]
+        idx_sources = [
+            int(i) for i in (cfg.get("index_source_layer_ids") or ()) if 0 <= int(i) < num_layers
+        ]
+        engram_ids = [int(i) for i in (cfg.get("engram_layer_ids") or ())]
+        engram_nes = [int(n) for n in (cfg.get("engram_num_embeddings") or ())]
+        engram_pairs = [
+            (lid, ne) for lid, ne in zip(engram_ids, engram_nes) if 0 <= lid < num_layers
+        ]
+        engram_n_heads = int(cfg.get("engram_n_heads") or 8)
+        engram_head_dim = int(cfg.get("engram_head_dim") or 256)
+        engram_max_ngram = int(cfg.get("engram_max_ngram_size") or 4)
+
+        attn_linear_n = (
+            hidden_size * q_lora
+            + q_lora * num_attention_heads * head_dim
+            + hidden_size * head_dim
+            + o_groups * o_lora * (num_attention_heads // o_groups) * head_dim
+            + hidden_size * o_groups * o_lora
+        )
+        gate_n = hidden_size * n_routed
+        shared_n = 3 * hidden_size * moe_inter * n_shared
+        routed_active_n = 3 * hidden_size * moe_inter * top_k
+        routed_all_n = 3 * hidden_size * moe_inter * n_routed
+        mhc_n = 2 * 24 * (hc_mult * hidden_size)
+        comp_n = sum(hidden_size * head_dim * (2 if raw_cr[lid] > 1 else 1) for lid in kv_sources)
+        idx_n = len(idx_sources) * (
+            q_lora * idx_heads * idx_dim + hidden_size * idx_heads
+        ) + len(kv_sources) * (idx_dim * head_dim)
+        engram_wkv_n = (
+            len(engram_pairs)
+            * max(1, engram_max_ngram - 1)
+            * engram_n_heads
+            * engram_head_dim
+            * (hc_mult + 1)
+            * hidden_size
+        )
+        head_n = embed_mult * vocab_size * hidden_size
+
+        frozen_vision_n = 0
+        aligner_n = 0
+        vision_cfg = cfg_dict.get("vision_config")
+        if isinstance(vision_cfg, dict):
+            hv = int(vision_cfg.get("hidden_size") or 0)
+            lv = int(vision_cfg.get("num_hidden_layers") or 0)
+            iv = int(vision_cfg.get("intermediate_size") or 0)
+            ps = int(vision_cfg.get("patch_size") or 14)
+            ds = int(vision_cfg.get("downsample_ratio") or 3)
+            if hv > 0 and lv > 0:
+                frozen_vision_n = hv * ps * ps * 3 + lv * (4 * hv * hv + 3 * hv * iv + 2 * hv) + hv
+                aligner_n = (ds * ds * hv) * hidden_size + hidden_size * hidden_size + 3 * hidden_size
+
+        active_trainable_n = (
+            num_layers * (attn_linear_n + gate_n + shared_n + routed_active_n + mhc_n)
+            + comp_n
+            + idx_n
+            + engram_wkv_n
+            + head_n
+        )
+        total_trainable_n = (
+            num_layers * (attn_linear_n + gate_n + shared_n + routed_all_n + mhc_n)
+            + comp_n
+            + idx_n
+            + engram_wkv_n
+            + head_n
+            + aligner_n
+        )
+        moe_expert_total_n = num_layers * routed_all_n
+        replicated_extra_n = num_layers * (gate_n + mhc_n) + aligner_n
+
+        # Frozen 1x32 UE8M0 FP8 Engram tables (256B weight + 8B scale = 264 B/row) sharded across emb_parallel.
+        engram_bytes = sum(ne * (engram_head_dim + engram_head_dim // 32) for _, ne in engram_pairs)
+        frozen_sharded_engram_gib = float(engram_bytes) / GIB
+
+        moe_quant_bytes_per_param: float | None = None
+        quant_cfg = cfg_dict.get("quantization_config") or cfg.get("quantization_config")
+        if isinstance(quant_cfg, dict) and n_routed > 0:
+            q_method = str(quant_cfg.get("quant_method") or "").lower()
+            scale_fmt = str(quant_cfg.get("scale_fmt") or "").lower()
+            wb = quant_cfg.get("weight_block_size")
+            group_k = int(wb[-1]) if isinstance(wb, list) and wb and int(wb[-1]) > 0 else 0
+            if q_method == "fp8" and scale_fmt == "ue8m0" and group_k > 0:
+                moe_quant_bytes_per_param = 1.0 + (1.0 / float(group_k))
+
+        num_sparse_attn = sum(1 for r in raw_cr if r > 0)
+        seq_ws_gib = round(0.15 * (float(num_layers) / 40.0), 4)
+
+        return cls(
+            name=name,
+            total_params=float(total_trainable_n),
+            active_trainable_params=float(active_trainable_n),
+            active_fwd_only_params=0.0,
+            num_layers=num_layers,
+            hidden_size=hidden_size,
+            num_attention_heads=num_attention_heads,
+            q_head_dim=head_dim,
+            v_head_dim=head_dim,
+            sparse_topk=idx_topk,
+            indexer_full_layers=len(idx_sources),
+            index_n_heads=idx_heads,
+            index_head_dim=idx_dim,
+            attn_layers=num_sparse_attn,
+            swa_layers=num_layers,
+            sliding_window=sliding_window,
+            global_head_dim=head_dim,
+            hbm_gib_per_1k_seq=seq_ws_gib,
+            num_experts=n_routed,
+            top_k_experts=top_k,
+            num_moe_layers=num_layers,
+            moe_expert_params=float(moe_expert_total_n),
+            num_kv_heads=num_kv_heads,
+            qk_rope_head_dim=int(cfg.get("qk_rope_head_dim") or 64),
+            frozen_vision_params=float(frozen_vision_n),
+            replicated_inference_params=float(replicated_extra_n),
+            moe_quant_bytes_per_param=moe_quant_bytes_per_param,
+            hc_mult=hc_mult,
+            frozen_sharded_engram_gib=round(frozen_sharded_engram_gib, 3),
         )
 
     @classmethod
@@ -649,6 +953,73 @@ MODEL_PRESETS: dict[str, ModelProfile] = {
         top_k_experts=8,
         num_moe_layers=30,
         num_kv_heads=8,
+    ),
+    # DeepSeek-V4.1-Flash-1214 Full-40L (551.95B trainable + 188.83 GiB frozen FP8 Engram +
+    # 411.7M frozen 32L ViT + 73.4M trainable Aligner; 40L CSA2 MQA D=512, E=384/K=6,
+    # hc_mult=4 4-stream mHC checkpoint boundary -> 1.77 GiB/1K tok, 110.0 GFLOPs/tok @4K).
+    "deepseek_v41": ModelProfile(
+        name="deepseek_v41",
+        total_params=551_953_637_376.0,
+        active_trainable_params=16_791_896_064.0,
+        active_fwd_only_params=0.0,
+        num_layers=40,
+        hidden_size=5120,
+        num_attention_heads=64,
+        q_head_dim=512,
+        v_head_dim=512,
+        sparse_topk=512,
+        indexer_full_layers=8,
+        index_n_heads=32,
+        index_head_dim=128,
+        attn_layers=38,
+        swa_layers=40,
+        sliding_window=128,
+        global_head_dim=512,
+        hbm_gib_per_1k_seq=0.15,
+        num_experts=384,
+        top_k_experts=6,
+        num_moe_layers=40,
+        moe_expert_params=543_581_798_400.0,
+        num_kv_heads=1,
+        qk_rope_head_dim=64,
+        frozen_vision_params=411_683_840.0,
+        replicated_inference_params=161_736_704.0,
+        moe_quant_bytes_per_param=1.0 + 1.0 / 32.0,
+        hc_mult=4,
+        frozen_sharded_engram_gib=188.833,
+    ),
+    # DeepSeek-V4.1-Flash Tier-B 6L (84.09B trainable + 94.42 GiB frozen FP8 Engram L1 +
+    # 411.7M frozen 32L ViT + 73.4M trainable Aligner; 1x8 B200 Stage-3A/4 shallow preset).
+    "deepseek_v41_tierb_6l": ModelProfile(
+        name="deepseek_v41_tierb_6l",
+        total_params=84_092_430_336.0,
+        active_trainable_params=3_756_005_376.0,
+        active_fwd_only_params=0.0,
+        num_layers=6,
+        hidden_size=5120,
+        num_attention_heads=64,
+        q_head_dim=512,
+        v_head_dim=512,
+        sparse_topk=512,
+        indexer_full_layers=1,
+        index_n_heads=32,
+        index_head_dim=128,
+        attn_layers=4,
+        swa_layers=6,
+        sliding_window=128,
+        global_head_dim=512,
+        hbm_gib_per_1k_seq=0.0225,
+        num_experts=384,
+        top_k_experts=6,
+        num_moe_layers=6,
+        moe_expert_params=81_537_269_760.0,
+        num_kv_heads=1,
+        qk_rope_head_dim=64,
+        frozen_vision_params=411_683_840.0,
+        replicated_inference_params=86_664_192.0,
+        moe_quant_bytes_per_param=1.0 + 1.0 / 32.0,
+        hc_mult=4,
+        frozen_sharded_engram_gib=94.415,
     ),
 }
 
@@ -1059,12 +1430,16 @@ def predict_sft_step(
     gpu_duty_cycle_pct = (t_gpu_fb / t_total) * 100.0
 
     # --- HBM Feasibility ---
+    frozen_gpu_gib = (
+        float(model.frozen_sharded_engram_gib) / float(n_gpus)
+        + (float(model.frozen_vision_params) * 2.0) / GIB
+    )
     if offload_mode == "none":
-        static_hbm_gib = master_gib + grad_gib + opt_state_gib
+        static_hbm_gib = master_gib + grad_gib + opt_state_gib + frozen_gpu_gib
     elif offload_mode == "swap_adamw":
-        static_hbm_gib = master_gib + grad_gib
+        static_hbm_gib = master_gib + grad_gib + frozen_gpu_gib
     else:
-        static_hbm_gib = 0.0
+        static_hbm_gib = frozen_gpu_gib
 
     assert model.hbm_base_gib is not None
     assert model.hbm_gib_per_1k_tok is not None
@@ -1214,8 +1589,8 @@ class ValidationPoint:
 
 
 # Ground-truth measurements from 4-node 32xB200 GLM-5.3 744B FP8 W8A8 0-ULP RL
-# (Run v3 calibration + RL v1 / RL v2 32K DAPO 50-step runs with
-#  ppo_max_token_len_per_gpu=49152 and 69632).
+# (Run v3: experiments/2026-12-02_glm53_onboarding_and_rl/metrics.json;
+#  RL v1 / RL v2: 32K DAPO 50-step runs with ppo_max_token_len_per_gpu=49152 and 69632).
 VALIDATION_POINTS: tuple[ValidationPoint, ...] = (
     ValidationPoint(
         label="Run v3 s1",
@@ -1950,12 +2325,17 @@ def evaluate_training_plan_candidate(
     mfu_est_pct = ((float(t_gpu) * f_tflops_per_tok / t_total_est) / hw.peak_bf16_tflops) * 100.0
 
     # 6) HBM & Host-RAM feasibility.
+    # Frozen emb_parallel Engram shards across dp_shard_size (= fsdp_size) and frozen ViT replicates in BF16.
+    frozen_gpu_gib = (
+        float(model.frozen_sharded_engram_gib) / float(max(1, fsdp_size))
+        + (float(model.frozen_vision_params) * 2.0) / GIB
+    )
     if offload_mode == "none":
-        static_hbm_gib = master_gib + grad_gib + opt_state_gib
+        static_hbm_gib = master_gib + grad_gib + opt_state_gib + frozen_gpu_gib
     elif offload_mode == "swap_adamw":
-        static_hbm_gib = master_gib + grad_gib
+        static_hbm_gib = master_gib + grad_gib + frozen_gpu_gib
     else:
-        static_hbm_gib = 0.0
+        static_hbm_gib = frozen_gpu_gib
 
     assert model.hbm_base_gib is not None
     assert model.hbm_gib_per_1k_tok is not None
@@ -2416,9 +2796,31 @@ def plan_inference_configs(
     for tp in tp_sizes:
         if tp <= 0 or (tp > 1 and model.num_attention_heads % tp != 0):
             continue
-        weights_gib = (model.total_params * float(weight_dtype_bytes) / float(tp)) / GIB
+        if model.moe_quant_bytes_per_param is not None and weight_dtype_bytes == 1:
+            # Mixed MXFP8 (e.g. 1.03125 B/param on MoE experts) + BF16 dense/replicated/frozen-ViT.
+            p_moe = min(float(model.total_params), max(0.0, float(model.moe_expert_params or 0.0)))
+            p_dense = max(0.0, float(model.total_params) - p_moe)
+            p_rep = min(p_dense, max(0.0, float(model.replicated_inference_params)))
+            p_sharded_dense = max(0.0, p_dense - p_rep)
+            p_vit = max(0.0, float(model.frozen_vision_params))
+            weights_gib = (
+                (p_moe * float(model.moe_quant_bytes_per_param) / float(tp))
+                + (p_sharded_dense * 2.0 / float(tp))
+                + (p_rep + p_vit) * 2.0
+            ) / GIB
+        elif model.replicated_inference_params > 0.0 or model.frozen_vision_params > 0.0:
+            p_rep = min(float(model.total_params), max(0.0, float(model.replicated_inference_params)))
+            p_sharded = max(0.0, float(model.total_params) - p_rep)
+            p_vit = max(0.0, float(model.frozen_vision_params))
+            weights_gib = (
+                ((p_sharded / float(tp)) + p_rep + p_vit) * float(weight_dtype_bytes)
+            ) / GIB
+        else:
+            weights_gib = (model.total_params * float(weight_dtype_bytes) / float(tp)) / GIB
+        if model.frozen_sharded_engram_gib > 0.0:
+            weights_gib += float(model.frozen_sharded_engram_gib) / float(tp)
 
-        # Per-token KV cache bytes across all attention layers (MLA compressed vs GQA).
+        # Per-token KV cache bytes across all attention layers (MLA compressed vs GQA + optional paged conv state).
         attn_layers = int(model.attn_layers or model.num_layers)
         if model.kv_lora_rank is not None:
             # MLA replicates compressed latent KV across TP ranks: (kv_lora_rank + qk_rope_head_dim) * dtype
@@ -2429,7 +2831,8 @@ def plan_inference_configs(
         else:
             n_kv = int(model.num_kv_heads or model.num_attention_heads)
             kv_heads_per_rank = max(1, (n_kv + tp - 1) // tp)
-            full_kv_per_tok = attn_layers * 2 * kv_heads_per_rank * model.q_head_dim * kv_dtype_bytes
+            full_kv_dim = int(model.global_head_dim or model.q_head_dim)
+            full_kv_per_tok = attn_layers * 2 * kv_heads_per_rank * full_kv_dim * kv_dtype_bytes
             swa_kv_per_tok = (
                 model.swa_layers * 2 * kv_heads_per_rank * model.q_head_dim * kv_dtype_bytes
             )
@@ -2437,6 +2840,15 @@ def plan_inference_configs(
             kv_per_gpu_bytes = float(batch_size) * (
                 float(seq_len) * float(full_kv_per_tok) + float(swa_len) * float(swa_kv_per_tok)
             )
+            if model.sconv_kernel_size > 0:
+                # InklingConvState paged short-conv cache (BF16, padded to next power of 2 along packed channels).
+                hidden_per_head = (model.hidden_size + kv_heads_per_rank - 1) // kv_heads_per_rank
+                raw_d_packed = 2 * model.q_head_dim + 2 * hidden_per_head
+                d_packed = 1 << (raw_d_packed - 1).bit_length()
+                conv_per_seq_bytes = (
+                    model.num_layers * kv_heads_per_rank * d_packed * model.sconv_kernel_size * 2
+                )
+                kv_per_gpu_bytes += float(batch_size) * float(conv_per_seq_bytes)
         kv_gib = kv_per_gpu_bytes / GIB
         kv_headroom = usable_hbm - runtime_overhead_gib - weights_gib - kv_gib
 
@@ -2447,11 +2859,26 @@ def plan_inference_configs(
 
         # Decode step lower bound: exact expected active MoE/dense weights + KV HBM read vs TP P2P floor.
         eff_hbm_gbs = hw.hbm_bw_gbs * 0.80
-        active_w_bytes = (
-            _expected_active_weight_params(model, batch_size)
-            * float(weight_dtype_bytes)
-            / float(tp)
-        )
+        if model.moe_quant_bytes_per_param is not None and weight_dtype_bytes == 1:
+            p_moe = min(float(model.total_params), max(0.0, float(model.moe_expert_params or 0.0)))
+            p_dense = max(0.0, float(model.total_params) - p_moe)
+            p_rep = min(p_dense, max(0.0, float(model.replicated_inference_params)))
+            p_sharded_dense = max(0.0, p_dense - p_rep)
+            if model.num_experts > 0 and model.top_k_experts > 0:
+                p_miss = max(0.0, 1.0 - float(model.top_k_experts) / float(model.num_experts))
+                active_frac = 1.0 - (p_miss ** max(1, int(batch_size)))
+            else:
+                active_frac = 1.0
+            active_w_bytes = (
+                (p_moe * active_frac * float(model.moe_quant_bytes_per_param) / float(tp))
+                + ((p_sharded_dense / float(tp)) + p_rep) * 2.0
+            )
+        else:
+            active_w_bytes = (
+                _expected_active_weight_params(model, batch_size)
+                * float(weight_dtype_bytes)
+                / float(tp)
+            )
         decode_weight_ms = ((active_w_bytes + kv_per_gpu_bytes) / (eff_hbm_gbs * GB)) * 1.0e3
         # 2x SymmP2P AllReduce per layer (attn O-proj + MLP/MoE down-proj) when tp > 1.
         decode_tp_p2p_ms = (
@@ -2731,9 +3158,9 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--infer-weight-bytes",
         type=int,
-        default=2,
+        default=None,
         choices=[1, 2],
-        help="Weight dtype bytes for --plan-inference (1=FP8, 2=BF16).",
+        help="Weight dtype bytes for --plan-inference (1=FP8/MXFP8, 2=BF16; default: auto from config quantization or 2).",
     )
     parser.add_argument(
         "--infer-kv-bytes",
@@ -2797,11 +3224,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0 if report["summary"]["passed"] else 1
 
     if args.plan_inference:
+        eff_infer_weight_bytes = (
+            args.infer_weight_bytes
+            if args.infer_weight_bytes is not None
+            else (1 if model.moe_quant_bytes_per_param is not None else 2)
+        )
         infer_cands = plan_inference_configs(
             model=model,
             hw=hw,
             tp_sizes=_parse_int_csv(args.infer_tp_sizes),
-            weight_dtype_bytes=args.infer_weight_bytes,
+            weight_dtype_bytes=eff_infer_weight_bytes,
             kv_dtype_bytes=args.infer_kv_bytes,
             batch_size=args.infer_batch_size,
             seq_len=args.seq_len,

@@ -9,6 +9,7 @@ are untouched. Nothing is ever deleted or killed except a cell's own timed-out p
 from __future__ import annotations
 
 import copy
+from collections.abc import Mapping
 import datetime
 import json
 import math
@@ -18,14 +19,18 @@ import re
 import shutil
 import statistics
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 import tomllib
+import traceback
+import uuid
 
-from . import (attention, gemma4_attention, gemma4_leaves, gemma4_moe, gemma4_swa, glm5_head, leaves,
-               qwen38_gr, qwen38_head, qwen38_leaves, qwen38_moe, qwen38_qsa, registry)
-from .contract import (BACKWARD_VARIANT, FAST_CONCURRENCIES, MODES, MOE_BASELINES, MOE_INFER_BASELINES,
+from . import (attention, deepseek_v41_head, deepseek_v41_moe, gemma4_attention, gemma4_leaves, gemma4_moe,
+               gemma4_swa, glm5_head, leaves, qwen38_gr, qwen38_head, qwen38_leaves, qwen38_moe, qwen38_qsa,
+               registry)
+from .contract import (BACKWARD_VARIANT, CONCURRENCIES, FAST_CONCURRENCIES, MODES, MOE_BASELINES, MOE_INFER_BASELINES,
                        QUACK_RMS_BASELINE, RMS_BASELINES, ROUTINGS, TIERS, _MODE_SLUG, digest, output_names, write_json)
 from .coverage import coverage, required_cells, scan_runs
 from .gdn import GDN_BASELINES, GDN_VARIANT_PROVIDERS
@@ -115,21 +120,32 @@ def _expand_kbench_root(value: Any, kbench_root: str) -> Any:
     return value
 
 
-def _resolve_default_env_python(
-    py_path: str, *, kbench_root: str, repo_root: str | os.PathLike[str]
-) -> str:
-    """Fall back from `${KBENCH_ROOT}/rl_v32/bin/python` to `<repo_root>/.venv/bin/python` when `rl_v32` is absent."""
-    if py_path == f"{kbench_root}/rl_v32/bin/python" and not os.access(py_path, os.X_OK):
-        repo_venv_python = str(Path(repo_root) / ".venv" / "bin" / "python")
-        if os.access(repo_venv_python, os.X_OK):
-            return repo_venv_python
-    return py_path
+def _resolve_kbench_python(
+    kbench_python: str | os.PathLike[str] | None = None,
+    kbench_venv: str | os.PathLike[str] | None = None,
+) -> str | None:
+    if kbench_python is not None:
+        raw = os.fspath(kbench_python).strip()
+        if not raw:
+            return None
+        return os.path.abspath(sys.executable) if raw in ("auto", "current") else raw
+    if kbench_venv is not None:
+        raw_venv = os.fspath(kbench_venv).strip().rstrip("/")
+        return f"{raw_venv}/bin/python" if raw_venv else None
+    env_py = os.environ.get("KBENCH_PYTHON", "").strip()
+    if env_py:
+        return os.path.abspath(sys.executable) if env_py in ("auto", "current") else env_py
+    env_venv = os.environ.get("KBENCH_VENV", "").strip().rstrip("/")
+    if env_venv:
+        return f"{env_venv}/bin/python"
+    return None
 
 
 def load_config(path, *, tier=None, runs_dir=None, manifests_dir=None, results_dir=None, canary_plus1=False,
-                kbench_root=None):
+                kbench_root=None, python=None, venv=None, phase=None, concurrencies=None):
     path = Path(path)
     effective_kbench_root = _resolve_kbench_root(kbench_root)
+    effective_python = _resolve_kbench_python(python, venv)
     raw = _expand_kbench_root(tomllib.loads(path.read_text()), effective_kbench_root)
     campaign = {"name": path.stem, "repo_root": str(ROOT), "cache_dir": f"{effective_kbench_root}/cache",
                 "log_dir": f"{effective_kbench_root}/logs", "cell_timeout_s": 7200, "live_window_s": 1800,
@@ -183,15 +199,27 @@ def load_config(path, *, tier=None, runs_dir=None, manifests_dir=None, results_d
     if campaign.get("tier") is not None and campaign["tier"] not in TIERS:
         raise CampaignError(f"campaign tier {campaign['tier']!r} must be one of {list(TIERS)}")
     envs = raw.get("env", {})
+    default_unified_python = f"{effective_kbench_root}/rl_v32/bin/python"
     for name, env in envs.items():
-        py_path = env.get("python", "")
-        if not Path(py_path).is_absolute():
+        raw_env_py = str(env.get("python", "")).strip()
+        if raw_env_py in ("auto", "current"):
+            env["python"] = effective_python or os.path.abspath(sys.executable)
+        elif effective_python is not None and raw_env_py == default_unified_python:
+            env["python"] = effective_python
+        elif raw_env_py == default_unified_python and not os.access(raw_env_py, os.X_OK):
+            repo_venv_py = str(Path(campaign["repo_root"]) / ".venv" / "bin" / "python")
+            if os.access(repo_venv_py, os.X_OK):
+                env["python"] = repo_venv_py
+        if not Path(env.get("python", "")).is_absolute():
             raise CampaignError(f"env.{name}.python must be an absolute path")
-        env["python"] = _resolve_default_env_python(
-            py_path, kbench_root=effective_kbench_root, repo_root=campaign["repo_root"]
-        )
         env.setdefault("imports", ["torch", "triton"])
         env.setdefault("build", [])
+    if phase is not None and phase not in ("prefill", "decode"):
+        raise CampaignError(f"phase {phase!r} must be 'prefill' or 'decode'")
+    if concurrencies is not None:
+        concurrencies = list(concurrencies)
+        if not concurrencies or any(type(c) is not int or c < 1 for c in concurrencies):
+            raise CampaignError(f"concurrencies must be positive integers, got {concurrencies!r}")
     families = []
     for entry in raw.get("family", []):
         unknown = set(entry) - FAMILY_KEYS
@@ -247,15 +275,19 @@ def load_config(path, *, tier=None, runs_dir=None, manifests_dir=None, results_d
                 ("rms_norm", "gemma4"): RMS_BASELINES,
                 ("rms_norm", "qwen38"): RMS_BASELINES,
                 ("rms_norm", "glm5"): RMS_BASELINES,
+                ("rms_norm", "inkling2"): RMS_BASELINES,
+                ("rms_norm", "deepseek_v41"): RMS_BASELINES,
                 ("fused_add_norm", "qwen35"): leaves.FUSED_ADD_NORM_BASELINES,
                 ("fused_add_norm", "gemma4"): gemma4_leaves.FUSED_ADD_NORM_BASELINES,
                 ("rope", "gemma4"): gemma4_leaves.ROPE_BASELINES,
                 ("selected_head", "qwen38"): qwen38_head.BASELINES,
                 ("selected_head", "glm5"): glm5_head.BASELINES,
+                ("selected_head", "deepseek_v41"): deepseek_v41_head.BASELINES,
                 ("moe", "qwen35"): MOE_INFER_BASELINES,
                 ("moe", "gemma4"): gemma4_moe.ALL_BASELINES,
                 ("moe", "qwen38"): qwen38_moe.ALL_BASELINES,
                 ("moe", "qwen4_35b"): MOE_INFER_BASELINES,
+                ("moe", "deepseek_v41"): deepseek_v41_moe.ALL_BASELINES,
                 ("gdn", "qwen35"): GDN_BASELINES,
                 ("gdn", "qwen38"): GDN_BASELINES,
                 ("gdn", "qwen4_35b"): GDN_BASELINES,
@@ -286,6 +318,20 @@ def load_config(path, *, tier=None, runs_dir=None, manifests_dir=None, results_d
             for name in fam.get("prechecks") or ():
                 if PRECHECKS[name]["family"] != fam["family"]:
                     raise CampaignError(f"family {fam['name']}: precheck {name} does not apply to {fam['family']}")
+        if phase is not None or concurrencies is not None:
+            fam["_unfiltered"] = copy.deepcopy(fam)
+        if phase is not None:
+            existing_phases = fam.get("phases")
+            if existing_phases:
+                matched_phases = [p for p in existing_phases if p == phase]
+                fam["phases"] = matched_phases
+                if not matched_phases:
+                    fam["_phase_excluded"] = True
+            else:
+                fam["phases"] = [phase]
+        if concurrencies is not None:
+            fam["concurrencies"] = list(concurrencies)
+            fam["_cli_concurrencies"] = tuple(concurrencies)
         families.append(fam)
     # Apply explicit caller root overrides (rebasing each family's relative subdirectory onto the override).
     for key, override in (("runs_dir", runs_dir), ("manifests_dir", manifests_dir), ("results_dir", results_dir)):
@@ -294,6 +340,8 @@ def load_config(path, *, tier=None, runs_dir=None, manifests_dir=None, results_d
             campaign[key] = str(override)
             for fam in families:
                 fam[key] = _rebase_dir(fam[key], prev_root, str(override))
+                if "_unfiltered" in fam:
+                    fam["_unfiltered"][key] = fam[key]
     names = [f["name"] for f in families]
     if len(set(names)) != len(names):
         raise CampaignError("duplicate family names")
@@ -316,23 +364,77 @@ def pick_families(cfg, name=None):
     return chosen
 
 
+def _unfiltered_family(fam):
+    """Return the pre-CLI-filter family config (preserving full manifests/reports on incremental slices)."""
+    base = fam.get("_unfiltered")
+    if base is None:
+        return fam
+    out = dict(base)
+    cli_concs = fam.get("_cli_concurrencies")
+    if cli_concs:
+        base_concs = base.get("concurrencies")
+        if base_concs:
+            if base.get("tier") == "fast" and set(FAST_CONCURRENCIES) <= set(base_concs):
+                base_effective = [c for c in base_concs if c in FAST_CONCURRENCIES]
+            else:
+                base_effective = list(base_concs)
+        elif base.get("tier") == "fast":
+            base_effective = list(FAST_CONCURRENCIES)
+        else:
+            base_effective = list(CONCURRENCIES)
+        out["concurrencies"] = sorted(set(base_effective) | set(cli_concs))
+        out["_cli_concurrencies"] = tuple(cli_concs)
+    elif base.get("concurrencies") and fam.get("concurrencies"):
+        out["concurrencies"] = sorted(set(base["concurrencies"]) | set(fam["concurrencies"]))
+    return out
+
+
 def axis_kw(fam):
     """The axis selection of one family entry: its explicit tuples, plus its tier when it names one.
 
     An explicit tuple wins over the tier on that axis (`contract.matrix`), so a family can pin one axis and
     take the representative points on the rest. Under `tier="fast"`, a full concurrency list that includes
-    `FAST_CONCURRENCIES` is narrowed to `FAST_CONCURRENCIES` so fast sweeps stay 4-point (1, 8, 128, 256).
+    `FAST_CONCURRENCIES` is narrowed to `FAST_CONCURRENCIES` (all 16 decode points 1..512), while explicitly
+    requested CLI `--concurrencies` overrides are preserved so nonstandard values are never dropped.
     """
     kw = {k: tuple(fam[k]) for k in ("lengths", "concurrencies", "kv_lengths", "baselines") if fam.get(k)}
     if fam.get("tier"):
         kw["tier"] = fam["tier"]
         if fam["tier"] == "fast" and "concurrencies" in kw and set(FAST_CONCURRENCIES) <= set(kw["concurrencies"]):
-            kw["concurrencies"] = tuple(c for c in kw["concurrencies"] if c in FAST_CONCURRENCIES)
+            keep = set(FAST_CONCURRENCIES) | set(fam.get("_cli_concurrencies") or ())
+            kw["concurrencies"] = tuple(c for c in kw["concurrencies"] if c in keep)
     return kw
+
+
+def campaign_expected_matrix(cfg: Mapping[str, object]) -> dict:
+    """Compute expected enabled families and runnable cells from a loaded campaign config."""
+    expected_families: list[str] = []
+    families_expected: dict[str, dict] = {}
+    expected_total_cells = 0
+    for entry in cfg.get("families") or ():
+        if not entry.get("enabled", True):
+            continue
+        full_entry = _unfiltered_family(entry)
+        fname = full_entry["name"]
+        expected_families.append(fname)
+        runnable = [c for c in select_cells(full_entry) if c.get("support") != "not_applicable"]
+        cell_ids = [c["cell_id"] for c in runnable]
+        families_expected[fname] = {
+            "expected_cells": len(cell_ids),
+            "expected_cell_ids": cell_ids,
+        }
+        expected_total_cells += len(cell_ids)
+    return {
+        "expected_families": expected_families,
+        "expected_total_cells": expected_total_cells,
+        "families_expected": families_expected,
+    }
 
 
 def select_cells(fam):
     """Required cells of the family, narrowed by the optional modes/phases/instances/variants filters."""
+    if fam.get("_phase_excluded"):
+        return []
     kw = axis_kw(fam)
     def keep(c):
         return ((not fam.get("modes") or c["mode"] in fam["modes"])
@@ -350,9 +452,27 @@ def select_cells(fam):
 
 def _git_revision(repo):
     env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
-    rev = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True, env=env).strip()
-    dirty = subprocess.check_output(["git", "-C", str(repo), "status", "--porcelain"], text=True, env=env).strip()
-    return rev + ("+dirty-worktree" if dirty else "")
+    try:
+        rev = subprocess.check_output(
+            ["git", "-C", str(repo), "rev-parse", "HEAD"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            env=env,
+        ).strip()
+        dirty = subprocess.check_output(
+            ["git", "-C", str(repo), "status", "--porcelain"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            env=env,
+        ).strip()
+        return rev + ("+dirty-worktree" if dirty else "")
+    except (OSError, subprocess.CalledProcessError):
+        marker = Path(repo) / ".inkling2_commit"
+        if marker.is_file():
+            text = marker.read_text(encoding="utf-8").strip()
+            if text:
+                return text
+        return "archive"
 
 
 def nvidia_smi():
@@ -382,11 +502,11 @@ def run_command(command, *, env=None, timeout=900):
 class Host:
     """Everything the campaign touches outside the filesystem; tests inject fakes."""
     def __init__(self, *, execute=None, smi=nvidia_smi, run_command=run_command, sleep=time.sleep, now=time.time,
-                 revision=_git_revision):
+                 revision=_git_revision, environ=None):
         if execute is None:
             from .runner import execute
-        self.execute, self.smi, self.run_command, self.sleep, self.now, self.revision = \
-            execute, smi, run_command, sleep, now, revision
+        self.execute, self.smi, self.run_command, self.sleep, self.now, self.revision, self.environ = \
+            execute, smi, run_command, sleep, now, revision, environ
 
 
 # --------------------------------------------------------------------------- environment and manifests
@@ -505,21 +625,22 @@ def sync_manifests(cfg, fam, host, log, *, write, accept_changes=False):
     Files are (re)written only when missing, or when the source pins/config changed and `accept_changes`.
     """
     from .manifests import generate
-    camp, out = cfg["campaign"], Path(fam["manifests_dir"])
-    python = cfg["env"][fam["candidate_env"]]["python"]
+    full_fam = _unfiltered_family(fam)
+    camp, out = cfg["campaign"], Path(full_fam["manifests_dir"])
+    python = cfg["env"][full_fam["candidate_env"]]["python"]
     stage = Path(tempfile.mkdtemp(prefix="kbench-stage-"))
     try:
-        kw = axis_kw(fam)
-        modes = tuple(fam["modes"]) if fam.get("modes") else None
+        kw = axis_kw(full_fam)
+        modes = tuple(full_fam["modes"]) if full_fam.get("modes") else None
         try:
-            generate(fam["family"], fam["model"], stage, python=python, artifact_dir=fam["artifact_dir"],
-                     revision=host.revision(camp["repo_root"]), controls=True, max_output_bytes=fam["max_output_bytes"],
-                     rounds=None if fam["rounds"] == "auto" else fam["rounds"],
+            generate(full_fam["family"], full_fam["model"], stage, python=python, artifact_dir=full_fam["artifact_dir"],
+                     revision=host.revision(camp["repo_root"]), controls=True, max_output_bytes=full_fam["max_output_bytes"],
+                     rounds=None if full_fam["rounds"] == "auto" else full_fam["rounds"],
                      src_roots=[Path(camp["repo_root"]) / "src"], modes=modes, **kw)
         except (ValueError, FileNotFoundError) as exc:
             if write:
                 raise
-            cells_index = _dry_run_unpinned_index(fam, out, modes=modes, kw=kw)
+            cells_index = _dry_run_unpinned_index(full_fam, out, modes=modes, kw=kw)
             missing, same, sources = [], 0, {}
             for entry in cells_index:
                 old = Path(entry["manifest"])
@@ -609,12 +730,32 @@ def classify(run_dir, source, camp, now, *, timed_out=False, require_full_rounds
     if status in NOT_RESULT:
         return {"kind": "stale", "status": status, "reason": "probe directory, not a measurement"}
     if status == "diagnostic_complete":
+        if source is None:
+            return {"kind": "stale", "status": status, "reason": "missing current source manifest"}
+        try:
+            expected_manifest = _source_manifest(source)
+        except (OSError, ValueError):
+            return {"kind": "stale", "status": status, "reason": "unreadable current source manifest"}
         if (m is None or report.get("manifest_sha256") != digest(m) or "ratio" not in report
-                or (source is not None and _norm_manifest(m) != _norm_manifest(_source_manifest(source)))):
+                or bool(report.get("failures"))
+                or _norm_manifest(m) != _norm_manifest(expected_manifest)):
             return {"kind": "stale", "status": status, "reason": "report/manifest digest or source manifest mismatch"}
         if require_full_rounds and (report.get("early_stopped_rounds") is not None or report.get("capped_rounds") is not None):
             return {"kind": "stale", "status": status, "reason": "fast-tier capped/early-stopped run; full tier requires full rounds"}
-        return {"kind": "complete", "status": status, "partial": report.get("validation") != "full_output_round0"}
+        validation = report.get("validation")
+        if validation != "full_output_round0":
+            reason = str(
+                report.get("validation_reason")
+                or f"incomplete numerical validation ({validation!r}); excluded from release-qualified coverage"
+            )[:160]
+            return {
+                "kind": "terminal",
+                "status": "partial_validation",
+                "validation": validation or "partial_validation",
+                "partial": True,
+                "reason": reason,
+            }
+        return {"kind": "complete", "status": status, "validation": validation, "partial": False}
     failure = (report.get("failures") or [{}])[0]
     fstatus, error = failure.get("status") or status, failure.get("error") or report.get("error") or ""
     if fstatus in camp["retry_statuses"] or any(re.search(p, error) for p in camp["retry_errors"]):
@@ -651,18 +792,88 @@ def move_aside(runs, cell_id, status, host):
 
 # --------------------------------------------------------------------------- execution
 
+def _parse_gpus_arg(raw) -> list[int] | None:
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        raise CampaignError("--gpus must be a comma-separated list of non-negative GPU indices")
+    out: list[int] = []
+    for part in text.split(","):
+        tok = part.strip()
+        if not re.fullmatch(r"\d+", tok):
+            raise CampaignError(f"invalid --gpus entry {tok!r}; expected non-negative integer index")
+        val = int(tok)
+        if val not in out:
+            out.append(val)
+    return out
+
+
+def _authorized_gpus_from_env(
+    env: Mapping[str, str] | None = None,
+) -> list[int] | None:
+    """Return authorized physical GPU indices from ``CUDA_VISIBLE_DEVICES``, or ``None`` if unset.
+
+    Any explicitly set empty/disabled mask (``""``, ``"NoDevFiles"``, ``"none"``, ``"-1"``)
+    fails closed to ``[]`` regardless of host SMI implementation.
+    """
+    src = os.environ if env is None else env
+    if "CUDA_VISIBLE_DEVICES" not in src:
+        return None
+    raw = str(src.get("CUDA_VISIBLE_DEVICES", "")).strip()
+    if not raw:
+        return []
+    if raw.lower() in ("nodevfiles", "none") or raw == "-1":
+        return []
+    allowed: list[int] = []
+    for part in raw.split(","):
+        tok = part.strip()
+        if not tok:
+            raise CampaignError(f"malformed CUDA_VISIBLE_DEVICES={raw!r}: empty device entry")
+        if tok.lower() in ("nodevfiles", "none") or tok == "-1":
+            return []
+        if not re.fullmatch(r"\d+", tok):
+            raise CampaignError(
+                f"unsupported CUDA_VISIBLE_DEVICES token {tok!r}; "
+                "set explicit integer physical GPU indices so device bounds can be enforced"
+            )
+        idx = int(tok)
+        if idx not in allowed:
+            allowed.append(idx)
+    return allowed
+
+
 class Campaign:
     def __init__(self, cfg, host, log):
         self.cfg, self.camp, self.host, self.log = cfg, cfg["campaign"], host, log
         self.lock = threading.Lock()
+        self._authorized_gpus: set[int] | None = None
+
+    def _env(self) -> Mapping[str, str]:
+        host = getattr(self, "host", None)
+        custom = getattr(host, "environ", None) if host is not None else None
+        return os.environ if custom is None else custom
 
     # -- gpus
     def select_gpus(self, requested):
+        env_allowed = _authorized_gpus_from_env(self._env())
         busy = self.host.smi()
-        wanted = sorted(busy) if requested is None else requested
+        if requested is not None:
+            wanted = list(dict.fromkeys(int(g) for g in requested))
+            if env_allowed is not None:
+                outside = [g for g in wanted if g not in env_allowed]
+                if outside:
+                    raise CampaignError(
+                        f"requested GPUs {outside} outside authorized CUDA_VISIBLE_DEVICES {env_allowed}"
+                    )
+        elif env_allowed is not None:
+            wanted = list(env_allowed)
+        else:
+            wanted = sorted(busy)
         unknown = [g for g in wanted if g not in busy]
         if unknown:
             raise CampaignError(f"GPUs {unknown} not reported by nvidia-smi")
+        self._authorized_gpus = set(wanted)
         usable = [g for g in wanted if not busy[g]]
         for g in wanted:
             if busy[g]:
@@ -681,29 +892,39 @@ class Campaign:
 
     def gpu_env(self, gpu, fam=None):
         """Per-GPU child environment; a family may add `env_vars` and extra `pythonpath` entries (e.g. the FLA checkout)."""
+        gpu_idx = int(gpu)
+        auth = getattr(self, "_authorized_gpus", None)
+        if auth is not None and gpu_idx not in auth:
+            raise CampaignError(f"GPU {gpu_idx} outside selected/authorized GPUs {sorted(auth)}")
+        base_env = self._env()
+        env_allowed = _authorized_gpus_from_env(base_env)
+        if env_allowed is not None and gpu_idx not in env_allowed:
+            raise CampaignError(
+                f"GPU {gpu_idx} outside authorized CUDA_VISIBLE_DEVICES {env_allowed}"
+            )
         fam = fam or {}
-        return {**os.environ, **fam.get("env_vars", {}), "CUDA_VISIBLE_DEVICES": str(gpu),
-                "TRITON_CACHE_DIR": f"{self.camp['cache_dir']}/triton-gpu{gpu}",
-                "CUTE_DSL_CACHE_DIR": f"{self.camp['cache_dir']}/cute-gpu{gpu}",
+        return {**base_env, **fam.get("env_vars", {}), "CUDA_VISIBLE_DEVICES": str(gpu_idx),
+                "TRITON_CACHE_DIR": f"{self.camp['cache_dir']}/triton-gpu{gpu_idx}",
+                "CUTE_DSL_CACHE_DIR": f"{self.camp['cache_dir']}/cute-gpu{gpu_idx}",
                 # QuACK autotuning stays in-process (disk cache off) so every launch re-tunes and records its own
                 # configs; the dir is per-GPU only so nothing is shared if someone enables the disk cache.
-                "QUACK_CACHE_DIR": f"{self.camp['cache_dir']}/quack-gpu{gpu}", "QUACK_CACHE_AUTOTUNING": "0",
+                "QUACK_CACHE_DIR": f"{self.camp['cache_dir']}/quack-gpu{gpu_idx}", "QUACK_CACHE_AUTOTUNING": "0",
                 # DeepGEMM JIT cache (dense-linear candidate): per GPU so concurrent cells never share a half-written entry.
-                "DG_JIT_CACHE_DIR": f"{self.camp['cache_dir']}/deepgemm-gpu{gpu}",
+                "DG_JIT_CACHE_DIR": f"{self.camp['cache_dir']}/deepgemm-gpu{gpu_idx}",
                 # FlashInfer JIT build root (attention decode baseline): per GPU so concurrent cells never share a half-built module.
-                "FLASHINFER_WORKSPACE_BASE": f"{self.camp['cache_dir']}/flashinfer-gpu{gpu}",
-                "XDG_CACHE_HOME": f"{self.camp['cache_dir']}/xdg-gpu{gpu}",
+                "FLASHINFER_WORKSPACE_BASE": f"{self.camp['cache_dir']}/flashinfer-gpu{gpu_idx}",
+                "XDG_CACHE_HOME": f"{self.camp['cache_dir']}/xdg-gpu{gpu_idx}",
                 # TileLang / TVM JIT cache & staging dirs (FlashQLA baseline): isolated per GPU so concurrent workers never collide.
-                "TILELANG_CACHE_DIR": f"{self.camp['cache_dir']}/tilelang-gpu{gpu}",
-                "TILELANG_TMP_DIR": f"{self.camp['cache_dir']}/tilelang-gpu{gpu}/tmp",
-                "TVM_CACHE_DIR": f"{self.camp['cache_dir']}/tilelang-gpu{gpu}/tvm",
+                "TILELANG_CACHE_DIR": f"{self.camp['cache_dir']}/tilelang-gpu{gpu_idx}",
+                "TILELANG_TMP_DIR": f"{self.camp['cache_dir']}/tilelang-gpu{gpu_idx}/tmp",
+                "TVM_CACHE_DIR": f"{self.camp['cache_dir']}/tilelang-gpu{gpu_idx}/tvm",
                 "TILELANG_PRINT_ON_COMPILATION": "0",
-                "TORCHINDUCTOR_CACHE_DIR": f"{self.camp['cache_dir']}/inductor-gpu{gpu}",
-                "TORCH_EXTENSIONS_DIR": f"{self.camp['cache_dir']}/torchext-gpu{gpu}",
-                "CUDA_CACHE_PATH": f"{self.camp['cache_dir']}/cuda-gpu{gpu}",
+                "TORCHINDUCTOR_CACHE_DIR": f"{self.camp['cache_dir']}/inductor-gpu{gpu_idx}",
+                "TORCH_EXTENSIONS_DIR": f"{self.camp['cache_dir']}/torchext-gpu{gpu_idx}",
+                "CUDA_CACHE_PATH": f"{self.camp['cache_dir']}/cuda-gpu{gpu_idx}",
                 "CUDA_CACHE_MAXSIZE": "4294967296",
                 "PYTHONPATH": os.pathsep.join([pythonpath(self.cfg), *fam.get("pythonpath", ()),
-                                               os.environ.get("PYTHONPATH", "")])}
+                                               base_env.get("PYTHONPATH", "")])}
 
     # -- prechecks
     def precheck_state(self, fam, name):
@@ -781,11 +1002,26 @@ class Campaign:
         return cmd
 
     def _write_family_report(self, fam, controls):
-        controls_report = self.control_verdicts(fam, controls)
-        target = Path(fam["results_dir"])
+        report_fam = _unfiltered_family(fam)
+        effective_controls = controls
+        if fam.get("_unfiltered") is not None:
+            index_path = Path(report_fam["manifests_dir"]) / "index.json"
+            if index_path.is_file():
+                all_controls = control_entries(report_fam, json.loads(index_path.read_text()))
+                if report_fam.get("tier") == "fast":
+                    runs = Path(report_fam["runs_dir"])
+                    all_controls = [
+                        e for e in all_controls if (runs / e["cell_id"] / "report.json").is_file()
+                    ]
+                seen_ids = {e["cell_id"] for e in all_controls}
+                effective_controls = list(all_controls) + [
+                    e for e in controls if e["cell_id"] not in seen_ids
+                ]
+        controls_report = self.control_verdicts(report_fam, effective_controls)
+        target = Path(report_fam["results_dir"])
         target = target if target.is_absolute() else Path(self.camp["repo_root"]) / target
         target.mkdir(parents=True, exist_ok=True)
-        (target / "report.md").write_text(render_report(self.cfg, fam, controls=controls_report))
+        (target / "report.md").write_text(render_report(self.cfg, report_fam, controls=controls_report))
         self.log(f"[{fam['name']}] report written: {target / 'report.md'}")
 
     def run_items(self, fam, items, sources, gpus, label):
@@ -1273,13 +1509,154 @@ class Campaign:
                 to_run.append({"cell_id": cid, "manifest_path": mpath})
             return runs, results, to_run
 
-        def _finalize_fast_family(fam, controls, results):
+        camp_matrix = campaign_expected_matrix(self.cfg)
+        prepared_sources_by_family: dict[str, Mapping[str, object]] = {
+            item["fam"]["name"]: item["sources"] for item in prepared_families
+        }
+        sibling_sources_cache: dict[str, dict[str, object]] = {}
+        finalized_family_coverage: dict[str, dict] = {}
+        written_summaries: dict[Path, dict] = {}
+
+        def _resolve_sibling_family_sources(target_fam: dict) -> dict[str, object]:
+            """Resolve verified current expected manifests for an unselected sibling family.
+
+            Generates current source-pinned manifests into an ephemeral staging dir and retains
+            only cells whose on-disk manifest already exists and matches current source pins.
+            Any missing, stale, or unverifiable sibling cell yields ``None`` so ``classify()``
+            marks existing runs ``stale`` rather than reusing unverified sibling evidence.
+            """
+            fname = target_fam["name"]
+            if fname in sibling_sources_cache:
+                return sibling_sources_cache[fname]
+            full_target = _unfiltered_family(target_fam)
+            fam_mans = Path(full_target["manifests_dir"])
+            if not fam_mans.is_dir():
+                sibling_sources_cache[fname] = {}
+                return {}
+            python = self.cfg["env"][full_target["candidate_env"]]["python"]
+            kw = axis_kw(full_target)
+            modes = tuple(full_target["modes"]) if full_target.get("modes") else None
+            stage = Path(tempfile.mkdtemp(prefix="kbench-sibling-stage-"))
+            try:
+                from .manifests import generate
+                generate(
+                    full_target["family"],
+                    full_target["model"],
+                    stage,
+                    python=python,
+                    artifact_dir=full_target["artifact_dir"],
+                    revision=self.host.revision(self.camp["repo_root"]),
+                    controls=True,
+                    max_output_bytes=full_target["max_output_bytes"],
+                    rounds=None if full_target["rounds"] == "auto" else full_target["rounds"],
+                    src_roots=[Path(self.camp["repo_root"]) / "src"],
+                    modes=modes,
+                    **kw,
+                )
+                staged_index = _load(stage / "index.json") or {}
+                verified: dict[str, object] = {}
+                for entry in staged_index.get("cells") or ():
+                    cid = entry["cell_id"]
+                    name = Path(entry["manifest"]).name
+                    disk_manifest = fam_mans / name
+                    staged_manifest = _load(stage / name)
+                    if staged_manifest is None or not disk_manifest.is_file():
+                        continue
+                    disk_obj = _load(disk_manifest)
+                    if disk_obj is None or _norm_manifest(disk_obj) != _norm_manifest(staged_manifest):
+                        continue
+                    verified[cid] = {"path": str(disk_manifest), "manifest": staged_manifest}
+                sibling_sources_cache[fname] = verified
+                return verified
+            except Exception:
+                sibling_sources_cache[fname] = {}
+                return {}
+            finally:
+                shutil.rmtree(stage, ignore_errors=True)
+
+        def _scan_family_coverage(target_fam: dict, fam_sources: Mapping[str, object] | None = None) -> dict:
+            full_target = _unfiltered_family(target_fam)
+            fam_runs = Path(full_target["runs_dir"])
+            runnable = [c for c in select_cells(full_target) if c.get("support") != "not_applicable"]
+            resolved_sources = (
+                fam_sources
+                if fam_sources is not None
+                else prepared_sources_by_family.get(target_fam["name"])
+            )
+            if resolved_sources is None:
+                resolved_sources = _resolve_sibling_family_sources(target_fam)
+            done_cnt = 0
+            failed_cnt = 0
+            missing_cnt = 0
+            stale_cnt = 0
+            partial_cnt = 0
+            now_ts = self.host.now()
+            for spec in runnable:
+                cid = spec["cell_id"]
+                src = resolved_sources.get(cid)
+                st = classify(fam_runs / cid, src, self.camp, now_ts, require_full_rounds=False)
+                if st["kind"] == "complete" and not st.get("partial"):
+                    rep = _load(fam_runs / cid / "report.json") or {}
+                    ratio_val = (rep.get("ratio") or {}).get("candidate_over_baseline")
+                    if (
+                        isinstance(ratio_val, (int, float))
+                        and not isinstance(ratio_val, bool)
+                        and math.isfinite(float(ratio_val))
+                        and float(ratio_val) > 0.0
+                    ):
+                        done_cnt += 1
+                    else:
+                        stale_cnt += 1
+                elif st.get("partial") or st.get("status") == "partial_validation":
+                    partial_cnt += 1
+                    failed_cnt += 1
+                elif st["kind"] == "missing":
+                    missing_cnt += 1
+                elif st["kind"] == "stale":
+                    stale_cnt += 1
+                else:
+                    failed_cnt += 1
+            exp_cnt = len(runnable)
+            return {
+                "expected_cells": exp_cnt,
+                "collected_cells": done_cnt,
+                "done_cells": done_cnt,
+                "failed_cells": failed_cnt,
+                "missing_cells": missing_cnt,
+                "stale_cells": stale_cnt,
+                "partial_validation_cells": partial_cnt,
+                "coverage_complete": bool(
+                    exp_cnt > 0
+                    and done_cnt == exp_cnt
+                    and failed_cnt == 0
+                    and missing_cnt == 0
+                    and stale_cnt == 0
+                    and partial_cnt == 0
+                ),
+            }
+
+        def _build_campaign_family_coverage(known: Mapping[str, dict]) -> dict[str, dict]:
+            out_cov: dict[str, dict] = {}
+            for entry in self.cfg.get("families") or ():
+                if not entry.get("enabled", True):
+                    continue
+                fname = entry["name"]
+                if fname in known:
+                    out_cov[fname] = dict(known[fname])
+                else:
+                    out_cov[fname] = _scan_family_coverage(entry)
+            return out_cov
+
+        def _finalize_fast_family(fam, sources, controls, results):
             nonlocal exit_code
             runs = Path(fam["runs_dir"])
             existing_controls = [
                 e for e in controls if (runs / e["cell_id"] / "report.json").is_file()
             ]
-            bad = {k: v for k, v in results.items() if v.get("kind") != "complete"}
+            bad = {
+                k: v for k, v in results.items()
+                if v.get("kind") != "complete" or v.get("partial")
+            }
             self.log(
                 f"[{fam['name']}] fast L0 matrix finished: {len(results) - len(bad)}/{len(results)} complete; "
                 f"not complete: {len(bad)}"
@@ -1289,6 +1666,146 @@ class Campaign:
             if bad:
                 with exit_lock:
                     exit_code = max(exit_code, 1)
+            # Refresh fast_l0_summary.json strictly by classifying every expected runnable cell of the
+            # unfiltered family against its current manifest and verified raw report.json. Never resurrect
+            # deleted or stale cells from prior fast_l0_summary.json entries, never drop partial_validation
+            # flags, and record explicit campaign expected coverage so incomplete slices cannot be mistaken
+            # for full certification.
+            if results:
+                summary_path = runs / "fast_l0_summary.json"
+                full_fam = _unfiltered_family(fam)
+                expected_runnable = [
+                    spec for spec in select_cells(full_fam) if spec.get("support") != "not_applicable"
+                ]
+                expected_cell_ids = [spec["cell_id"] for spec in expected_runnable]
+                merged_cells: list[dict] = []
+                merged_done = 0
+                merged_failed = 0
+                merged_missing = 0
+                merged_stale = 0
+                merged_partial = 0
+                now_ts = self.host.now()
+                for spec in expected_runnable:
+                    cid = spec["cell_id"]
+                    src = sources.get(cid)
+                    state = classify(runs / cid, src, self.camp, now_ts, require_full_rounds=False)
+                    if state["kind"] == "complete" and not state.get("partial"):
+                        rep = _load(runs / cid / "report.json") or {}
+                        ratio_val = (rep.get("ratio") or {}).get("candidate_over_baseline")
+                        if (
+                            isinstance(ratio_val, (int, float))
+                            and not isinstance(ratio_val, bool)
+                            and math.isfinite(float(ratio_val))
+                            and float(ratio_val) > 0.0
+                        ):
+                            merged_done += 1
+                            merged_cells.append({
+                                "cell_id": cid,
+                                "status": "diagnostic_complete",
+                                "validation": state.get("validation") or "full_output_round0",
+                                "partial_validation": False,
+                                "ratio": float(ratio_val),
+                            })
+                        else:
+                            merged_stale += 1
+                            merged_failed += 1
+                            merged_cells.append({
+                                "cell_id": cid,
+                                "status": "stale",
+                                "error": "missing or non-positive candidate_over_baseline ratio",
+                            })
+                    elif state.get("partial") or state.get("status") == "partial_validation":
+                        rep = _load(runs / cid / "report.json") or {}
+                        ratio_val = (rep.get("ratio") or {}).get("candidate_over_baseline")
+                        valid_ratio = (
+                            isinstance(ratio_val, (int, float))
+                            and not isinstance(ratio_val, bool)
+                            and math.isfinite(float(ratio_val))
+                            and float(ratio_val) > 0.0
+                        )
+                        merged_partial += 1
+                        merged_failed += 1
+                        cell_rec: dict[str, object] = {
+                            "cell_id": cid,
+                            "status": "partial_validation",
+                            "validation": state.get("validation") or rep.get("validation") or "partial_validation",
+                            "partial_validation": True,
+                            "error": state.get("reason") or rep.get("validation_reason") or "partial validation",
+                        }
+                        if valid_ratio:
+                            cell_rec["ratio"] = float(ratio_val)
+                        merged_cells.append(cell_rec)
+                    elif cid in results and (results[cid].get("kind") != "complete" or results[cid].get("partial")):
+                        res_state = results[cid]
+                        if state["kind"] == "stale":
+                            merged_stale += 1
+                        merged_failed += 1
+                        merged_cells.append({
+                            "cell_id": cid,
+                            "status": res_state.get("status") or state.get("status") or "failed",
+                            "error": res_state.get("reason") or state.get("reason") or "",
+                        })
+                    elif state["kind"] == "missing":
+                        merged_missing += 1
+                    elif state["kind"] == "stale":
+                        merged_stale += 1
+                    else:
+                        merged_failed += 1
+                        merged_cells.append({
+                            "cell_id": cid,
+                            "status": state.get("status") or state["kind"],
+                            "error": state.get("reason") or "",
+                        })
+                fam_expected_count = len(expected_runnable)
+                fam_coverage_complete = bool(
+                    fam_expected_count > 0
+                    and merged_done == fam_expected_count
+                    and merged_failed == 0
+                    and merged_missing == 0
+                    and merged_stale == 0
+                    and merged_partial == 0
+                )
+                fam_cov_entry = {
+                    "expected_cells": fam_expected_count,
+                    "collected_cells": merged_done,
+                    "done_cells": merged_done,
+                    "failed_cells": merged_failed,
+                    "missing_cells": merged_missing,
+                    "stale_cells": merged_stale,
+                    "partial_validation_cells": merged_partial,
+                    "coverage_complete": fam_coverage_complete,
+                }
+                with self.lock:
+                    finalized_family_coverage[fam["name"]] = fam_cov_entry
+                    camp_cov_snapshot = _build_campaign_family_coverage(finalized_family_coverage)
+                camp_complete = bool(camp_cov_snapshot) and all(
+                    e["coverage_complete"] for e in camp_cov_snapshot.values()
+                )
+                collected_total = sum(e["collected_cells"] for e in camp_cov_snapshot.values())
+                payload = {
+                    "schema_version": 1,
+                    "family": fam["name"],
+                    "passed": fam_coverage_complete,
+                    "coverage_complete": fam_coverage_complete,
+                    "campaign_coverage_complete": camp_complete,
+                    "total_cells": fam_expected_count,
+                    "expected_cells": fam_expected_count,
+                    "collected_cells": merged_done,
+                    "done_cells": merged_done,
+                    "failed_cells": merged_failed,
+                    "missing_cells": merged_missing,
+                    "stale_cells": merged_stale,
+                    "partial_validation_cells": merged_partial,
+                    "expected_cell_ids": expected_cell_ids,
+                    "expected_total_cells": camp_matrix["expected_total_cells"],
+                    "collected_total_cells": collected_total,
+                    "expected_families": list(camp_matrix["expected_families"]),
+                    "families": camp_cov_snapshot,
+                    "cells": merged_cells,
+                }
+                write_json(summary_path, payload)
+                with self.lock:
+                    written_summaries[summary_path] = payload
             self._write_family_report(fam, existing_controls)
 
         if not gpus:
@@ -1299,91 +1816,114 @@ class Campaign:
                     results[entry["cell_id"]] = {
                         "action": "not_run", "kind": "missing", "status": "no idle GPU",
                     }
-                _finalize_fast_family(fam, controls, results)
+                _finalize_fast_family(fam, sources, controls, results)
             return exit_code
 
+        worker_errors = []
+
         def worker(gpu):
-            while True:
-                item = pop_family()
-                if item is None:
-                    return
-                fam, sources, controls, cells = item["fam"], item["sources"], item["controls"], item["cells"]
-                runs, results, to_run = _prepare_fast_spec(fam, sources, cells)
-                if not to_run:
-                    _finalize_fast_family(fam, controls, results)
-                    continue
-                if not self._gpu_idle(gpu):
-                    self.log(f"[{fam['name']}] gpu{gpu}: foreign compute app appeared; retiring this GPU, never killing it")
-                    with self.lock:
-                        pending.insert(0, item)
-                    return
-                python = self.cfg["env"][fam["candidate_env"]]["python"]
-                manifests_dir = Path(fam["manifests_dir"])
-                manifests_dir.mkdir(parents=True, exist_ok=True)
-                attempt = 0
-                current_batch = to_run
-                while current_batch:
-                    spec_path = manifests_dir / "fast_probe_spec.json"
-                    out_path = runs / "fast_l0_summary.json"
-                    write_json(spec_path, {
-                        "schema_version": 1,
-                        "family": fam["name"],
-                        "runs_dir": str(runs),
-                        "artifact_dir": str(fam["artifact_dir"]),
-                        "rounds": int(self.camp.get("fast_adaptive_rounds") or 1),
-                        "cells": current_batch,
-                    })
-                    cmd = [
-                        python, "-m", "tools.kernel_benchmark", "fast-probe",
-                        "--spec", str(spec_path), "--output", str(out_path),
-                    ]
-                    timeout_s = max(self.camp["cell_timeout_s"], 120 * len(current_batch))
-                    self.log(f"[{fam['name']}] fast-probe gpu={gpu} start ({len(current_batch)} cells in 1 process)")
-                    t0 = self.host.now()
-                    res = self.host.execute(cmd, runs / "fast_probe.out", timeout_s, env=self.gpu_env(gpu, fam))
-                    self.log(
-                        f"[{fam['name']}] fast-probe gpu={gpu} ended rc={res.get('returncode')} "
-                        f"timed_out={res.get('timed_out', False)} in {self.host.now() - t0:.1f}s"
-                    )
-                    retry_batch = []
-                    for entry in current_batch:
-                        cid = entry["cell_id"]
-                        d = runs / cid
-                        new = classify(
-                            d, sources[cid], self.camp, self.host.now(),
-                            timed_out=res.get("timed_out", False), require_full_rounds=False,
+            nonlocal exit_code
+            try:
+                while True:
+                    item = pop_family()
+                    if item is None:
+                        return
+                    fam, sources, controls, cells = item["fam"], item["sources"], item["controls"], item["cells"]
+                    runs, results, to_run = _prepare_fast_spec(fam, sources, cells)
+                    if not to_run:
+                        _finalize_fast_family(fam, sources, controls, results)
+                        continue
+                    if not self._gpu_idle(gpu):
+                        self.log(f"[{fam['name']}] gpu{gpu}: foreign compute app appeared; retiring this GPU, never killing it")
+                        with self.lock:
+                            pending.insert(0, item)
+                        return
+                    python = self.cfg["env"][fam["candidate_env"]]["python"]
+                    manifests_dir = Path(fam["manifests_dir"])
+                    manifests_dir.mkdir(parents=True, exist_ok=True)
+                    attempt = 0
+                    current_batch = to_run
+                    while current_batch:
+                        spec_path = manifests_dir / "fast_probe_spec.json"
+                        out_path = manifests_dir / "fast_probe_batch_summary.json"
+                        write_json(spec_path, {
+                            "schema_version": 1,
+                            "family": fam["name"],
+                            "runs_dir": str(runs),
+                            "artifact_dir": str(fam["artifact_dir"]),
+                            "rounds": int(self.camp.get("fast_adaptive_rounds") or 1),
+                            "cells": current_batch,
+                        })
+                        cmd = [
+                            python, "-m", "tools.kernel_benchmark", "fast-probe",
+                            "--spec", str(spec_path), "--output", str(out_path),
+                        ]
+                        timeout_s = max(self.camp["cell_timeout_s"], 120 * len(current_batch))
+                        self.log(f"[{fam['name']}] fast-probe gpu={gpu} start ({len(current_batch)} cells in 1 process)")
+                        t0 = self.host.now()
+                        res = self.host.execute(cmd, runs / "fast_probe.out", timeout_s, env=self.gpu_env(gpu, fam))
+                        self.log(
+                            f"[{fam['name']}] fast-probe gpu={gpu} ended rc={res.get('returncode')} "
+                            f"timed_out={res.get('timed_out', False)} in {self.host.now() - t0:.1f}s"
                         )
-                        if new["kind"] == "missing":
-                            new = {
-                                "kind": "terminal",
-                                "status": "failed",
-                                "reason": f"no run directory produced (rc={res.get('returncode')}); see fast_probe.out",
-                            }
-                        if (
-                            new["kind"] == "retry"
-                            and attempt < self.camp["max_retries"]
-                            and len(aside_dirs(runs, cid)) < self.camp["max_retries"]
-                        ):
-                            target = move_aside(runs, cid, new["status"], self.host)
-                            self.log(f"[{fam['name']}] {cid}: {new['status']}, moved aside -> {target.name} for retry")
-                            retry_batch.append(entry)
-                            continue
-                        results[cid] = {"action": "ran", **new}
-                    attempt += 1
-                    current_batch = retry_batch
-                _finalize_fast_family(fam, controls, results)
+                        retry_batch = []
+                        for entry in current_batch:
+                            cid = entry["cell_id"]
+                            d = runs / cid
+                            new = classify(
+                                d, sources[cid], self.camp, self.host.now(),
+                                timed_out=res.get("timed_out", False), require_full_rounds=False,
+                            )
+                            if new["kind"] == "missing":
+                                new = {
+                                    "kind": "terminal",
+                                    "status": "failed",
+                                    "reason": f"no run directory produced (rc={res.get('returncode')}); see fast_probe.out",
+                                }
+                            if (
+                                new["kind"] == "retry"
+                                and attempt < self.camp["max_retries"]
+                                and len(aside_dirs(runs, cid)) < self.camp["max_retries"]
+                            ):
+                                target = move_aside(runs, cid, new["status"], self.host)
+                                self.log(f"[{fam['name']}] {cid}: {new['status']}, moved aside -> {target.name} for retry")
+                                retry_batch.append(entry)
+                                continue
+                            results[cid] = {"action": "ran", **new}
+                        attempt += 1
+                        current_batch = retry_batch
+                    _finalize_fast_family(fam, sources, controls, results)
+            except Exception as exc:
+                self.log(f"[fast-gpu{gpu}] unhandled worker exception: {exc!r}\n{traceback.format_exc()}")
+                with exit_lock:
+                    exit_code = max(exit_code, 1)
+                    worker_errors.append((gpu, exc))
 
         threads = [threading.Thread(target=worker, args=(g,), name=f"fast-gpu{g}") for g in gpus]
         for t in threads:
             t.start()
         for t in threads:
             t.join()
+        if worker_errors:
+            _, first_exc = worker_errors[0]
+            raise first_exc
         for item in pending:
             fam, sources, controls, cells = item["fam"], item["sources"], item["controls"], item["cells"]
             _, results, to_run = _prepare_fast_spec(fam, sources, cells)
             for entry in to_run:
                 results[entry["cell_id"]] = {"action": "not_run", "kind": "missing", "status": "no idle GPU"}
-            _finalize_fast_family(fam, controls, results)
+            _finalize_fast_family(fam, sources, controls, results)
+        if len(written_summaries) > 1:
+            final_camp_cov = _build_campaign_family_coverage(finalized_family_coverage)
+            final_camp_complete = bool(final_camp_cov) and all(
+                e["coverage_complete"] for e in final_camp_cov.values()
+            )
+            final_collected_total = sum(e["collected_cells"] for e in final_camp_cov.values())
+            for spath, payload in written_summaries.items():
+                payload["families"] = final_camp_cov
+                payload["collected_total_cells"] = final_collected_total
+                payload["campaign_coverage_complete"] = final_camp_complete
+                write_json(spath, payload)
         return exit_code
 
     # -- controls
@@ -1437,6 +1977,8 @@ def describe_plan(fam):
 
 def control_entries(fam, index):
     # A phase or mode filter drops controls for excluded phases/modes.
+    if fam.get("_phase_excluded"):
+        return []
     dropped_phases = [ph for ph in ("prefill", "decode") if fam.get("phases") and ph not in fam["phases"]]
     dropped_modes = [_MODE_SLUG[m] for m in MODES if fam.get("modes") and m not in fam["modes"]]
     return [e for e in index["cells"] if e.get("control") in fam["controls"]
@@ -2045,6 +2587,31 @@ def evaluate_canary_plus1(
     }
 
 
+def _canary_probe_subprocess_failure(probe_json: Mapping[str, object]) -> tuple[bool, str | None]:
+    """Return ``(failed, error_message)`` if a saved canary probe receipt records subprocess failure."""
+    saved_rc = probe_json.get("subprocess_returncode")
+    saved_timed_out = bool(
+        probe_json.get("subprocess_timed_out", False)
+        or probe_json.get("timed_out", False)
+    )
+    saved_err = probe_json.get("subprocess_error")
+    has_rc_failure = (
+        saved_rc is not None
+        and (isinstance(saved_rc, bool) or not isinstance(saved_rc, int) or saved_rc != 0)
+    )
+    if not (saved_timed_out or has_rc_failure or bool(saved_err)):
+        return False, None
+    err_parts: list[str] = []
+    if saved_err:
+        err_parts.append(str(saved_err))
+    else:
+        if saved_timed_out:
+            err_parts.append("canary probe timed out")
+        if has_rc_failure:
+            err_parts.append(f"canary probe exited with rc={saved_rc}")
+    return True, "; ".join(err_parts)
+
+
 def evaluate_canary_plus1_runs(
     fam: dict,
     runs_dir: str | Path,
@@ -2054,9 +2621,35 @@ def evaluate_canary_plus1_runs(
     """Evaluate ``t(L+1)/t(L) <= threshold`` from either a canary probe JSON or cell ``report.json`` dirs."""
     runs = Path(runs_dir)
     pairs = canary_plus1_pairs(fam)
-    probe_json = _load(runs / "canary_plus1_report.json")
-    if isinstance(probe_json, dict) and isinstance(probe_json.get("measurements"), dict):
-        return evaluate_canary_plus1(pairs, probe_json["measurements"], threshold=threshold)
+    probe_path = runs / "canary_plus1_report.json"
+    if probe_path.exists():
+        probe_json = _load(probe_path)
+        if not isinstance(probe_json, dict):
+            verdict = evaluate_canary_plus1(pairs, {}, threshold=threshold)
+            verdict["passed"] = False
+            verdict["subprocess_error"] = "corrupt or unreadable canary_plus1_report.json"
+            return verdict
+        subproc_failed, subproc_err = _canary_probe_subprocess_failure(probe_json)
+        meas = probe_json.get("measurements")
+        if isinstance(meas, dict):
+            verdict = evaluate_canary_plus1(pairs, meas, threshold=threshold)
+        else:
+            verdict = evaluate_canary_plus1(pairs, {}, threshold=threshold)
+            verdict["passed"] = False
+            subproc_failed = True
+            subproc_err = subproc_err or "canary_plus1_report.json missing measurements"
+        if probe_json.get("family") is not None:
+            verdict["family"] = probe_json["family"]
+        if probe_json.get("run_id") is not None:
+            verdict["run_id"] = probe_json["run_id"]
+        if "subprocess_returncode" in probe_json:
+            verdict["subprocess_returncode"] = probe_json["subprocess_returncode"]
+        if "subprocess_timed_out" in probe_json:
+            verdict["subprocess_timed_out"] = bool(probe_json["subprocess_timed_out"])
+        if subproc_failed:
+            verdict["passed"] = False
+            verdict["subprocess_error"] = subproc_err
+        return verdict
 
     by_key: dict[tuple, float] = {}
     if runs.is_dir():
@@ -2102,10 +2695,14 @@ def render_canary_plus1_report(fam_name: str, verdict: dict) -> str:
         f"- pairs passed: {verdict['passed_pairs']}/{verdict['checked']} (failed: {verdict['failed_pairs']})",
         f"- max ratio: `{max_r}`",
         f"- verdict: **{'PASS' if verdict['passed'] else 'FAIL'}**",
+    ]
+    if verdict.get("subprocess_error"):
+        lines.append(f"- subprocess error: `{verdict['subprocess_error']}`")
+    lines.extend([
         "",
         "| pair | phase | mode | base | plus1 | base us | plus1 us | t(L+1)/t(L) | verdict | note |",
         "|---|---|---|---|---|---|---|---|---|---|",
-    ]
+    ])
     for row in verdict["results"]:
         b_us = f"{row['base_ms'] * 1e3:.2f}" if isinstance(row.get("base_ms"), (int, float)) else "-"
         p_us = f"{row['plus1_ms'] * 1e3:.2f}" if isinstance(row.get("plus1_ms"), (int, float)) else "-"
@@ -2247,7 +2844,7 @@ def _build_canary_callable(torch_mod, pair: dict, shape_spec: dict, device):
         return lambda: plan.run()
 
     if (family, model) == ("attention", "gemma4") and (phase == "decode" or mode == "F_inference"):
-        from invariant_kernel.kernels.gemma4.attention_config import GEMMA4_FULL_ATTENTION_REGION_SIZE
+        from invariant_kernel.attention_config import GEMMA4_FULL_ATTENTION_REGION_SIZE
         from invariant_kernel.kernels.gemma4.attention.fa4.runtime import Attention, Config, workspace_size_bytes
 
         cfg = Config(region_size=GEMMA4_FULL_ATTENTION_REGION_SIZE, tile_n=32)
@@ -2461,6 +3058,10 @@ def run_canary_plus1_probe(spec_path: str | Path, output_path: str | Path) -> di
             gc.collect()
             torch.cuda.empty_cache()
     verdict = evaluate_canary_plus1(pairs, measurements, threshold=threshold)
+    if spec.get("family") is not None:
+        verdict["family"] = spec["family"]
+    if spec.get("run_id") is not None:
+        verdict["run_id"] = spec["run_id"]
     verdict["measurements"] = measurements
     write_json(output_path, verdict)
     return verdict
@@ -2739,6 +3340,7 @@ def run_fast_probe(spec_path: str | Path, output_path: str | Path) -> dict:
 
     done_cells = 0
     failed_cells = 0
+    partial_validation_cells = 0
     cell_summaries: list[dict] = []
 
     for entry in cells:
@@ -2922,12 +3524,26 @@ def run_fast_probe(spec_path: str | Path, output_path: str | Path) -> dict:
             if mem_sum is not None:
                 final_rep["memory"] = mem_sum
             write_json(cell_dir / "report.json", final_rep)
-            done_cells += 1
-            cell_summaries.append({
-                "cell_id": cid,
-                "status": "diagnostic_complete",
-                "ratio": ratio["candidate_over_baseline"],
-            })
+            if fidelity_holder["validation"] == "full_output_round0":
+                done_cells += 1
+                cell_summaries.append({
+                    "cell_id": cid,
+                    "status": "diagnostic_complete",
+                    "validation": "full_output_round0",
+                    "partial_validation": False,
+                    "ratio": ratio["candidate_over_baseline"],
+                })
+            else:
+                failed_cells += 1
+                partial_validation_cells += 1
+                cell_summaries.append({
+                    "cell_id": cid,
+                    "status": "partial_validation",
+                    "validation": str(fidelity_holder["validation"]),
+                    "partial_validation": True,
+                    "ratio": ratio["candidate_over_baseline"],
+                    "error": final_rep["validation_reason"],
+                })
         except GpuContended as exc:
             failed_cells += 1
             err_rep = {
@@ -2976,10 +3592,11 @@ def run_fast_probe(spec_path: str | Path, output_path: str | Path) -> dict:
     summary = {
         "schema_version": 1,
         "family": spec.get("family"),
-        "passed": failed_cells == 0 and done_cells == len(cells),
+        "passed": failed_cells == 0 and partial_validation_cells == 0 and done_cells == len(cells),
         "total_cells": len(cells),
         "done_cells": done_cells,
         "failed_cells": failed_cells,
+        "partial_validation_cells": partial_validation_cells,
         "cells": cell_summaries,
     }
     write_json(output_path, summary)
@@ -3035,7 +3652,7 @@ def _campaign_canary_plus1(cfg, families, args, host, log) -> int:
 
     check_envs(cfg, families, host, log)
 
-    gpus_arg = [int(g) for g in args.gpus.split(",")] if args.gpus else None
+    gpus_arg = _parse_gpus_arg(args.gpus)
     engine = Campaign(cfg, host, log)
     gpus = engine.select_gpus(gpus_arg)
     if not gpus:
@@ -3059,47 +3676,118 @@ def _campaign_canary_plus1(cfg, families, args, host, log) -> int:
 
     lock = threading.Lock()
     active_gpus = gpus[: len(pending_fams)]
+    worker_errors: list[tuple[int, Exception]] = []
+    completed_families: set[str] = set()
 
     def _run_canary_worker(gpu: int) -> None:
         nonlocal exit_code
-        while True:
-            try:
-                fam, pairs = q_work.get_nowait()
-            except _queue.Empty:
-                return
-            runs = Path(fam["runs_dir"])
-            manifests_dir = Path(fam["manifests_dir"])
-            runs.mkdir(parents=True, exist_ok=True)
-            manifests_dir.mkdir(parents=True, exist_ok=True)
-            spec_path = manifests_dir / "canary_plus1_spec.json"
-            out_path = runs / "canary_plus1_report.json"
-            write_json(spec_path, {"schema_version": 1, "family": fam["name"], "threshold": threshold, "pairs": pairs})
-            python = cfg["env"][fam["candidate_env"]]["python"]
-            cmd = [python, "-m", "tools.kernel_benchmark", "canary-plus1-probe",
-                   "--spec", str(spec_path), "--output", str(out_path)]
+        try:
+            while True:
+                try:
+                    fam, pairs = q_work.get_nowait()
+                except _queue.Empty:
+                    return
+                runs = Path(fam["runs_dir"])
+                manifests_dir = Path(fam["manifests_dir"])
+                runs.mkdir(parents=True, exist_ok=True)
+                manifests_dir.mkdir(parents=True, exist_ok=True)
+                spec_path = manifests_dir / "canary_plus1_spec.json"
+                out_path = runs / "canary_plus1_report.json"
+                run_id = uuid.uuid4().hex
+                # Remove any stale report before executing so a failed/timed-out probe cannot
+                # pass on a prior run's canary_plus1_report.json.
+                out_path.unlink(missing_ok=True)
+                write_json(
+                    spec_path,
+                    {
+                        "schema_version": 1,
+                        "family": fam["name"],
+                        "run_id": run_id,
+                        "threshold": threshold,
+                        "pairs": pairs,
+                    },
+                )
+                python = cfg["env"][fam["candidate_env"]]["python"]
+                cmd = [python, "-m", "tools.kernel_benchmark", "canary-plus1-probe",
+                       "--spec", str(spec_path), "--output", str(out_path)]
+                with lock:
+                    log(f"[{fam['name']}] canary-plus1 gpu={gpu} start ({len(pairs)} pairs, threshold={threshold:.2f})")
+                res = host.execute(cmd, runs / "canary_plus1.out", camp["cell_timeout_s"], env=engine.gpu_env(gpu, fam))
+                rc = res.get("returncode") if isinstance(res, Mapping) else 1
+                timed_out = bool(res.get("timed_out", False)) if isinstance(res, Mapping) else False
+                probe_json = _load(out_path) if out_path.is_file() else None
+                stale_reason: str | None = None
+                if not isinstance(probe_json, dict) or not isinstance(probe_json.get("measurements"), dict):
+                    stale_reason = "canary probe did not produce a fresh canary_plus1_report.json"
+                    verdict = evaluate_canary_plus1(pairs, {}, threshold=threshold)
+                elif probe_json.get("run_id") != run_id:
+                    stale_reason = (
+                        f"missing or stale canary_plus1_report.json run_id={probe_json.get('run_id')!r} "
+                        f"!= expected {run_id!r}"
+                    )
+                    verdict = evaluate_canary_plus1(pairs, {}, threshold=threshold)
+                else:
+                    verdict = evaluate_canary_plus1(pairs, probe_json["measurements"], threshold=threshold)
+                subproc_failed = timed_out or (rc is None) or (int(rc) != 0)
+                if stale_reason is not None or subproc_failed:
+                    verdict["passed"] = False
+                    verdict["family"] = fam["name"]
+                    verdict["run_id"] = run_id
+                    verdict["subprocess_returncode"] = rc
+                    verdict["subprocess_timed_out"] = timed_out
+                    err_parts = []
+                    if timed_out:
+                        err_parts.append("canary probe timed out")
+                    if rc is None or int(rc) != 0:
+                        err_parts.append(f"canary probe exited with rc={rc}")
+                    if stale_reason is not None:
+                        err_parts.append(stale_reason)
+                    verdict["subprocess_error"] = "; ".join(err_parts)
+                    if isinstance(probe_json, dict) and isinstance(probe_json.get("measurements"), dict) and stale_reason is None:
+                        verdict["measurements"] = probe_json["measurements"]
+                    else:
+                        verdict["measurements"] = {}
+                    write_json(out_path, verdict)
+                else:
+                    verdict["family"] = fam["name"]
+                    verdict["run_id"] = run_id
+                    verdict["subprocess_returncode"] = 0
+                    verdict["subprocess_timed_out"] = False
+                    verdict["measurements"] = probe_json["measurements"]
+                    write_json(out_path, verdict)
+                target = Path(fam["results_dir"])
+                target = target if target.is_absolute() else Path(camp["repo_root"]) / target
+                target.mkdir(parents=True, exist_ok=True)
+                (target / "canary_plus1_report.md").write_text(render_canary_plus1_report(fam["name"], verdict))
+                with lock:
+                    completed_families.add(fam["name"])
+                    log(f"[{fam['name']}] canary-plus1 finished rc={rc} timed_out={timed_out} -> "
+                        f"{'PASS' if verdict['passed'] else 'FAIL'} ({verdict['passed_pairs']}/{verdict['checked']}, "
+                        f"max_ratio={verdict['max_ratio']})")
+                    if not verdict["passed"] or subproc_failed or stale_reason is not None:
+                        exit_code = max(exit_code, 1)
+        except Exception as exc:
             with lock:
-                log(f"[{fam['name']}] canary-plus1 gpu={gpu} start ({len(pairs)} pairs, threshold={threshold:.2f})")
-            res = host.execute(cmd, runs / "canary_plus1.out", camp["cell_timeout_s"], env=engine.gpu_env(gpu, fam))
-            verdict = evaluate_canary_plus1_runs(fam, runs, threshold=threshold)
-            target = Path(fam["results_dir"])
-            target = target if target.is_absolute() else Path(camp["repo_root"]) / target
-            target.mkdir(parents=True, exist_ok=True)
-            (target / "canary_plus1_report.md").write_text(render_canary_plus1_report(fam["name"], verdict))
-            with lock:
-                log(f"[{fam['name']}] canary-plus1 finished rc={res.get('returncode')} -> "
-                    f"{'PASS' if verdict['passed'] else 'FAIL'} ({verdict['passed_pairs']}/{verdict['checked']}, "
-                    f"max_ratio={verdict['max_ratio']})")
-                if not verdict["passed"]:
-                    exit_code = 1
+                log(f"[canary-gpu{gpu}] unhandled worker exception: {exc!r}\n{traceback.format_exc()}")
+                exit_code = max(exit_code, 1)
+                worker_errors.append((gpu, exc))
 
     if len(active_gpus) == 1:
         _run_canary_worker(active_gpus[0])
     else:
-        threads = [threading.Thread(target=_run_canary_worker, args=(g,), daemon=True) for g in active_gpus]
+        threads = [
+            threading.Thread(target=_run_canary_worker, args=(g,), name=f"canary-gpu{g}")
+            for g in active_gpus
+        ]
         for t in threads:
             t.start()
         for t in threads:
             t.join()
+    if worker_errors:
+        _, first_exc = worker_errors[0]
+        raise first_exc
+    if len(completed_families) != len(pending_fams):
+        exit_code = max(exit_code, 1)
     return exit_code
 
 
@@ -3119,6 +3807,10 @@ def campaign_main(args, host=None, stdout=print):
         results_dir=getattr(args, "results_dir", None),
         canary_plus1=canary_plus1,
         kbench_root=getattr(args, "kbench_root", None),
+        python=getattr(args, "python", None),
+        venv=getattr(args, "venv", None),
+        phase=getattr(args, "phase", None),
+        concurrencies=getattr(args, "concurrencies", None),
     )
     camp = cfg["campaign"]
     if getattr(args, "no_fast_adaptive", False):
@@ -3156,25 +3848,26 @@ def campaign_main(args, host=None, stdout=print):
         log(f"log file: {log_path}")
     if canary_plus1:
         return _campaign_canary_plus1(cfg, families, args, host, log)
-    gpus_arg = [int(g) for g in args.gpus.split(",")] if args.gpus else None
+    gpus_arg = _parse_gpus_arg(args.gpus)
     engine, exit_code = Campaign(cfg, host, log), 0
     if args.report_only:
         for fam in families:
+            report_fam = fam if args.report_output else _unfiltered_family(fam)
             controls = []
-            index_path = Path(fam["manifests_dir"]) / "index.json"
+            index_path = Path(report_fam["manifests_dir"]) / "index.json"
             if index_path.is_file():
-                cand_controls = control_entries(fam, json.loads(index_path.read_text()))
-                if fam.get("tier") == "fast":
+                cand_controls = control_entries(report_fam, json.loads(index_path.read_text()))
+                if report_fam.get("tier") == "fast":
                     cand_controls = [
                         e for e in cand_controls
-                        if (Path(fam["runs_dir"]) / e["cell_id"] / "report.json").is_file()
+                        if (Path(report_fam["runs_dir"]) / e["cell_id"] / "report.json").is_file()
                     ]
-                controls = engine.control_verdicts(fam, cand_controls)
-            target = Path(args.report_output) if args.report_output else Path(fam["results_dir"]) / "report.md"
+                controls = engine.control_verdicts(report_fam, cand_controls)
+            target = Path(args.report_output) if args.report_output else Path(report_fam["results_dir"]) / "report.md"
             if not target.is_absolute() and not args.report_output:
                 target = Path(camp["repo_root"]) / target
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(render_report(cfg, fam, controls=controls))
+            target.write_text(render_report(cfg, report_fam, controls=controls))
             log(f"[{fam['name']}] report written: {target}")
         return 0
     for fam in families:
@@ -3184,12 +3877,23 @@ def campaign_main(args, host=None, stdout=print):
         check_envs(cfg, families, host, log)
     from .manifests import pin_cache
     prepared_families = []
+    total_planned_cells = 0
+    explicit_cli_filter = (
+        getattr(args, "phase", None) is not None or getattr(args, "concurrencies", None) is not None
+    )
     with pin_cache():
         for fam in families:
             write = not args.dry_run
             sources, index, delta = sync_manifests(cfg, fam, host, log, write=write, accept_changes=args.accept_pin_changes)
             controls = control_entries(fam, index)
             cells = cell_entries(fam, index)
+            runnable_selected = [c for c in select_cells(fam) if c.get("support") != "not_applicable"]
+            if runnable_selected and not cells:
+                raise CampaignError(
+                    f"family {fam['name']}: selected {len(runnable_selected)} runnable cell(s) "
+                    "but manifest index resolved 0 executable cells"
+                )
+            total_planned_cells += len(cells)
             for line in describe_plan(fam):
                 log(line)
             if args.dry_run:
@@ -3222,6 +3926,11 @@ def campaign_main(args, host=None, stdout=print):
                     log(f"[{fam['name']}] existing control {v['cell_id']}: {'PASS' if v['ok'] else 'NOT PASSING'} {v['text']}")
                 continue
             prepared_families.append({"fam": fam, "sources": sources, "controls": controls, "cells": cells})
+
+    if explicit_cli_filter and not args.controls_only and total_planned_cells == 0:
+        raise CampaignError(
+            "explicit CLI filter (--phase/--concurrencies) resolved 0 executable cells across selected families"
+        )
 
     if args.dry_run:
         return 0

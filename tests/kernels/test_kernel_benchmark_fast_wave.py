@@ -468,9 +468,16 @@ def test_runner_max_rounds_cap_and_adaptive_ci_width_early_stop(tmp_path):
     assert "early_stopped_rounds" not in rep_aa
     assert len(rep_aa["pairs"]) == 6
 
-    # (d) campaign.classify accepts capped/early-stopped run for fast tier, rejects for full tier.
+    # (d) campaign.classify rejects partial_validation as terminal, and for full_output_round0
+    #     accepts capped/early-stopped run for fast tier while rejecting it for full tier.
     camp_cfg = {"live_window_s": 1800, "retry_statuses": [], "retry_errors": []}
     src_m = {"manifest": m}
+    st_partial = campaign.classify(tmp_path / "clean", src_m, camp_cfg, 1000.0, require_full_rounds=False)
+    assert st_partial["kind"] == "terminal" and st_partial["status"] == "partial_validation" and st_partial["partial"] is True
+    clean_rep_path = tmp_path / "clean" / "report.json"
+    clean_rep = json.loads(clean_rep_path.read_text())
+    clean_rep["validation"] = "full_output_round0"
+    write_json(clean_rep_path, clean_rep)
     assert campaign.classify(tmp_path / "clean", src_m, camp_cfg, 1000.0, require_full_rounds=False)["kind"] == "complete"
     st_full = campaign.classify(tmp_path / "clean", src_m, camp_cfg, 1000.0, require_full_rounds=True)
     assert st_full["kind"] == "stale" and "full tier requires full rounds" in st_full["reason"]
@@ -608,7 +615,7 @@ def test_make_flush_is_cheap_deterministic_and_non_constant():
 def test_consolidated_campaign_tomls_dynamic_repo_root_and_tier_cli():
     camp_dir = BENCH_DIR / "campaigns"
     tomls = sorted(p.name for p in camp_dir.glob("*.toml"))
-    assert tomls == ["gemma4.toml", "glm5.toml", "qwen35.toml", "qwen38.toml", "qwen4_35b.toml"]
+    assert tomls == ["deepseek_v41.toml", "gemma4.toml", "glm5.toml", "inkling2.toml", "qwen35.toml", "qwen38.toml", "qwen4_35b.toml"]
 
     for name in tomls:
         text = (camp_dir / name).read_text()
@@ -877,7 +884,7 @@ def test_attention_leaves_rms_norm_reuse_and_explicit_memory_accounting(tmp_path
         assert hasattr(rms_norm, sym) and not hasattr(adapters, sym)
     for dead_sym in ("MODULES", "bind_moe", "moe_provider_modules"):
         assert not hasattr(adapters, dead_sym)
-    for model in ("qwen35", "gemma4", "qwen38", "glm5"):
+    for model in ("qwen35", "gemma4", "qwen38", "glm5", "inkling2"):
         e = registry.ENTRIES[("rms_norm", model)]
         assert e["prepare"] == "rms_norm:prepare"
         assert e["provider_modules"].startswith("rms_norm:")
@@ -945,9 +952,8 @@ def test_tier_override_isolates_gemma4_and_qwen38_from_full_results_and_cli_dir_
     q38_fast = campaign.load_config(camp_dir / "qwen38.toml", tier="fast")
     assert q38_fast["families"][0]["runs_dir"] != q38_full["families"][0]["runs_dir"]
     assert q38_fast["families"][0]["results_dir"] != q38_full["families"][0]["results_dir"]
-    default_kbench = campaign._resolve_kbench_root()
-    assert q38_fast["families"][0]["runs_dir"].startswith(f"{default_kbench}/qwen38/")
-    assert q38_fast["campaign"]["log_dir"].startswith(f"{default_kbench}/qwen38/")
+    assert q38_fast["families"][0]["runs_dir"].startswith(f"{campaign._resolve_kbench_root()}/qwen38/")
+    assert q38_fast["campaign"]["log_dir"].startswith(f"{campaign._resolve_kbench_root()}/qwen38/")
 
     q35_full_native = campaign.load_config(camp_dir / "qwen35.toml")
     q35_full_same = campaign.load_config(camp_dir / "qwen35.toml", tier="full")
@@ -985,7 +991,7 @@ def test_tier_override_isolates_gemma4_and_qwen38_from_full_results_and_cli_dir_
         assert Path(fam["runs_dir"]).is_relative_to(tmp_path / "custom_runs")
         assert Path(fam["manifests_dir"]).is_relative_to(tmp_path / "custom_manifests")
         assert Path(fam["results_dir"]).is_relative_to(tmp_path / "custom_results")
-        assert not fam["runs_dir"].startswith(f"{default_kbench}/gemma4/runs/")
+        assert not fam["runs_dir"].startswith(f"{campaign._resolve_kbench_root()}/gemma4/runs/")
     # Distinct families remain separated under the custom roots (e.g. moe_infer keeps its leaf subdir name).
     assert len({f["runs_dir"] for f in rebased["families"]}) == len(rebased["families"])
     assert len({f["results_dir"] for f in rebased["families"]}) == len(rebased["families"])
@@ -1002,6 +1008,7 @@ def test_all_registered_entries_generate_valid_fast_manifests_and_qwen35_dry_run
     assert set(registry.ENTRIES) == set(registry.GENERATES)
     assert len(registry.ENTRIES) >= 30
     assert ("rms_norm", "glm5") in registry.ENTRIES
+    assert ("rms_norm", "inkling2") in registry.ENTRIES
     assert ("selected_head", "glm5") in registry.ENTRIES
     for fam, mod in sorted(registry.GENERATES):
         idx = manifests.generate(
@@ -1020,13 +1027,16 @@ def test_all_registered_entries_generate_valid_fast_manifests_and_qwen35_dry_run
     assert not any(m.endswith(("qwen35_fa4_phase.block_info", "qwen35_fa4_phase.role_barrier")) for m in q35_attn_mods)
 
     # Unified qwen35.toml --tier fast dry-runs cleanly on CPU with zero filesystem writes.
+    import re
+
     sandbox_out = tmp_path / "qwen35_fast_sandbox"
     toml_text = (BENCH_DIR / "campaigns" / "qwen35.toml").read_text()
     toml_text = toml_text.replace("${KBENCH_ROOT}/qwen35", str(sandbox_out))
-    for env_name in ("rl_v32", "golden", "liger", "sonicmoe", "deepgemm", "fla", "flashqla", "flashinfer"):
-        toml_text = toml_text.replace(
-            f"${{KBENCH_ROOT}}/{env_name}/bin/python", str(Path(sys.executable).resolve())
-        )
+    toml_text = re.sub(
+        r"\$\{KBENCH_ROOT\}/[^/\"]+/bin/python",
+        str(Path(sys.executable).resolve()),
+        toml_text,
+    )
     sandbox_toml = tmp_path / "qwen35_fast_sandbox.toml"
     sandbox_toml.write_text(toml_text)
 
@@ -1120,6 +1130,7 @@ def test_fast_probe_cli_alias_resumability_and_full_tier_staleness_guard(tmp_pat
         smi=lambda: {0: []},
         run_command=lambda *_a, **_kw: (0, ""),
         revision=lambda _repo: "rev_fast",
+        environ={},
     )
     args = types.SimpleNamespace(
         config=str(toml_path), family=None, gpus="0", dry_run=False, controls_only=False,

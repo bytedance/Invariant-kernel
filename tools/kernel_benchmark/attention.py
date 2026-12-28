@@ -39,7 +39,7 @@ timed body, two elementwise kernels)
 * prefill and training forward: ``flash_attn.cute.interface._flash_attn_fwd`` (flash-attn-4 4.0.0b39, hd256 2CTA SM100), varlen
   ``cu_seqlens`` on the flat token stream, scale 1/16, causal. Paged FA4 is not applicable to the rollout prefill: the hd256 kernel
   needs ``page_size == 128`` and no ``seqused_k`` (``interface.py:893-909``), the Qwen cache has 64-token pages.
-* decode, primary: FlashInfer ``BatchDecodeWithPagedKVCacheWrapper`` (pinned ``uv.lock`` / vLLM 0.32.0 FlashInfer wheel), NHD page-64
+* decode, primary: FlashInfer ``BatchDecodeWithPagedKVCacheWrapper`` (pinned ``uv.lock`` / ``vllm==0.35.0``, ``flashinfer-python==0.7.6.post1``), NHD page-64
   tuple cache, tensor-core path (GQA 8 > 4), ``plan()`` outside, ``run()`` inside.
 * decode, second (informational): FA4 ``_flash_attn_fwd`` with ``page_table`` (page 128, hd256 2CTA paged, no split-KV, one query
   row per head => B x 16 CTA pairs). Possible only because the benchmark requests are equal-length and multiples of 128.

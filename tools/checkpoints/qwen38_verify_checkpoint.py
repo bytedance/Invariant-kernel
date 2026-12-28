@@ -164,6 +164,11 @@ def main() -> int:
             "local_root": str(root),
             "snapshot_bytes": snapshot_bytes,
             "weight_shards": len(shards),
+            "num_hidden_layers": (
+                config.get("text_config", {}).get("num_hidden_layers")
+                if isinstance(config.get("text_config"), dict)
+                else config.get("num_hidden_layers")
+            ),
             "architecture": EXPECTED_ARCHITECTURE,
             "language_model_only": False,
             "ple_layer_ids": [2],

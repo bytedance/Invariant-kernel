@@ -1,6 +1,6 @@
 # Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
 # SPDX-License-Identifier: MIT
-"""RMSNorm benchmark adapters for Qwen3.5, Gemma 4, Qwen3.8, and GLM-5.3 (CPU-only module imports)."""
+"""RMSNorm benchmark adapters for Qwen3.5, Gemma 4, Qwen3.8, GLM-5.3, Inkling-2, and DeepSeek-V4.1 (CPU-only module imports)."""
 from __future__ import annotations
 
 import inspect
@@ -11,6 +11,8 @@ from .contract import case_rows
 
 QWEN35_EPS = 1e-6   # QWEN35_SHAPES eps; the repo's own fallback (transformers/qwen3_5/modeling.py:308)
 GLM5_EPS = 1e-5     # GLM5_RMS_SHAPES eps (config.rms_norm_eps = 1e-5; transformers/glm5/modeling.py:552)
+INKLING2_EPS = 1e-6  # INKLING2_RMS_SHAPES eps (config.text_config.rms_norm_eps = 1e-6)
+DSV41_EPS = 1e-20    # DSV41_RMS_SHAPES eps (spec.rms_norm_eps = 1e-20)
 _NORM = "invariant_kernel.kernels.qwen35.norm_rope"
 _SM100_RMS = "invariant_kernel.kernels.common.rms_norm"
 _HF_NORM = "invariant_kernel.integrations.transformers.qwen3_5.modeling"            # default training backward
@@ -82,6 +84,32 @@ def glm5_rms_provider_modules(provider, case):
     if prov == "glm5_rms":
         return (_SM100_RMS,)
     raise ValueError(f"unknown glm5 RMSNorm provider {provider!r}")
+
+
+def inkling2_rms_provider_modules(provider, case):
+    """Modules whose files must be pinned for Inkling-2-Small standard SM100 RMSNorm."""
+    del case
+    prov = provider.removesuffix("_twice")
+    if prov == "liger_rms":
+        return (_LIGER_RMS,)
+    if prov == "quack_rms":
+        return (_QUACK_RMS,)
+    if prov == "inkling2_rms":
+        return (_SM100_RMS,)
+    raise ValueError(f"unknown inkling2 RMSNorm provider {provider!r}")
+
+
+def dsv41_rms_provider_modules(provider, case):
+    """Modules whose files must be pinned for DeepSeek-V4.1 standard SM100 RMSNorm."""
+    del case
+    prov = provider.removesuffix("_twice")
+    if prov == "liger_rms":
+        return (_LIGER_RMS,)
+    if prov == "quack_rms":
+        return (_QUACK_RMS,)
+    if prov == "dsv41_rms":
+        return (_SM100_RMS,)
+    raise ValueError(f"unknown deepseek_v41 RMSNorm provider {provider!r}")
 
 
 def _bind_quack_rms(mode, modules, inputs, route, *, eps, weight_offset):
@@ -248,12 +276,12 @@ def bind_qwen38_rms(provider, case, modules, inputs, route):
     return run
 
 
-def bind_glm5_rms(provider, case, modules, inputs, route):
-    """Bind GLM-5.3 standard SM100 RMSNorm (widths 6144, 2048, 512; eps=1e-5) vs Liger/QuACK offset=0.0."""
+def _bind_standard_sm100_rms(provider, case, modules, inputs, route, *, eps):
+    """Bind standard (offset=0.0, zero_centered=False) SM100 RMSNorm vs Liger/QuACK."""
     import torch
 
     mode = case["mode"]
-    x, w, dy, eps = inputs["x"], inputs["weight"], inputs.get("dy"), GLM5_EPS
+    x, w, dy = inputs["x"], inputs["weight"], inputs.get("dy")
     if provider == "quack_rms":
         return _bind_quack_rms(mode, modules, inputs, route, eps=eps, weight_offset=0.0)
     wire = (lambda: w) if mode == "F_inference" else (lambda: w.to(torch.bfloat16))
@@ -310,6 +338,23 @@ def bind_glm5_rms(provider, case, modules, inputs, route):
         },
     )
     return run
+
+
+def bind_glm5_rms(provider, case, modules, inputs, route):
+    """Bind GLM-5.3 standard SM100 RMSNorm (widths 6144, 2048, 512; eps=1e-5) vs Liger/QuACK offset=0.0."""
+    return _bind_standard_sm100_rms(provider, case, modules, inputs, route, eps=GLM5_EPS)
+
+
+def bind_inkling2_rms(provider, case, modules, inputs, route):
+    """Bind Inkling-2-Small standard SM100 RMSNorm (width 4608; eps=1e-6) vs Liger/QuACK offset=0.0."""
+    return _bind_standard_sm100_rms(provider, case, modules, inputs, route, eps=INKLING2_EPS)
+
+
+def bind_dsv41_rms(provider, case, modules, inputs, route):
+    """Bind DeepSeek-V4.1 standard SM100 RMSNorm (widths 5120, 1280, 512, 128; eps=1e-20) vs Liger/QuACK offset=0.0."""
+    shape = registry.shapes(registry.entry("rms_norm", "deepseek_v41")).get(case.get("instance"))
+    eps = float(shape.get("eps", DSV41_EPS)) if shape else DSV41_EPS
+    return _bind_standard_sm100_rms(provider, case, modules, inputs, route, eps=eps)
 
 
 def bind_gemma4_rms(provider, case, modules, inputs, route):
@@ -436,11 +481,17 @@ def make_rms_inputs(case, seed):
 
 
 def prepare(manifest, arm, *, provider, repeat, modules, source, copies, rotation_bytes, Prepared):
-    """Shared rotated-copy prepare() for RMSNorm across qwen35, gemma4, qwen38, and glm5."""
+    """Shared rotated-copy prepare() for RMSNorm across qwen35, gemma4, qwen38, glm5, and inkling2."""
     c = manifest["case"]
     model = c.get("model", "qwen35")
     prov = provider.removesuffix("_twice")
-    binder = {"gemma4": bind_gemma4_rms, "qwen38": bind_qwen38_rms, "glm5": bind_glm5_rms}.get(model, bind_rms)
+    binder = {
+        "gemma4": bind_gemma4_rms,
+        "qwen38": bind_qwen38_rms,
+        "glm5": bind_glm5_rms,
+        "inkling2": bind_inkling2_rms,
+        "deepseek_v41": bind_dsv41_rms,
+    }.get(model, bind_rms)
     return prepare_rotated_host_inputs(
         manifest,
         arm,

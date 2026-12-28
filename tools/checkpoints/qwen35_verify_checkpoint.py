@@ -51,8 +51,11 @@ def verify(root, output, metadata_file=None):
             item["sha256"] = item["lfs_sha256"]
         stat = path.stat()
         item["stat"] = dict(size=stat.st_size, mtime_ns=stat.st_mtime_ns, inode=stat.st_ino)
+    text_cfg = config.get("text_config") if isinstance(config.get("text_config"), dict) else config
+    num_hidden_layers = text_cfg.get("num_hidden_layers")
     payload = dict(model=MODEL_ID, revision=REVISION, ok=True, admission=False,
-                   local_root=str(root), files=records, parameter_key_count=len(index["weight_map"]))
+                   local_root=str(root), files=records, parameter_key_count=len(index["weight_map"]),
+                   weight_shards=len(shards), num_hidden_layers=num_hidden_layers)
     write_json(output, payload)
     return payload
 

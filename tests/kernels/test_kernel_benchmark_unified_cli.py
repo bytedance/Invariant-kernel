@@ -185,10 +185,12 @@ def test_scorecard_parses_and_aggregates_cross_model_fast_reports(tmp_path: Path
     assert "| 3/3 (100.0%) | 2/2 | 0 |" in mem_sc
 
 
-def test_fast_concurrencies_256_uniform_across_all_3_models() -> None:
-    assert contract.FAST_CONCURRENCIES == (1, 8, 128, 256)
+def test_fast_concurrencies_512_uniform_across_all_7_models() -> None:
+    expected_16 = (1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 320, 384, 512)
+    assert contract.CONCURRENCIES == expected_16
+    assert contract.FAST_CONCURRENCIES == expected_16
     assert set(contract.FAST_CONCURRENCIES) <= set(contract.CONCURRENCIES)
-    for name in ("qwen35", "gemma4", "qwen38"):
+    for name in ("qwen35", "gemma4", "qwen38", "qwen4_35b", "glm5", "inkling2", "deepseek_v41"):
         cfg = campaign.load_config(REPO_ROOT / "tools/kernel_benchmark/campaigns" / f"{name}.toml", tier="fast")
         full_cfg = campaign.load_config(REPO_ROOT / "tools/kernel_benchmark/campaigns" / f"{name}.toml", tier="full")
         for f_fast, f_full in zip(cfg["families"], full_cfg["families"], strict=True):

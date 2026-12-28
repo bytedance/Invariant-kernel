@@ -1,7 +1,6 @@
 # Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
 # SPDX-License-Identifier: MIT
-# Qwen3.8-Flash-Next kernel benchmark campaign (default tier="full"; pass `--tier fast` for the fast loop).
-# Launch (auto-falls back to `<repo_root>/.venv/bin/python` when `${KBENCH_ROOT}/rl_v32/bin/python` is absent):
+# Qwen3.8-Flash-Next kernel benchmark campaign (default tier="full"; pass `--tier fast` for the fast loop). Launch:
 #   .venv/bin/python -m tools.kernel_benchmark campaign --config tools/kernel_benchmark/campaigns/qwen38.toml [--tier fast|full]
 # Paths are local execution settings, not public requirements. Relative results_dir is under repo_root (auto-resolved from checkout).
 
@@ -32,7 +31,6 @@ fast_max_rounds = 6
 python = "${KBENCH_ROOT}/rl_v32/bin/python"
 imports = ["torch", "triton", "cutlass.cute", "quack.gemm_interface"]
 build = [
-  "cd <invariant-kernel checkout> && bash tools/init_rl_node.sh --step env  # Creates .venv (auto-fallback when ${KBENCH_ROOT}/rl_v32 is absent)",
   "export UV_PROJECT_ENVIRONMENT=${KBENCH_ROOT}/rl_v32 UV_CACHE_DIR=${KBENCH_ROOT}/uv-cache",
   "cd <invariant-kernel checkout> && uv sync --frozen --extra kernels --extra training --extra rollout --extra rl --extra veomni --extra test --no-install-package deep-gemm --python 3.12",
 ]
@@ -41,7 +39,6 @@ build = [
 python = "${KBENCH_ROOT}/rl_v32/bin/python"
 imports = ["torch", "triton", "liger_kernel.ops.rms_norm", "liger_kernel.ops.cross_entropy", "quack.rmsnorm", "quack.cross_entropy"]
 build = [
-  "cd <invariant-kernel checkout> && bash tools/init_rl_node.sh --step env  # Creates .venv (auto-fallback when ${KBENCH_ROOT}/rl_v32 is absent)",
   "export UV_PROJECT_ENVIRONMENT=${KBENCH_ROOT}/rl_v32 UV_CACHE_DIR=${KBENCH_ROOT}/uv-cache",
   "cd <invariant-kernel checkout> && uv sync --frozen --extra kernels --extra training --extra rollout --extra rl --extra veomni --extra test --no-install-package deep-gemm --python 3.12",
 ]
@@ -57,17 +54,13 @@ build = [
 python = "${KBENCH_ROOT}/sonicmoe/bin/python"
 imports = ["torch", "triton", "cutlass.cute", "quack.gemm_interface", "sonicmoe.functional"]
 build = [
-  "export UV_PROJECT_ENVIRONMENT=${KBENCH_ROOT}/sonicmoe UV_CACHE_DIR=${KBENCH_ROOT}/uv-cache",
-  "cd <invariant-kernel checkout> && uv sync --frozen --extra kernels --extra test --no-install-project --no-install-package deep-gemm --no-editable --link-mode copy --python 3.12",
-  "git clone --filter=blob:none https://github.com/Dao-AILab/sonic-moe.git ${KBENCH_ROOT}/sonicmoe-src && git -C ${KBENCH_ROOT}/sonicmoe-src checkout --detach 7396f3e6",
-  "uv pip install --python ${KBENCH_ROOT}/sonicmoe/bin/python --no-build-isolation --no-deps ${KBENCH_ROOT}/sonicmoe-src",
+  "# Optional external SonicMoE baseline venv (Python 3.12 + rl_v32 pins + sonic-moe @ 7396f3e6; isolated from rl_v32 because sonicmoe mutates quack configs on import).",
 ]
 
 [env.fla]
 python = "${KBENCH_ROOT}/rl_v32/bin/python"
 imports = ["torch", "triton", "cutlass.cute", "fla.ops.gated_delta_rule.chunk"]
 build = [
-  "cd <invariant-kernel checkout> && bash tools/init_rl_node.sh --step env  # Creates .venv (auto-fallback when ${KBENCH_ROOT}/rl_v32 is absent)",
   "export UV_PROJECT_ENVIRONMENT=${KBENCH_ROOT}/rl_v32 UV_CACHE_DIR=${KBENCH_ROOT}/uv-cache",
   "cd <invariant-kernel checkout> && uv sync --frozen --extra kernels --extra training --extra rollout --extra rl --extra veomni --extra test --no-install-package deep-gemm --python 3.12",
   "git clone --filter=blob:none https://github.com/fla-org/flash-linear-attention ${KBENCH_ROOT}/fla-source",
@@ -91,7 +84,6 @@ build = [
 python = "${KBENCH_ROOT}/rl_v32/bin/python"
 imports = ["torch", "triton", "cutlass.cute", "flashinfer.decode", "flashinfer.fused_moe"]
 build = [
-  "cd <invariant-kernel checkout> && bash tools/init_rl_node.sh --step env  # Creates .venv (auto-fallback when ${KBENCH_ROOT}/rl_v32 is absent)",
   "export UV_PROJECT_ENVIRONMENT=${KBENCH_ROOT}/rl_v32 UV_CACHE_DIR=${KBENCH_ROOT}/uv-cache",
   "cd <invariant-kernel checkout> && uv sync --frozen --extra kernels --extra training --extra rollout --extra rl --extra veomni --extra test --no-install-package deep-gemm --python 3.12",
 ]
@@ -100,7 +92,7 @@ build = [
 python = "${KBENCH_ROOT}/rl_v32/bin/python"
 imports = ["torch", "triton", "vllm._custom_ops"]
 build = [
-  "bash tools/init_rl_node.sh --step env  # Unified Python 3.12 vLLM 0.32.0 runtime environment (.venv or ${KBENCH_ROOT}/rl_v32).",
+  "bash tools/init_rl_node.sh --help  # Unified Python 3.12 vLLM 0.35.0 runtime environment (${KBENCH_ROOT}/rl_v32; override with --venv/--python or KBENCH_VENV).",
 ]
 
 [[family]]
@@ -114,7 +106,7 @@ baseline = "liger_rms"
 baselines = ["liger_rms", "quack_rms"]
 baseline_name = "Liger-Kernel / Dao-AILab QuACK"
 baseline_package = "liger-kernel"
-concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256]
+concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 320, 384, 512]
 runs_dir = "${KBENCH_ROOT}/qwen38/runs/rms_norm"
 manifests_dir = "${KBENCH_ROOT}/qwen38/manifests/rms_norm"
 results_dir = "results/kernel_benchmark/qwen38/rms_norm"
@@ -134,7 +126,7 @@ baseline_env = "deepgemm"
 baseline = "cublas_linear"
 baseline_name = "cuBLAS"
 baseline_package = "torch"
-concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256]
+concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 320, 384, 512]
 runs_dir = "${KBENCH_ROOT}/qwen38/runs/linear"
 manifests_dir = "${KBENCH_ROOT}/qwen38/manifests/linear"
 results_dir = "results/kernel_benchmark/qwen38/linear"
@@ -154,7 +146,7 @@ baseline_env = "golden"
 baseline = "cublas_linear"
 baseline_name = "cuBLAS"
 baseline_package = "torch"
-concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256]
+concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 320, 384, 512]
 runs_dir = "${KBENCH_ROOT}/qwen38/runs/o_projection"
 manifests_dir = "${KBENCH_ROOT}/qwen38/manifests/o_projection"
 results_dir = "results/kernel_benchmark/qwen38/o_projection"
@@ -172,9 +164,9 @@ enabled = true
 candidate_env = "golden"
 baseline_env = "golden"
 baseline = "quack_hc_norm"
-baseline_name = "Dao-AILab QuACK 0.6.5 (hc_norm) / PyTorch / cuBLAS"
+baseline_name = "Dao-AILab QuACK 0.6.4 (hc_norm) / PyTorch / cuBLAS"
 baseline_package = "quack-kernels"
-concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256]
+concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 320, 384, 512]
 runs_dir = "${KBENCH_ROOT}/qwen38/runs/gated_residual"
 manifests_dir = "${KBENCH_ROOT}/qwen38/manifests/gated_residual"
 results_dir = "results/kernel_benchmark/qwen38/gated_residual"
@@ -195,7 +187,7 @@ baseline = "sonic_moe"
 baseline_name = "SonicMoE 7396f3e6"
 baseline_package = "sonic-moe"
 baselines = ["sonic_moe", "sonic_moe_public"]
-concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256]
+concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 320, 384, 512]
 runs_dir = "${KBENCH_ROOT}/qwen38/runs/moe"
 manifests_dir = "${KBENCH_ROOT}/qwen38/manifests/moe"
 results_dir = "results/kernel_benchmark/qwen38/moe"
@@ -217,7 +209,7 @@ baseline_name = "FlashInfer 0.7.0 TRTLLM BF16 MoE (trtllm_bf16_routed_moe)"
 baseline_package = "flashinfer-python"
 modes = ["F_inference"]
 baselines = ["trtllm_moe"]
-concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256]
+concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 320, 384, 512]
 runs_dir = "${KBENCH_ROOT}/qwen38/runs/moe_infer"
 manifests_dir = "${KBENCH_ROOT}/qwen38/manifests/moe_infer"
 results_dir = "results/kernel_benchmark/qwen38/moe_infer"
@@ -238,7 +230,7 @@ baseline = "fla_gdn"
 baseline_name = "FLA @ebf3a0cf"
 baseline_package = "flash-linear-attention"
 baselines = ["fla_gdn", "vllm_gdn", "flash_qla_gdn"]
-concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256]
+concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 320, 384, 512]
 runs_dir = "${KBENCH_ROOT}/qwen38/runs/gdn"
 manifests_dir = "${KBENCH_ROOT}/qwen38/manifests/gdn"
 results_dir = "results/kernel_benchmark/qwen38/gdn"
@@ -248,6 +240,7 @@ max_output_bytes = 25769803776
 controls = ["aa", "known_2x"]
 controls_first = true
 pythonpath = ["${KBENCH_ROOT}/fla-source"]
+env_vars = { BATCH_INVARIANT_QWEN35_FLA_SOURCE = "${KBENCH_ROOT}/fla-source" }
 
 [[family]]
 name = "qwen38_qsa"
@@ -259,7 +252,7 @@ baseline_env = "flashinfer"
 baseline = "flex_qsa"
 baseline_name = "PyTorch flex_attention (prefill/train) / FlashInfer 0.7.0 (decode)"
 baseline_package = "flashinfer-python"
-concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256]
+concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 320, 384, 512]
 runs_dir = "${KBENCH_ROOT}/qwen38/runs/qsa"
 manifests_dir = "${KBENCH_ROOT}/qwen38/manifests/qsa"
 results_dir = "results/kernel_benchmark/qwen38/qsa"
@@ -280,7 +273,7 @@ baseline = "liger_fused_ce"
 baselines = ["liger_fused_ce", "quack_fused_ce"]
 baseline_name = "Liger-Kernel / Dao-AILab QuACK"
 baseline_package = "liger-kernel"
-concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256]
+concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 320, 384, 512]
 runs_dir = "${KBENCH_ROOT}/qwen38/runs/selected_head"
 manifests_dir = "${KBENCH_ROOT}/qwen38/manifests/selected_head"
 results_dir = "results/kernel_benchmark/qwen38/selected_head"
@@ -299,9 +292,9 @@ candidate_env = "vllm"
 baseline_env = "vllm"
 baseline = "vllm_route"
 baselines = ["vllm_route"]
-baseline_name = "vLLM 0.32.0 topk_softmax"
+baseline_name = "vLLM 0.35.0 topk_softmax"
 baseline_package = "vllm"
-concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256]
+concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 320, 384, 512]
 runs_dir = "${KBENCH_ROOT}/qwen38/runs/moe_route"
 manifests_dir = "${KBENCH_ROOT}/qwen38/manifests/moe_route"
 results_dir = "results/kernel_benchmark/qwen38/moe_route"
@@ -321,7 +314,7 @@ baseline_env = "golden"
 baseline = "torch_qwen38_qk_gate"
 baseline_name = "PyTorch F.rms_norm + partial RoPE-64 + gate split"
 baseline_package = "torch"
-concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256]
+concurrencies = [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 320, 384, 512]
 runs_dir = "${KBENCH_ROOT}/qwen38/runs/rope"
 manifests_dir = "${KBENCH_ROOT}/qwen38/manifests/rope"
 results_dir = "results/kernel_benchmark/qwen38/rope"

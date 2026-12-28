@@ -16,7 +16,7 @@ Regime-accurate frontends matching Qwen3.8's TP4 paged rollout and full-head con
     (zero-carrier SM100 CuTe ``D=256`` backward ``QsaBackwardSm100D256``).
   - Baseline (``flex_qsa``): ``torch.compile(flex_attention)`` (``enable_gqa=True``) + ``out * sigmoid(gate)``.
 * ``pre_indexer`` instance: declared ``not_applicable`` (``qsa_pre_indexer`` and ``torch.ops._C.persistent_topk``
-  require ``vllm==0.32.0`` custom C++ ops outside kbench environments).
+  require ``vllm==0.29.0`` custom C++ ops outside kbench environments).
 
 Importing this module is CPU-only and imports no torch (torch is imported inside functions).
 """
@@ -97,7 +97,7 @@ _NA_TRAIN_INFER = (
 )
 _NA_PRE_INDEXER = (
     "vllm_coupled: QSA pre-indexer compression and initial block top-k call `vllm.models.qwen4_exp.nvidia.ops.qsa_pre_indexer` "
-    "and `torch.ops._C.persistent_topk` (`vllm==0.32.0`, kernels/qwen38/qsa/contiguous.py:866,957), which are not installed "
+    "and `torch.ops._C.persistent_topk` (`vllm==0.29.0`, kernels/qwen38/qsa/contiguous.py:866,957), which are not installed "
     "in standalone kbench interpreters"
 )
 

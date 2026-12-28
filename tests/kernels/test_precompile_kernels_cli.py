@@ -81,8 +81,23 @@ def test_resolve_selected_suites_models_and_filter() -> None:
     glm5_suites = pk.resolve_selected_suites("glm5")
     assert glm5_suites == [("glm5", s) for s in pk.GLM5_SUITES]
 
+    inkling2_suites = pk.resolve_selected_suites("inkling2")
+    assert inkling2_suites == [("inkling2", s) for s in pk.INKLING2_SUITES]
+
+    deepseek_v41_suites = pk.resolve_selected_suites("deepseek_v41")
+    assert deepseek_v41_suites == [("deepseek_v41", s) for s in pk.DEEPSEEK_V41_SUITES]
+
     all_suites = pk.resolve_selected_suites("all")
-    assert all_suites == qwen_suites + gemma_suites + qwen38_suites + qwen4_35b_suites + glm5_suites
+    assert (
+        all_suites
+        == qwen_suites
+        + gemma_suites
+        + qwen38_suites
+        + qwen4_35b_suites
+        + glm5_suites
+        + inkling2_suites
+        + deepseek_v41_suites
+    )
 
     filtered = pk.resolve_selected_suites("qwen35", ["linear", "gdn", "fa4", "veomni_native"])
     assert filtered == [
@@ -957,3 +972,32 @@ def test_precompile_gdn_warms_sm100_causal_conv1d_aot(
     assert res_fwd == {"conv_d": 8192, "fwd_has_bias": [False, True], "bwd_variants": []}
     assert fwd_calls == [(8192, False, "silu"), (8192, True, "silu")]
     assert bwd_calls == []
+
+
+def test_precompile_inkling2_attention_bwd_delegates_exclusively_to_otf(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Wave-1 materialized CuTe bwd was deleted; precompile_inkling2_attention_bwd_cute warms OTF only."""
+    from invariant_kernel.kernels.inkling2 import attention_bwd_cute_sm100 as bwd_mod
+
+    assert not hasattr(bwd_mod, "Inkling2BwdDQSm100")
+    assert not hasattr(bwd_mod, "Inkling2BwdDKVSm100")
+
+    otf_calls: list[tuple[object, bool]] = []
+
+    def _fake_otf(device=None, *, use_aot_cache: bool = True) -> dict[str, int]:
+        otf_calls.append((device, use_aot_cache))
+        return {"bwd_dq_otf": 4, "bwd_dkv_otf": 4, "bwd_drel_proj_reduce": 1}
+
+    monkeypatch.setattr(bwd_mod, "precompile_inkling2_attention_bwd_otf_cute", _fake_otf)
+
+    res = bwd_mod.precompile_inkling2_attention_bwd_cute(include_otf_rel=True, use_aot_cache=False)
+    assert res == {"bwd_dq_otf": 4, "bwd_dkv_otf": 4, "bwd_drel_proj_reduce": 1}
+    assert "bwd_dq" not in res and "bwd_dkv" not in res
+    assert otf_calls == [(None, False)]
+
+    otf_calls.clear()
+    res_no_otf = bwd_mod.precompile_inkling2_attention_bwd_cute(include_otf_rel=False)
+    assert res_no_otf == {}
+    assert otf_calls == []
+

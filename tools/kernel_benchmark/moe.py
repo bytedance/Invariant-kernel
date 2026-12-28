@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Qwen3.5 routed-MoE family: deterministic inputs/routing and the three arm adapters.
 
-Family boundary (MoE contract section 1a): FIXED expert ids + route weights
+Family boundary (contract draft, docs/implementation/moe.md section 1a): FIXED expert ids + route weights
 (identical bytes in both arms) -> routed output. Included: assignment/permute metadata, W13 + SwiGLU, W2, route
 weighting, combine. Excluded: the router and the shared expert. Every `torch.empty` an arm performs per call stays
 inside the timed body (contract O3).

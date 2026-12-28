@@ -55,7 +55,9 @@
             "gemma4",
             "qwen38",
             "qwen4_35b",
-            "glm5"
+            "glm5",
+            "inkling2",
+            "deepseek_v41"
           ]
         },
         "family": {
@@ -74,7 +76,11 @@
             "attention",
             "o_projection",
             "gated_residual",
-            "qsa"
+            "qsa",
+            "sparse_mqa",
+            "indexer",
+            "mhc",
+            "engram"
           ]
         },
         "phase": {
@@ -268,7 +274,34 @@
                 "qwen4_35b_moe",
                 "qwen4_35b_moe_twice",
                 "qwen4_35b_linear",
-                "qwen4_35b_linear_twice"
+                "qwen4_35b_linear_twice",
+                "inkling2_rms",
+                "inkling2_rms_twice",
+                "dsv41_rms",
+                "dsv41_rms_twice",
+                "dsv41_selected_head",
+                "dsv41_selected_head_twice",
+                "dsv41_sparse_mqa",
+                "dsv41_sparse_mqa_twice",
+                "veomni_tilelang_sparse_mqa",
+                "dsv41_indexer",
+                "dsv41_indexer_twice",
+                "veomni_tilelang_indexer",
+                "dsv41_mhc",
+                "dsv41_mhc_twice",
+                "veomni_triton_mhc",
+                "dsv41_engram",
+                "dsv41_engram_twice",
+                "torch_dsv41_engram",
+                "dsv41_rope",
+                "dsv41_rope_twice",
+                "torch_dsv41_rope",
+                "dsv41_route",
+                "dsv41_route_twice",
+                "torch_dsv41_route",
+                "dsv41_fp8_moe",
+                "dsv41_fp8_moe_twice",
+                "dsv41_fp8_moe_unclamped"
               ]
             },
             "revision": {
@@ -415,7 +448,34 @@
                 "qwen4_35b_moe",
                 "qwen4_35b_moe_twice",
                 "qwen4_35b_linear",
-                "qwen4_35b_linear_twice"
+                "qwen4_35b_linear_twice",
+                "inkling2_rms",
+                "inkling2_rms_twice",
+                "dsv41_rms",
+                "dsv41_rms_twice",
+                "dsv41_selected_head",
+                "dsv41_selected_head_twice",
+                "dsv41_sparse_mqa",
+                "dsv41_sparse_mqa_twice",
+                "veomni_tilelang_sparse_mqa",
+                "dsv41_indexer",
+                "dsv41_indexer_twice",
+                "veomni_tilelang_indexer",
+                "dsv41_mhc",
+                "dsv41_mhc_twice",
+                "veomni_triton_mhc",
+                "dsv41_engram",
+                "dsv41_engram_twice",
+                "torch_dsv41_engram",
+                "dsv41_rope",
+                "dsv41_rope_twice",
+                "torch_dsv41_rope",
+                "dsv41_route",
+                "dsv41_route_twice",
+                "torch_dsv41_route",
+                "dsv41_fp8_moe",
+                "dsv41_fp8_moe_twice",
+                "dsv41_fp8_moe_unclamped"
               ]
             },
             "revision": {
