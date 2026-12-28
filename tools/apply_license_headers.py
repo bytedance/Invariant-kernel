@@ -27,7 +27,7 @@ from datetime import date
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-SOURCE_DIRS = ("src", "tools", "tests", "experiments", "entry", "configs", "provenance")
+SOURCE_DIRS = ("src", "tools", "tests", "experiments", "entry", "configs", "provenance", ".agents")
 SUFFIX_COMMENT = {
     ".py": "#",
     ".sh": "#",

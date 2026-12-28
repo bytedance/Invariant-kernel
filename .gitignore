@@ -24,6 +24,12 @@ experiments/*
 !experiments/2026-11-24_qwen35_35b_mmr1_rl_100step/
 !experiments/2026-12-08_five_model_release_closeout/
 experiments/2026-12-08_five_model_release_closeout/raw/
+!experiments/2026-12-08_inkling2_small_wave2_otf_sft_and_geo3k_rl/
+experiments/2026-12-08_inkling2_small_wave2_otf_sft_and_geo3k_rl/raw/
+!experiments/2026-12-23_deepseek_v41_onboarding/
+experiments/2026-12-23_deepseek_v41_onboarding/raw/
+!experiments/2026-12-27_v020_full_7model_qualification/
+experiments/2026-12-27_v020_full_7model_qualification/raw/
 
 # Secrets, credentials, and environment files
 .env

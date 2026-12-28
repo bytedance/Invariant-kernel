@@ -1,24 +1,22 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: Invariant Kernel Contributors <noreply@github.com>
-Date: Sat, 21 Nov 2026 01:30:00 +0800
-Subject: [PATCH] Add Gemma4 plugin compatibility seams
+From: Batch-Invariant RL contributors <opensource@example.invalid>
+Date: Sun, 06 Dec 2026 05:35:00 +0000
+Subject: [PATCH] Add Gemma4 plugin compatibility seams (rebased for vLLM 0.35.0)
 
 ---
- vllm/compilation/backends.py            | 36 ++++++++++++++++++++++++++++++---
- vllm/compilation/compiler_interface.py  | 29 +++++++++++++++++++++++++-
- vllm/model_executor/models/gemma4.py    | 13 ++++++++----
- vllm/model_executor/models/gemma4_mm.py |  4 +++-
- vllm/multimodal/processing/context.py   | 14 ++++++++++++-
- vllm/v1/sample/ops/topk_topp_sampler.py | 21 +++++++++++++++++--
- vllm/v1/sample/sampler.py               | 14 +++++++++++++
- vllm/v1/worker/gpu/sample/logprob.py    | 14 +++++++++++++
- 8 files changed, 133 insertions(+), 12 deletions(-)
+ vllm/compilation/backends.py            | 45 +++++++++++++++++++++++++++++----
+ vllm/compilation/compiler_interface.py  | 36 ++++++++++++++++++++++----
+ vllm/model_executor/models/gemma4.py    | 13 +++++++---
+ vllm/model_executor/models/gemma4_mm.py |  4 ++-
+ vllm/multimodal/processing/context.py   | 12 +++++++++
+ vllm/v1/worker/gpu/sample/logprob.py    | 16 ++++++++++++
+ 6 files changed, 111 insertions(+), 15 deletions(-)
 
 diff --git a/vllm/compilation/backends.py b/vllm/compilation/backends.py
-index 434c1af..5abe3b2 100644
+index e9e4ed5..bdb8166 100644
 --- a/vllm/compilation/backends.py
 +++ b/vllm/compilation/backends.py
-@@ -43,6 +43,8 @@ from .compiler_interface import (
+@@ -46,6 +46,8 @@ from .compiler_interface import (
      InductorAdaptor,
      InductorStandaloneAdaptor,
      is_compile_cache_enabled,
@@ -27,7 +25,7 @@ index 434c1af..5abe3b2 100644
  )
  from .counter import compilation_counter
  from .partition_rules import (
-@@ -250,9 +252,19 @@ class CompilerManager:
+@@ -226,9 +228,19 @@ class CompilerManager:
              # This should cause the correct cache to be generated again.
              return None
  
@@ -50,17 +48,18 @@ index 434c1af..5abe3b2 100644
          self.loaded_artifacts[cache_key] = compiled_graph
          logger.debug(
              "Directly load the %s-th graph for compile range %sfrom %s via handle %s",
-@@ -285,6 +297,24 @@ class CompilerManager:
+@@ -261,8 +273,31 @@ class CompilerManager:
          compiled_graph = None
          handle = None
  
+-        # try to load from the cache
+-        compiled_graph = self.load(graph, example_inputs, graph_index, compile_range)
 +        # Prepare the same Inductor/Functorch settings before both standalone
 +        # artifact loading and compilation.  Torch normally selects its
 +        # eager-compatible libdevice only after entering the later compile
 +        # config context, which is too late for the first split graph.
 +        if isinstance(self.compiler, InductorStandaloneAdaptor):
 +            set_inductor_config(dict(additional_inductor_config), compile_range)
-+            set_functorch_config()
 +            from torch._inductor.runtime.compile_tasks import (
 +                _set_triton_libdevice_path_impl,
 +            )
@@ -71,30 +70,43 @@ index 434c1af..5abe3b2 100644
 +                "eager_numerics.use_pytorch_libdevice", False
 +            ):
 +                _set_triton_libdevice_path_impl()
-+
-         # try to load from the cache
-         compiled_graph = self.load(graph, example_inputs, graph_index, compile_range)
++            with set_functorch_config(self.compiler.use_aot_compile):
++                compiled_graph = self.load(
++                    graph, example_inputs, graph_index, compile_range
++                )
++        else:
++            # try to load from the cache
++            compiled_graph = self.load(
++                graph, example_inputs, graph_index, compile_range
++            )
          if compiled_graph is not None:
+             if graph_index == num_graphs - 1:
+                 # after loading the last graph for this shape, record the time.
 diff --git a/vllm/compilation/compiler_interface.py b/vllm/compilation/compiler_interface.py
-index a297b0e..e279832 100644
+index 2016e00..801824e 100644
 --- a/vllm/compilation/compiler_interface.py
 +++ b/vllm/compilation/compiler_interface.py
-@@ -260,7 +260,10 @@ class InductorStandaloneAdaptor(CompilerInterface):
-         self.save_format = save_format
+@@ -237,16 +237,31 @@ class InductorStandaloneAdaptor(CompilerInterface):
+         self.use_aot_compile = use_aot_compile
  
-     def compute_hash(self, vllm_config: VllmConfig) -> str:
--        factors = get_inductor_factors()
+     def compile_factors(self, vllm_config: VllmConfig) -> CompileFactors:
+-        return {"inductor": get_inductor_factors(self.use_aot_compile)}
 +        # The standalone cache contains nested Torch artifacts whose load
 +        # lifecycle is not represented by Torch's own configuration factors.
 +        # Version that lifecycle explicitly when its isolation contract changes.
-+        factors = [*get_inductor_factors(), "standalone-cache-scope-v2"]
-         hash_str: str = safe_hash(
-             str(factors).encode(), usedforsecurity=False
-         ).hexdigest()[:10]
-@@ -270,6 +273,19 @@ class InductorStandaloneAdaptor(CompilerInterface):
++        return {
++            "inductor": get_inductor_factors(self.use_aot_compile),
++            "standalone_cache_scope": "standalone-cache-scope-v2",
++        }
+ 
+     def initialize_cache(
          self, cache_dir: str, disable_cache: bool = False, prefix: str = ""
      ) -> None:
          self.cache_dir = cache_dir
+-        if not self.use_aot_compile and not disable_cache:
+-            initialize_inductor_cache(
+-                cache_dir[: -len(prefix)] if prefix else cache_dir
+-            )
 +        self.base_cache_dir = cache_dir[: -len(prefix)] if prefix else cache_dir
 +        if disable_cache:
 +            return
@@ -111,7 +123,7 @@ index a297b0e..e279832 100644
  
      def compile(
          self,
-@@ -391,6 +407,17 @@ class InductorStandaloneAdaptor(CompilerInterface):
+@@ -349,6 +364,17 @@ class InductorStandaloneAdaptor(CompilerInterface):
              return len(cache_info.aot_autograd_artifacts) == 1
  
          if is_compile_cache_enabled(compiler_config):
@@ -119,7 +131,7 @@ index a297b0e..e279832 100644
 +            if artifact_payload is not None:
 +                artifact_info = artifact_payload[1]
 +                aot_keys = artifact_info.aot_autograd_artifacts
-+                # Torch 2.13 can record the same AOT artifact twice when a
++                # Torch 2.13/2.14 can record the same AOT artifact twice when a
 +                # compiled graph contains opaque custom operators.  The
 +                # serialized payload still has one unique outer graph.  Only
 +                # collapse byte-identical keys; distinct nested graphs remain
@@ -130,10 +142,10 @@ index a297b0e..e279832 100644
                  raise RuntimeError(
                      "The compiled artifact is not serializable. This usually means "
 diff --git a/vllm/model_executor/models/gemma4.py b/vllm/model_executor/models/gemma4.py
-index d1498f1..6b1a634 100644
+index aa2439d..5502536 100644
 --- a/vllm/model_executor/models/gemma4.py
 +++ b/vllm/model_executor/models/gemma4.py
-@@ -35,6 +35,7 @@ from vllm.distributed import (
+@@ -37,6 +37,7 @@ from vllm.distributed import (
  )
  from vllm.forward_context import get_forward_context
  from vllm.logger import init_logger
@@ -141,7 +153,7 @@ index d1498f1..6b1a634 100644
  from vllm.model_executor.layers.activation import get_act_and_mul_fn
  from vllm.model_executor.layers.attention import Attention
  from vllm.model_executor.layers.fused_moe import (
-@@ -253,7 +254,8 @@ def _get_text_config(config):
+@@ -302,7 +303,8 @@ def _get_text_config(config):
      return config
  
  
@@ -151,7 +163,7 @@ index d1498f1..6b1a634 100644
      def __init__(
          self,
          hidden_size: int,
-@@ -286,7 +288,8 @@ class Gemma4MLP(nn.Module):
+@@ -335,7 +337,8 @@ class Gemma4MLP(nn.Module):
          return x
  
  
@@ -161,7 +173,7 @@ index d1498f1..6b1a634 100644
      """Router for Gemma4 MoE that preprocesses input before projection.
  
      Applies RMSNorm (no learned weight), root_size scaling
-@@ -362,7 +365,8 @@ class Gemma4Router(nn.Module):
+@@ -419,7 +422,8 @@ class Gemma4Router(nn.Module):
          return router_logits
  
  
@@ -171,7 +183,7 @@ index d1498f1..6b1a634 100644
      def __init__(
          self,
          config,
-@@ -557,7 +561,8 @@ class Gemma4Attention(nn.Module):
+@@ -617,7 +621,8 @@ class Gemma4Attention(nn.Module):
          return output
  
  
@@ -182,18 +194,18 @@ index d1498f1..6b1a634 100644
          self,
          config,
 diff --git a/vllm/model_executor/models/gemma4_mm.py b/vllm/model_executor/models/gemma4_mm.py
-index 204db6c..83403ff 100644
+index f28a551..2d524e7 100644
 --- a/vllm/model_executor/models/gemma4_mm.py
 +++ b/vllm/model_executor/models/gemma4_mm.py
-@@ -39,6 +39,7 @@ from vllm.config.model import get_served_model_name
- from vllm.config.multimodal import MultiModalDummyOptions, VideoDummyOptions
+@@ -49,6 +49,7 @@ from vllm.distributed import (
+ )
  from vllm.inputs import MultiModalDataDict
  from vllm.logger import init_logger
 +from vllm.model_executor.custom_op import PluggableLayer
+ from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
  from vllm.model_executor.layers.layernorm import RMSNorm
  from vllm.model_executor.layers.linear import ReplicatedLinear
- from vllm.model_executor.models.gemma3n_mm import batch_audio_features
-@@ -1010,8 +1011,9 @@ class Gemma4MultimodalEmbedder(nn.Module):
+@@ -1186,8 +1187,9 @@ class Gemma4MultimodalEmbedder(nn.Module):
      info=Gemma4ProcessingInfo,
      dummy_inputs=Gemma4DummyInputsBuilder,
  )
@@ -205,19 +217,10 @@ index 204db6c..83403ff 100644
      SupportsQuant,
      SupportsPP,
 diff --git a/vllm/multimodal/processing/context.py b/vllm/multimodal/processing/context.py
-index 46adcd7..d978650 100644
+index 28d0210..1d388c2 100644
 --- a/vllm/multimodal/processing/context.py
 +++ b/vllm/multimodal/processing/context.py
-@@ -1,7 +1,7 @@
- # SPDX-License-Identifier: Apache-2.0
- # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
- import time
--from collections.abc import Callable, Mapping
-+from collections.abc import Callable, Collection, Mapping
- from contextlib import contextmanager
- from dataclasses import dataclass, field
- from functools import cached_property
-@@ -404,6 +404,8 @@ class InputProcessingContext:
+@@ -490,6 +490,8 @@ class InputProcessingContext:
          hf_processor: Callable[..., BatchFeature] | ProcessorMixin,
          data: Mapping[str, object],
          kwargs: Mapping[str, object] = {},
@@ -226,7 +229,7 @@ index 46adcd7..d978650 100644
      ) -> BatchFeature:
          """Call `hf_processor` on the prompt `data`
          (text, image, audio...) with configurable options `kwargs`.
-@@ -435,6 +437,16 @@ class InputProcessingContext:
+@@ -524,6 +526,16 @@ class InputProcessingContext:
  
          if isinstance(output, BatchFeature):
              output_ = self._postprocess_output(output.data)
@@ -243,97 +246,19 @@ index 46adcd7..d978650 100644
              return BatchFeature(output_)  # type: ignore
  
          logger.warning_once(
-diff --git a/vllm/v1/sample/ops/topk_topp_sampler.py b/vllm/v1/sample/ops/topk_topp_sampler.py
-index daa94eb..894290e 100644
---- a/vllm/v1/sample/ops/topk_topp_sampler.py
-+++ b/vllm/v1/sample/ops/topk_topp_sampler.py
-@@ -24,6 +24,23 @@ if HAS_TRITON:
- logger = init_logger(__name__)
- 
- 
-+def _compute_processed_logprobs(logits: torch.Tensor) -> torch.Tensor:
-+    if (
-+        envs.VLLM_BATCH_INVARIANT
-+        and logits.is_cuda
-+        and logits.shape[-1] == 262144
-+        and logits.dtype in (torch.bfloat16, torch.float32)
-+    ):
-+        from invariant_kernel.integrations.vllm.contract import (
-+            is_exact_gemma4_candidate_active,
-+        )
-+        from invariant_kernel.kernels.gemma4.head.log_softmax import gemma4_log_softmax
-+
-+        if is_exact_gemma4_candidate_active():
-+            return gemma4_log_softmax(logits.float(), dim=-1)
-+    return logits.log_softmax(dim=-1, dtype=torch.float32)
-+
-+
- def register_top_k_top_p_warmups() -> None:
-     """Register every native accelerator sampling kernel used at runtime."""
-     if HAS_TRITON and not current_platform.is_cpu():
-@@ -276,7 +293,7 @@ class TopKTopPSampler(nn.Module):
-         if self.logprobs_mode == "processed_logits":
-             logits_to_return = logits
-         elif self.logprobs_mode == "processed_logprobs":
--            logits_to_return = logits.log_softmax(dim=-1, dtype=torch.float32)
-+            logits_to_return = _compute_processed_logprobs(logits)
-         probs = logits.softmax(dim=-1, dtype=torch.float32)
-         return (
-             random_sample(probs, generators, self.use_fp64_gumbel),
-@@ -330,7 +347,7 @@ class TopKTopPSampler(nn.Module):
-         if self.logprobs_mode == "processed_logits":
-             logits_to_return = logits
-         elif self.logprobs_mode == "processed_logprobs":
--            logits_to_return = logits.log_softmax(dim=-1, dtype=torch.float32)
-+            logits_to_return = _compute_processed_logprobs(logits)
- 
-         if self.use_fp64_gumbel:
-             probs = logits.softmax(dim=-1, dtype=torch.float32)
-diff --git a/vllm/v1/sample/sampler.py b/vllm/v1/sample/sampler.py
-index d19f65f..d68e5fb 100644
---- a/vllm/v1/sample/sampler.py
-+++ b/vllm/v1/sample/sampler.py
-@@ -5,6 +5,7 @@
- import torch
- import torch.nn as nn
- 
-+from vllm import envs
- from vllm.config.model import LogprobsMode
- from vllm.platforms import current_platform
- from vllm.utils.gpu_sync_debug import gpu_sync_allowed
-@@ -306,6 +307,19 @@ class Sampler(nn.Module):
- 
-     @staticmethod
-     def compute_logprobs(logits: torch.Tensor) -> torch.Tensor:
-+        if (
-+            envs.VLLM_BATCH_INVARIANT
-+            and logits.is_cuda
-+            and logits.shape[-1] == 262144
-+            and logits.dtype in (torch.bfloat16, torch.float32)
-+        ):
-+            from invariant_kernel.integrations.vllm.contract import (
-+                is_exact_gemma4_candidate_active,
-+            )
-+            from invariant_kernel.kernels.gemma4.head.log_softmax import gemma4_log_softmax
-+
-+            if is_exact_gemma4_candidate_active():
-+                return gemma4_log_softmax(logits.float(), dim=-1)
-         return logits.log_softmax(dim=-1, dtype=torch.float32)
- 
-     @staticmethod
 diff --git a/vllm/v1/worker/gpu/sample/logprob.py b/vllm/v1/worker/gpu/sample/logprob.py
-index f78db95..7cdbd11 100644
+index c12971e..ca870c2 100644
 --- a/vllm/v1/worker/gpu/sample/logprob.py
 +++ b/vllm/v1/worker/gpu/sample/logprob.py
-@@ -4,6 +4,7 @@
- import numpy as np
+@@ -5,6 +5,7 @@ import numpy as np
  import torch
+ import torch.nn.functional as F
  
 +from vllm import envs
  from vllm.sampling_params import MAX_LOGPROB_TOKEN_IDS, SamplingParams
  from vllm.triton_utils import tl, triton
  from vllm.v1.outputs import LogprobsTensors
-@@ -90,6 +91,19 @@ def compute_token_logprobs(
+@@ -91,6 +92,21 @@ def compute_token_logprobs(
      batch_size, vocab_size = logits.shape
      token_ids = token_ids.to(torch.int64)
      num_logprobs = token_ids.shape[1]
@@ -346,7 +271,9 @@ index f78db95..7cdbd11 100644
 +        from invariant_kernel.integrations.vllm.contract import (
 +            is_exact_gemma4_candidate_active,
 +        )
-+        from invariant_kernel.kernels.gemma4.head.log_softmax import gemma4_log_softmax
++        from invariant_kernel.kernels.gemma4.head.log_softmax import (
++            gemma4_log_softmax,
++        )
 +
 +        if is_exact_gemma4_candidate_active():
 +            return gemma4_log_softmax(logits.float(), dim=-1).gather(1, token_ids)

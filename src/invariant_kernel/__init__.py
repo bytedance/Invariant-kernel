@@ -1,7 +1,7 @@
 # Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
 # SPDX-License-Identifier: MIT
 
-"""Public package for bitwise train-rollout invariant RL, training, and inference across Gemma 4, Qwen3.5, Qwen3.8, Qwen4-35B-A3B, and GLM-5.3.
+"""Public package for bitwise train-rollout invariant RL, training, and inference across Gemma 4, Qwen3.5, Qwen3.8, Qwen4-35B-A3B, GLM-5.3, Inkling-2-Small, and DeepSeek-V4.1-Flash.
 
 Importing :mod:`invariant_kernel` is pure-Python and zero-CUDA/zero-Torch:
 framework drop-in helpers (:mod:`invariant_kernel.vllm`,
@@ -25,7 +25,7 @@ from .integrations.vllm.qwen3_5.moe_fusion import (
     fuse_qwen35_moe_add_norm as _qwen35_moe_add_norm_pass,
 )
 
-__version__ = "0.1.0a0"
+__version__ = "0.2.0"
 
 # Full dotted module literals ensure static runtime-reachability contracts see
 # every public subpackage/facade from the root package entrypoint.

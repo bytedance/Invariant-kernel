@@ -1,6 +1,4 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: Invariant Kernel Contributors <noreply@github.com>
-Date: Wed, 2 Sep 2026 11:42:25 +0800
+From: Batch-Invariant RL contributors
 Subject: [PATCH] Load the source-local stub generator without a scripts import
 
 VeRL installs a regular top-level scripts package, which shadows DeepGEMM's

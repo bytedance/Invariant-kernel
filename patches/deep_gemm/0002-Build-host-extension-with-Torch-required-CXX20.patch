@@ -1,6 +1,4 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: Invariant Kernel Contributors <noreply@github.com>
-Date: Wed, 2 Sep 2026 11:42:25 +0800
+From: Batch-Invariant RL contributors
 Subject: [PATCH] Build host extension with the C++20 required by pinned Torch
 
 Torch 2.13 headers reject C++17. This changes the host-extension language

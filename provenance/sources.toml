@@ -3,9 +3,10 @@
 
 schema_version = 1
 
-# Shared SM100 (B200) upstream & package provenance across all five supported
+# Shared SM100 (B200) upstream & package provenance across all seven supported
 # model families (Qwen/Qwen3.5-35B-A3B, google/gemma-4-26B-A4B-it,
-# Qwen/Qwen3.8-Flash-Next, Qwen/Qwen4-35B-A3B, and zai-org/GLM-5.3-BF16).
+# Qwen/Qwen3.8-Flash-Next, Qwen/Qwen4-35B-A3B, zai-org/GLM-5.3-BF16,
+# thinkingmachines/Inkling-2-Small-MXFP8, and deepseek-ai/DeepSeek-V4.1-Flash-1214).
 # Per-model Hugging Face checkpoint revisions and shard SHA-256 pins are
 # enforced by tools/prepare_rl_assets.py and tools/checkpoints/*_verify_checkpoint.py;
 # [target] retains the full-file SHA-256 receipt for google/gemma-4-26B-A4B-it.
@@ -30,18 +31,18 @@ rollout_tp = 1
 
 [upstream.vllm]
 repository = "https://github.com/vllm-project/vllm.git"
-version = "0.32.0"
-revision = "5df63a7203cdb9328d824a27b682e77c7b9928be"
+version = "0.35.0"
+revision = "4cc0dd4cb95e7cbe783e2532778520cfda95b914"
 
 [upstream.verl]
 repository = "https://github.com/verl-project/verl.git"
-version = "0.9.1"
-revision = "1876b06d0a3e4e71e06230be10af14492ca8a75b"
+version = "0.10.0"
+revision = "769b3e600203af5257caad7b7cdb4588b75e4e2e"
 
 [upstream.transformers]
 repository = "https://github.com/huggingface/transformers.git"
-version = "5.19.0"
-revision = "c4c4605f961877852b89b97478536bb3a26b6fd1"
+version = "5.27.1"
+revision = "7c10499824af65dad91c0f7e0122ab6282d5994c"
 
 [upstream.deep_gemm]
 repository = "https://github.com/deepseek-ai/DeepGEMM.git"
@@ -49,24 +50,25 @@ revision = "559d79fb6994a58b8a15b4b93bf13ccc16edf247"
 
 [upstream.veomni]
 repository = "https://github.com/ByteDance-Seed/VeOmni.git"
-version = "0.1.12"
-revision = "3660a3249d6796d1e7577b424198b059c5cbc69d"
+version = "0.1.15"
+revision = "abfbaa4e00b92af8712e622de4cdc423daed1914"
 
 [environment]
 python = ">=3.12,<3.13"
-torch = "2.13.0"
-triton = "3.7.1"
-cutlass_dsl = "4.7.1"
+torch = "2.14.0"
+triton = "3.8.0"
+cutlass_dsl = "4.8.0"
 quack_kernels = "0.6.5"
 flash_attn_4 = "4.0.0b39"
-flashinfer = "0.7.0.post1"
+flashinfer = "0.7.6.post1"
+humming_kernels = "0.1.20"
 ray = "2.55.1"
 accelerate = "1.14.0"
 pyarrow = "20.0.0"
 transferqueue = "0.1.12"
 liger_kernel = "0.8.5"
 deep_gemm_revision = "559d79fb6994a58b8a15b4b93bf13ccc16edf247"
-veomni_revision = "3660a3249d6796d1e7577b424198b059c5cbc69d"
+veomni_revision = "abfbaa4e00b92af8712e622de4cdc423daed1914"
 
 [exclusions]
 packed_qkv = true

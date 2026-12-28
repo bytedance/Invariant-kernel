@@ -5,8 +5,8 @@ This directory is an ordered patch series against the exact DeepGEMM revision
 `../../provenance/sources.toml`.
 
 - `0002-Build-host-extension-with-Torch-required-CXX20.patch` selects C++20 for
-  the host extension, as required by the pinned Torch 2.13 headers. It does not
-  change device source or JIT compiler flags. Bootstrap skips the pristine
+  the host extension, as required by the pinned Torch 2.14.0 headers. It does
+  not change device source or JIT compiler flags. Bootstrap skips the pristine
   upstream DeepGEMM build and installs the patched source build after resolving
   the frozen dependencies.
 - `0003-Load-build-helper-by-source-path.patch` loads the source-local stub
