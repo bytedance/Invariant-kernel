@@ -115,6 +115,7 @@ tests/trainer/test_deepseek_v41_fp8_ep.py	SM100 CUDA required
 tests/trainer/test_deepseek_v41_fp8_ep.py	optional dependency 'transformers' is not installed
 tests/trainer/test_deepseek_v41_veomni_invariant.py	SM100 CUDA required
 tests/trainer/test_deepseek_v41_veomni_invariant.py	optional dependency 'transformers' is not installed
+tests/trainer/test_fsdp2_cpu_offload_opt.py	AVX-512 CPU offload library unavailable on this CPU
 tests/trainer/test_fsdp2_cpu_offload_opt.py	optional dependency 'transformers' is not installed
 tests/trainer/test_fsdp2_cpu_offload_opt.py	optional dependency 'veomni' is not installed
 tests/trainer/test_fsdp2_cpu_offload_opt.py	optional dependency 'verl' is not installed
