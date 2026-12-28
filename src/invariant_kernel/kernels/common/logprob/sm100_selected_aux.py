@@ -81,22 +81,23 @@ def _sm100_tile_exp_sum_aux_kernel(
         temp = tl.load(temps_ptr + row).to(tl.float32)
     for k in tl.static_range(TILES_PER_CTA):
         tile = tile_base + k
-        if MAX_CONTIGUOUS_4:
-            cols = tl.max_contiguous(tile * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE), 4)
-        else:
-            cols = tile * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-        in_bounds = cols < vocab_size
-        logits = tl.load(row_ptr + cols, mask=in_bounds, other=0.0).to(tl.float32)
-        if TEMPERED:
-            logits = tl.div_rn(logits, temp)
-        shifted = logits - max_val
-        e = tl.where(in_bounds, tl.exp(shifted), 0.0)
-        slot = tile * nr_i64 + row
-        tl.store(partial_sum_t_ptr + slot, tl.sum(e, 0))
-        # e == 0 covers padding lanes and -inf logits, where e * shifted would be 0 * -inf.
-        tl.store(partial_ent_t_ptr + slot, tl.sum(tl.where(e > 0.0, e * shifted, 0.0), 0))
-        if WITH_SUM_PI_SQUARED:
-            tl.store(partial_sq_t_ptr + slot, tl.sum(e * e, 0))
+        if tile.to(tl.int64) * BLOCK_SIZE < vocab_size:
+            if MAX_CONTIGUOUS_4:
+                cols = tl.max_contiguous(tile * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE), 4)
+            else:
+                cols = tile * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+            in_bounds = cols < vocab_size
+            logits = tl.load(row_ptr + cols, mask=in_bounds, other=0.0).to(tl.float32)
+            if TEMPERED:
+                logits = tl.div_rn(logits, temp)
+            shifted = logits - max_val
+            e = tl.where(in_bounds, tl.exp(shifted), 0.0)
+            slot = tile * nr_i64 + row
+            tl.store(partial_sum_t_ptr + slot, tl.sum(e, 0))
+            # e == 0 covers padding lanes and -inf logits, where e * shifted would be 0 * -inf.
+            tl.store(partial_ent_t_ptr + slot, tl.sum(tl.where(e > 0.0, e * shifted, 0.0), 0))
+            if WITH_SUM_PI_SQUARED:
+                tl.store(partial_sq_t_ptr + slot, tl.sum(e * e, 0))
 
 
 @triton.jit(do_not_specialize=["num_rows"])
@@ -336,8 +337,8 @@ def _vjp_write_grad_aux_kernel(
 
 
 def _split_geometry(vocab_size: int, num_rows: int, split_max_rows: int):
-    # Read through the module so both launchers always share one split-tile table.
-    split_cfg = _selected._SPLIT_TILE_CONFIGS.get(vocab_size)
+    # Read through the module so both launchers always share one split-tile resolver.
+    split_cfg = _selected._resolve_split_tile_cfg(vocab_size)
     if split_cfg is None or num_rows > split_max_rows:
         return None
     num_tiles, small_grid_y, small_tpc, small_pow2, large_grid_y, large_tpc, large_pow2 = split_cfg

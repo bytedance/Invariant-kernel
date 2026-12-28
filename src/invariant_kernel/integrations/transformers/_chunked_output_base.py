@@ -360,6 +360,29 @@ class FusedSelectedHeadSpec:
     linear_with_rowmax_into: Callable[..., Any] | None = None
 
 
+def _canonical_head_gemm_m(
+    n: int,
+    *,
+    total_rows: int,
+    chunk_size: int,
+    is_cuda: bool,
+) -> int:
+    """Snap CUDA LM-head chunk ``M`` to a tiny canonical set (eliminating DeepGEMM BLOCK_M JIT).
+
+    Preserves ``plan_head_chunks`` small-tail absorption while mapping every dynamic-``T``
+    chunk (both non-absorbed tails ``n < chunk_size`` and absorbed tails ``chunk_size < n <=
+    chunk_size + chunk_size // 4``) onto at most two fixed ``M`` values (``2048`` and ``2560``
+    for ``chunk_size=2048``), avoiding mid-training ~2.6s DeepGEMM ``BLOCK_M`` recompiles.
+    Small batches (``total_rows < 512``) stay unpadded to keep unit-test HBM tiny.
+    """
+    if not is_cuda or n <= 0 or total_rows < 512 or chunk_size < 512:
+        return n
+    if n <= chunk_size:
+        return chunk_size
+    tail_step = max(128, chunk_size // 4)
+    return ((n + tail_step - 1) // tail_step) * tail_step
+
+
 def fused_selected_head_forward(
     hidden: torch.Tensor,
     weight_bf16: torch.Tensor,
@@ -413,15 +436,25 @@ def fused_selected_head_forward(
     mask_c = ensure_device_contiguous(vocabulary_mask, hidden.device)
 
     chunks = plan_head_chunks(rows, chunk_size, mode="forward", error_prefix=spec.error_prefix)
-    max_span = max(stop - start for start, stop in chunks)
+    chunk_gemm_ms = [
+        _canonical_head_gemm_m(
+            stop - start,
+            total_rows=rows,
+            chunk_size=chunk_size,
+            is_cuda=h_contig.is_cuda,
+        )
+        for start, stop in chunks
+    ]
+    max_span = max(chunk_gemm_ms)
     logits_buf = torch.empty(
         (max_span, spec.vocab_size), device=hidden.device, dtype=torch.bfloat16
     )
     row_max_buf: torch.Tensor | None = None
+    h_pad: torch.Tensor | None = None
     ws: dict[str, torch.Tensor] = {}
 
     with torch.cuda.device(hidden.device):
-        for start, stop in chunks:
+        for (start, stop), gemm_m in zip(chunks, chunk_gemm_ms):
             n = stop - start
             h_slice = h_contig[start:stop]
             l_slice = logits_buf[:n]
@@ -461,7 +494,19 @@ def fused_selected_head_forward(
                         workspace=ws,
                     )
             else:
-                spec.linear_into(h_slice, w_contig, l_slice)
+                if gemm_m > n:
+                    if h_pad is None or int(h_pad.shape[0]) < gemm_m:
+                        h_pad = torch.empty(
+                            (max_span, spec.hidden_size),
+                            device=h_contig.device,
+                            dtype=h_contig.dtype,
+                        )
+                    h_pad_cur = h_pad[:gemm_m]
+                    h_pad_cur[:n].copy_(h_slice)
+                    h_pad_cur[n:].zero_()
+                    spec.linear_into(h_pad_cur, w_contig, logits_buf[:gemm_m])
+                else:
+                    spec.linear_into(h_slice, w_contig, l_slice)
                 if mask_c is not None:
                     apply_sparse_vocab_mask(l_slice, mask_c)
                 if entropy_out is not None:
@@ -570,7 +615,16 @@ def fused_selected_head_backward(
     grad_sq_c = None if sq_c is None else _fp32_rows(grad_sum_pi_squared)
 
     chunks = plan_head_chunks(rows, chunk_size, mode="backward", error_prefix=spec.error_prefix)
-    max_span = max(stop - start for start, stop in chunks)
+    chunk_gemm_ms = [
+        _canonical_head_gemm_m(
+            stop - start,
+            total_rows=rows,
+            chunk_size=chunk_size,
+            is_cuda=h_contig.is_cuda,
+        )
+        for start, stop in chunks
+    ]
+    max_span = max(chunk_gemm_ms)
     logits_buf = torch.empty(
         (max_span, spec.vocab_size), device=hidden.device, dtype=torch.bfloat16
     )
@@ -583,14 +637,27 @@ def fused_selected_head_backward(
         if need_w
         else None
     )
+    h_pad: torch.Tensor | None = None
     vjp_ws: dict[str, torch.Tensor] = {}
 
     with torch.cuda.device(hidden.device), torch.autocast("cuda", enabled=False):
-        for idx, (start, stop) in enumerate(chunks):
+        for idx, ((start, stop), gemm_m) in enumerate(zip(chunks, chunk_gemm_ms)):
             n = stop - start
             h_slice = h_contig[start:stop]
             l_slice = logits_buf[:n]
-            spec.linear_into(h_slice, w_contig, l_slice)
+            if gemm_m > n:
+                if h_pad is None or int(h_pad.shape[0]) < gemm_m:
+                    h_pad = torch.empty(
+                        (max_span, spec.hidden_size),
+                        device=h_contig.device,
+                        dtype=h_contig.dtype,
+                    )
+                h_pad_cur = h_pad[:gemm_m]
+                h_pad_cur[:n].copy_(h_slice)
+                h_pad_cur[n:].zero_()
+                spec.linear_into(h_pad_cur, w_contig, logits_buf[:gemm_m])
+            else:
+                spec.linear_into(h_slice, w_contig, l_slice)
             if mask_c is not None:
                 apply_sparse_vocab_mask(l_slice, mask_c)
             if ent_c is not None:
@@ -747,8 +814,12 @@ class _FusedSelectedHeadAux(torch.autograd.Function):
             )
         entropy = next(aux_iter) if ctx.has_entropy else None
         grad_entropy = next(grad_iter) if ctx.has_entropy else None
+        if grad_entropy is None:
+            entropy = None
         sum_pi_squared = next(aux_iter) if ctx.has_sum_pi_squared else None
         grad_sum_pi_squared = next(grad_iter) if ctx.has_sum_pi_squared else None
+        if grad_sum_pi_squared is None:
+            sum_pi_squared = None
         w_bf16 = ensure_head_weight_dtype(weight, device=hidden.device, dtype=torch.bfloat16)
         dh, dw_fp32 = fused_selected_head_backward(
             hidden,

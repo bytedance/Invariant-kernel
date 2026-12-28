@@ -616,12 +616,19 @@ class _ChunkedSelectedLmHeadAuxFn(torch.autograd.Function):
 
         grad_iter = iter(grads)
         grad_1d = _row_grad(next(grad_iter))
-        grad_ent_1d = _row_grad(next(grad_iter) if ctx.has_entropy else None)
-        # Without an entropy output its cotangent is zero and the VJP never uses the forward
-        # value, so nothing was saved for it: the zeros stand in.
-        ent_1d = ent_saved.reshape(rows) if ctx.has_entropy else grad_ent_1d
-        grad_sq_1d = _row_grad(next(grad_iter)) if ctx.has_sq else None
-        sq_1d = sq_saved.reshape(rows) if ctx.has_sq else None
+        raw_grad_ent = next(grad_iter) if ctx.has_entropy else None
+        raw_grad_sq = next(grad_iter) if ctx.has_sq else None
+        use_aux_vjp = (raw_grad_ent is not None) or (raw_grad_sq is not None)
+        grad_ent_1d = _row_grad(raw_grad_ent) if use_aux_vjp else None
+        # Without an entropy cotangent its gradient is zero and the VJP never uses the forward
+        # value, so zeros stand in when only sum(p^2) carries a gradient.
+        ent_1d = (
+            (ent_saved.reshape(rows) if raw_grad_ent is not None else grad_ent_1d)
+            if use_aux_vjp
+            else None
+        )
+        grad_sq_1d = _row_grad(raw_grad_sq) if raw_grad_sq is not None else None
+        sq_1d = sq_saved.reshape(rows) if raw_grad_sq is not None else None
 
         w_bf16 = (
             weight
@@ -648,18 +655,37 @@ class _ChunkedSelectedLmHeadAuxFn(torch.autograd.Function):
                 bf16_linear_2d_into(h_slice, w_bf16, l_slice)
                 if mask_1d is not None:
                     apply_sparse_vocab_mask(l_slice, mask_1d)
-                dz = selected_logprob_aux_vjp_fast(
-                    l_slice,
-                    labels_1d[start:stop],
-                    grad_1d[start:stop],
-                    grad_ent_1d[start:stop],
-                    ent_1d[start:stop],
-                    grad_sum_pi_squared=None if grad_sq_1d is None else grad_sq_1d[start:stop],
-                    sum_pi_squared=None if sq_1d is None else sq_1d[start:stop],
-                    temperatures=None if temps_1d is None else temps_1d[start:stop],
-                    out=l_slice,
-                    workspace=vjp_ws,
-                )
+                if use_aux_vjp:
+                    assert grad_ent_1d is not None and ent_1d is not None
+                    dz = selected_logprob_aux_vjp_fast(
+                        l_slice,
+                        labels_1d[start:stop],
+                        grad_1d[start:stop],
+                        grad_ent_1d[start:stop],
+                        ent_1d[start:stop],
+                        grad_sum_pi_squared=None if grad_sq_1d is None else grad_sq_1d[start:stop],
+                        sum_pi_squared=None if sq_1d is None else sq_1d[start:stop],
+                        temperatures=None if temps_1d is None else temps_1d[start:stop],
+                        out=l_slice,
+                        workspace=vjp_ws,
+                    )
+                elif temps_1d is None:
+                    dz = selected_logprob_logits_vjp_fast(
+                        l_slice,
+                        labels_1d[start:stop],
+                        grad_1d[start:stop],
+                        out=l_slice,
+                        workspace=vjp_ws,
+                    )
+                else:
+                    dz = selected_logprob_tempered_vjp_fast(
+                        l_slice,
+                        labels_1d[start:stop],
+                        grad_1d[start:stop],
+                        temps_1d[start:stop],
+                        out=l_slice,
+                        workspace=vjp_ws,
+                    )
                 if need_h and dh_2d is not None:
                     torch.mm(dz, w_bf16, out=dh_2d[start:stop])
                 if need_w and dw_fp32 is not None:

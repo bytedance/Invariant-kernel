@@ -18,6 +18,7 @@ import torch
 from _shared.cuda import require_sm100
 from _shared.numerics import assert_zero_ulp
 from invariant_kernel.integrations.transformers import _chunked_output_base as co_base
+from invariant_kernel.integrations.transformers.deepseek_v41 import chunked_output as dsv41_co
 from invariant_kernel.integrations.transformers.glm5 import chunked_output as glm5_co
 from invariant_kernel.integrations.transformers.qwen3_5 import chunked_output as q35_co
 from invariant_kernel.integrations.transformers.qwen3_8 import chunked_output as q38_co
@@ -74,8 +75,8 @@ def test_fused_scores_are_named_like_the_chunked_route() -> None:
 @pytest.mark.contract
 @pytest.mark.parametrize(
     ("module", "vocab", "hidden"),
-    [(q35_co, 248320, 2048), (glm5_co, 154880, 6144)],
-    ids=["qwen35", "glm5"],
+    [(q35_co, 248320, 2048), (glm5_co, 154880, 6144), (dsv41_co, 129280, 5120)],
+    ids=["qwen35", "glm5", "deepseek_v41"],
 )
 def test_shared_fastpath_keeps_aux_requests_on_the_fused_head_cpu(
     monkeypatch: pytest.MonkeyPatch, module, vocab: int, hidden: int
@@ -127,8 +128,8 @@ def test_shared_fastpath_keeps_aux_requests_on_the_fused_head_cpu(
 @pytest.mark.contract
 @pytest.mark.parametrize(
     ("module", "vocab", "hidden"),
-    [(q35_co, 248320, 2048), (glm5_co, 154880, 6144)],
-    ids=["qwen35", "glm5"],
+    [(q35_co, 248320, 2048), (glm5_co, 154880, 6144), (dsv41_co, 129280, 5120)],
+    ids=["qwen35", "glm5", "deepseek_v41"],
 )
 def test_shared_fastpath_keeps_opted_out_aux_requests_on_the_chunked_route_cpu(
     monkeypatch: pytest.MonkeyPatch, module, vocab: int, hidden: int
@@ -187,6 +188,79 @@ def test_fused_head_admits_aux_metrics_unless_opted_out() -> None:
     # The field goes last, so positional construction keeps its meaning, and is on by default.
     default = co_base.ScoringRequestBase(torch.tensor([0]), torch.tensor([0]), None, True)
     assert default.fused_aux_metrics is True and co_base.fused_head_admits_aux_metrics(default)
+
+
+@pytest.mark.trainer
+@pytest.mark.contract
+def test_build_scoring_request_forwards_fused_aux_metrics_for_all_profiles_cpu() -> None:
+    """``_build_scoring_request`` forwards ``fused_aux_metrics`` for DeepSeek-V4.1 and Inkling-2."""
+    import types
+    from invariant_kernel import transformers as ik_tf
+
+    fake_model = types.SimpleNamespace(
+        lm_head=types.SimpleNamespace(weight=torch.zeros((32, 8), dtype=torch.bfloat16))
+    )
+    indices = torch.tensor([0, 1], dtype=torch.long)
+    labels = torch.tensor([2, 5], dtype=torch.long)
+    for profile in ("qwen35", "qwen38", "qwen4_35b", "glm5", "inkling2", "deepseek_v41"):
+        for flag in (True, False):
+            req = ik_tf._build_scoring_request(
+                profile,
+                model=fake_model,
+                indices=indices,
+                labels=labels,
+                temperatures_encoded=None,
+                temperature_is_one=True,
+                calculate_entropy=True,
+                chunk_size=64,
+                vocabulary_mask=None,
+                fused_aux_metrics=flag,
+            )
+            assert req.fused_aux_metrics is flag
+
+
+@pytest.mark.trainer
+@pytest.mark.contract
+def test_fused_head_aux_backward_short_circuits_when_aux_grads_are_none_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Logging-only ``calculate_entropy=True`` (``grad_entropy is None``) short-circuits backward."""
+    captured: dict[str, object] = {}
+
+    def _fake_fwd(hidden, w_bf16, labels, **_kwargs):
+        rows = hidden.shape[0]
+        return (
+            torch.zeros((rows,), dtype=torch.float32),
+            torch.ones((rows,), dtype=torch.float32),
+            torch.full((rows,), 0.5, dtype=torch.float32),
+        )
+
+    def _fake_bwd(hidden, w_bf16, labels, grad_selected, **kwargs):
+        captured.update(kwargs)
+        return torch.zeros_like(hidden), torch.zeros_like(w_bf16, dtype=torch.float32)
+
+    monkeypatch.setattr(co_base, "fused_selected_head_forward", _fake_fwd)
+    monkeypatch.setattr(co_base, "fused_selected_head_backward", _fake_bwd)
+
+    hidden = torch.zeros((4, 8), dtype=torch.bfloat16, requires_grad=True)
+    weight = torch.zeros((16, 8), dtype=torch.bfloat16, requires_grad=True)
+    labels = torch.tensor([0, 1, 2, 3], dtype=torch.long)
+    spec = co_base.FusedSelectedHeadSpec(
+        vocab_size=16,
+        hidden_size=8,
+        error_prefix="Test",
+        max_contiguous_4=True,
+        linear_into=lambda h, w, out: out.copy_(h @ w.t()),
+    )
+
+    sel, _ent, _sq = co_base._FusedSelectedHeadAux.apply(
+        hidden, weight, labels, None, None, 64, spec, True, True
+    )
+    sel.sum().backward()
+    assert captured["entropy"] is None
+    assert captured["grad_entropy"] is None
+    assert captured["sum_pi_squared"] is None
+    assert captured["grad_sum_pi_squared"] is None
 
 
 @pytest.mark.trainer

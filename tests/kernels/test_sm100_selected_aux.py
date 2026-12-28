@@ -47,6 +47,11 @@ def test_aux_unaligned_stride_wrappers_suppress_stride_specialization() -> None:
         assert unaligned is not aligned and unaligned.fn is aligned.fn
         assert required.issubset(set(getattr(unaligned, "do_not_specialize", ()) or ()))
 
+    import inspect
+
+    aux_src = inspect.getsource(aux._sm100_tile_exp_sum_aux_kernel.fn)
+    assert "tile.to(tl.int64) * BLOCK_SIZE < vocab_size" in aux_src
+
 
 @pytest.mark.kernel
 @pytest.mark.contract
@@ -78,14 +83,14 @@ def test_aux_dispatch_reuses_max_kernels_and_routes_like_the_selected_launchers_
     ):
         monkeypatch.setattr(aux, attr, _Spy(attr))
     cfgs = dict(sel._SPLIT_TILE_CONFIGS)
-    cfgs[1024] = (2, 2, 1, 2, 2, 1, 2)
+    cfgs[2048] = (2, 2, 1, 2, 2, 1, 2)
     cfgs[1002] = (2, 2, 1, 2, 2, 1, 2)
     monkeypatch.setattr(sel, "_SPLIT_TILE_CONFIGS", cfgs)
 
     ids = torch.zeros((4,), dtype=torch.int64)
     temps = torch.ones((4,), dtype=torch.float32)
     out, ent, sq = (torch.empty((4,), dtype=torch.float32) for _ in range(3))
-    aligned = torch.zeros((4, 1024), dtype=torch.bfloat16)
+    aligned = torch.zeros((4, 2048), dtype=torch.bfloat16)
 
     def tags() -> list[str]:
         return [tag for tag, _ in calls]
@@ -125,7 +130,7 @@ def test_aux_dispatch_reuses_max_kernels_and_routes_like_the_selected_launchers_
             precomputed_row_max=out,
         )
 
-    # Above split_max_rows, and on vocabularies without a split table: one CTA per row.
+    # Above split_max_rows, and on single-tile vocabularies (V <= 1024): one CTA per row.
     calls.clear()
     aux.launch_sm100_selected_logprobs_aux(
         aligned, ids, out, ent, max_contiguous_4=True, split_max_rows=1
@@ -133,9 +138,25 @@ def test_aux_dispatch_reuses_max_kernels_and_routes_like_the_selected_launchers_
     assert tags() == ["_sm100_selected_logprob_aux_kernel"]
     calls.clear()
     aux.launch_sm100_selected_logprobs_aux(
-        torch.zeros((4, 2048), dtype=torch.bfloat16), ids, out, ent, max_contiguous_4=True
+        torch.zeros((4, 1024), dtype=torch.bfloat16), ids, out, ent, max_contiguous_4=True
     )
     assert tags() == ["_sm100_selected_logprob_aux_kernel"]
+
+    # Prime tile-count vocabularies such as DeepSeek-V4.1 (V=129,280 -> 127 tiles, 64x2=128)
+    # resolve via _resolve_split_tile_cfg onto the multi-CTA split route with tail-tile guard.
+    assert aux._split_geometry(129280, 4, aux.DEFAULT_SPLIT_MAX_ROWS) == (127, 64, 2, 64)
+    assert aux._split_geometry(129280, 128, aux.DEFAULT_SPLIT_MAX_ROWS) == (127, 16, 8, 16)
+    calls.clear()
+    aux.launch_sm100_selected_logprobs_aux(
+        torch.zeros((4, 129280), dtype=torch.bfloat16), ids, out, ent, max_contiguous_4=True
+    )
+    assert tags() == [
+        "_sm100_tile_max_kernel",
+        "_sm100_fold_max_kernel",
+        "_sm100_tile_exp_sum_aux_kernel",
+        "_sm100_fold_selected_logprob_aux_vec_kernel",
+    ]
+    assert calls[2][1]["TILES_PER_CTA"] == 2 and calls[3][1]["NUM_TILES"] == 127
 
     # vocab % 16 != 0, contiguous or as a padded-stride view: the unaligned-stride wrappers.
     contiguous = torch.zeros((4, 1002), dtype=torch.bfloat16)
@@ -255,6 +276,8 @@ _FORWARD_CASES = [
     pytest.param(248320, torch.bfloat16, False, True, id="q35-bf16"),
     pytest.param(248320, torch.bfloat16, True, True, id="q35-bf16-tempered"),
     pytest.param(154880, torch.bfloat16, True, True, id="glm5-bf16-tempered"),
+    pytest.param(129280, torch.bfloat16, False, True, id="dsv41-bf16"),
+    pytest.param(129280, torch.bfloat16, True, True, id="dsv41-bf16-tempered"),
     pytest.param(50257, torch.bfloat16, False, False, id="unaligned-bf16"),
     pytest.param(50257, torch.bfloat16, True, True, id="unaligned-bf16-tempered"),
     pytest.param(248320, torch.float32, True, True, id="q35-fp32-tempered", marks=pytest.mark.full),
