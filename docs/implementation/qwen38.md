@@ -197,7 +197,7 @@ GR, PLE, router, KV cache, and STE backward in BF16:
   gates (`tests/kernels/test_qwen38_fp8_kernels.py`, `tests/vllm/test_qwen38_fp8_vllm.py`,
   `tests/trainer/test_qwen38_fp8_integration.py`), 4-GPU distributed `EP=4` + `TP=4` cross-topology
   tests, real 180B 4-GPU `TP4/EP4` vLLM standalone rollout (`B=1 == B=4` and `sleep/wake`), and
-  end-to-end 8-GPU Geo3K FP8 RL (`10/10` + `30/30` `0-ULP` on `2348c5c`, `596,471` FP8 / `902,140`
+  end-to-end 8-GPU Geo3K FP8 RL (`10/10` + `30/30` `0-ULP` on `v0.1.0a0-rc`, `596,471` FP8 / `902,140`
   combined BF16+FP8 Step-0 binary-verified tokens; see [Qwen3.8 RL](../benchmarks/qwen38/rl.md)).
 
 ## Qwen4-35B-A3B in-place parameterization & zero-upgrade bridge

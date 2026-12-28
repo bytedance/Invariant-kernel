@@ -10,11 +10,11 @@ optimization details live in [`docs/optimizations/moe_and_ep.md`](../../optimiza
 
 ---
 
-## 1. Latest `release baseline 2348c5c` SFT: Tier-B (`8×B200`) & Full 744B (`32×B200`, `2026-12-07`)
+## 1. Latest `release baseline v0.1.0a0-rc` SFT: Tier-B (`8×B200`) & Full 744B (`32×B200`, `2026-12-07`)
 
-Archived in [`experiments/2026-12-08_five_model_2348c5c_closeout/report.md`](../../../experiments/2026-12-08_five_model_2348c5c_closeout/report.md) and [`summary.json`](../../../experiments/2026-12-08_five_model_2348c5c_closeout/summary.json). Full 744B ran on `4×8×B200` (`FSDP=32, EP=8, grad_ckpt=True, fsdp_offload=True, opt_step=True`, real DAPO-17k parquet `17,398` docs, `loss_mean=0.5819`); Tier-B ran on `1×8×B200` (`FSDP=8, EP=8, grad_ckpt=True, opt_step=False`).
+Archived in [`experiments/2026-12-08_five_model_release_closeout/report.md`](../../../experiments/2026-12-08_five_model_release_closeout/report.md) and [`summary.json`](../../../experiments/2026-12-08_five_model_release_closeout/summary.json). Full 744B ran on `4×8×B200` (`FSDP=32, EP=8, grad_ckpt=True, fsdp_offload=True, opt_step=True`, real DAPO-17k parquet `17,398` docs, `loss_mean=0.5819`); Tier-B ran on `1×8×B200` (`FSDP=8, EP=8, grad_ckpt=True, opt_step=False`).
 
-| Scale & Arm (`2348c5c`) | Topology | `(seq_len, tok/GPU)` | fwd_ms | bwd_ms | step_ms | tok/s/GPU (Total) | MFU `6N` (`@2250/@1800`) | HFU `8N` (`@2250/@1800`) | Peak Alloc / Resv (GiB) | Notes |
+| Scale & Arm (`v0.1.0a0-rc`) | Topology | `(seq_len, tok/GPU)` | fwd_ms | bwd_ms | step_ms | tok/s/GPU (Total) | MFU `6N` (`@2250/@1800`) | HFU `8N` (`@2250/@1800`) | Peak Alloc / Resv (GiB) | Notes |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
 | Tier-B (`7L`) BF16 | `FSDP=8, EP=8` | `(4096, 16384)` | `192.52` | `691.77` | `886.19` | `18,488.1` (`147,905`) | `27.01% / 33.77%` | `36.09% / 45.12%` | `78.07 / 115.43` | `ok` |
 | Tier-B (`7L`) BF16 | `FSDP=8, EP=8` | `(4096, 32768)` | `364.87` | `1,326.72` | `1,687.32` | `19,420.2` (`155,361`) | `28.37% / 35.47%` | `37.91% / 47.39%` | `86.64 / 120.65` | `ok` |
@@ -23,7 +23,7 @@ Archived in [`experiments/2026-12-08_five_model_2348c5c_closeout/report.md`](../
 | **Full 744B (`32×B200`) FP8** | **`FSDP=32, EP=8`** | **`(32768, 65536)`** | **`15,445.74`** | **`30,056.21`** | **`45,553.73`** (`45.55s`) | **`1,438.65`** (**`46,036.9`**) | **`17.90% / 22.38%`** | **`24.00% / 30.00%`** | **`135.22 / 166.24`** | **`-5.14s (-10.1%)`** vs `50.69s` (`opt=41.36 ms`) |
 
 - **Major `-10.1%` Full-744B `32×B200` speedup:** Median step time dropped from `50.69s` (`16.09%` 6N on `2026-12-02`) to **`45.55s`** (`step_latencies_ms = [45554.2, 45414.4, 45553.7]`, **`17.90% / 22.38%` 6N MFU**, `402.76` eff / `540.09` hw TFLOP/s/GPU, real DAPO-17k parquet). Pure-GPU breakdown (`39,081.9 ms` wall, `68,530.4 ms` GPU = `175.35%` overlap): `NCCL/FSDP 17,310.6 ms (25.26% GPU)`, `GEMM 15,812.8 ms (23.07%)`, `MLA/DSA 12,526.7 ms (18.28%)`, `EP P2P 10,308.3 ms (15.04% GPU / 26.38% wall)`, `Memcpy/Offload 9,143.9 ms (13.34% GPU / 23.40% wall)`, `Elementwise/Copy 2,532.0 ms (3.69%)`.
-- *Methodological note:* The Full 744B `32×B200` run above (`sft_glm5_32gpu_fp8.json`) executed on real DAPO-Math-17k parquet (`opt_step=True`), whereas the two single-node Tier-B `2348c5c` runs executed pre-`38d30f2` with `dataset_path=None` (synthetic tokens, `opt_step=False`).
+- *Methodological note:* The Full 744B `32×B200` run above (`sft_glm5_32gpu_fp8.json`) executed on real DAPO-Math-17k parquet (`opt_step=True`), whereas the two single-node Tier-B `v0.1.0a0-rc` runs executed before real-dataset loading was added, with `dataset_path=None` (synthetic tokens, `opt_step=False`).
 
 ---
 
@@ -62,6 +62,6 @@ and [`docs/optimizations/moe_and_ep.md`](../../optimizations/moe_and_ep.md)):
 ## 4. Gate Verdict & Bottleneck Closures
 
 - **Stage 3B Hard Gate (`>= 13%` `6N` MFU `@2250`): PASS.**
-  - Full 744B clears the hard gate decisively at **`17.90%`** (`22.38% @1800`, `45.55s` step on `2348c5c`, up from `16.09%` / `20.11%`) on `32×B200` and **`18.3%`** (`22.9% @1800`) on `64×B200` with `135.22 GiB` peak allocated HBM (`~43 GiB` headroom under B200's `178.35 GiB`).
+  - Full 744B clears the hard gate decisively at **`17.90%`** (`22.38% @1800`, `45.55s` step on `v0.1.0a0-rc`, up from `16.09%` / `20.11%`) on `32×B200` and **`18.3%`** (`22.9% @1800`) on `64×B200` with `135.22 GiB` peak allocated HBM (`~43 GiB` headroom under B200's `178.35 GiB`).
 - **Host-side & EP P2P Gains (`32×B200`):** Combining Forward-Order Cross-Step Pipelined CPU AdamW (`src/invariant_kernel/integrations/veomni/fsdp2_cpu_offload_opt.py`) with SM100 `cluster=(2,1,1)` 2-SM TPC-packed EP P2P (`src/invariant_kernel/kernels/common/moe/ep_all2all.py`) cut `fwd + opt` by `-7.45 s` (`-32.3%`), dropped `Sm100EpStreamP2pKernel` from `16,807 -> 15,356 ms` (`-8.6%`), reduced `deep_gemm W13` by `-14.7%` and `QuACK` by `-6.3%` (`-2,497 ms` total pure GPU kernel sum), and lowered median step time by `-11.5%` (`+13.0%` throughput).
 - **Cold-Node Page-Cache Protection (`64×B200`):** Evicting newly staged `~1.5 TB` safetensors page cache via `posix_fadvise(POSIX_FADV_DONTNEED)` in `src/invariant_kernel/integrations/veomni/fast_stream_load.py` prevents Linux page-reclaim stalls that otherwise inflated `fwd_ms` from `9.44 s` to `19.36 s`.

@@ -5,7 +5,7 @@
 
 - **Date:** 2026-11-22 – 2026-11-23
 - **Hardware:** 8× NVIDIA B200 (180 GB HBM3e) per arm (3 nodes in parallel, 1 node per arm)
-- **Code Revision:** `8ce7d51793b5a084c25fe47c2a0f32cefb349989` (clean working tree across all 3 arms)
+- **Code Revision:** pre-release internal tree (clean working tree across all 3 arms; the internal history before `v0.1.0a0` is not public)
 - **Runtime:** `.venv` (`vllm==0.32.0`, `verl==0.9.1`, `veomni==0.1.12`, `transformers==5.19.0`, `torch==2.13.0`)
 - **Dataset:** `dapo17k` (`17,250` deduplicated train rows from `DeepExperience/REAL`, `64` input-check rows; `269` steps/epoch)
 - **Recipe:** `configs/rl/recipes/qwen35_dapo.yaml` (`train_batch_size=64`, `ppo_mini_batch_size=32`, `max_prompt_length=2048`, `max_response_length=32768`, `max_model_len=36864`, `enable_thinking=true`, `freeze_vision_tower=true`)

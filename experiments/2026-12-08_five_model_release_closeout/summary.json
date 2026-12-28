@@ -9,7 +9,7 @@
     "campaign_window": "2026-12-06..2026-12-08",
     "hardware": "NVIDIA B200 (SM100, 148 SMs, 178.35 GiB usable HBM3e/GPU, 2250 TFLOPS primary / 1800 TFLOPS reference BF16 TC)",
     "runtime_stack": "Python 3.12, PyTorch 2.13.0+cu130, vLLM 0.32.0 (VLLM_COMPILE mode=3 + FULL_AND_PIECEWISE), VeRL 0.9.1, VeOmni 0.1.12",
-    "sft_methodology_note": "27 single-node SFT runs executed pre-38d30f2 with dataset_path=None (synthetic token IDs, include_optimizer_step=False); sft_glm5_32gpu_fp8.json executed with real DAPO-Math-17k parquet (17,398 docs) and include_optimizer_step=True (fsdp_cpu_offload=True)."
+    "sft_methodology_note": "27 single-node SFT runs executed before real-dataset loading was added, with dataset_path=None (synthetic token IDs, include_optimizer_step=False); sft_glm5_32gpu_fp8.json executed with real DAPO-Math-17k parquet (17,398 docs) and include_optimizer_step=True (fsdp_cpu_offload=True)."
   },
   "stage1_kernel": {
     "tier": "fast",

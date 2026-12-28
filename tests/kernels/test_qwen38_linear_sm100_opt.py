@@ -55,7 +55,7 @@ def test_qwen38_opt_dispatch_tables_and_head_invariants() -> None:
     with pytest.raises(ValueError, match="M >= 0"):
         q38_sm100.select_qwen38_n1_spec(-1)
 
-    # Verify QWEN38_HEAD_SM100_DISPATCH (from 3542e57) is preserved unchanged.
+    # Verify QWEN38_HEAD_SM100_DISPATCH is preserved unchanged.
     assert q38_sm100.QWEN38_HEAD_SM100_DISPATCH == (
         (8, "L_64x8_s12_t2"),
         (16, "L_64x16_s11_t1"),

@@ -183,7 +183,7 @@ def test_gpu_negative_control_injected_eager_fallback_fails_gate(
     device = torch.device("cuda:0")
     model, cfg = e2e_lifecycle.build_prepared_tiny_training_model(GEMMA4_TINY_SPEC, device)
     try:
-        # Control 1: Broadcast cos/sin (1, S, D) guard regression (reproduces real pre-9840b6c
+        # Control 1: Broadcast cos/sin (1, S, D) guard regression (reproduces real pre-release
         # silent eager RoPE fallback on B=2 broadcast position_ids while B=1 Context A stays fast).
         orig_can_fuse = fused_attention_glue._can_use_fused_attention
         orig_supports_direct = direct_rope._supports_direct
@@ -230,7 +230,7 @@ def test_gpu_negative_control_injected_eager_fallback_fails_gate(
         assert "at::native::" in rope_msg
 
         # Control 2: Missing outer torch.autocast guard regression on fused_head._scoring_vjp
-        # (reproduces real pre-9840b6c silent eager VJP fallback under VeOmni FSDP2 BF16).
+        # (reproduces real pre-release silent eager VJP fallback under VeOmni FSDP2 BF16).
         orig_scoring_vjp = fused_head._scoring_vjp
 
         def _autocast_only_scoring_vjp(

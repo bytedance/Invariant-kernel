@@ -13,6 +13,9 @@ candidates were tried and rejected (so dead branches can be deleted while preser
 > Backfill boundary: entries cover retained optimizations and negative results from 2026-10-01
 > onwards; earlier September baselines (such as the Sep 20–21 `gdn_cute_pc` extraction) remain
 > documented in their owning implementation contracts.
+>
+> Entries name the pre-release work they came from instead of commit hashes; the internal history
+> before `v0.1.0a0` is not public (see the [Benchmarks Overview](../benchmarks/README.md)).
 
 ## Domain Index
 

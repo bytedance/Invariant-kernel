@@ -3,9 +3,10 @@
 
 """SM100 grouped dW: round each chunk to BF16, add directly to FP32.
 
-The pinned Quack 0.6.4 owns the physical GEMM schedule. This module overrides
-only its register epilogue and adapts the recorded 0.5 interface to the pinned
-batch-first tensors, tuple epilogue result and two trailing scale operands.
+The pinned Quack (``quack-kernels==0.6.5``) owns the physical GEMM schedule.
+This module overrides only its register epilogue and adapts the recorded 0.5
+interface to the pinned batch-first tensors, tuple epilogue result and two
+trailing scale operands.
 """
 from __future__ import annotations
 

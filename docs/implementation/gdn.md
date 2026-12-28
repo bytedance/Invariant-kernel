@@ -70,7 +70,7 @@ defaults to Zero-TMEM warp-MMA `kernels/gdn/causal_wy_decode.py` with inline `j=
 `entry_state` commit (no outside-graph `layer_batched_resync`). Non-SM100 GPUs and explicit
 `state_mode="pool"` calls fall back to the legacy CPR path (`kernels/gdn/cute_prefill.py`,
 `cute_decode_fused.py`, `cute_recurrent.py`; the experimental `gdn_cute_pc/` variant and
-`gdn_cute_prefill_bf16_state.py` shim were retired at pre-refactor commit `5ef1387`).
+`gdn_cute_prefill_bf16_state.py` shim were retired before the public release).
 
 For training backward (`B` / `F+B`), packed mixed-`y` forwards dispatch eligible SM100 BF16
 workloads via `kernels/gdn/sm100_backward.py:sm100_gdn_native_mixed_vjp` (writing `dmixed` in
@@ -80,7 +80,7 @@ place via outer-strided `_mark_3d_strided` views in `cute_bwd/`), while explicit
 (`kkt_solve`, `prepare_h`, `fused_bwd`) on native SM100 CuTe DSL (`tcgen05` + TMEM + TMA) kernels
 in `kernels/gdn/cute_bwd/` (zero `tilelang` dependency), combined with
 wave-aligned `auto_cp` and deterministic Triton prep/epilogue kernels (the superseded SM100
-Triton core backward fallback was pruned in commit `65ee29b`); non-SM100 GPUs and unsupported
+Triton core backward fallback was pruned in pre-release history); non-SM100 GPUs and unsupported
 chunk shapes bypass `sm100_backward.py` in `kernels/gdn/fla_backward.py` and route straight to
 external FLA (`fla_native_core_vjp` / `fla_chunk_vjp` / `fla_chunk_vjp_replay`).
 For short depthwise convolution (`W=4`), SM100 B200 workloads dispatch packed varlen BF16 forward
@@ -271,7 +271,7 @@ SIMT kernels (SM100 TensorCore `tcgen05` / TMEM / warp-MMA execution lives in
 
 ## Evidence and limits
 
-Each retained change has a CPU contract (one-off historical GPU probes were retired in commit `3f51c760bfc0e3330c8e95767cda9a92321bc81a`):
+Each retained change has a CPU contract (one-off historical GPU probes were retired before the public release):
 
 | Change | CPU contract | Benchmark / verification |
 | --- | --- | --- |

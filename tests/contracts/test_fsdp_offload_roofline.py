@@ -45,7 +45,7 @@ REAL_GLM5_CONFIG_PATH = Path("./models/GLM-5.3-BF16/config.json")
 
 
 class TestGlm5CalibrationAndFlops:
-    def test_exact_8f683b8_flops_per_token_glm5_744b(self) -> None:
+    def test_exact_flops_per_token_glm5_744b(self) -> None:
         glm5 = MODEL_PRESETS["glm5_744b"]
         gflops_2048 = flops_per_token(glm5, 2048) / 1.0e9
         gflops_17182 = flops_per_token(glm5, 17182) / 1.0e9
