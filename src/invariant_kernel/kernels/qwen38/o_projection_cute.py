@@ -51,9 +51,10 @@ import torch
 import triton
 import triton.language as tl
 
+from ..common.arch import SUPPORTED_CUTE_DSL_VERSIONS
+
 
 QWEN38_CUTE_DSL_VERSION = "4.7.1"
-_SUPPORTED_CUTE_DSL_VERSIONS = frozenset({"4.6.2", "4.7.1"})
 QWEN38_O_PROJECTION_HIDDEN = 2560
 QWEN38_O_PROJECTION_K = 6144
 QWEN38_O_PROJECTION_LEAF_K = 1536
@@ -219,7 +220,7 @@ def qwen38_o_projection_cute_status() -> dict[str, Any]:
             "error": str(exc),
         }
     version = getattr(cutlass, "__version__", None)
-    if version not in _SUPPORTED_CUTE_DSL_VERSIONS:
+    if version not in SUPPORTED_CUTE_DSL_VERSIONS:
         return {
             "available": False,
             "cutlass_dsl_version": version,
@@ -228,7 +229,7 @@ def qwen38_o_projection_cute_status() -> dict[str, Any]:
             "leaf_k": QWEN38_O_PROJECTION_LEAF_K,
             "error": (
                 "Qwen3.8 O projection requires CUTLASS DSL in "
-                f"{sorted(_SUPPORTED_CUTE_DSL_VERSIONS)}; got {version}"
+                f"{sorted(SUPPORTED_CUTE_DSL_VERSIONS)}; got {version}"
             ),
         }
     return {

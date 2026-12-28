@@ -34,7 +34,11 @@ import triton.language as tl
 from ..arch import is_sm100
 from ..dist_p2p import _collective_all_ok, _local_host_identity
 from ..dummy_buf import get_dummy_out_buf
-from .sm100_swiglu import _HAS_QUACK_SM100, sm100_swiglu_moe_combine_slots
+from .sm100_swiglu import (
+    _HAS_QUACK_SM100,
+    W13_ACTIVATION_SWIGLU,
+    sm100_swiglu_moe_combine_slots,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -1001,6 +1005,10 @@ def _hier_run_level2_forward(
     max_save_uniq_tokens: int | None = None,
     fp8_w8a8: bool = False,
     fp8_use_ue8m0: bool = True,
+    activation: int = W13_ACTIVATION_SWIGLU,
+    gate_softcap: float = 0.0,
+    up_softcap: float = 0.0,
+    fp8_backward: bool = False,
 ):
     from .ep_all2all import _p2p_stream_forward_waves
 
@@ -1060,6 +1068,10 @@ def _hier_run_level2_forward(
         raw_slot_dest=raw_slot_dest,
         fp8_w8a8=fp8_w8a8,
         fp8_use_ue8m0=fp8_use_ue8m0,
+        activation=activation,
+        gate_softcap=gate_softcap,
+        up_softcap=up_softcap,
+        fp8_backward=fp8_backward,
     )
     return (
         (raw_slot_out if not use_leaf_tree else y_node_out),
@@ -1085,6 +1097,9 @@ def hier_ep_all2all_moe_forward(
     out: torch.Tensor | None,
     fp8_w8a8: bool = False,
     fp8_use_ue8m0: bool = True,
+    activation: int = W13_ACTIVATION_SWIGLU,
+    gate_softcap: float = 0.0,
+    up_softcap: float = 0.0,
 ) -> torch.Tensor:
     """Inference/eval 0-ULP hierarchical EP All-to-All forward."""
     from .ep_all2all import _validate_ep_fp8_args
@@ -1111,6 +1126,9 @@ def hier_ep_all2all_moe_forward(
         is_capturing=is_capturing,
         fp8_w8a8=fp8_w8a8,
         fp8_use_ue8m0=fp8_use_ue8m0,
+        activation=activation,
+        gate_softcap=gate_softcap,
+        up_softcap=up_softcap,
     )
     out_buf = torch.empty((m_local, hidden), dtype=torch.bfloat16, device=dev) if out is None else out
     return _hier_combine_level1(
@@ -1144,9 +1162,17 @@ def hier_ep_all2all_moe_autograd_forward(
     extra_saved_tensors: tuple[torch.Tensor, ...] = (),
     fp8_w8a8: bool = False,
     fp8_use_ue8m0: bool = True,
+    activation: int = W13_ACTIVATION_SWIGLU,
+    gate_softcap: float = 0.0,
+    up_softcap: float = 0.0,
+    fp8_backward: bool = False,
 ) -> torch.Tensor:
     """Autograd-enabled 0-ULP hierarchical EP forward saving minimal backward state."""
-    from .ep_all2all import _STREAM_MAX_SAVE_UNIQ_TOKENS, _pack_saved_waves, _validate_ep_fp8_args
+    from .ep_all2all import (
+        _effective_stream_max_save_uniq_tokens,
+        _pack_saved_waves,
+        _validate_ep_fp8_args,
+    )
 
     dev = hidden_states.device
     m_local, hidden = int(hidden_states.shape[0]), int(hidden_states.shape[1])
@@ -1164,6 +1190,14 @@ def hier_ep_all2all_moe_autograd_forward(
     # Determine whether Level-2 can save per-wave uniq tensors (<512K node-local tokens).
     m_node: int = info["m_node"]
     node_valid_slots: int = info["node_valid_slots"]
+    hier_save_cap = _effective_stream_max_save_uniq_tokens(
+        fp8_w8a8=fp8_w8a8,
+        fp8_backward=bool(fp8_backward),
+        top_k=top_k,
+        hidden=hidden,
+        ep_size=hier_ctx.local_world_size,
+        device=dev,
+    )
     (
         lvl2_out,
         saved_waves,
@@ -1180,9 +1214,13 @@ def hier_ep_all2all_moe_autograd_forward(
         leaves_per_node=leaves_per_node,
         save_state_for_bwd=need_any_bwd,
         is_capturing=is_capturing,
-        max_save_uniq_tokens=_STREAM_MAX_SAVE_UNIQ_TOKENS,
+        max_save_uniq_tokens=hier_save_cap,
         fp8_w8a8=fp8_w8a8,
         fp8_use_ue8m0=fp8_use_ue8m0,
+        activation=activation,
+        gate_softcap=gate_softcap,
+        up_softcap=up_softcap,
+        fp8_backward=fp8_backward,
     )
 
     out_buf = torch.empty((m_local, hidden), dtype=torch.bfloat16, device=dev)
@@ -1348,6 +1386,11 @@ def hier_ep_all2all_moe_autograd_backward(
         exact_recv_bounds=True,
         max_send_slots_hint=node_valid_slots,
         valid_slots_per_rank=valid_slots_per_node_rank,
+        act=str(getattr(ctx_autograd, "bwd_act", "swiglu")),
+        gate_softcap=float(getattr(ctx_autograd, "gate_softcap", 0.0)),
+        up_softcap=float(getattr(ctx_autograd, "up_softcap", 0.0)),
+        fp8_backward=bool(getattr(ctx_autograd, "fp8_backward", False)),
+        fp8_use_ue8m0=bool(getattr(ctx_autograd, "fp8_use_ue8m0", True)),
     )
     del dy_node
 

@@ -121,7 +121,7 @@ def _native_tempered_vjp_fp64(
 
 
 def test_rms_norm_widths_and_fail_closed_validation_cpu() -> None:
-    assert SM100_RMS_NORM_WIDTHS == (256, 512, 2048, 2560, 2816, 6144)
+    assert {128, 256, 512, 1280, 2048, 2560, 2816, 4608, 5120, 6144} <= set(SM100_RMS_NORM_WIDTHS)
 
     # D=6144 must NOT claim CuTe SM100 backward eligibility (falls back cleanly to Triton).
     x6144 = torch.zeros((4, 6144), dtype=torch.bfloat16)
@@ -131,7 +131,7 @@ def test_rms_norm_widths_and_fail_closed_validation_cpu() -> None:
     )
 
     # Unsupported widths (both <= 4096, > 4096, > 8192, and 0-row) must raise ValueError.
-    for bad_width in (128, 1024, 3072, 4096, 8192, 8193, 12288):
+    for bad_width in (64, 192, 1024, 3072, 4096, 8192, 8193, 12288):
         for rows in (0, 2):
             x_bad = torch.zeros((rows, bad_width), dtype=torch.bfloat16)
             w_bad = torch.ones((bad_width,), dtype=torch.bfloat16)

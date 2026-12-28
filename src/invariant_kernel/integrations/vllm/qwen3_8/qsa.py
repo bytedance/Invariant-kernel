@@ -20,14 +20,32 @@ _EXPECTED_NATIVE_QSA_SHA256 = (
 _V32_NATIVE_QSA_SHA256 = (
     "6a41ab3e8af9f6579dd64c7c5b08364f2df558061a1d2a57cef74cb5c2ea18bb"
 )
+_V35_NATIVE_QSA_SHA256 = (
+    "a19bb9a9f68300b613a7a8097857ab96a2f07e0da3539f81fb583a9374213069"
+)
+_V32_PLUS_NATIVE_QSA_SHA256S = frozenset(
+    {
+        _V32_NATIVE_QSA_SHA256,
+        _V35_NATIVE_QSA_SHA256,
+    }
+)
 _EXPECTED_NATIVE_QSA_SHA256S = frozenset(
     {
         _EXPECTED_NATIVE_QSA_SHA256,
-        _V32_NATIVE_QSA_SHA256,
+        *_V32_PLUS_NATIVE_QSA_SHA256S,
     }
 )
 _V32_NATIVE_INDEXER_SHA256 = (
     "4d09eb2f409e7cd71c7849c4f3bdd71d722bce6feaccb558f7ae67ac2d489a2b"
+)
+_V35_NATIVE_INDEXER_SHA256 = (
+    "f964ed5091f916ea3a8d3652db4b4c92f69d300f6a033408284e742a034c8679"
+)
+_V32_PLUS_NATIVE_INDEXER_SHA256S = frozenset(
+    {
+        _V32_NATIVE_INDEXER_SHA256,
+        _V35_NATIVE_INDEXER_SHA256,
+    }
 )
 _INSTALLED = False
 _INSTALLED_V32 = False
@@ -135,9 +153,11 @@ def _v32_stable_topk(
     compress_ratio: int,
     block_indices: Any,
     topk_workspace: Any,
+    *args: Any,
+    **kwargs: Any,
 ) -> None:
     if _NATIVE_INDEXER_TOPK is None:
-        raise RuntimeError("Qwen3.8 v0.32 native indexer _topk is unavailable")
+        raise RuntimeError("Qwen3.8 v0.32+ native indexer _topk is unavailable")
     _NATIVE_INDEXER_TOPK(
         logits,
         visible_blocks,
@@ -145,6 +165,8 @@ def _v32_stable_topk(
         compress_ratio,
         block_indices,
         topk_workspace,
+        *args,
+        **kwargs,
     )
     from invariant_kernel.kernels.qwen38.qsa.topk import (
         qwen38_qsa_resolve_cutoff_ties,
@@ -260,14 +282,19 @@ def _v32_fixed_sparse_paged_attention(
     v_scale: float | None = None,
     *,
     output_gate: Any = None,
+    valid_counts: Any = None,
 ) -> Any:
-    """vLLM 0.32 QSA sparse attention wrapper: BF16-only, preserve trailing count & fuse 0-ULP gate."""
+    """vLLM 0.32+ QSA sparse attention wrapper: BF16-only, preserve trailing count & fuse 0-ULP gate."""
     del use_prefill_config
     import torch
     from invariant_kernel.kernels.qwen38.qsa.qsa import (
         qwen38_qsa_fixed_sparse_paged_attention,
     )
 
+    if valid_counts is not None:
+        raise RuntimeError(
+            "Qwen3.8 invariant QSA sparse attention does not support HiSparse physical-index mode (valid_counts != None)"
+        )
     if (
         k_scale is not None
         or v_scale is not None
@@ -367,8 +394,12 @@ def _v32_compiled_run_qsa(
 _v32_compiled_run_qsa._batch_invariant_qwen38_qsa_candidate = True
 
 
-def _install_v32_qsa_splitting_op() -> None:
-    """Register ``vllm::qwen38_qsa_run`` and bind ``Qwen4ExpQSAAttention._run_qsa``."""
+def _install_v32_qsa_splitting_op() -> bool:
+    """Register ``vllm::qwen38_qsa_run`` and bind ``Qwen4ExpQSAAttention._run_qsa``.
+
+    Returns True only when both the ``vllm::qwen38_qsa_run`` custom op is registered
+    and ``Qwen4ExpQSAAttention._run_qsa`` is patched onto ``_v32_compiled_run_qsa``.
+    """
     global _ORIG_V32_RUN_QSA, _V32_QSA_OP_REGISTERED
     try:
         # Import model before nvidia.qsa to avoid vLLM 0.32's circular import.
@@ -379,11 +410,11 @@ def _install_v32_qsa_splitting_op() -> None:
         from vllm.models.qwen4_exp.nvidia import qsa as native_qsa_owner
         from vllm.utils.torch_utils import direct_register_custom_op
     except (ImportError, ModuleNotFoundError):
-        return
+        return False
 
     qsa_cls = getattr(native_qsa_owner, "Qwen4ExpQSAAttention", None)
     if qsa_cls is None or not hasattr(qsa_cls, "_run_qsa"):
-        return
+        return False
 
     if not _V32_QSA_OP_REGISTERED and not hasattr(torch.ops.vllm, "qwen38_qsa_run"):
         direct_register_custom_op(
@@ -392,11 +423,33 @@ def _install_v32_qsa_splitting_op() -> None:
             mutates_args=["output"],
             fake_impl=_qwen38_qsa_run_fake,
         )
+    if not hasattr(torch.ops.vllm, "qwen38_qsa_run"):
+        return False
     _V32_QSA_OP_REGISTERED = True
 
     if qsa_cls._run_qsa is not _v32_compiled_run_qsa:
         _ORIG_V32_RUN_QSA = qsa_cls._run_qsa
         qsa_cls._run_qsa = _v32_compiled_run_qsa
+
+    # vLLM 0.35+ routes Blackwell prefill rows to FlashInfer qsa_sparse_paged_prefill
+    # without checking VLLM_BATCH_INVARIANT, bypassing qsa_sparse_paged_attention.
+    # Disable the FlashInfer prefill bypass so both prefill and decode execute our
+    # 0-ULP fixed-order sparse attention path.
+    def _disable_flashinfer_qsa(*args: Any, **kwargs: Any) -> bool:
+        del args, kwargs
+        return False
+
+    _disable_flashinfer_qsa._batch_invariant_qwen38_qsa_candidate = True
+    if hasattr(native_qsa_owner, "is_flashinfer_qsa_supported"):
+        native_qsa_owner.is_flashinfer_qsa_supported = _disable_flashinfer_qsa
+    try:
+        from vllm.models.qwen4_exp.nvidia.ops import qsa_flashinfer as native_qsa_fi
+
+        if hasattr(native_qsa_fi, "is_flashinfer_qsa_supported"):
+            native_qsa_fi.is_flashinfer_qsa_supported = _disable_flashinfer_qsa
+    except (ImportError, ModuleNotFoundError):
+        pass
+    return qsa_cls._run_qsa is _v32_compiled_run_qsa and hasattr(torch.ops.vllm, "qwen38_qsa_run")
 
 
 def _install_v32_qsa_candidate(native_qsa: Any) -> bool:
@@ -410,11 +463,11 @@ def _install_v32_qsa_candidate(native_qsa: Any) -> bool:
 
     indexer_path = Path(native_indexer.__file__).resolve()
     indexer_sha256 = _sha256(indexer_path)
-    if indexer_sha256 != _V32_NATIVE_INDEXER_SHA256:
+    if indexer_sha256 not in _V32_PLUS_NATIVE_INDEXER_SHA256S:
         raise RuntimeError(
             "unsupported native Qwen3.8 QSA indexer source: "
-            f"{indexer_path} has SHA-256 {indexer_sha256}, expected "
-            f"{_V32_NATIVE_INDEXER_SHA256}"
+            f"{indexer_path} has SHA-256 {indexer_sha256}, expected one of "
+            f"{sorted(_V32_PLUS_NATIVE_INDEXER_SHA256S)}"
         )
     for attr in ("_topk", "_prefill_logits", "qsa_select_paged_decode", "expand_qsa_block_indices"):
         if not hasattr(native_indexer, attr):
@@ -429,8 +482,21 @@ def _install_v32_qsa_candidate(native_qsa: Any) -> bool:
     current_expand = native_indexer.expand_qsa_block_indices
 
     if _INSTALLED:
+        split_ok = False
+        try:
+            from vllm.models.qwen4_exp.nvidia import qsa as _reentry_qsa_owner
+
+            _reentry_cls = getattr(_reentry_qsa_owner, "Qwen4ExpQSAAttention", None)
+            split_ok = bool(
+                _reentry_cls is not None
+                and getattr(_reentry_cls, "_run_qsa", None) is _v32_compiled_run_qsa
+                and hasattr(torch.ops.vllm, "qwen38_qsa_run")
+            )
+        except (ImportError, ModuleNotFoundError, AttributeError):
+            split_ok = False
         if (
             not _INSTALLED_V32
+            or not split_ok
             or current_attention not in (_fixed_attention, _FIXED_ATTENTION_IMPL)
             or current_topk is not _STABLE_INDEXER_TOPK_IMPL
             or current_prefill is not _FIXED_PREFILL_LOGITS_IMPL
@@ -483,14 +549,44 @@ def _install_v32_qsa_candidate(native_qsa: Any) -> bool:
     if not hasattr(native_qsa, "qwen38_qsa_fixed_route"):
         native_qsa.qwen38_qsa_fixed_route = qsa_kernel.qwen38_qsa_fixed_route
     try:
-        from vllm.models.qwen4_exp.common.qsa_cache import QSAStateBackend
-    except ModuleNotFoundError:
-        QSAStateBackend = None
-    if QSAStateBackend is not None and hasattr(
-        QSAStateBackend, "supports_batch_invariance"
+        # Import model before nvidia.qsa to avoid vLLM's circular import.
+        import vllm.models.qwen4_exp.nvidia.model  # noqa: F401
+        from vllm.models.qwen4_exp.nvidia import qsa as nvidia_qsa_mod
+    except (ImportError, ModuleNotFoundError):
+        nvidia_qsa_mod = None
+    qsa_backend = getattr(nvidia_qsa_mod, "Qwen4ExpQSABackend", None)
+    if qsa_backend is not None and hasattr(qsa_backend, "supports_batch_invariance"):
+        qsa_backend.supports_batch_invariance = classmethod(lambda cls: True)
+    # Qwen4ExpQSAHiSparseBackend subclasses Qwen4ExpQSABackend; pin False
+    # explicitly so HiSparse (valid_counts != None) remains rejected.
+    hisparse_backend = getattr(nvidia_qsa_mod, "Qwen4ExpQSAHiSparseBackend", None)
+    if hisparse_backend is not None and hasattr(
+        hisparse_backend, "supports_batch_invariance"
     ):
-        QSAStateBackend.supports_batch_invariance = classmethod(lambda cls: True)
-    _install_v32_qsa_splitting_op()
+        hisparse_backend.supports_batch_invariance = classmethod(lambda cls: False)
+    try:
+        from vllm.models.qwen4_exp.common.qsa_indexer import QSAIndexerBackend
+    except (ImportError, ModuleNotFoundError):
+        QSAIndexerBackend = None
+    if QSAIndexerBackend is not None and hasattr(
+        QSAIndexerBackend, "supports_batch_invariance"
+    ):
+        QSAIndexerBackend.supports_batch_invariance = classmethod(lambda cls: True)
+    else:
+        # Legacy vLLM <=0.32 fallback where indexer state lived in qsa_cache.
+        try:
+            from vllm.models.qwen4_exp.common.qsa_cache import QSAStateBackend
+        except ModuleNotFoundError:
+            QSAStateBackend = None
+        if QSAStateBackend is not None and hasattr(
+            QSAStateBackend, "supports_batch_invariance"
+        ):
+            QSAStateBackend.supports_batch_invariance = classmethod(lambda cls: True)
+    if not _install_v32_qsa_splitting_op():
+        raise RuntimeError(
+            "Qwen3.8 v0.32 QSA failed to register vllm::qwen38_qsa_run or patch "
+            "Qwen4ExpQSAAttention._run_qsa"
+        )
     _INSTALLED_V32 = True
     _INSTALLED = True
     return True
@@ -512,7 +608,7 @@ def install_qwen38_qsa_candidate() -> bool:
             f"{native_path} has SHA-256 {actual_sha256}, expected one of "
             f"{sorted(_EXPECTED_NATIVE_QSA_SHA256S)}"
         )
-    if actual_sha256 == _V32_NATIVE_QSA_SHA256:
+    if actual_sha256 in _V32_PLUS_NATIVE_QSA_SHA256S:
         return _install_v32_qsa_candidate(native_qsa)
 
     if not hasattr(native_qsa, "qsa_select_paged_tokens"):
@@ -568,6 +664,28 @@ def install_qwen38_qsa_candidate() -> bool:
     return True
 
 
+def _module_prefix_chain(target: str) -> frozenset[str]:
+    parts = target.split(".")
+    return frozenset(".".join(parts[: idx + 1]) for idx in range(len(parts)))
+
+
+def _is_missing_optional_target(
+    exc: ModuleNotFoundError,
+    target: str,
+) -> bool:
+    """Return True only when ``exc`` directly names ``target`` or one of its parent packages."""
+    missing = exc.name
+    return bool(missing) and missing in _module_prefix_chain(target)
+
+
+def _is_plugin_explicitly_selected(plugin_name: str) -> bool:
+    raw = os.environ.get("VLLM_PLUGINS")
+    if not raw:
+        return False
+    tokens = {tok.strip() for tok in raw.split(",") if tok.strip()}
+    return plugin_name in tokens
+
+
 def register() -> None:
     """Install the Qwen3.8 QSA candidate automatically when vLLM batch invariance is active."""
 
@@ -576,21 +694,43 @@ def register() -> None:
         raise RuntimeError(f"{_VLLM_INVARIANT_ENV} must be 0 or 1")
     if enabled == "0":
         return
-    from .qwen4_moe_bridge import install_vllm_qwen4_moe_bridge
 
-    try:
-        install_vllm_qwen4_moe_bridge()
-    except (ImportError, ModuleNotFoundError):
-        pass
+    explicitly_selected = _is_plugin_explicitly_selected("invariant_kernel_qwen38_qsa")
     try:
         # Import model before nvidia.qsa to avoid vLLM 0.32's circular import.
         try:
             import vllm.models.qwen4_exp.nvidia.model  # noqa: F401
-        except ModuleNotFoundError:
-            pass
+        except ModuleNotFoundError as exc:
+            if not _is_missing_optional_target(
+                exc, "vllm.models.qwen4_exp.nvidia.model"
+            ):
+                raise
         import vllm.models.qwen4_exp.nvidia.ops.qsa  # noqa: F401
-    except ModuleNotFoundError:
+    except ModuleNotFoundError as exc:
+        if not _is_missing_optional_target(
+            exc, "vllm.models.qwen4_exp.nvidia.ops.qsa"
+        ):
+            raise
+        if explicitly_selected:
+            raise
         return
+
+    from .qwen4_moe_bridge import install_vllm_qwen4_moe_bridge
+
+    try:
+        install_vllm_qwen4_moe_bridge()
+    except ModuleNotFoundError as exc:
+        if not (
+            exc.name is not None
+            and (
+                exc.name == "vllm"
+                or exc.name.startswith("vllm.models.qwen4_exp")
+                or exc.name == "transformers"
+                or exc.name.startswith("transformers.")
+            )
+        ):
+            raise
+
     install_qwen38_qsa_candidate()
     from .qsa_output_gate import install_qwen38_qsa_output_gate
 

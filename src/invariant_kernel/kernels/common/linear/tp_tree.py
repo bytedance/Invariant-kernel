@@ -65,7 +65,54 @@ from .sm100_core import run_sm100_spec_into
 
 SUPPORTED_NUM_LEAVES: tuple[int, ...] = (2, 4, 8)
 SUPPORTED_TP_SIZES: tuple[int, ...] = (1, 2, 4, 8)
-DEFAULT_MAX_LEAF_BYTES: int = 40 * 1024 * 1024  # 40 MiB cap for local leaf scratch
+DEFAULT_MAX_LEAF_BYTES: int = 40 * 1024 * 1024  # 40 MiB floor for local leaf scratch
+_MAX_AUTO_LEAF_BYTES: int = 576 * 1024 * 1024  # 576 MiB HBM-derived cap (matches 8192-row BF16 tree)
+
+
+def effective_max_leaf_bytes(
+    device: torch.device | None = None,
+    *,
+    total_memory_bytes: int | None = None,
+) -> int:
+    """Derive local leaf scratch byte ceiling from device HBM (zero env knobs).
+
+    Scales at ``total_hbm // 256`` (~0.39% HBM), clamped to
+    ``[DEFAULT_MAX_LEAF_BYTES, 576 MiB]``: ``576 MiB`` on 178 GiB B200 / 141 GiB
+    H200 (giving GLM-5.3 ``N=6144`` 6,144 rows/chunk and DeepSeek-V4.1 ``N=5120``
+    7,168 rows/chunk instead of 256-512 row GEMM fragmentation) and ``320 MiB``
+    on 80 GiB H100.
+    """
+    hbm = total_memory_bytes
+    if hbm is None:
+        if device is None or device.type != "cuda" or not torch.cuda.is_available():
+            return DEFAULT_MAX_LEAF_BYTES
+        try:
+            hbm = int(torch.cuda.get_device_properties(device).total_memory)
+        except Exception:
+            return DEFAULT_MAX_LEAF_BYTES
+    if int(hbm) <= 0:
+        return DEFAULT_MAX_LEAF_BYTES
+    return min(_MAX_AUTO_LEAF_BYTES, max(DEFAULT_MAX_LEAF_BYTES, int(hbm) // 256))
+
+
+def compute_local_leaf_chunk_rows(
+    m: int,
+    n: int,
+    leaves_per_rank: int,
+    device: torch.device | None = None,
+    *,
+    total_memory_bytes: int | None = None,
+) -> int:
+    """Compute bounded ``M`` chunk size for local binary-tree leaf GEMMs."""
+    if leaves_per_rank <= 1 or m <= 0:
+        return max(0, int(m))
+    max_leaf_bytes = effective_max_leaf_bytes(device, total_memory_bytes=total_memory_bytes)
+    leaf_row_bytes = max(1, int(leaves_per_rank) * int(n) * 2)
+    max_leaf_rows = max(1, max_leaf_bytes // leaf_row_bytes)
+    if m <= max_leaf_rows:
+        return int(m)
+    gemm_chunk_rows = max(256, (max_leaf_rows // 256) * 256)
+    return min(int(m), gemm_chunk_rows)
 
 _ALL_GATHER_FN = getattr(dist, "all_gather_single", dist.all_gather_into_tensor)
 
@@ -138,14 +185,14 @@ def _get_local_leaf_scratch(
     device: torch.device,
     needed_elems: int,
 ) -> torch.Tensor:
-    """Return a reusable flat BF16 leaf scratch tensor (grown lazily up to 40 MiB)."""
+    """Return a reusable flat BF16 leaf scratch tensor (grown lazily up to HBM-derived cap)."""
     dev_idx = 0 if device.index is None else int(device.index)
     buf = _LOCAL_LEAF_SCRATCH.get(dev_idx)
     if buf is not None and buf.numel() >= needed_elems:
         return buf[:needed_elems]
     if torch.cuda.is_current_stream_capturing():
         return torch.empty((needed_elems,), dtype=torch.bfloat16, device=device)
-    max_elems = DEFAULT_MAX_LEAF_BYTES // 2
+    max_elems = effective_max_leaf_bytes(device) // 2
     alloc_elems = max(needed_elems, min(max_elems, max(needed_elems, 1024 * 2560 * 4)))
     buf = torch.empty((alloc_elems,), dtype=torch.bfloat16, device=device)
     _LOCAL_LEAF_SCRATCH[dev_idx] = buf
@@ -302,14 +349,9 @@ def _run_local_forward_unchecked(
         )
         return
 
-    leaf_row_bytes = leaves_per_rank * n * 2
-    max_leaf_rows = max(1, DEFAULT_MAX_LEAF_BYTES // max(1, leaf_row_bytes))
-    if m <= max_leaf_rows:
-        gemm_chunk_rows = m
-    else:
-        # Align chunk size to 256 rows for optimal SM100 TMA/CLC occupancy while bounding memory.
-        gemm_chunk_rows = max(256, (max_leaf_rows // 256) * 256)
-        gemm_chunk_rows = min(m, gemm_chunk_rows)
+    gemm_chunk_rows = compute_local_leaf_chunk_rows(
+        m, n, leaves_per_rank, x_local.device
+    )
 
     needed_elems = leaves_per_rank * gemm_chunk_rows * n
     leaves_flat = _get_local_leaf_scratch(x_local.device, needed_elems)
@@ -352,7 +394,8 @@ def tp_row_parallel_linear_local_forward(
     When ``leaves_per_rank == 1``, computes one SM100 GEMM directly into ``output``.
     When ``leaves_per_rank > 1``, computes each K-leaf via :func:`.sm100_core.run_sm100_spec_into`
     and reduces the local leaves in canonical binary-tree order, chunking along ``M``
-    when leaf scratch would exceed :data:`DEFAULT_MAX_LEAF_BYTES` (~40 MiB).
+    when leaf scratch would exceed the HBM-derived :func:`effective_max_leaf_bytes`
+    budget (falling back to :data:`DEFAULT_MAX_LEAF_BYTES` when total HBM is unavailable).
     """
     m, n, k_local = _validate_local_inputs(x_local, w_local, output)
     _, leaves_per_rank, k_leaf = resolve_tp_tree_geometry(
@@ -642,6 +685,8 @@ __all__ = [
     "DEFAULT_MAX_CHUNK_ROWS",
     "DEFAULT_MAX_COMM_BYTES",
     "DEFAULT_MAX_LEAF_BYTES",
+    "compute_local_leaf_chunk_rows",
+    "effective_max_leaf_bytes",
     "DEFAULT_SYMM_MAX_BYTES",
     "SMALL_M_THRESHOLD",
     "SUPPORTED_NUM_LEAVES",

@@ -57,6 +57,12 @@ import triton.language as tl
 from ..common.arch import is_sm100 as _arch_is_sm100
 from ..common.arch import sm_count as _arch_sm_count
 from ..common.cute_aot_cache import load_or_compile_cute_aot
+from ..common.linear.fp32_splitk import (
+    decompose_fp32_to_bf16x3_kernel,
+    fp32_serial_linear_kernel,
+    fp32_splitk_fold_splits_kernel,
+    fp32_splitk_linear_kernel,
+)
 from ..common.rms_norm import uniform_rms_norm_row_stride
 from ._common import make_compiled_cache
 
@@ -1965,250 +1971,6 @@ def glm5_layernorm_fp32(
 # ============================================================================
 
 
-@triton.jit
-def _glm5_router_logits_k_chunk(
-    a_ptr,
-    b_ptr,
-    om,
-    on,
-    ok,
-    m_mask,
-    n_mask,
-    base_k,
-    s_am,
-    s_ak,
-    s_bn,
-    s_bk,
-    K: tl.constexpr,
-    BM: tl.constexpr,
-    BN: tl.constexpr,
-    BK: tl.constexpr,
-    CHUNK_K: tl.constexpr,
-    GEMM_MODE: tl.constexpr,
-):
-    """Accumulate one fixed ``CHUNK_K`` K-slice for BF16, bf16x3, or IEEE FP32 router logits."""
-    acc0 = tl.zeros((BM, BN), dtype=tl.float32)
-    if GEMM_MODE == 1:
-        acc1 = tl.zeros((BM, BN), dtype=tl.float32)
-        acc2 = tl.zeros((BM, BN), dtype=tl.float32)
-
-    for k0 in range(0, CHUNK_K, BK):
-        k = base_k + k0 + ok
-        k_mask = k < K
-        a = tl.load(
-            a_ptr + om[:, None] * s_am + k[None, :] * s_ak,
-            mask=m_mask[:, None] & k_mask[None, :],
-            other=0.0,
-        )
-        b = tl.load(
-            b_ptr + on[None, :] * s_bn + k[:, None] * s_bk,
-            mask=n_mask[None, :] & k_mask[:, None],
-            other=0.0,
-        )
-        if GEMM_MODE == 0:
-            acc0 = tl.dot(a, b, acc=acc0, out_dtype=tl.float32)
-        elif GEMM_MODE == 1:
-            b_f32 = b.to(tl.float32)
-            b0 = b_f32.to(tl.bfloat16)
-            r1 = b_f32 - b0.to(tl.float32)
-            b1 = r1.to(tl.bfloat16)
-            b2 = (r1 - b1.to(tl.float32)).to(tl.bfloat16)
-            acc0 = tl.dot(a, b0, acc=acc0, out_dtype=tl.float32)
-            acc1 = tl.dot(a, b1, acc=acc1, out_dtype=tl.float32)
-            acc2 = tl.dot(a, b2, acc=acc2, out_dtype=tl.float32)
-        else:
-            acc0 = tl.dot(
-                a.to(tl.float32),
-                b.to(tl.float32),
-                acc=acc0,
-                input_precision="ieee",
-                out_dtype=tl.float32,
-            )
-
-    if GEMM_MODE == 1:
-        return (acc0 + acc1) + acc2
-    return acc0
-
-
-@triton.jit(do_not_specialize=["M"])
-def _glm5_router_logits_splitk_kernel(
-    a_ptr,
-    b_ptr,
-    partial_ptr,
-    M,
-    stride_am,
-    stride_ak,
-    stride_bn,
-    stride_bk,
-    N: tl.constexpr,
-    K: tl.constexpr,
-    BM: tl.constexpr,
-    BN: tl.constexpr,
-    BK: tl.constexpr,
-    CHUNK_K: tl.constexpr,
-    GEMM_MODE: tl.constexpr,
-) -> None:
-    """Compute one fixed K-chunk partial `[M, N]` FP32 tile for split `pid_z`.
-
-    `GEMM_MODE`:
-      - `0`: BF16 x BF16 -> FP32 Tensor Core (`UMMA_K=16`, 0-ULP across tiles).
-      - `1`: BF16 x FP32 -> FP32 via exact lossless `bf16x3` weight decomposition
-        (`w == w0 + w1 + w2` with 0.0 reconstruction error), running on SM100
-        BF16 Tensor Cores and matching Mode 0 at 0-ULP when `w` is BF16-valued.
-      - `2`: FP32 x FP32 -> FP32 via exact `input_precision="ieee"`.
-    """
-    pid_m = tl.program_id(0).to(tl.int64)
-    pid_n = tl.program_id(1).to(tl.int64)
-    pid_s = tl.program_id(2).to(tl.int64)
-
-    m_i64 = M + tl.zeros((), dtype=tl.int64)
-    s_am = stride_am + tl.zeros((), dtype=tl.int64)
-    s_ak = stride_ak + tl.zeros((), dtype=tl.int64)
-    s_bn = stride_bn + tl.zeros((), dtype=tl.int64)
-    s_bk = stride_bk + tl.zeros((), dtype=tl.int64)
-
-    om = pid_m * BM + tl.arange(0, BM).to(tl.int64)
-    on = pid_n * BN + tl.arange(0, BN).to(tl.int64)
-    ok = tl.arange(0, BK).to(tl.int64)
-    m_mask = om < m_i64
-    n_mask = on < N
-
-    acc = _glm5_router_logits_k_chunk(
-        a_ptr,
-        b_ptr,
-        om,
-        on,
-        ok,
-        m_mask,
-        n_mask,
-        pid_s * CHUNK_K,
-        s_am,
-        s_ak,
-        s_bn,
-        s_bk,
-        K=K,
-        BM=BM,
-        BN=BN,
-        BK=BK,
-        CHUNK_K=CHUNK_K,
-        GEMM_MODE=GEMM_MODE,
-    )
-    p_base = partial_ptr + pid_s * m_i64 * N + om[:, None] * N + on[None, :]
-    tl.store(p_base, acc, mask=m_mask[:, None] & n_mask[None, :])
-
-
-@triton.jit(do_not_specialize=["M"])
-def _glm5_router_logits_fold_splits_kernel(
-    partial_ptr,
-    out_ptr,
-    M,
-    N: tl.constexpr,
-    NUM_SPLITS: tl.constexpr,
-    BLOCK_ELEMS: tl.constexpr,
-) -> None:
-    """Fold `[NUM_SPLITS, M, N]` FP32 partials in strict ascending split order `0..S-1`."""
-    idx = tl.program_id(0).to(tl.int64) * BLOCK_ELEMS + tl.arange(0, BLOCK_ELEMS).to(tl.int64)
-    m_i64 = M + tl.zeros((), dtype=tl.int64)
-    total_elems = m_i64 * N
-    mask = idx < total_elems
-
-    acc = tl.zeros((BLOCK_ELEMS,), dtype=tl.float32)
-    for s in tl.static_range(NUM_SPLITS):
-        val = tl.load(partial_ptr + s * total_elems + idx, mask=mask, other=0.0)
-        acc = acc + val
-    tl.store(out_ptr + idx, acc, mask=mask)
-
-
-@triton.jit(do_not_specialize=["M"])
-def _glm5_router_logits_serial_kernel(
-    a_ptr,
-    b_ptr,
-    out_ptr,
-    M,
-    stride_am,
-    stride_ak,
-    stride_bn,
-    stride_bk,
-    N: tl.constexpr,
-    K: tl.constexpr,
-    BM: tl.constexpr,
-    BN: tl.constexpr,
-    BK: tl.constexpr,
-    CHUNK_K: tl.constexpr,
-    NUM_SPLITS: tl.constexpr,
-    GEMM_MODE: tl.constexpr,
-) -> None:
-    """Single-launch in-CTA fixed-split router logits (0-ULP identical to split-K)."""
-    pid_m = tl.program_id(0).to(tl.int64)
-    pid_n = tl.program_id(1).to(tl.int64)
-
-    m_i64 = M + tl.zeros((), dtype=tl.int64)
-    s_am = stride_am + tl.zeros((), dtype=tl.int64)
-    s_ak = stride_ak + tl.zeros((), dtype=tl.int64)
-    s_bn = stride_bn + tl.zeros((), dtype=tl.int64)
-    s_bk = stride_bk + tl.zeros((), dtype=tl.int64)
-
-    om = pid_m * BM + tl.arange(0, BM).to(tl.int64)
-    on = pid_n * BN + tl.arange(0, BN).to(tl.int64)
-    ok = tl.arange(0, BK).to(tl.int64)
-    m_mask = om < m_i64
-    n_mask = on < N
-
-    total = tl.zeros((BM, BN), dtype=tl.float32)
-    for s in tl.static_range(NUM_SPLITS):
-        acc = _glm5_router_logits_k_chunk(
-            a_ptr,
-            b_ptr,
-            om,
-            on,
-            ok,
-            m_mask,
-            n_mask,
-            s * CHUNK_K,
-            s_am,
-            s_ak,
-            s_bn,
-            s_bk,
-            K=K,
-            BM=BM,
-            BN=BN,
-            BK=BK,
-            CHUNK_K=CHUNK_K,
-            GEMM_MODE=GEMM_MODE,
-        )
-        total = total + acc
-
-    tl.store(
-        out_ptr + om[:, None] * N + on[None, :],
-        total,
-        mask=m_mask[:, None] & n_mask[None, :],
-    )
-
-
-@triton.jit(do_not_specialize=["n_elem"])
-def _glm5_decompose_fp32_to_bf16x3_kernel(
-    w_ptr,
-    w0_ptr,
-    w1_ptr,
-    w2_ptr,
-    n_elem,
-    BLOCK: tl.constexpr,
-) -> None:
-    """Lossless FP32 -> 3x BF16 decomposition (`w == w0 + w1 + w2`, 0-ULP vs inline bf16x3)."""
-    pid = tl.program_id(0).to(tl.int64)
-    offs = pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
-    n_i64 = n_elem + tl.zeros((), dtype=tl.int64)
-    mask = offs < n_i64
-    wf = tl.load(w_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    b0 = wf.to(tl.bfloat16)
-    r1 = wf - b0.to(tl.float32)
-    b1 = r1.to(tl.bfloat16)
-    b2 = (r1 - b1.to(tl.float32)).to(tl.bfloat16)
-    tl.store(w0_ptr + offs, b0, mask=mask)
-    tl.store(w1_ptr + offs, b1, mask=mask)
-    tl.store(w2_ptr + offs, b2, mask=mask)
-
-
 def glm5_router_logits(
     hidden_states: torch.Tensor,
     weight: torch.Tensor,
@@ -2270,7 +2032,7 @@ def glm5_router_logits(
             if num_splits > 1 and m <= 384:
                 bm, bn = 64, 32
                 partial = torch.empty((num_splits, m, n), device=x_buf.device, dtype=torch.float32)
-                _glm5_router_logits_splitk_kernel[(triton.cdiv(m, bm), triton.cdiv(n, bn), num_splits)](
+                fp32_splitk_linear_kernel[(triton.cdiv(m, bm), triton.cdiv(n, bn), num_splits)](
                     x_buf,
                     w_buf,
                     partial,
@@ -2291,7 +2053,7 @@ def glm5_router_logits(
                     enable_fp_fusion=False,
                 )
                 block_elems = 256
-                _glm5_router_logits_fold_splits_kernel[(triton.cdiv(m * n, block_elems),)](
+                fp32_splitk_fold_splits_kernel[(triton.cdiv(m * n, block_elems),)](
                     partial,
                     out,
                     m,
@@ -2305,7 +2067,7 @@ def glm5_router_logits(
             else:
                 bm = 64
                 bn = 32 if m <= 1536 else 64
-                _glm5_router_logits_serial_kernel[(triton.cdiv(m, bm), triton.cdiv(n, bn))](
+                fp32_serial_linear_kernel[(triton.cdiv(m, bm), triton.cdiv(n, bn))](
                     x_buf,
                     w_buf,
                     out,
@@ -2350,7 +2112,7 @@ def glm5_router_logits(
                 if gemm_mode == 1:
                     w3 = torch.empty((3, n, k), device=x_buf.device, dtype=torch.bfloat16)
                     n_elem = n * k
-                    _glm5_decompose_fp32_to_bf16x3_kernel[(triton.cdiv(n_elem, 1024),)](
+                    decompose_fp32_to_bf16x3_kernel[(triton.cdiv(n_elem, 1024),)](
                         w_buf,
                         w3[0],
                         w3[1],
@@ -2415,7 +2177,7 @@ def glm5_router_logits(
                         num_splits,
                     )
                     block_elems = 256
-                    _glm5_router_logits_fold_splits_kernel[(triton.cdiv(m * n, block_elems),)](
+                    fp32_splitk_fold_splits_kernel[(triton.cdiv(m * n, block_elems),)](
                         partial,
                         out,
                         m,
@@ -2453,7 +2215,7 @@ def glm5_router_logits(
                     bk = 64
                     stages = 4 if (m <= 32 or (gemm_mode == 0 and m <= 64)) else 3
                 partial = torch.empty((num_splits, m, n), device=x_buf.device, dtype=torch.float32)
-                _glm5_router_logits_splitk_kernel[(triton.cdiv(m, bm), triton.cdiv(n, bn), num_splits)](
+                fp32_splitk_linear_kernel[(triton.cdiv(m, bm), triton.cdiv(n, bn), num_splits)](
                     x_buf,
                     w_buf,
                     partial,
@@ -2474,7 +2236,7 @@ def glm5_router_logits(
                     enable_fp_fusion=False,
                 )
                 block_elems = 256
-                _glm5_router_logits_fold_splits_kernel[(triton.cdiv(m * n, block_elems),)](
+                fp32_splitk_fold_splits_kernel[(triton.cdiv(m * n, block_elems),)](
                     partial,
                     out,
                     m,
@@ -2487,7 +2249,7 @@ def glm5_router_logits(
                 )
             else:
                 bm, bn, bk = 64, 64, 64
-                _glm5_router_logits_serial_kernel[(triton.cdiv(m, bm), triton.cdiv(n, bn))](
+                fp32_serial_linear_kernel[(triton.cdiv(m, bm), triton.cdiv(n, bn))](
                     x_buf,
                     w_buf,
                     out,
@@ -2817,19 +2579,46 @@ class _Glm5TopkRouterFn(torch.autograd.Function):
         top_k: int,
         norm_topk_prob: bool,
         routed_scaling_factor: float,
+        fixed_topk_indices: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         orig_shape = hidden_states.shape
         x_2d = hidden_states.reshape(-1, int(hidden_states.shape[-1]))
         router_logits = glm5_router_logits(x_2d, weight)
-        topk_weights, topk_indices = glm5_noaux_tc_routing(
-            router_logits,
-            e_score_correction_bias,
-            n_group=n_group,
-            topk_group=topk_group,
-            top_k=top_k,
-            norm_topk_prob=norm_topk_prob,
-            routed_scaling_factor=routed_scaling_factor,
-        )
+        if fixed_topk_indices is not None:
+            topk_indices = (
+                fixed_topk_indices
+                if (
+                    fixed_topk_indices.dtype is torch.int32
+                    and fixed_topk_indices.is_contiguous()
+                    and fixed_topk_indices.device == router_logits.device
+                )
+                else fixed_topk_indices.to(
+                    device=router_logits.device, dtype=torch.int32
+                ).contiguous()
+            )
+            if int(router_logits.shape[0]) == 0:
+                topk_weights = torch.empty(
+                    (0, int(top_k)), device=router_logits.device, dtype=torch.float32
+                )
+            else:
+                selected_scores = router_logits.gather(1, topk_indices.long()).sigmoid()
+                if norm_topk_prob:
+                    denom = selected_scores.sum(dim=-1, keepdim=True) + GLM5_NORM_TOPK_EPS
+                    topk_weights = (selected_scores / denom) * float(routed_scaling_factor)
+                else:
+                    topk_weights = selected_scores * float(routed_scaling_factor)
+                if not topk_weights.is_contiguous():
+                    topk_weights = topk_weights.contiguous()
+        else:
+            topk_weights, topk_indices = glm5_noaux_tc_routing(
+                router_logits,
+                e_score_correction_bias,
+                n_group=n_group,
+                topk_group=topk_group,
+                top_k=top_k,
+                norm_topk_prob=norm_topk_prob,
+                routed_scaling_factor=routed_scaling_factor,
+            )
         ctx.mark_non_differentiable(topk_indices)
         ctx.save_for_backward(x_2d, weight, router_logits, topk_indices)
         ctx.orig_shape = orig_shape
@@ -2844,12 +2633,22 @@ class _Glm5TopkRouterFn(torch.autograd.Function):
         grad_router_logits: torch.Tensor | None,
         grad_topk_weights: torch.Tensor | None,
         grad_topk_indices: torch.Tensor | None,
-    ) -> tuple[torch.Tensor | None, torch.Tensor | None, None, None, None, None, None, None]:
+    ) -> tuple[
+        torch.Tensor | None,
+        torch.Tensor | None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    ]:
         del grad_topk_indices
         need_dx = bool(ctx.needs_input_grad[0])
         need_dw = bool(ctx.needs_input_grad[1])
         if not (need_dx or need_dw):
-            return None, None, None, None, None, None, None, None
+            return None, None, None, None, None, None, None, None, None
 
         x_2d, weight, router_logits, topk_indices = ctx.saved_tensors
         if x_2d.is_cuda:
@@ -2859,7 +2658,7 @@ class _Glm5TopkRouterFn(torch.autograd.Function):
         if n_rows == 0:
             dx = torch.zeros(ctx.orig_shape, device=x_2d.device, dtype=x_2d.dtype) if need_dx else None
             dw = torch.zeros_like(weight) if need_dw else None
-            return dx, dw, None, None, None, None, None, None
+            return dx, dw, None, None, None, None, None, None, None
 
         add_existing = grad_router_logits is not None
         if add_existing:
@@ -2912,7 +2711,7 @@ class _Glm5TopkRouterFn(torch.autograd.Function):
                 dw = torch.mm(d_logits_bf16.transpose(0, 1), x_bf16, out_dtype=torch.float32)
             else:
                 dw = torch.mm(d_logits_bf16.transpose(0, 1), x_bf16).to(weight.dtype)
-        return dx, dw, None, None, None, None, None, None
+        return dx, dw, None, None, None, None, None, None, None
 
 
 def glm5_topk_router(
@@ -2925,6 +2724,7 @@ def glm5_topk_router(
     top_k: int = GLM5_TOP_K,
     norm_topk_prob: bool = True,
     routed_scaling_factor: float = GLM5_ROUTED_SCALING_FACTOR,
+    fixed_topk_indices: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """0-ULP GLM-5.3 NoAux-TC sigmoid MoE router with autograd backward.
 
@@ -2932,6 +2732,9 @@ def glm5_topk_router(
     `weight` of shape `[E, H]` (`E=256`), and optional `e_score_correction_bias [E]`.
     Returns `(router_logits [T, E] FP32, topk_weights [T, top_k] FP32,
     topk_indices [T, top_k] int32)` matching `GlmMoeDsaTopkRouter.forward`.
+    When `fixed_topk_indices` is supplied (Pass-2 activation-checkpoint recompute),
+    preserves exact `topk_indices` while still computing fresh `router_logits` and
+    differentiable `topk_weights` with identical saved-tensor metadata for autograd.
     """
     if hidden_states.ndim not in (2, 3):
         raise ValueError(
@@ -2948,9 +2751,36 @@ def glm5_topk_router(
             int(top_k),
             bool(norm_topk_prob),
             float(routed_scaling_factor),
+            fixed_topk_indices,
         )
     x_2d = hidden_states.reshape(-1, int(hidden_states.shape[-1]))
     router_logits = glm5_router_logits(x_2d, weight)
+    if fixed_topk_indices is not None:
+        topk_indices = (
+            fixed_topk_indices
+            if (
+                fixed_topk_indices.dtype is torch.int32
+                and fixed_topk_indices.is_contiguous()
+                and fixed_topk_indices.device == router_logits.device
+            )
+            else fixed_topk_indices.to(
+                device=router_logits.device, dtype=torch.int32
+            ).contiguous()
+        )
+        if int(router_logits.shape[0]) == 0:
+            topk_weights = torch.empty(
+                (0, int(top_k)), device=router_logits.device, dtype=torch.float32
+            )
+        else:
+            selected_scores = router_logits.gather(1, topk_indices.long()).sigmoid()
+            if norm_topk_prob:
+                denom = selected_scores.sum(dim=-1, keepdim=True) + GLM5_NORM_TOPK_EPS
+                topk_weights = (selected_scores / denom) * float(routed_scaling_factor)
+            else:
+                topk_weights = selected_scores * float(routed_scaling_factor)
+            if not topk_weights.is_contiguous():
+                topk_weights = topk_weights.contiguous()
+        return router_logits, topk_weights, topk_indices
     topk_weights, topk_indices = glm5_noaux_tc_routing(
         router_logits,
         e_score_correction_bias,

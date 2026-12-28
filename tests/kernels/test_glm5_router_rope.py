@@ -30,8 +30,6 @@ from invariant_kernel.kernels.glm5.router_rope import (
     glm5_topk_router,
 )
 
-pytestmark = pytest.mark.gpu
-
 
 def _require_sm100() -> None:
     if not torch.cuda.is_available():
@@ -116,6 +114,7 @@ def _ref_noaux_tc_router_fp64(
 # ============================================================================
 
 
+@pytest.mark.gpu
 class TestGlm5InterleavedRope:
     def test_cos_sin_cache_defaults_and_prefix_invariance(self) -> None:
         _require_sm100()
@@ -272,6 +271,7 @@ class TestGlm5InterleavedRope:
 # ============================================================================
 
 
+@pytest.mark.gpu
 class TestGlm5LayerNormFp32:
     @pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float32])
     def test_gate1_batch_invariance_1_to_4097_and_param_dtype_parity(
@@ -386,6 +386,7 @@ class TestGlm5LayerNormFp32:
 # ============================================================================
 
 
+@pytest.mark.gpu
 class TestGlm5TopkRouter:
     @pytest.mark.parametrize("weight_dtype", [torch.bfloat16, torch.float32])
     def test_gate1_batch_invariance_1_to_2049(self, weight_dtype: torch.dtype) -> None:
@@ -584,6 +585,7 @@ class TestGlm5TopkRouter:
 # ============================================================================
 
 
+@pytest.mark.gpu
 class TestGlm5CommonKernelsAudit:
     @pytest.mark.parametrize(
         "name,n,k",
@@ -765,3 +767,155 @@ class TestGlm5CommonKernelsAudit:
         dlogits = selected_backward.selected_logprob_first_order_vjp(probs, ids_full[:4], grad_sel, torch.bfloat16)
         assert dlogits.shape == (4, vocab) and dlogits.dtype == torch.bfloat16
         assert torch.isfinite(dlogits).all()
+
+
+# ============================================================================
+# 5. CPU Contract & Unit Tests (zero skips under `pytest --contract`)
+# ============================================================================
+
+
+def test_glm5_topk_router_fixed_topk_indices_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify ``glm5_topk_router(..., fixed_topk_indices=...)`` on CPU (no-grad & autograd paths)."""
+    import invariant_kernel.kernels.glm5.router_rope as rr
+
+    torch.manual_seed(314)
+    num_tokens, hidden, num_experts, top_k = 7, 32, 16, 4
+    x_2d = torch.randn((num_tokens, hidden), dtype=torch.bfloat16) * 0.25
+    w = torch.randn((num_experts, hidden), dtype=torch.float32) * 0.1
+    bias = torch.randn((num_experts,), dtype=torch.float32) * 0.05
+
+    monkeypatch.setattr(rr, "glm5_router_logits", lambda x_in, w_in: F.linear(x_in.float(), w_in.float()))
+
+    def _forbid_noaux(*_args, **_kwargs):
+        raise AssertionError("glm5_noaux_tc_routing must not run when fixed_topk_indices is supplied")
+
+    monkeypatch.setattr(rr, "glm5_noaux_tc_routing", _forbid_noaux)
+
+    # Deliberately supply non-contiguous int64 indices (not matching arg-topk of logits)
+    # to prove exact index preservation, dtype cast -> int32, and contiguous output.
+    fixed_raw = torch.tensor(
+        [
+            [15, 2, 7, 0],
+            [1, 3, 5, 9],
+            [14, 12, 10, 8],
+            [0, 1, 2, 3],
+            [11, 6, 4, 13],
+            [8, 7, 6, 5],
+            [3, 15, 1, 14],
+        ],
+        dtype=torch.int64,
+    )
+    fixed_noncontig = fixed_raw.t().contiguous().t()
+    assert not fixed_noncontig.is_contiguous()
+
+    expected_logits = F.linear(x_2d.float(), w.float())
+    selected_scores = expected_logits.gather(1, fixed_raw).sigmoid()
+
+    # 1. Inference (no-grad) path: norm_topk_prob=True & False, 2D and 3D inputs, and T=0 empty batch.
+    for norm_topk_prob in (True, False):
+        scale = 2.5
+        if norm_topk_prob:
+            expected_w = (
+                selected_scores / (selected_scores.sum(dim=-1, keepdim=True) + GLM5_NORM_TOPK_EPS)
+            ) * scale
+        else:
+            expected_w = selected_scores * scale
+
+        logits_out, weights_out, ids_out = glm5_topk_router(
+            x_2d,
+            w,
+            bias,
+            top_k=top_k,
+            norm_topk_prob=norm_topk_prob,
+            routed_scaling_factor=scale,
+            fixed_topk_indices=fixed_noncontig,
+        )
+        assert ids_out.dtype is torch.int32 and ids_out.is_contiguous()
+        assert torch.equal(ids_out, fixed_raw.to(torch.int32))
+        assert torch.equal(logits_out, expected_logits)
+        assert weights_out.dtype is torch.float32 and weights_out.is_contiguous()
+        assert torch.equal(weights_out, expected_w)
+
+    # 3D [B, S, H] input flattens cleanly while preserving fixed_topk_indices.
+    x_3d = x_2d[:6].reshape(2, 3, hidden)
+    logits_3d, weights_3d, ids_3d = glm5_topk_router(
+        x_3d,
+        w,
+        bias,
+        top_k=top_k,
+        norm_topk_prob=True,
+        routed_scaling_factor=2.5,
+        fixed_topk_indices=fixed_raw[:6].to(torch.int32).contiguous(),
+    )
+    assert logits_3d.shape == (6, num_experts)
+    assert weights_3d.shape == (6, top_k)
+    assert torch.equal(ids_3d, fixed_raw[:6].to(torch.int32))
+
+    # Empty T=0 batch (both no-grad and autograd paths).
+    x_empty = torch.empty((0, hidden), dtype=torch.bfloat16)
+    empty_ids = torch.empty((0, top_k), dtype=torch.int32)
+    l0, w0, i0 = glm5_topk_router(x_empty, w, bias, top_k=top_k, fixed_topk_indices=empty_ids)
+    assert l0.shape == (0, num_experts) and w0.shape == (0, top_k) and i0.shape == (0, top_k)
+
+    # 2. Autograd path (_Glm5TopkRouterFn.apply): index preservation, non-differentiability,
+    #    gradient flow through router_logits + topk_weights, 3D reshape, and T=0 backward zeros.
+    import contextlib
+
+    bwd_seen_ids: list[torch.Tensor] = []
+
+    class _FakeRoutingBwdKernel:
+        def __getitem__(self, _grid):
+            def _launch(
+                router_logits,
+                topk_indices,
+                gw_buf,
+                d_logits,
+                *_args,
+                **_kwargs,
+            ) -> None:
+                del router_logits, gw_buf, d_logits
+                bwd_seen_ids.append(topk_indices.clone())
+
+            return _launch
+
+    monkeypatch.setattr(torch.cuda, "device", lambda _dev: contextlib.nullcontext())
+    monkeypatch.setattr(rr, "_glm5_noaux_tc_routing_bwd_kernel", _FakeRoutingBwdKernel())
+
+    x_ag = x_2d[:6].reshape(2, 3, hidden).clone().requires_grad_(True)
+    w_ag = w.to(torch.bfloat16).clone().requires_grad_(True)
+    l_ag, wt_ag, id_ag = glm5_topk_router(
+        x_ag,
+        w_ag,
+        bias,
+        top_k=top_k,
+        norm_topk_prob=True,
+        routed_scaling_factor=2.5,
+        fixed_topk_indices=fixed_noncontig[:6],
+    )
+    assert id_ag.dtype is torch.int32 and id_ag.is_contiguous()
+    assert not id_ag.requires_grad
+    assert l_ag.requires_grad and wt_ag.requires_grad
+    assert torch.equal(id_ag, fixed_raw[:6].to(torch.int32))
+    expected_l6 = F.linear(x_2d[:6].float(), w_ag.detach().float())
+    sel6 = expected_l6.gather(1, fixed_raw[:6]).sigmoid()
+    expected_w6 = (sel6 / (sel6.sum(dim=-1, keepdim=True) + GLM5_NORM_TOPK_EPS)) * 2.5
+    assert torch.equal(wt_ag.detach(), expected_w6)
+
+    g_logits = torch.randn_like(l_ag)
+    l_ag.backward(g_logits)
+    assert len(bwd_seen_ids) == 1 and torch.equal(bwd_seen_ids[0], fixed_raw[:6].to(torch.int32))
+    assert x_ag.grad is not None and x_ag.grad.shape == (2, 3, hidden) and x_ag.grad.dtype is torch.bfloat16
+    assert w_ag.grad is not None and w_ag.grad.shape == w_ag.shape and w_ag.grad.dtype is torch.bfloat16
+    ref_dl = g_logits.to(torch.bfloat16)
+    assert torch.equal(x_ag.grad, torch.mm(ref_dl, w_ag.detach()).reshape(2, 3, hidden))
+    assert torch.equal(w_ag.grad, torch.mm(ref_dl.transpose(0, 1), x_2d[:6]))
+
+    # T=0 autograd backward produces exact zero grads without launching CUDA kernels.
+    x0_ag = torch.empty((0, hidden), dtype=torch.bfloat16, requires_grad=True)
+    w0_ag = w.clone().requires_grad_(True)
+    l0_ag, w0_out, _i0_ag = glm5_topk_router(
+        x0_ag, w0_ag, bias, top_k=top_k, fixed_topk_indices=empty_ids
+    )
+    (l0_ag.sum() + w0_out.sum()).backward()
+    assert x0_ag.grad is not None and x0_ag.grad.shape == (0, hidden)
+    assert w0_ag.grad is not None and torch.equal(w0_ag.grad, torch.zeros_like(w))

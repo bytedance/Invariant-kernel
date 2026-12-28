@@ -228,6 +228,119 @@ def test_canary_plus1_pairs_cover_required_prefill_and_decode_shapes() -> None:
         (1024, 1025), (8192, 8193), (16384, 16385),
     }
 
+    ink_rms_pairs = campaign.canary_plus1_pairs({"name": "inkling2_rms_norm", "family": "rms_norm", "model": "inkling2"})
+    assert all(p["phase"] == "prefill" for p in ink_rms_pairs)
+    assert {(p["base"]["length"], p["plus1"]["length"]) for p in ink_rms_pairs} == {
+        (1024, 1025), (8192, 8193), (16384, 16385),
+    }
+
+
+def test_inkling2_decode_splits_prime_and_plus1_wave_balanced() -> None:
+    """Inkling-2 Split-KV planner chooses wave-balanced nc on prime/odd/+1 split counts."""
+    from invariant_kernel.kernels.inkling2.attention import select_inkling2_decode_splits
+
+    prime_and_odd_splits = (1, 2, 3, 5, 17, 19, 33, 65, 71, 129, 131, 257, 513)
+    smooth_splits = (4, 8, 16, 32, 64, 128, 256)
+    cpu = torch.device("cpu")
+
+    for sm_count in (148, 132):
+        for num_kv_heads in (1, 8):  # TP=8 (1 KV) and TP=1 (8 KV)
+            for batch in (1, 2, 4, 8, 16, 24, 32, 64):
+                for max_slots in (*prime_and_odd_splits, *smooth_splits):
+                    nc = select_inkling2_decode_splits(
+                        batch, num_kv_heads, max_slots, device=cpu, sm_count=sm_count,
+                    )
+                    work = batch * num_kv_heads
+                    if max_slots <= 1 or work >= sm_count:
+                        assert nc == 1
+                        continue
+                    nc_cap = min(max_slots, max(1, sm_count // work))
+                    assert 1 <= nc <= nc_cap
+                    if nc_cap >= 2:
+                        assert nc >= 2, (
+                            f"Inkling-2 decode splits collapsed to nc=1 (nc_cap={nc_cap}) for "
+                            f"B={batch}, Hkv={num_kv_heads}, slots={max_slots}, sm={sm_count}"
+                        )
+                    min_iters = (max_slots + nc_cap - 1) // nc_cap
+                    expected_nc = (max_slots + min_iters - 1) // min_iters
+                    actual_iters = (max_slots + nc - 1) // nc
+                    assert actual_iters == min_iters
+                    assert nc == expected_nc
+
+
+def test_inkling2_plus1_eligibility_router_linear_sconv_attnres_moe_vit_cpu() -> None:
+    """CPU structural +1 / non-128 / prime eligibility contracts across all Inkling-2 kernel families."""
+    import ast
+    import inspect
+
+    from invariant_kernel.kernels.common.moe.triton_sort import gemma4_fwd_padded_starts_kernel
+    from invariant_kernel.kernels.inkling2 import attn_res, moe, router, sconv, vision
+
+    # 1. Router & unpadded LM-head V=200,058 stay eligible for SM100 CuTe Lean GEMM (no Triton fallback).
+    assert router._resolve_sm100_lean_n_pad(384, 4608) == 384
+    assert router._resolve_sm100_lean_n_pad(200_058, 4608) == 200_060
+    assert router._resolve_sm100_lean_n_pad(201_024, 4608) == 201_024
+    assert router._resolve_sm100_lean_n_pad(25_128, 4608) == 25_128
+
+    # 2. Dense BF16 linear (including N=48 sink_proj and N=1640 TP8 qkvr) stays eligible for DeepGEMM NT.
+    for n, k, want in (
+        (48, 4608, 64),
+        (1640, 4608, 1664),
+        (6144, 4608, 6144),
+        (1024, 4608, 1024),
+        (4608, 6144, 4608),
+    ):
+        assert router._resolve_bf16_linear_n_pad(n, k) == want, (n, k)
+
+    # 3. Dynamic ShortConv tap-projection spec is strictly M-invariant across +1 / prime / large lengths.
+    for k in (4608, 1024, 512, 128, 64):
+        specs = {
+            sconv._select_dynamic_tap_proj_spec(m, k)
+            for m in (1, 7, 17, 32, 33, 65, 128, 129, 193, 513, 1025, 8193, 16385, 35818)
+        }
+        assert len(specs) == 1, f"Dynamic ShortConv tap-proj spec varied across M at K={k}: {specs}"
+
+    # 4. Block AttnRes places dynamic num_tokens on gridDim.x (never gridDim.y) for T >= 65536 / +1 lengths.
+    ar_src = inspect.getsource(attn_res._launch_attn_res_fwd)
+    assert "_inkling2_attn_res_fwd_kernel[(num_tokens, num_q)]" in ar_src
+    assert "_inkling2_attn_res_fwd_kernel[(num_q, num_tokens)]" not in ar_src
+
+    # 5. MoE geometries expose non-pow2 expert counts (384 full, 48 EP8 local) with E_ACTUAL sort masking.
+    assert moe.INKLING2_SM100_MOE.local_experts == 384
+    assert moe.INKLING2_LOCAL_SM100_MOE.local_experts == 48
+    assert moe.INKLING2_SM100_MOE.top_k == 8 and moe.INKLING2_LOCAL_SM100_MOE.top_k == 8
+    assert moe.INKLING2_SM100_MOE.quack_cutoff > 0 and moe.INKLING2_LOCAL_SM100_MOE.quack_cutoff > 0
+    sort_tree = ast.parse(inspect.getsource(gemma4_fwd_padded_starts_kernel.fn))
+    sort_fn = next(n for n in sort_tree.body if isinstance(n, ast.FunctionDef))
+    assert "E_ACTUAL" in [a.arg for a in sort_fn.args.args], "non-pow2 E_ACTUAL masking missing from sort kernel"
+
+    # 6. Frozen ViT handles arbitrary prime / non-pow2 multi-image grids with 0-ULP single-vs-packed parity.
+    gen = torch.Generator(device="cpu").manual_seed(2026)
+    prime_grids = [(1, 1, 1), (1, 3, 5), (1, 5, 7)]
+    raw_imgs = [
+        torch.randint(-1, 256, (gh * gw, 40, 40, 3), generator=gen, dtype=torch.int32).to(torch.bfloat16)
+        for _, gh, gw in prime_grids
+    ]
+    packed_px = torch.cat(raw_imgs, dim=0)
+    meta_packed = vision.build_inkling2_vit_metadata(prime_grids, device=torch.device("cpu"))
+    assert meta_packed.num_patches == sum(gh * gw * 4 for _, gh, gw in prime_grids)
+    assert meta_packed.num_image_tokens == sum(gh * gw for _, gh, gw in prime_grids)
+    cos_p, sin_p = vision.compute_inkling2_vit_rope_cos_sin(prime_grids, device=torch.device("cpu"))
+    patches_p = vision.extract_inkling2_patches(packed_px, pixels_are_raw=True)
+    off_p = 0
+    off_t = 0
+    for img, grid in zip(raw_imgs, prime_grids, strict=True):
+        cos_s, sin_s = vision.compute_inkling2_vit_rope_cos_sin([grid], device=torch.device("cpu"))
+        patches_s = vision.extract_inkling2_patches(img, pixels_are_raw=True)
+        n_p = patches_s.shape[0]
+        n_t = cos_s.shape[0]
+        assert n_t == n_p + 1  # 1 CLS token + gh*gw*4 patches
+        assert _diff_bits(patches_p[off_p : off_p + n_p], patches_s) == 0
+        assert _diff_bits(cos_p[off_t : off_t + n_t], cos_s) == 0
+        assert _diff_bits(sin_p[off_t : off_t + n_t], sin_s) == 0
+        off_p += n_p
+        off_t += n_t
+
 
 @pytest.mark.tools
 def test_canary_plus1_cli_and_dir_isolation() -> None:
@@ -246,7 +359,7 @@ def test_canary_plus1_cli_and_dir_isolation() -> None:
     assert probe_parsed.command == "canary-plus1-probe"
     assert probe_parsed.spec == "/tmp/spec.json"
 
-    for name in ("gemma4.toml", "qwen35.toml", "qwen38.toml"):
+    for name in ("gemma4.toml", "qwen35.toml", "qwen38.toml", "inkling2.toml"):
         cfg_full = campaign.load_config(camp_dir / name)
         cfg_fast = campaign.load_config(camp_dir / name, tier="fast")
         cfg_c = campaign.load_config(camp_dir / name, canary_plus1=True)
@@ -370,6 +483,7 @@ def test_canary_plus1_campaign_dry_run_and_fake_host_execution(tmp_path: Path) -
             spec = json.loads(Path(cmd[spec_idx]).read_text())
             meas = {p["pair_id"]: {"base_ms": 0.2, "plus1_ms": 0.2 * plus1_ratio} for p in spec["pairs"]}
             verdict = campaign.evaluate_canary_plus1(spec["pairs"], meas, threshold=spec["threshold"])
+            verdict["run_id"] = spec["run_id"]
             verdict["measurements"] = meas
             write_json(cmd[out_idx], verdict)
             return {"returncode": 0 if verdict["passed"] else 1, "timed_out": False}
@@ -379,6 +493,7 @@ def test_canary_plus1_campaign_dry_run_and_fake_host_execution(tmp_path: Path) -
             smi=lambda: {1: []},
             run_command=lambda cmd, env=None, timeout=900: (0, ""),
             revision=lambda _repo: "deadbeef",
+            environ={},
         )
         args = SimpleNamespace(
             config=str(toml_path), family=None, gpus="1", dry_run=False, controls_only=False,
@@ -437,12 +552,10 @@ def test_canary_plus1_all_30_production_families_have_builders_and_dry_run_check
             assert all(campaign.has_canary_builder(p) for p in pairs), (toml_name, fam["name"])
             total_pairs += len(pairs)
 
-        # Rewrite env python paths to sys.executable in a sandbox TOML; verify --canary-plus1 --dry-run
-        # plans purely on CPU without requiring external GPU baseline venvs, while live execution fails
-        # closed in check_envs before touching GPUs.
+        # Rewrite env python paths to sys.executable in a sandbox TOML and verify --canary-plus1 --dry-run runs check_envs.
         raw_text = toml_path.read_text()
         sandbox_out = tmp_path / f"sb_{toml_name}"
-        for slug in ("gemma4", "qwen35", "qwen38", "qwen4_35b", "glm5"):
+        for slug in ("gemma4", "qwen35", "qwen38", "qwen4_35b", "glm5", "inkling2"):
             raw_text = raw_text.replace(f"${{KBENCH_ROOT}}/{slug}", str(sandbox_out))
         for env_py in (
             "${KBENCH_ROOT}/golden/bin/python",
@@ -593,7 +706,7 @@ def test_canary_plus1_p0_1_gemma4_swa_decode_abi_and_p1_1_backward_mode_contract
     # 3. Regression guards from Wave 5 Review:
     #    - qwen38_qsa uses 6 TP4-local Q heads (never 24) on both decode and prefill;
     #    - gemma4_attention uses GEMMA4_FULL_ATTENTION_REGION_SIZE (512, never 256).
-    from invariant_kernel.kernels.gemma4.attention_config import GEMMA4_FULL_ATTENTION_REGION_SIZE
+    from invariant_kernel.attention_config import GEMMA4_FULL_ATTENTION_REGION_SIZE
     from invariant_kernel.kernels.gemma4.attention.fa4 import runtime as gemma4_fa4_rt
     from invariant_kernel.kernels.qwen38.qsa import qsa as qwen38_qsa_mod
 
@@ -1173,27 +1286,19 @@ def test_gemma4_d512_bwd_sm100_packed_ragged_no_triton_fallback(monkeypatch) -> 
     v = (torch.randn((1, 2, total_len, 512), generator=gen, dtype=torch.float32) * 0.5).bfloat16().to(device).requires_grad_(True)
     do = (torch.randn((1, total_len, 16, 512), generator=gen, dtype=torch.float32) * 0.5).bfloat16().to(device)
 
-    orig_bwd_sm100 = bwd_sm100.gemma4_d512_backward_sm100
-    orig_bwd_sm100_varlen = bwd_sm100.gemma4_d512_backward_sm100_varlen
+    orig_bwd_sm100 = bwd_sm100.gemma4_d512_backward_sm100_varlen
     sm100_calls = 0
-    varlen_calls = 0
 
     def _spy_sm100(*args, **kwargs):
         nonlocal sm100_calls
         sm100_calls += 1
         return orig_bwd_sm100(*args, **kwargs)
 
-    def _spy_sm100_varlen(*args, **kwargs):
-        nonlocal varlen_calls
-        varlen_calls += 1
-        return orig_bwd_sm100_varlen(*args, **kwargs)
-
     class _ForbiddenTritonKernel:
         def __getitem__(self, _grid):
             raise AssertionError("Packed Gemma 4 D=512 backward fell back to slow Triton kernel")
 
-    monkeypatch.setattr(bwd_sm100, "gemma4_d512_backward_sm100", _spy_sm100)
-    monkeypatch.setattr(bwd_sm100, "gemma4_d512_backward_sm100_varlen", _spy_sm100_varlen)
+    monkeypatch.setattr(bwd_sm100, "gemma4_d512_backward_sm100_varlen", _spy_sm100)
     monkeypatch.setattr(training_attention, "_flash_attn_gqa_bwd_dq_kernel", _ForbiddenTritonKernel())
     monkeypatch.setattr(training_attention, "_flash_attn_gqa_bwd_dkv_packed_kernel", _ForbiddenTritonKernel())
 
@@ -1203,7 +1308,7 @@ def test_gemma4_d512_bwd_sm100_packed_ragged_no_triton_fallback(monkeypatch) -> 
     )
     dq, dk, dv = torch.autograd.grad(out, (q, k, v), do)
     torch.cuda.synchronize()
-    assert varlen_calls == 1 and sm100_calls == 0
+    assert sm100_calls == 1
     assert torch.isfinite(dq).all() and torch.isfinite(dk).all() and torch.isfinite(dv).all()
 
 
@@ -1258,15 +1363,17 @@ def test_gemma4_cute_swa_backward_plus1_no_triton_fallback(monkeypatch, seq_len:
     assert torch.isfinite(dq).all() and torch.isfinite(dk).all() and torch.isfinite(dv).all()
 
     if seq_len <= 1025:
-        qr, kr, vr = [t.detach().clone().requires_grad_(True) for t in (q, k, v)]
+        qr, kr, vr = [t.detach().float().clone().requires_grad_(True) for t in (q, k, v)]
         idx = torch.arange(seq_len, device=device)
         valid = (idx[None, :] <= idx[:, None]) & ((idx[:, None] - idx[None, :]) < 1024)
-        mask = torch.where(valid[None, None], 0.0, float("-inf")).to(torch.bfloat16)
-        o_ref = F.scaled_dot_product_attention(
-            qr, kr.repeat_interleave(2, dim=1), vr.repeat_interleave(2, dim=1),
-            attn_mask=mask, is_causal=False, scale=1.0,
+        with torch.nn.attention.sdpa_kernel(torch.nn.attention.SDPBackend.MATH):
+            o_ref = F.scaled_dot_product_attention(
+                qr, kr.repeat_interleave(2, dim=1), vr.repeat_interleave(2, dim=1),
+                attn_mask=valid[None, None], is_causal=False, scale=1.0,
+            )
+        dq_ref, dk_ref, dv_ref = torch.autograd.grad(
+            o_ref, (qr, kr, vr), do.float().permute(0, 2, 1, 3)
         )
-        dq_ref, dk_ref, dv_ref = torch.autograd.grad(o_ref, (qr, kr, vr), do.permute(0, 2, 1, 3))
         for name, cand_g, ref_g in (("dq", dq, dq_ref), ("dk", dk, dk_ref), ("dv", dv, dv_ref)):
             cos = _cosine_f64(cand_g, ref_g)
             assert cos > 0.999, f"Gemma 4 SWA CuTe {name} cosine={cos:.6f} at N={seq_len}"
@@ -2543,3 +2650,380 @@ def test_gemma4_linear_plus1_route_and_parity(monkeypatch, seq_len: int) -> None
         assert _diff_bits(cand, ref) == 0, f"Gemma 4 linear 0-ULP mismatch at ({n},{k}), M={seq_len}"
         assert _diff_bits(cand[-4:], cand_tail) == 0, f"Gemma 4 linear slice mismatch at ({n},{k}), M={seq_len}"
     assert sm100_calls == 2 * len(shapes)
+
+
+# ===========================================================================
+# 6. GPU +1 route-assertion & parity tests: Inkling-2-Small on SM100
+# ===========================================================================
+
+
+def _make_inkling2_paged_kv(
+    k_contig: torch.Tensor,
+    v_contig: torch.Tensor,
+    *,
+    page_size: int = 64,
+    seed: int = 0,
+):
+    """Pack [T, Hkv, D] K/V into randomized NHD pages with NaN-poisoned spare blocks."""
+    device = k_contig.device
+    kv_len, hkv, d = k_contig.shape
+    pages_per_req = (kv_len + page_size - 1) // page_size
+    total_pages = pages_per_req + 2
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+    perm = torch.randperm(total_pages, generator=gen, dtype=torch.int32)
+    bt = perm[:pages_per_req].view(1, pages_per_req).contiguous().to(device)
+    kp = torch.full((total_pages, page_size, hkv, d), float("nan"), device=device, dtype=torch.bfloat16)
+    vp = torch.full_like(kp, float("nan"))
+    for p in range(pages_per_req):
+        pid = int(bt[0, p].item())
+        start = p * page_size
+        cnt = min(page_size, kv_len - start)
+        vp[pid].fill_(1234.5)
+        kp[pid, :cnt] = k_contig[start : start + cnt]
+        vp[pid, :cnt] = v_contig[start : start + cnt]
+    uk = torch.tensor([kv_len], dtype=torch.int32, device=device)
+    return kp, vp, bt, uk
+
+
+@pytest.mark.gpu
+@pytest.mark.sm100
+@_REQUIRE_SM100
+@pytest.mark.parametrize(
+    "is_local,seq_len",
+    _tier_cases(
+        (
+            (False, 193),
+            (False, 513),
+            (False, 1025),
+            (False, 2049),
+            (True, 193),
+            (True, 513),
+            (True, 1025),
+            (True, 2049),
+        ),
+        default=((False, 193), (True, 1025)),
+    ),
+)
+def test_inkling2_attention_plus1_route_and_parity(monkeypatch, is_local: bool, seq_len: int) -> None:
+    """Inkling-2 Full & SWA attention execute SM100 kernels (no ref fallback) with 0-ULP P==D==F on +1."""
+    from invariant_kernel.kernels.inkling2 import attention as ink_attn
+
+    device = torch.device("cuda")
+    gen = torch.Generator(device="cpu").manual_seed(11100 + (1000 if is_local else 0) + seq_len)
+    hq, hkv, d = 6, 1, 128  # TP=8 GQA=6
+    rel_extent = 1024
+    q = (torch.randn((seq_len, hq, d), generator=gen, dtype=torch.float32) * 0.25).bfloat16().to(device)
+    k = (torch.randn((seq_len, hkv, d), generator=gen, dtype=torch.float32) * 0.25).bfloat16().to(device)
+    v = (torch.randn((seq_len, hkv, d), generator=gen, dtype=torch.float32) * 0.25).bfloat16().to(device)
+    rel = (torch.randn((seq_len, hq, rel_extent), generator=gen, dtype=torch.float32) * 0.1).bfloat16().to(device)
+    sinks = (torch.randn((seq_len, hq), generator=gen, dtype=torch.float32) * 0.1).bfloat16().to(device)
+    gate = (torch.randn((seq_len, hq, d), generator=gen, dtype=torch.float32) * 0.25).bfloat16().to(device)
+    cu = torch.tensor([0, seq_len], dtype=torch.int32, device=device)
+
+    def _forbid_ref(*_args, **_kwargs):
+        raise AssertionError(f"Inkling-2 attention fell back to reference at local={is_local}, N={seq_len}")
+
+    monkeypatch.setattr(ink_attn, "inkling2_attention_reference", _forbid_ref)
+
+    out_f, lse_f = ink_attn.inkling2_attention_forward_varlen(
+        q, k, v, rel, sinks, gate,
+        cu_seqlens_q=cu, cu_seqlens_k=cu, max_seqlen_q=seq_len,
+        is_local=is_local, return_lse=True,
+    )
+    kp, vp, bt, uk = _make_inkling2_paged_kv(k, v, page_size=64, seed=seq_len + int(is_local))
+    out_p, lse_p = ink_attn.inkling2_attention_forward_paged(
+        q, kp, vp, rel, sinks, bt, uk, gate,
+        cu_seqlens_q=cu, max_seqlen_q=seq_len,
+        is_local=is_local, return_lse=True,
+    )
+    q_dec = q[-1:].contiguous()
+    rel_dec = rel[-1:].contiguous()
+    sinks_dec = sinks[-1:].contiguous()
+    gate_dec = gate[-1:].contiguous()
+    out_ds, lse_ds = ink_attn.inkling2_attention_decode_paged(
+        q_dec, kp, vp, rel_dec, sinks_dec, bt, uk, gate_dec,
+        is_local=is_local, return_lse=True, force_split=False,
+    )
+    out_dk, lse_dk = ink_attn.inkling2_attention_decode_paged(
+        q_dec, kp, vp, rel_dec, sinks_dec, bt, uk, gate_dec,
+        is_local=is_local, return_lse=True, force_split=True,
+    )
+    torch.cuda.synchronize()
+
+    assert torch.isfinite(out_f).all() and torch.isfinite(lse_f).all()
+    assert _diff_bits(out_f, out_p) == 0, f"Inkling-2 P!=F O mismatch at local={is_local}, N={seq_len}"
+    assert _diff_bits(lse_f, lse_p) == 0, f"Inkling-2 P!=F LSE mismatch at local={is_local}, N={seq_len}"
+    assert _diff_bits(out_f[-1:], out_ds) == 0, f"Inkling-2 D_single!=F O mismatch at local={is_local}, N={seq_len}"
+    assert _diff_bits(lse_f[-1:], lse_ds) == 0, f"Inkling-2 D_single!=F LSE mismatch at local={is_local}, N={seq_len}"
+    assert _diff_bits(out_f[-1:], out_dk) == 0, f"Inkling-2 D_split!=F O mismatch at local={is_local}, N={seq_len}"
+    assert _diff_bits(lse_f[-1:], lse_dk) == 0, f"Inkling-2 D_split!=F LSE mismatch at local={is_local}, N={seq_len}"
+
+
+@pytest.mark.gpu
+@pytest.mark.sm100
+@_REQUIRE_SM100
+@pytest.mark.parametrize("seq_len", _tier_lengths((193, 513, 1025, 8193), (193, 1025)))
+def test_inkling2_sconv_and_attn_res_plus1_route_and_parity(monkeypatch, seq_len: int) -> None:
+    """Inkling-2 static/dynamic ShortConv & Block AttnRes stay on SM100 fast paths with 0-ULP on +1."""
+    from invariant_kernel.kernels.common.linear import sm100_core
+    from invariant_kernel.kernels.inkling2 import attn_res, sconv
+
+    device = torch.device("cuda")
+    gen = torch.Generator(device="cpu").manual_seed(11200 + seq_len)
+
+    def _forbid_ref(label: str):
+        def _fn(*_args, **_kwargs):
+            raise AssertionError(f"Inkling-2 {label} unexpectedly fell back to reference at N={seq_len}")
+        return _fn
+
+    orig_sm100_spec = sm100_core.run_sm100_spec_into
+    tap_sm100_calls = 0
+
+    def _spy_sm100_spec(*args, **kwargs):
+        nonlocal tap_sm100_calls
+        tap_sm100_calls += 1
+        return orig_sm100_spec(*args, **kwargs)
+
+    monkeypatch.setattr(sconv, "inkling2_static_sconv_reference", _forbid_ref("static_sconv"))
+    monkeypatch.setattr(sconv, "inkling2_dynamic_sconv_reference", _forbid_ref("dynamic_sconv"))
+    monkeypatch.setattr(sm100_core, "run_sm100_spec_into", _spy_sm100_spec)
+    monkeypatch.setattr(attn_res, "inkling2_attn_res_reference", _forbid_ref("attn_res"))
+
+    cu = torch.tensor([0, seq_len], dtype=torch.int32, device=device)
+
+    # Static ShortConv (C=4608)
+    x_s = (torch.randn((seq_len, 4608), generator=gen, dtype=torch.float32) * 0.25).bfloat16().to(device)
+    w_s = (torch.randn((4608, 4), generator=gen, dtype=torch.float32) * 0.1).to(device)
+    y_s = sconv.inkling2_static_sconv_varlen(x_s, w_s, cu_seqlens=cu)
+    y_s_pre = sconv.inkling2_static_sconv_varlen(
+        x_s[:17].contiguous(), w_s, cu_seqlens=torch.tensor([0, 17], dtype=torch.int32, device=device),
+    )
+    assert torch.isfinite(y_s).all()
+    assert _diff_bits(y_s[:17], y_s_pre) == 0
+
+    # Dynamic ShortConv with tap-proj (TP=8: 1 KV head = C=128, N=4; H_in=4608)
+    x_d = (torch.randn((seq_len, 128), generator=gen, dtype=torch.float32) * 0.25).bfloat16().to(device)
+    w_d_stat = (torch.randn((4, 128), generator=gen, dtype=torch.float32) * 0.1).to(device)
+    w_proj = (torch.randn((4, 4608), generator=gen, dtype=torch.float32) * 0.05).bfloat16().to(device)
+    y_d = sconv.inkling2_dynamic_sconv_with_proj(x_d, x_s, w_d_stat, w_proj, cu_seqlens=cu)
+    y_d_pre = sconv.inkling2_dynamic_sconv_with_proj(
+        x_d[:17].contiguous(), x_s[:17].contiguous(), w_d_stat, w_proj,
+        cu_seqlens=torch.tensor([0, 17], dtype=torch.int32, device=device),
+    )
+    assert tap_sm100_calls == 2, f"Dynamic ShortConv tap-proj must stay on sm100_core at N={seq_len}"
+    assert torch.isfinite(y_d).all()
+    assert _diff_bits(y_d[:17], y_d_pre) == 0
+
+    # Block AttnRes (N=5 sources, Q=3 queries, H=4608)
+    sources = [
+        (torch.randn((seq_len, 4608), generator=gen, dtype=torch.float32) * 0.25).bfloat16().to(device)
+        for _ in range(5)
+    ]
+    queries = (torch.randn((3, 4608), generator=gen, dtype=torch.float32) * 0.05).to(device)
+    nw = torch.ones((3, 4608), dtype=torch.bfloat16, device=device)
+    ar_full = attn_res.inkling2_attn_res(sources, queries, nw)
+    ar_tail = attn_res.inkling2_attn_res([s[-4:].contiguous() for s in sources], queries, nw)
+    torch.cuda.synchronize()
+    assert torch.isfinite(ar_full).all()
+    assert _diff_bits(ar_full[:, -4:, :], ar_tail) == 0
+
+
+@pytest.mark.gpu
+@pytest.mark.sm100
+@_REQUIRE_SM100
+@pytest.mark.parametrize("seq_len", _tier_lengths((193, 513, 1025, 8193), (193, 1025)))
+def test_inkling2_router_lm_head_and_linear_plus1_route_and_parity(monkeypatch, seq_len: int) -> None:
+    """Inkling-2 router, unpadded V=200,058 LM head, and N=48 sink_proj stay on SM100 CuTe/DeepGEMM at 0-ULP."""
+    deep_gemm = pytest.importorskip("deep_gemm")
+    from invariant_kernel.kernels.common.linear import fixed_matmul
+    from invariant_kernel.kernels.inkling2 import router
+
+    device = torch.device("cuda")
+    gen = torch.Generator(device="cpu").manual_seed(11300 + seq_len)
+
+    def _forbid_fixed(*_args, **_kwargs):
+        raise AssertionError(f"Inkling-2 linear unexpectedly fell back to _fixed_matmul at M={seq_len}")
+
+    monkeypatch.setattr(router, "_inkling2_router_logits_triton_kernel", _ForbiddenKernel("router_triton_fallback"))
+    monkeypatch.setattr(fixed_matmul, "_fixed_matmul", _forbid_fixed)
+
+    x = (torch.randn((seq_len, 4608), generator=gen, dtype=torch.float32) * 0.25).bfloat16().to(device)
+
+    # 1. Router (384, 4608)
+    w_r = (torch.randn((384, 4608), generator=gen, dtype=torch.float32) * 0.02).bfloat16().to(device)
+    r_full = router.inkling2_router_logits(x, w_r)
+    r_tail = router.inkling2_router_logits(x[-4:].contiguous(), w_r)
+    assert torch.isfinite(r_full).all() and _diff_bits(r_full[-4:], r_tail) == 0
+
+    # 2. Unpadded LM-Head (200058, 4608) == padded (201024, 4608)[:, :200058] on SM100 CuTe (never Triton)
+    if seq_len <= 1025:
+        w_unpad = (torch.randn((200_058, 4608), generator=gen, dtype=torch.float32) * 0.02).bfloat16().to(device)
+        w_pad = torch.zeros((201_024, 4608), dtype=torch.bfloat16, device=device)
+        w_pad[:200_058].copy_(w_unpad)
+        lm_unpad = router.inkling2_router_logits(x, w_unpad)
+        lm_pad = router.inkling2_router_logits(x, w_pad)[:, :200_058].contiguous()
+        assert torch.isfinite(lm_unpad).all()
+        assert _diff_bits(lm_unpad, lm_pad) == 0, f"Unpadded V=200058 != padded V=201024 at M={seq_len}"
+        del w_unpad, w_pad, lm_unpad, lm_pad
+
+    # 3. BF16 linear: sink_proj (48, 4608) and TP8 qkvr (1640, 4608) via DeepGEMM NT
+    for n in (48, 1640):
+        w_l = (torch.randn((n, 4608), generator=gen, dtype=torch.float32) * 0.05).bfloat16().to(device)
+        cand = router.inkling2_bf16_linear(x, w_l)
+        cand_tail = router.inkling2_bf16_linear(x[-4:].contiguous(), w_l)
+        n_pad = ((n + 63) // 64) * 64
+        w_ref = torch.zeros((n_pad, 4608), dtype=torch.bfloat16, device=device)
+        w_ref[:n].copy_(w_l)
+        ref = torch.empty((seq_len, n_pad), dtype=torch.bfloat16, device=device)
+        deep_gemm.bf16_gemm_nt(x, w_ref, ref, compiled_dims="nk")
+        torch.cuda.synchronize()
+        assert _diff_bits(cand, ref[:, :n].contiguous()) == 0
+        assert _diff_bits(cand[-4:], cand_tail) == 0
+
+
+@pytest.mark.gpu
+@pytest.mark.sm100
+@_REQUIRE_SM100
+@pytest.mark.parametrize("seq_len", _tier_lengths((193, 513, 1025, 2049), (193, 1025)))
+def test_inkling2_moe_bf16_and_fp8_plus1_route_and_parity(monkeypatch, seq_len: int) -> None:
+    """Inkling-2 non-pow2 E_local=48 SiTU MoE (BF16 & FP8 UE8M0) takes SM100 fast paths at 0-ULP on +1."""
+    from invariant_kernel.kernels.common.moe import sm100_swiglu as moe_mod
+    from invariant_kernel.kernels.inkling2 import moe as ink_moe
+
+    assert moe_mod._HAS_QUACK_SM100, "QuACK SM100 must be installed on B200"
+
+    device = torch.device("cuda")
+    gen = torch.Generator(device=device).manual_seed(11400 + seq_len)
+    geom = ink_moe.INKLING2_LOCAL_SM100_MOE  # 48E (non-pow2!), K=8, H=4608, I=2304, cutoff=256
+    x = torch.randn((seq_len, geom.hidden), generator=gen, device=device, dtype=torch.bfloat16) * 0.25
+    w13 = torch.randn((geom.local_experts, 2 * geom.intermediate, geom.hidden), generator=gen, device=device, dtype=torch.bfloat16) * 0.02
+    w2 = torch.randn((geom.local_experts, geom.hidden, geom.intermediate), generator=gen, device=device, dtype=torch.bfloat16) * 0.02
+    ids = torch.randint(0, geom.local_experts, (seq_len, geom.top_k), generator=gen, device=device, dtype=torch.int32)
+    wts = torch.softmax(torch.randn((seq_len, geom.top_k), generator=gen, device=device, dtype=torch.float32), dim=-1)
+
+    orig_quack = moe_mod._quack_sm100_forward_impl
+    orig_triton = moe_mod._triton_small_m_forward
+    quack_calls = 0
+    triton_calls = 0
+
+    def _spy_quack(*args, **kwargs):
+        nonlocal quack_calls
+        quack_calls += 1
+        return orig_quack(*args, **kwargs)
+
+    def _spy_triton(*args, **kwargs):
+        nonlocal triton_calls
+        triton_calls += 1
+        return orig_triton(*args, **kwargs)
+
+    monkeypatch.setattr(moe_mod, "_quack_sm100_forward_impl", _spy_quack)
+    monkeypatch.setattr(moe_mod, "_triton_small_m_forward", _spy_triton)
+    monkeypatch.setattr(moe_mod, "_w13_swiglu_direct_kernel", _ForbiddenKernel("swiglu_direct_naive"))
+
+    out_bf16 = ink_moe.inkling2_moe_forward(x, w13, w2, wts, ids, fp8_w8a8=False)
+    torch.cuda.synchronize()
+    assert torch.isfinite(out_bf16).all()
+
+    if seq_len < geom.quack_cutoff:
+        assert triton_calls == 1 and quack_calls == 0
+        out_quack = orig_quack(
+            x, w13, w2, wts, ids, geom,
+            expert_offset=0, out=torch.empty_like(x), return_state=False,
+            ep_tree_leaves=0, shared_leaves=None,
+            activation=ink_moe.W13_ACTIVATION_SITU,
+            gate_softcap=ink_moe.INKLING2_GATE_SOFTCAP,
+            up_softcap=ink_moe.INKLING2_UP_SOFTCAP,
+        )
+        torch.cuda.synchronize()
+        assert _diff_bits(out_bf16, out_quack) == 0, f"Inkling-2 BF16 MoE Triton!=QuACK at M={seq_len}"
+    else:
+        assert quack_calls == 1 and triton_calls == 0
+        monkeypatch.setattr(moe_mod, "_triton_small_m_forward", orig_triton)
+        idx_t = torch.tensor([0, 1, seq_len - 2, seq_len - 1], device=device, dtype=torch.long)
+        out_slice = ink_moe.inkling2_moe_forward(
+            x[idx_t].contiguous(), w13, w2, wts[idx_t].contiguous(), ids[idx_t].contiguous(),
+            fp8_w8a8=False,
+        )
+        torch.cuda.synchronize()
+        assert _diff_bits(out_bf16[idx_t], out_slice) == 0
+
+    # FP8 W8A8 UE8M0 SiTU MoE +1 slice invariance
+    (w13_fp8, w13_sc), (w2_fp8, w2_sc) = ink_moe.fp8_moe_prepare_expert_weights(w13, w2, use_ue8m0=True)
+    out_fp8 = ink_moe.inkling2_moe_forward(
+        x, w13_fp8, w2_fp8, wts, ids,
+        fp8_w8a8=True, use_ue8m0=True, gate_up_scale=w13_sc, down_scale=w2_sc,
+    )
+    idx_t = torch.tensor([0, 1, seq_len - 2, seq_len - 1], device=device, dtype=torch.long)
+    out_fp8_slice = ink_moe.inkling2_moe_forward(
+        x[idx_t].contiguous(), w13_fp8, w2_fp8, wts[idx_t].contiguous(), ids[idx_t].contiguous(),
+        fp8_w8a8=True, use_ue8m0=True, gate_up_scale=w13_sc, down_scale=w2_sc,
+    )
+    torch.cuda.synchronize()
+    assert torch.isfinite(out_fp8).all()
+    assert _diff_bits(out_fp8[idx_t], out_fp8_slice) == 0, f"Inkling-2 FP8 MoE +1 slice mismatch at M={seq_len}"
+
+
+@pytest.mark.gpu
+@pytest.mark.sm100
+@_REQUIRE_SM100
+def test_inkling2_vit_plus1_prime_grids_route_and_parity() -> None:
+    """Inkling-2 Frozen ViT executes SM100 kernels on prime/non-128-aligned grids with 0-ULP packing parity."""
+    from invariant_kernel.kernels.inkling2 import vision
+
+    device = torch.device("cuda")
+    gen = torch.Generator(device="cpu").manual_seed(11500)
+    h, nh, hd, inter, proj_h, text_h = 1024, 16, 64, 4096, 4096, 512
+
+    def _t(shape, scale=0.02):
+        return (torch.randn(shape, generator=gen, dtype=torch.float32) * scale).bfloat16().to(device)
+
+    layer = vision.Inkling2VisionLayerWeights(
+        ln_1_weight=torch.ones(h, dtype=torch.bfloat16, device=device),
+        ln_1_bias=torch.zeros(h, dtype=torch.bfloat16, device=device),
+        ln_2_weight=torch.ones(h, dtype=torch.bfloat16, device=device),
+        ln_2_bias=torch.zeros(h, dtype=torch.bfloat16, device=device),
+        out_weight=_t((h, h)),
+        out_bias=_t((h,)),
+        ls_1_gamma=torch.full((h,), 0.1, dtype=torch.bfloat16, device=device),
+        fc1_weight=_t((inter, h)),
+        fc1_bias=_t((inter,)),
+        fc2_weight=_t((h, inter)),
+        fc2_bias=_t((h,)),
+        ls_2_gamma=torch.full((h,), 0.1, dtype=torch.bfloat16, device=device),
+        qkv_weight=_t((3 * h, h)),
+        qkv_bias=_t((3 * h,)),
+    )
+    weights = vision.Inkling2VisionWeights(
+        patch_embed_weight=_t((h, 1200)),
+        position_embedding=_t((32 * 32, h)),
+        class_embedding=_t((h,)),
+        cls_position_embedding=_t((h,)),
+        ln_pre_weight=torch.ones(h, dtype=torch.bfloat16, device=device),
+        ln_pre_bias=torch.zeros(h, dtype=torch.bfloat16, device=device),
+        layers=(layer,),
+        proj_in_weight=_t((proj_h, 4 * h)),
+        proj_in_bias=None,
+        proj_out_weight=_t((text_h, proj_h)),
+        proj_out_bias=None,
+        hidden_size=h,
+        num_heads=nh,
+        head_dim=hd,
+    )
+
+    prime_grids = [(1, 1, 1), (1, 3, 5), (1, 7, 11)]  # 4, 60, 308 patches (non-128 / prime)
+    raw_imgs = [
+        torch.randint(-1, 256, (gh * gw, 40, 40, 3), generator=gen, dtype=torch.int32).to(device=device, dtype=torch.bfloat16)
+        for _, gh, gw in prime_grids
+    ]
+    singles = [
+        vision.inkling2_vision_forward(img, [grid], weights, pixels_are_raw=True)
+        for img, grid in zip(raw_imgs, prime_grids, strict=True)
+    ]
+    packed_raw = vision.inkling2_vision_forward(torch.cat(raw_imgs, dim=0), prime_grids, weights, pixels_are_raw=True)
+    norm_px = vision.normalize_inkling2_pixels(torch.cat(raw_imgs, dim=0))
+    packed_norm = vision.inkling2_vision_forward(norm_px, prime_grids, weights, pixels_are_raw=False)
+    torch.cuda.synchronize()
+
+    assert torch.isfinite(packed_raw).all()
+    assert _diff_bits(packed_raw, torch.cat(singles, dim=0)) == 0
+    assert _diff_bits(packed_raw, packed_norm) == 0

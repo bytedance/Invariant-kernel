@@ -322,6 +322,138 @@ def test_env_cache_dir_and_key_invalidation_axes(monkeypatch, tmp_path):
     assert True in seen_tvm_flags and False in seen_tvm_flags
 
 
+def test_canonical_source_path_cross_worktree_hit_and_content_invalidation(monkeypatch, tmp_path):
+    """Identical kernel files in distinct versioned tarballs/worktrees must hit the same AOT cache."""
+    cache_dir = tmp_path / "shared_aot"
+    src_tree_a = tmp_path / "code_dsv41_aaa11111" / "src" / "invariant_kernel" / "kernels" / "deepseek_v41" / "indexer.py"
+    src_tree_b = tmp_path / "code_dsv41_bbb22222" / "src" / "invariant_kernel" / "kernels" / "deepseek_v41" / "indexer.py"
+    src_tree_a.parent.mkdir(parents=True, exist_ok=True)
+    src_tree_b.parent.mkdir(parents=True, exist_ok=True)
+    src_tree_a.write_text("KERNEL_BODY = 1\n", encoding="utf-8")
+    src_tree_b.write_text("KERNEL_BODY = 1\n", encoding="utf-8")
+
+    digest_a = aot_cache._compute_key_digest(
+        key_parts=("dsv41_indexer_score_contig_sm100_v1", 32, 4, 0, 0),
+        source_files=[src_tree_a],
+        compile_options="--opt-level 3",
+        cuda_arch="sm_100a",
+        enable_tvm_ffi=True,
+    )
+    digest_b = aot_cache._compute_key_digest(
+        key_parts=("dsv41_indexer_score_contig_sm100_v1", 32, 4, 0, 0),
+        source_files=[src_tree_b],
+        compile_options="--opt-level 3",
+        cuda_arch="sm_100a",
+        enable_tvm_ffi=True,
+    )
+    assert digest_a == digest_b
+
+    build_calls = 0
+    loaded_sentinel = object()
+
+    def fake_load_module(obj_path: str, *, enable_tvm_ffi: bool = False):
+        return _FakeExternalModule(obj_path, enable_tvm_ffi, loaded_sentinel)
+
+    _ensure_cutlass_runtime(monkeypatch, fake_load_module)
+
+    def build_fn():
+        nonlocal build_calls
+        build_calls += 1
+        return _FakeTvmFfiCompiled(f"ELF_{build_calls}".encode())
+
+    r1 = aot_cache.load_or_compile_cute_aot(
+        key_parts=("dsv41_indexer_score_contig_sm100_v1", 32, 4, 0, 0),
+        source_files=[src_tree_a],
+        compile_options="--opt-level 3",
+        cuda_arch="sm_100a",
+        enable_tvm_ffi=True,
+        cache_dir=cache_dir,
+        build_fn=build_fn,
+    )
+    assert r1 is loaded_sentinel and build_calls == 1
+
+    # Simulate a brand-new process launched from code_dsv41_bbb22222: disk hit with 0 recompiles!
+    aot_cache._LOADED_MODULES.clear()
+    r2 = aot_cache.load_or_compile_cute_aot(
+        key_parts=("dsv41_indexer_score_contig_sm100_v1", 32, 4, 0, 0),
+        source_files=[src_tree_b],
+        compile_options="--opt-level 3",
+        cuda_arch="sm_100a",
+        enable_tvm_ffi=True,
+        cache_dir=cache_dir,
+        build_fn=build_fn,
+    )
+    assert r2 is loaded_sentinel and build_calls == 1
+
+    # Any 1-byte source change invalidates the digest immediately.
+    src_tree_b.write_text("KERNEL_BODY = 2\n", encoding="utf-8")
+    aot_cache._LOADED_MODULES.clear()
+    r3 = aot_cache.load_or_compile_cute_aot(
+        key_parts=("dsv41_indexer_score_contig_sm100_v1", 32, 4, 0, 0),
+        source_files=[src_tree_b],
+        compile_options="--opt-level 3",
+        cuda_arch="sm_100a",
+        enable_tvm_ffi=True,
+        cache_dir=cache_dir,
+        build_fn=build_fn,
+    )
+    assert r3 is loaded_sentinel and build_calls == 2
+
+
+def test_fuse_enosys_flock_fallback_preserves_disk_and_memory_cache(monkeypatch, tmp_path):
+    """FUSE blocking flock ENOSYS must fall back to LOCK_NB or lockless atomic replace without disabling cache."""
+    import errno
+    import fcntl
+
+    loaded_sentinel = object()
+    _ensure_cutlass_runtime(
+        monkeypatch, lambda obj_path, *, enable_tvm_ffi=False: _FakeExternalModule(obj_path, enable_tvm_ffi, loaded_sentinel)
+    )
+
+    # Case 1: Blocking LOCK_EX raises ENOSYS, non-blocking LOCK_EX|LOCK_NB succeeds.
+    orig_flock = fcntl.flock
+    seen_flags: list[int] = []
+
+    def _enosys_blocking_only(fd: int, op: int) -> None:
+        seen_flags.append(op)
+        if op == fcntl.LOCK_EX:
+            raise OSError(errno.ENOSYS, "Function not implemented")
+        return orig_flock(fd, op)
+
+    monkeypatch.setattr(fcntl, "flock", _enosys_blocking_only)
+    c1 = tmp_path / "fuse_nb"
+    builds = 0
+
+    def _build():
+        nonlocal builds
+        builds += 1
+        return _FakeCompiled(b"FUSE_ELF")
+
+    r1 = aot_cache.load_or_compile_cute_aot(key_parts=("fuse1",), cache_dir=c1, build_fn=_build)
+    assert r1 is loaded_sentinel and builds == 1
+    assert len(list(c1.glob("*.o"))) == 1
+    assert (fcntl.LOCK_EX | fcntl.LOCK_NB) in seen_flags
+    # Re-call in same process hits in-memory _LOADED_MODULES.
+    r1_mem = aot_cache.load_or_compile_cute_aot(key_parts=("fuse1",), cache_dir=c1, build_fn=_build)
+    assert r1_mem is loaded_sentinel and builds == 1
+
+    # Case 2: Both blocking and non-blocking flock raise ENOSYS -> lockless atomic replace still caches.
+    monkeypatch.setattr(
+        fcntl,
+        "flock",
+        lambda _fd, _op: (_ for _ in ()).throw(OSError(errno.ENOSYS, "Function not implemented")),
+    )
+    c2 = tmp_path / "fuse_lockless"
+    aot_cache._LOADED_MODULES.clear()
+    r2 = aot_cache.load_or_compile_cute_aot(key_parts=("fuse2",), cache_dir=c2, build_fn=_build)
+    assert r2 is loaded_sentinel and builds == 2
+    assert len(list(c2.glob("*.o"))) == 1
+    # Simulated fresh process hits disk .o without rebuilding.
+    aot_cache._LOADED_MODULES.clear()
+    r2_disk = aot_cache.load_or_compile_cute_aot(key_parts=("fuse2",), cache_dir=c2, build_fn=_build)
+    assert r2_disk is loaded_sentinel and builds == 2
+
+
 def test_fallback_when_no_export_to_c_or_export_raises(monkeypatch, tmp_path, capsys):
     _ensure_cutlass_runtime(monkeypatch, lambda *a, **k: pytest.fail("unexpected load_module"))
 

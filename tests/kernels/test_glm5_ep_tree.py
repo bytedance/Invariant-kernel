@@ -247,3 +247,78 @@ def test_glm5_combine_k8_ep_tree_0ulp_parity(ep_leaves: int, use_inv_perm: bool)
         ep_tree_leaves=ep_leaves,
     )
     assert _diff_bits(got_direct, ref) == 0
+
+
+def test_canonical_bf16_tree_reduce_delegates_output_kwarg_on_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CPU unit test: ep_tree.canonical_bf16_tree_reduce forwards ``output=out`` (never ``out=``)."""
+    import inspect
+
+    from invariant_kernel.kernels.common import dist_p2p
+    from invariant_kernel.kernels.common.moe import ep_tree
+
+    # Guard against signature drift between ep_tree and dist_p2p.
+    dist_sig = inspect.signature(dist_p2p.canonical_bf16_tree_reduce)
+    assert "output" in dist_sig.parameters
+    assert "out" not in dist_sig.parameters
+
+    calls: list[tuple[tuple[int, ...], torch.Tensor | None]] = []
+
+    def _strict_dist_reduce(
+        leaves: torch.Tensor,
+        *,
+        output: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        calls.append((tuple(leaves.shape), output))
+        res = leaves[0] + leaves[1] if leaves.shape[0] == 2 else leaves[0]
+        if output is not None:
+            output.copy_(res)
+            return output
+        return res
+
+    monkeypatch.setattr(ep_tree, "_dist_canonical_bf16_tree_reduce", _strict_dist_reduce)
+
+    # 1. Stacked 3D Tensor branch -> must delegate with ``output=out``.
+    stacked = torch.randn((2, 4, 8), dtype=torch.bfloat16)
+    out_buf = torch.empty((4, 8), dtype=torch.bfloat16)
+    got = ep_tree.canonical_bf16_tree_reduce(stacked, out=out_buf)
+    assert got is out_buf
+    assert len(calls) == 1
+    assert calls[0] == ((2, 4, 8), out_buf)
+    assert _diff_bits(got, stacked[0] + stacked[1]) == 0
+
+    # 2. Sequence-of-CUDA-BF16-2D branch -> simulate CUDA check and verify ``output=out``.
+    class _FakeCudaLeaf:
+        is_cuda = True
+        dtype = torch.bfloat16
+        ndim = 2
+
+        def __init__(self, tensor: torch.Tensor) -> None:
+            self._t = tensor
+
+    leaf0 = torch.randn((4, 8), dtype=torch.bfloat16)
+    leaf1 = torch.randn((4, 8), dtype=torch.bfloat16)
+    orig_stack = torch.stack
+
+    def _stack_unwrap(tensors, dim=0):
+        return orig_stack([t._t if isinstance(t, _FakeCudaLeaf) else t for t in tensors], dim=dim)
+
+    monkeypatch.setattr(torch, "stack", _stack_unwrap)
+    out_buf2 = torch.empty((4, 8), dtype=torch.bfloat16)
+    got2 = ep_tree.canonical_bf16_tree_reduce(
+        [_FakeCudaLeaf(leaf0), _FakeCudaLeaf(leaf1)],  # type: ignore[list-item]
+        out=out_buf2,
+    )
+    assert got2 is out_buf2
+    assert len(calls) == 2
+    assert calls[1] == ((2, 4, 8), out_buf2)
+    assert _diff_bits(got2, leaf0 + leaf1) == 0
+
+    # 3. Pure-CPU 4-leaf sequence with ``out=`` writes exact binary-tree reduction into ``out``.
+    leaves_cpu = [torch.randn((3, 5), dtype=torch.bfloat16) for _ in range(4)]
+    out_cpu = torch.empty((3, 5), dtype=torch.bfloat16)
+    got_cpu = ep_tree.canonical_bf16_tree_reduce(leaves_cpu, out=out_cpu)
+    assert got_cpu is out_cpu
+    expected_cpu = (leaves_cpu[0] + leaves_cpu[1]) + (leaves_cpu[2] + leaves_cpu[3])
+    assert _diff_bits(got_cpu, expected_cpu) == 0

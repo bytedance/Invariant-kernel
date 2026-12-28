@@ -12,11 +12,21 @@ without altering Gemma 4's GeGLU modules.
 from __future__ import annotations
 from ..arch import is_sm100
 
+import math
 from dataclasses import dataclass
 
 import torch
 import triton
 import triton.language as tl
+
+from ..triton_ptx_math import (
+    tl_ex2_ftz,
+    tl_ex2_noftz,
+    tl_fma_rn,
+    tl_rcp_approx,
+    tl_rcp_approx_ftz,
+    tl_tanh_approx,
+)
 
 from .sm100_cute_small_m import (
     sm100_cute_small_m_routed,
@@ -84,6 +94,20 @@ QWEN38_COMPLETE_SM100_MOE = SM100SwiGLUMoEGeometry(
     top_k=10,
     quack_cutoff=2048,
 )
+INKLING2_LOCAL_SM100_MOE = SM100SwiGLUMoEGeometry(
+    hidden=4608,
+    intermediate=2304,
+    local_experts=48,
+    top_k=8,
+    quack_cutoff=256,
+)
+INKLING2_SM100_MOE = SM100SwiGLUMoEGeometry(
+    hidden=4608,
+    intermediate=2304,
+    local_experts=384,
+    top_k=8,
+    quack_cutoff=1024,
+)
 
 def _patch_quack_sm100() -> None:
     """Exclude incompatible (tile_m=128, cluster_m=2) configs from QuACK SM100."""
@@ -128,6 +152,61 @@ def _patch_quack_sm100() -> None:
 
 W13_ACTIVATION_SWIGLU = 0
 W13_ACTIVATION_GEGLU = 1
+W13_ACTIVATION_SITU = 2
+
+INKLING2_GATE_SOFTCAP = 4.0
+INKLING2_UP_SOFTCAP = 25.0
+
+
+def _validate_optional_softcap(value: float | None, *, name: str) -> float:
+    if value is None:
+        return 0.0
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a non-negative finite float or None, got {value!r}")
+    out = float(value)
+    if not math.isfinite(out) or out < 0.0:
+        raise ValueError(f"{name} must be a non-negative finite float or None, got {value!r}")
+    return out
+
+
+def _resolve_w13_activation(
+    activation: int | str = W13_ACTIVATION_SWIGLU,
+    gate_softcap: float | None = None,
+    up_softcap: float | None = None,
+) -> tuple[int, float, float]:
+    """Normalize ``(activation, gate_softcap, up_softcap)`` into ``(act_id, gate_cap, up_cap)``."""
+    if isinstance(activation, bool):
+        raise ValueError(f"unsupported MoE activation: {activation!r}")
+    if isinstance(activation, str):
+        key = activation.lower()
+        if key == "swiglu":
+            act_id = W13_ACTIVATION_SWIGLU
+        elif key == "geglu":
+            act_id = W13_ACTIVATION_GEGLU
+        elif key == "situ":
+            act_id = W13_ACTIVATION_SITU
+        else:
+            raise ValueError(f"unsupported MoE activation: {activation!r}")
+    elif activation in (W13_ACTIVATION_SWIGLU, W13_ACTIVATION_GEGLU, W13_ACTIVATION_SITU):
+        act_id = int(activation)
+    else:
+        raise ValueError(f"unsupported MoE activation: {activation!r}")
+
+    gc = _validate_optional_softcap(gate_softcap, name="gate_softcap")
+    uc = _validate_optional_softcap(up_softcap, name="up_softcap")
+    if act_id == W13_ACTIVATION_SITU:
+        if gate_softcap is None and up_softcap is None:
+            return W13_ACTIVATION_SITU, INKLING2_GATE_SOFTCAP, INKLING2_UP_SOFTCAP
+        if gc <= 0.0 and uc <= 0.0:
+            raise ValueError("SiTU activation requires positive gate_softcap and/or up_softcap")
+        return W13_ACTIVATION_SITU, gc, uc
+    if gc > 0.0 or uc > 0.0:
+        if act_id != W13_ACTIVATION_SWIGLU:
+            raise ValueError(
+                f"softcaps are only supported for SwiGLU/SiTU activations, got activation={activation!r}"
+            )
+        return W13_ACTIVATION_SITU, gc, uc
+    return act_id, 0.0, 0.0
 
 
 @triton.jit
@@ -135,22 +214,8 @@ def _swiglu_quack_exact_bf16(acc_gate, acc_up, compute_type: tl.constexpr):
     """Bitwise-exact QuACK SM100 ``silu(gate) * up`` rounded once to BF16."""
     neg_log2_e = -1.4426950408889634
     neg_x = acc_gate * neg_log2_e
-    exp_neg_x = tl.inline_asm_elementwise(
-        "ex2.approx.ftz.f32 $0, $1;",
-        "=f,f",
-        [neg_x],
-        dtype=tl.float32,
-        is_pure=True,
-        pack=1,
-    )
-    sig = tl.inline_asm_elementwise(
-        "rcp.approx.ftz.f32 $0, $1;",
-        "=f,f",
-        [exp_neg_x + 1.0],
-        dtype=tl.float32,
-        is_pure=True,
-        pack=1,
-    )
+    exp_neg_x = tl_ex2_ftz(neg_x)
+    sig = tl_rcp_approx_ftz(exp_neg_x + 1.0)
     return ((acc_gate * sig) * acc_up).to(compute_type)
 
 
@@ -160,32 +225,74 @@ def _geglu_quack_exact_bf16(acc_gate, acc_up, compute_type: tl.constexpr):
     c1 = 0.7978845834732056
     c2 = 0.035677406936883926
     g2 = acc_gate * acc_gate
-    scaled = tl.inline_asm_elementwise(
-        "fma.rn.f32 $0, $1, $2, $3;",
-        "=f,f,f,f",
-        [g2, c2, c1],
-        dtype=tl.float32,
-        is_pure=True,
-        pack=1,
-    )
+    scaled = tl_fma_rn(g2, c2, c1)
     z = acc_gate * scaled
-    t = tl.inline_asm_elementwise(
-        "tanh.approx.f32 $0, $1;",
-        "=f,f",
-        [z],
-        dtype=tl.float32,
-        is_pure=True,
-        pack=1,
-    )
-    x_tz = tl.inline_asm_elementwise(
-        "fma.rn.f32 $0, $1, $2, $3;",
-        "=f,f,f,f",
-        [t, acc_gate, acc_gate],
-        dtype=tl.float32,
-        is_pure=True,
-        pack=1,
-    )
+    t = tl_tanh_approx(z)
+    x_tz = tl_fma_rn(t, acc_gate, acc_gate)
     return ((0.5 * x_tz) * acc_up).to(compute_type)
+
+
+@triton.jit
+def _situ_quack_exact_bf16(
+    acc_gate,
+    acc_up,
+    compute_type: tl.constexpr,
+    GATE_SOFTCAP: tl.constexpr = 4.0,
+    UP_SOFTCAP: tl.constexpr = 25.0,
+):
+    """Exact 0-ULP SiTU ``(gc*tanh(g/gc) * sigmoid(raw_g)) * (uc*tanh(u/uc))`` in BF16.
+
+    Rounds ``(acc_gate, acc_up)`` to BF16 before activation so small-M fused
+    Triton, large-M QuACK W13 + Triton epilogue, FP8 DeepGEMM, and FP8 CuTe
+    small-M share the exact same per-instruction PTX sequence.
+    """
+    g = acc_gate.to(tl.bfloat16).to(tl.float32)
+    u = acc_up.to(tl.bfloat16).to(tl.float32)
+    neg_log2_e = -1.4426950408889634
+    neg_x = g * neg_log2_e
+    exp_neg_x = tl_ex2_noftz(neg_x)
+    sig = tl_rcp_approx(exp_neg_x + 1.0)
+    if GATE_SOFTCAP > 0.0:
+        g_scaled = tl.div_rn(g, GATE_SOFTCAP)
+        tg = tl_tanh_approx(g_scaled)
+        g_cap = GATE_SOFTCAP * tg
+    else:
+        g_cap = g
+    if UP_SOFTCAP > 0.0:
+        u_scaled = tl.div_rn(u, UP_SOFTCAP)
+        tu = tl_tanh_approx(u_scaled)
+        u_cap = UP_SOFTCAP * tu
+    else:
+        u_cap = u
+    return ((g_cap * sig) * u_cap).to(compute_type)
+
+
+@triton.jit(do_not_specialize=["num_rows"])
+def _situ_interleaved_bf16_kernel(
+    fc1_ptr,
+    postact_ptr,
+    num_rows,
+    INTER: tl.constexpr,
+    BLOCK_I: tl.constexpr,
+    GATE_SOFTCAP: tl.constexpr = 4.0,
+    UP_SOFTCAP: tl.constexpr = 25.0,
+):
+    """Apply exact BF16 SiTU over QuACK ``concat_layout=('B',)`` interleaved ``[M, 2*INTER]``."""
+    row = tl.program_id(0).to(tl.int64)
+    n_rows_i64 = num_rows + tl.zeros((), dtype=tl.int64)
+    if row >= n_rows_i64:
+        return
+    col = tl.program_id(1).to(tl.int64) * BLOCK_I + tl.arange(0, BLOCK_I).to(tl.int64)
+    mask = col < INTER
+    pairs = tl.load(
+        fc1_ptr.to(tl.pointer_type(tl.uint32)) + row * INTER + col,
+        mask=mask,
+        other=0,
+    )
+    gate = (pairs << 16).to(tl.float32, bitcast=True)
+    up = (pairs & 0xFFFF0000).to(tl.float32, bitcast=True)
+    out = _situ_quack_exact_bf16(gate, up, tl.bfloat16, GATE_SOFTCAP, UP_SOFTCAP)
+    tl.store(postact_ptr + row * INTER + col, out, mask=mask)
 
 
 @triton.jit
@@ -215,6 +322,8 @@ def _w13_gated_even_tile(
     compute_type: tl.constexpr,
     NUM_EXPERTS: tl.constexpr,
     ACTIVATION: tl.constexpr = 0,
+    GATE_SOFTCAP: tl.constexpr = 0.0,
+    UP_SOFTCAP: tl.constexpr = 0.0,
 ):
     num_pid_n: tl.constexpr = N // BLOCK_SIZE_N
     num_pid_in_group: tl.constexpr = GROUP_SIZE_M * num_pid_n
@@ -260,8 +369,10 @@ def _w13_gated_even_tile(
 
     if ACTIVATION == 0:
         out = _swiglu_quack_exact_bf16(acc_gate, acc_up, compute_type)
-    else:
+    elif ACTIVATION == 1:
         out = _geglu_quack_exact_bf16(acc_gate, acc_up, compute_type)
+    else:
+        out = _situ_quack_exact_bf16(acc_gate, acc_up, compute_type, GATE_SOFTCAP, UP_SOFTCAP)
     tl.store(
         c_ptr + stride_cm * offs_token[:, None] + stride_cn * offs_cn[None, :],
         out,
@@ -269,7 +380,7 @@ def _w13_gated_even_tile(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["EM", "num_valid_tokens"])
 def fused_moe_w13_gated_fast_kernel(
     a_ptr,
     b_ptr,
@@ -297,6 +408,8 @@ def fused_moe_w13_gated_fast_kernel(
     compute_type: tl.constexpr,
     NUM_EXPERTS: tl.constexpr,
     ACTIVATION: tl.constexpr = 0,
+    GATE_SOFTCAP: tl.constexpr = 0.0,
+    UP_SOFTCAP: tl.constexpr = 0.0,
 ):
     num_tokens_post_padded = tl.load(num_tokens_post_padded_ptr)
     if PERSISTENT:
@@ -310,6 +423,7 @@ def fused_moe_w13_gated_fast_kernel(
                 N, K, num_valid_tokens, stride_am, stride_ak, stride_be, stride_bk, stride_bn,
                 stride_cm, stride_cn, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K,
                 GROUP_SIZE_M, top_k, compute_type, NUM_EXPERTS, ACTIVATION,
+                GATE_SOFTCAP, UP_SOFTCAP,
             )
     else:
         num_pid_m = tl.cdiv(EM, BLOCK_SIZE_M)
@@ -327,10 +441,11 @@ def fused_moe_w13_gated_fast_kernel(
             N, K, num_valid_tokens, stride_am, stride_ak, stride_be, stride_bk, stride_bn,
             stride_cm, stride_cn, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K,
             GROUP_SIZE_M, top_k, compute_type, NUM_EXPERTS, ACTIVATION,
+            GATE_SOFTCAP, UP_SOFTCAP,
         )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_valid_tokens"])
 def _w13_swiglu_direct_kernel(
     a_ptr,
     b_ptr,
@@ -353,8 +468,11 @@ def _w13_swiglu_direct_kernel(
     compute_type: tl.constexpr,
     NUM_EXPERTS: tl.constexpr,
     EXPERT_OFFSET: tl.constexpr = 0,
+    ACTIVATION: tl.constexpr = 0,
+    GATE_SOFTCAP: tl.constexpr = 0.0,
+    UP_SOFTCAP: tl.constexpr = 0.0,
 ):
-    """Single-slot direct W13+SwiGLU GEMM for tiny decode batches (no sort)."""
+    """Single-slot direct W13+gated GEMM for tiny decode batches (no sort)."""
     num_pid_n: tl.constexpr = N // BLOCK_SIZE_N
     pid = tl.program_id(0).to(tl.int64)
     pid_m = pid // num_pid_n
@@ -386,12 +504,17 @@ def _w13_swiglu_direct_kernel(
         a_ptrs += BLOCK_SIZE_K * stride_ak
         b_ptrs_gate += BLOCK_SIZE_K * stride_bk
         b_ptrs_up += BLOCK_SIZE_K * stride_bk
-    out = _swiglu_quack_exact_bf16(acc_gate, acc_up, compute_type)
+    if ACTIVATION == 0:
+        out = _swiglu_quack_exact_bf16(acc_gate, acc_up, compute_type)
+    elif ACTIVATION == 1:
+        out = _geglu_quack_exact_bf16(acc_gate, acc_up, compute_type)
+    else:
+        out = _situ_quack_exact_bf16(acc_gate, acc_up, compute_type, GATE_SOFTCAP, UP_SOFTCAP)
     c_ptrs = c_ptr + (offs[:, None] * 0 + pid_m * stride_cm + offs_cn[None, :] * stride_cn)
     tl.store(c_ptrs, out, mask=row_mask[:, None])
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_valid_tokens"])
 def _w2_direct_kernel(
     a_ptr,
     b_ptr,
@@ -1213,7 +1336,7 @@ def _ep_leaf_bucket(eid, in_range, EXPERTS_PER_LEAF: tl.constexpr):
     return tl.where(in_range, eid // EXPERTS_PER_LEAF, -1)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_tokens"])
 def _wcomb_k8_ep_tree_kernel(
     y_ptr,
     inv_perm_ptr,
@@ -1227,12 +1350,14 @@ def _wcomb_k8_ep_tree_kernel(
     HAS_INV_PERM: tl.constexpr,
     BLOCK_H: tl.constexpr,
     USE_PDL: tl.constexpr = False,
+    EXPERT_OFFSET: tl.constexpr = 0,
 ):
     """Exact K=8 routed MoE virtual-EP leaf combine matching SM100 FP8 CuTe + SymmP2P.
 
     Within each virtual EP leaf ``r in 0..VIRTUAL_EP-1`` (experts
-    ``[r*E_per_leaf, (r+1)*E_per_leaf)``), accumulates slots in the exact
-    left-associative pairwise order of ``kernels/common/fp8/moe.py``:
+    ``[EXPERT_OFFSET + r*E_per_leaf, EXPERT_OFFSET + (r+1)*E_per_leaf)``),
+    accumulates slots in the exact left-associative pairwise order of
+    ``kernels/common/fp8/moe.py``:
         ``(((s0 + s4) + (s1 + s5)) + (s2 + s6)) + (s3 + s7)``
     with ``enable_fp_fusion=False`` (strict IEEE-754 ``mul_rn`` / ``add_rn``),
     normalizes ``-0.0 -> +0.0``, rounds each leaf to BF16, and reduces leaves in
@@ -1256,6 +1381,15 @@ def _wcomb_k8_ep_tree_kernel(
     e5 = tl.load(ids_ptr + base + 5)
     e6 = tl.load(ids_ptr + base + 6)
     e7 = tl.load(ids_ptr + base + 7)
+    if EXPERT_OFFSET != 0:
+        e0 = e0 - EXPERT_OFFSET
+        e1 = e1 - EXPERT_OFFSET
+        e2 = e2 - EXPERT_OFFSET
+        e3 = e3 - EXPERT_OFFSET
+        e4 = e4 - EXPERT_OFFSET
+        e5 = e5 - EXPERT_OFFSET
+        e6 = e6 - EXPERT_OFFSET
+        e7 = e7 - EXPERT_OFFSET
 
     v0 = (e0 >= 0) & (e0 < E_TOTAL)
     v1 = (e1 >= 0) & (e1 < E_TOTAL)
@@ -1408,7 +1542,7 @@ def _wcomb_k8_ep_tree_kernel(
     tl.store(out_ptr + tok * H + col, res.to(out_ptr.dtype.element_ty), mask=h_mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["M"])
 def _wcomb_k10_ep_tree_1d_kernel(
     Sorted,
     Inverse,
@@ -1532,7 +1666,7 @@ def _wcomb_k10_ep_tree_1d_kernel(
             tl.store(Output + row_off, res.to(Output.dtype.element_ty), mask=mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["M"])
 def _fast_wsum_k10_ep_tree_compact_1d_kernel(
     X,
     W,
@@ -1635,7 +1769,7 @@ def _fast_wsum_k10_ep_tree_compact_1d_kernel(
             tl.store(Y + row_off, res.to(Y.dtype.element_ty), mask=mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["M"])
 def _fast_wsum_k10_ep_tree_kernel(
     X,
     W,
@@ -1965,6 +2099,10 @@ def infer_geometry(w13: torch.Tensor, w2: torch.Tensor, top_k: int) -> SM100SwiG
         return QWEN38_LOCAL_SM100_MOE
     if (local_experts, top_k, hidden, inter) == (512, 10, 2560, 640):
         return QWEN38_COMPLETE_SM100_MOE
+    if (local_experts, top_k, hidden, inter) == (48, 8, 4608, 2304):
+        return INKLING2_LOCAL_SM100_MOE
+    if (local_experts, top_k, hidden, inter) == (384, 8, 4608, 2304):
+        return INKLING2_SM100_MOE
     return SM100SwiGLUMoEGeometry(
         hidden=hidden,
         intermediate=inter,
@@ -2007,6 +2145,7 @@ def _validate_ep_tree_combine_args(
     dtype: torch.dtype,
     require_cuda: bool = False,
     supported_top_k: tuple[int, ...] = (10,),
+    allow_expert_offset: bool = False,
 ) -> int:
     leaves = _validate_ep_tree_leaves(ep_tree_leaves)
     if shared_leaves is not None and leaves == 0:
@@ -2016,7 +2155,7 @@ def _validate_ep_tree_combine_args(
             raise ValueError(f"top_k=10 ep_tree_leaves must be in (0, 4, 8), got {leaves!r}")
         if (
             top_k not in supported_top_k
-            or expert_offset != 0
+            or (not allow_expert_offset and expert_offset != 0)
             or num_experts <= 0
             or num_experts % leaves != 0
         ):
@@ -2079,6 +2218,8 @@ def _resolve_ep_tree_leaves(
         device=device,
         dtype=dtype,
         require_cuda=True,
+        supported_top_k=(8, 10),
+        allow_expert_offset=(geom.top_k == 8),
     )
 
 
@@ -2087,7 +2228,7 @@ _PREGATHER_EVICT_OUT_BYTES = 110 * 1024 * 1024  # Keep Out warm in L2 for W13 wh
 _PREGATHER_Q35_MAX_OUT_BYTES = 136 * 1024 * 1024  # Q35 (H=2048, K=8): cap pre-gather at M<=4096 (Out<=128 MiB).
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["M"])
 def _gather_x_by_sorted_row_kernel(
     X,
     Rows,
@@ -2127,7 +2268,7 @@ def _gather_x_by_sorted_row_kernel(
                 tl.store(dst_base + col, val, mask=mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_rows"])
 def _unsort_routed_rows_kernel(
     Sorted,
     Inverse,
@@ -2148,7 +2289,7 @@ def _unsort_routed_rows_kernel(
     tl.store(Out + slot * H + col, vals.to(Out.dtype.element_ty), mask=mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_slots"])
 def _mask_invalid_routed_rows_kernel(
     Ids,
     Routed,
@@ -2213,12 +2354,18 @@ def _triton_small_m_routed(
     geom: SM100SwiGLUMoEGeometry,
     *,
     expert_offset: int,
+    activation: int = W13_ACTIVATION_SWIGLU,
+    gate_softcap: float = 0.0,
+    up_softcap: float = 0.0,
 ) -> tuple[torch.Tensor, bool]:
     m = int(hidden_states.shape[0])
     dev = hidden_states.device
     num_slots = m * geom.top_k
 
-    if supports_cute_small_m(geom.hidden, geom.intermediate, geom.local_experts, dev):
+    if (
+        activation == W13_ACTIVATION_SWIGLU
+        and supports_cute_small_m(geom.hidden, geom.intermediate, geom.local_experts, dev)
+    ):
         routed = sm100_cute_small_m_routed(
             hidden_states,
             gate_up_weight,
@@ -2238,6 +2385,15 @@ def _triton_small_m_routed(
         and geom.hidden % 64 == 0
     ):
         act = torch.empty((m, geom.top_k, geom.intermediate), dtype=torch.bfloat16, device=dev)
+        act_kw = (
+            {
+                "ACTIVATION": activation,
+                "GATE_SOFTCAP": gate_softcap,
+                "UP_SOFTCAP": up_softcap,
+            }
+            if activation != W13_ACTIVATION_SWIGLU
+            else {}
+        )
         _w13_swiglu_direct_kernel[(num_slots * (geom.intermediate // 64),)](
             hidden_states, gate_up_weight, act, topk_ids.view(-1),
             geom.intermediate, geom.hidden, num_slots,
@@ -2248,6 +2404,7 @@ def _triton_small_m_routed(
             top_k=geom.top_k, compute_type=tl.bfloat16,
             NUM_EXPERTS=geom.local_experts, EXPERT_OFFSET=expert_offset,
             num_warps=4, num_stages=3, enable_fp_fusion=False,
+            **act_kw,
         )
         routed = torch.empty((m, geom.top_k, geom.hidden), dtype=torch.bfloat16, device=dev)
         _w2_direct_kernel[(num_slots * (geom.hidden // 64),)](
@@ -2306,6 +2463,11 @@ def _triton_small_m_routed(
         (1184,) if persistent
         else (triton.cdiv(max_padded, bm) * (geom.intermediate // 64),)
     )
+    softcap_kw = (
+        {"GATE_SOFTCAP": gate_softcap, "UP_SOFTCAP": up_softcap}
+        if activation == W13_ACTIVATION_SITU
+        else {}
+    )
     fused_moe_w13_gated_fast_kernel[grid_w13](
         hidden_states, gate_up_weight, act, sorted_token_ids, expert_ids,
         num_tokens_post_padded, geom.intermediate, geom.hidden, max_padded, num_slots,
@@ -2314,8 +2476,9 @@ def _triton_small_m_routed(
         act.stride(1), act.stride(2),
         PERSISTENT=persistent, BLOCK_SIZE_M=bm, BLOCK_SIZE_N=64, BLOCK_SIZE_K=64,
         GROUP_SIZE_M=group_m, top_k=geom.top_k, compute_type=tl.bfloat16,
-        NUM_EXPERTS=geom.local_experts, ACTIVATION=W13_ACTIVATION_SWIGLU,
+        NUM_EXPERTS=geom.local_experts, ACTIVATION=activation,
         num_warps=8 if m > 64 else 4, num_stages=3, enable_fp_fusion=False,
+        **softcap_kw,
     )
     routed = torch.empty((m, geom.top_k, geom.hidden), dtype=torch.bfloat16, device=dev)
     grid_w2 = (triton.cdiv(max_padded, bm) * (geom.hidden // 128),)
@@ -2364,6 +2527,7 @@ def sm100_swiglu_moe_combine_slots(
         device=routed.device,
         dtype=routed.dtype,
         supported_top_k=(8, 10),
+        allow_expert_offset=(top_k == 8),
     )
     out_buf = (
         torch.empty((m, hidden), dtype=routed.dtype, device=routed.device)
@@ -2381,6 +2545,7 @@ def sm100_swiglu_moe_combine_slots(
             w_c = topk_weights if topk_weights.is_contiguous() else topk_weights.contiguous()
             k8_block_h = 512 if hidden >= 512 else min(256, max(16, triton.next_power_of_2(hidden)))
             k8_grid = (m, triton.cdiv(hidden, k8_block_h))
+            off_kw = {"EXPERT_OFFSET": expert_offset} if expert_offset != 0 else {}
             with torch.cuda.device(routed_c.device):
                 _wcomb_k8_ep_tree_kernel[k8_grid](
                     routed_c,
@@ -2396,6 +2561,7 @@ def sm100_swiglu_moe_combine_slots(
                     BLOCK_H=k8_block_h,
                     num_warps=4,
                     enable_fp_fusion=False,
+                    **off_kw,
                 )
         elif top_k == 8:
             _wcomb_k8_1d_kernel[(m,)](
@@ -2433,6 +2599,7 @@ def sm100_swiglu_moe_combine_slots(
         w_c = topk_weights if topk_weights.is_contiguous() else topk_weights.contiguous()
         k8_block_h = 512 if hidden >= 512 else min(256, max(16, triton.next_power_of_2(hidden)))
         k8_grid = (m, triton.cdiv(hidden, k8_block_h))
+        off_kw = {"EXPERT_OFFSET": expert_offset} if expert_offset != 0 else {}
         with torch.cuda.device(routed_c.device):
             _wcomb_k8_ep_tree_kernel[k8_grid](
                 routed_c,
@@ -2448,6 +2615,7 @@ def sm100_swiglu_moe_combine_slots(
                 BLOCK_H=k8_block_h,
                 num_warps=4,
                 enable_fp_fusion=False,
+                **off_kw,
                 **pdl_kw,
             )
     elif top_k == 8:
@@ -2515,9 +2683,16 @@ def _triton_small_m_forward(
     out: torch.Tensor | None,
     ep_tree_leaves: int = 0,
     shared_leaves: torch.Tensor | None = None,
+    activation: int = W13_ACTIVATION_SWIGLU,
+    gate_softcap: float = 0.0,
+    up_softcap: float = 0.0,
 ) -> torch.Tensor:
     routed, used_pdl = _triton_small_m_routed(
-        hidden_states, gate_up_weight, down_weight, topk_ids, geom, expert_offset=expert_offset,
+        hidden_states, gate_up_weight, down_weight, topk_ids, geom,
+        expert_offset=expert_offset,
+        activation=activation,
+        gate_softcap=gate_softcap,
+        up_softcap=up_softcap,
     )
     out_buf = torch.empty_like(hidden_states) if out is None else out
     sm100_swiglu_moe_combine_slots(
@@ -2539,6 +2714,9 @@ def _quack_sm100_sorted_outputs(
     *,
     expert_offset: int = 0,
     return_state: bool = False,
+    activation: int = W13_ACTIVATION_SWIGLU,
+    gate_softcap: float = 0.0,
+    up_softcap: float = 0.0,
 ):
     m = int(hidden_states.shape[0])
     dev = hidden_states.device
@@ -2574,9 +2752,10 @@ def _quack_sm100_sorted_outputs(
     )
     del tile_counts
 
+    is_situ = activation == W13_ACTIVATION_SITU
     fc1 = (
         torch.empty((total_routes, 2 * geom.intermediate), dtype=hidden_states.dtype, device=dev)
-        if return_state else None
+        if (return_state or is_situ) else None
     )
     postact = torch.empty((total_routes, geom.intermediate), dtype=hidden_states.dtype, device=dev)
 
@@ -2610,20 +2789,45 @@ def _quack_sm100_sorted_outputs(
             EVICT_OUT=evict_out,
             num_warps=2,
         )
-        _quack_gi.gemm_act(
-            sorted_out, gate_up_weight.transpose(-2, -1),
-            activation="swiglu", preact_out=fc1, postact_out=postact, store_preact=return_state,
-            cu_seqlens_m=cu, A_idx=None, concat_layout=("B",),
-            tuned=False, config=_quack_sm100_config("w13", m_cfg, geom, pregathered=True),
-        )
+        w13_a = sorted_out
+        w13_a_idx = None
     else:
-        _quack_gi.gemm_act(
-            hidden_states, gate_up_weight.transpose(-2, -1),
-            activation="swiglu", preact_out=fc1, postact_out=postact, store_preact=return_state,
-            cu_seqlens_m=cu, A_idx=rows, concat_layout=("B",),
-            tuned=False, config=_quack_sm100_config("w13", m_cfg, geom, pregathered=False),
+        w13_a = hidden_states
+        w13_a_idx = rows
+
+    if is_situ:
+        assert fc1 is not None
+        _quack_gi.gemm_tuned.fn(
+            w13_a, gate_up_weight.transpose(-2, -1), fc1,
+            cu_seqlens_m=cu, A_idx=w13_a_idx, concat_layout=("B",),
+            config=_quack_sm100_config("w13", m_cfg, geom, pregathered=use_pregather),
         )
-        sorted_out = torch.empty((total_routes, geom.hidden), dtype=hidden_states.dtype, device=dev)
+        situ_bi = 512 if geom.intermediate >= 512 else max(16, triton.next_power_of_2(geom.intermediate))
+        _situ_interleaved_bf16_kernel[(total_routes, triton.cdiv(geom.intermediate, situ_bi))](
+            fc1,
+            postact,
+            total_routes,
+            INTER=geom.intermediate,
+            BLOCK_I=situ_bi,
+            GATE_SOFTCAP=gate_softcap,
+            UP_SOFTCAP=up_softcap,
+            num_warps=4,
+            enable_fp_fusion=False,
+        )
+        if not return_state:
+            fc1 = None
+        if not use_pregather:
+            sorted_out = torch.empty((total_routes, geom.hidden), dtype=hidden_states.dtype, device=dev)
+    else:
+        quack_act = "geglu" if activation == W13_ACTIVATION_GEGLU else "swiglu"
+        _quack_gi.gemm_act(
+            w13_a, gate_up_weight.transpose(-2, -1),
+            activation=quack_act, preact_out=fc1, postact_out=postact, store_preact=return_state,
+            cu_seqlens_m=cu, A_idx=w13_a_idx, concat_layout=("B",),
+            tuned=False, config=_quack_sm100_config("w13", m_cfg, geom, pregathered=use_pregather),
+        )
+        if not use_pregather:
+            sorted_out = torch.empty((total_routes, geom.hidden), dtype=hidden_states.dtype, device=dev)
     _quack_gi.gemm_tuned.fn(
         postact, down_weight.transpose(-2, -1), sorted_out,
         cu_seqlens_m=cu, config=_quack_sm100_config("w2", m_cfg, geom),
@@ -2645,6 +2849,9 @@ def _quack_sm100_forward_impl(
     return_state: bool = False,
     ep_tree_leaves: int = 0,
     shared_leaves: torch.Tensor | None = None,
+    activation: int = W13_ACTIVATION_SWIGLU,
+    gate_softcap: float = 0.0,
+    up_softcap: float = 0.0,
 ):
     m = int(hidden_states.shape[0])
     dev = hidden_states.device
@@ -2667,11 +2874,18 @@ def _quack_sm100_forward_impl(
     sorted_out, cu, rows, order, inverse, sorted_scores, fc1 = _quack_sm100_sorted_outputs(
         hidden_states, gate_up_weight, down_weight, topk_weights, topk_ids, geom,
         expert_offset=expert_offset, return_state=return_state,
+        activation=activation, gate_softcap=gate_softcap, up_softcap=up_softcap,
     )
     out_buf = torch.empty_like(hidden_states) if out is None else out
 
     block_h = min(1024, max(16, triton.next_power_of_2(geom.hidden)))
-    if geom.top_k == 8:
+    if geom.top_k == 8 and ep_tree_leaves > 0:
+        sm100_swiglu_moe_combine_slots(
+            sorted_out, topk_weights, topk_ids, geom.local_experts,
+            expert_offset=expert_offset, inverse=inverse, out=out_buf,
+            ep_tree_leaves=ep_tree_leaves,
+        )
+    elif geom.top_k == 8:
         _wcomb_k8_1d_kernel[(m,)](
             sorted_out, inverse, topk_weights, out_buf,
             geom.hidden, block_h, num_warps=4, enable_fp_fusion=False,
@@ -2763,8 +2977,12 @@ def sm100_swiglu_moe_forward_routed(
     expert_offset: int = 0,
     out: torch.Tensor | None = None,
     mask_invalid: bool = True,
+    activation: int | str = W13_ACTIVATION_SWIGLU,
+    gate_softcap: float | None = None,
+    up_softcap: float | None = None,
 ) -> torch.Tensor:
     """Compute per-slot uncombined BF16 expert outputs ``[M, K, H]`` on SM100."""
+    act_id, gate_cap, up_cap = _resolve_w13_activation(activation, gate_softcap, up_softcap)
     geom, topk_ids = _validate_swiglu_moe_inputs(
         hidden_states, gate_up_weight, down_weight, topk_ids,
     )
@@ -2781,6 +2999,7 @@ def sm100_swiglu_moe_forward_routed(
         sorted_out, _, _, _, inverse, _, _ = _quack_sm100_sorted_outputs(
             hidden_states, gate_up_weight, down_weight, dummy_weights, topk_ids, geom,
             expert_offset=expert_offset, return_state=False,
+            activation=act_id, gate_softcap=gate_cap, up_softcap=up_cap,
         )
         out_buf = (
             torch.empty((m, geom.top_k, geom.hidden), dtype=hidden_states.dtype, device=dev)
@@ -2795,7 +3014,9 @@ def sm100_swiglu_moe_forward_routed(
         return out_buf
 
     routed, _ = _triton_small_m_routed(
-        hidden_states, gate_up_weight, down_weight, topk_ids, geom, expert_offset=expert_offset,
+        hidden_states, gate_up_weight, down_weight, topk_ids, geom,
+        expert_offset=expert_offset,
+        activation=act_id, gate_softcap=gate_cap, up_softcap=up_cap,
     )
     if mask_invalid:
         total_slots = m * geom.top_k
@@ -2821,16 +3042,20 @@ def sm100_swiglu_moe_forward(
     out: torch.Tensor | None = None,
     ep_tree_leaves: int | None = None,
     shared_leaves: torch.Tensor | None = None,
+    activation: int | str = W13_ACTIVATION_SWIGLU,
+    gate_softcap: float | None = None,
+    up_softcap: float | None = None,
 ) -> torch.Tensor:
-    """Execute 0-ULP batch-invariant SwiGLU routed MoE forward on SM100.
+    """Execute 0-ULP batch-invariant SwiGLU/SiTU routed MoE forward on SM100.
 
     Uses small-M Triton fused W13/W2 below the calibrated ``quack_cutoff`` and
-    QuACK SM100 grouped ``gemm_act(swiglu)`` + ``gemm_tuned`` above it, with
-    identical scalar SwiGLU rounding and slot-ordered FP32 combine across both.
-    When ``ep_tree_leaves in {4, 8}`` (defaulting to ``4`` for canonical Qwen3.8
-    ``512E/top-10`` with ``expert_offset == 0``), fuses the 4-leaf or 8-leaf
+    QuACK SM100 grouped ``gemm_act``/``gemm_tuned`` above it, with identical
+    scalar activation rounding and slot-ordered FP32/EP-tree combine across both.
+    When ``ep_tree_leaves in {2, 4, 8}`` (defaulting to ``4`` for canonical
+    Qwen3.8 ``512E/top-10`` with ``expert_offset == 0``), fuses the canonical
     BF16 binary reduction tree directly into the combine pass.
     """
+    act_id, gate_cap, up_cap = _resolve_w13_activation(activation, gate_softcap, up_softcap)
     geom, topk_ids = _validate_swiglu_moe_inputs(
         hidden_states, gate_up_weight, down_weight, topk_ids, topk_weights=topk_weights,
     )
@@ -2846,11 +3071,13 @@ def sm100_swiglu_moe_forward(
             hidden_states, gate_up_weight, down_weight, topk_weights, topk_ids,
             geom, expert_offset=expert_offset, out=out, return_state=False,
             ep_tree_leaves=leaves, shared_leaves=shared_leaves,
+            activation=act_id, gate_softcap=gate_cap, up_softcap=up_cap,
         )
     return _triton_small_m_forward(
         hidden_states, gate_up_weight, down_weight, topk_weights, topk_ids,
         geom, expert_offset=expert_offset, out=out,
         ep_tree_leaves=leaves, shared_leaves=shared_leaves,
+        activation=act_id, gate_softcap=gate_cap, up_softcap=up_cap,
     )
 
 
@@ -2864,10 +3091,14 @@ def sm100_swiglu_moe_forward_with_state(
     expert_offset: int = 0,
     ep_tree_leaves: int | None = None,
     shared_leaves: torch.Tensor | None = None,
+    activation: int | str = W13_ACTIVATION_SWIGLU,
+    gate_softcap: float | None = None,
+    up_softcap: float | None = None,
 ):
-    """Run QuACK SM100 SwiGLU MoE forward saving preact/sort state for backward."""
+    """Run QuACK SM100 SwiGLU/SiTU MoE forward saving preact/sort state for backward."""
     if not _HAS_QUACK_SM100:
         raise RuntimeError("SM100 forward_with_state requires QuACK SM100")
+    act_id, gate_cap, up_cap = _resolve_w13_activation(activation, gate_softcap, up_softcap)
     geom, topk_ids = _validate_swiglu_moe_inputs(
         hidden_states, gate_up_weight, down_weight, topk_ids, topk_weights=topk_weights,
     )
@@ -2880,16 +3111,22 @@ def sm100_swiglu_moe_forward_with_state(
         hidden_states, gate_up_weight, down_weight, topk_weights, topk_ids,
         geom, expert_offset=expert_offset, return_state=True,
         ep_tree_leaves=leaves, shared_leaves=shared_leaves,
+        activation=act_id, gate_softcap=gate_cap, up_softcap=up_cap,
     )
 
 
 __all__ = [
+    "INKLING2_GATE_SOFTCAP",
+    "INKLING2_LOCAL_SM100_MOE",
+    "INKLING2_SM100_MOE",
+    "INKLING2_UP_SOFTCAP",
     "QWEN35_SM100_MOE",
     "QWEN38_COMPLETE_SM100_MOE",
     "QWEN38_LOCAL_SM100_MOE",
     "SM100SwiGLUMoEGeometry",
     "SUPPORTED_EP_TREE_LEAVES",
     "W13_ACTIVATION_GEGLU",
+    "W13_ACTIVATION_SITU",
     "W13_ACTIVATION_SWIGLU",
     "_patch_quack_sm100",
     "fused_moe_w13_gated_fast_kernel",

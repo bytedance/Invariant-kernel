@@ -22,6 +22,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import threading
 from typing import Any
 import uuid
 
@@ -89,13 +90,7 @@ def load_phase_decode_library(
                         )
                     tmp_output = root / f"decode.{os.getpid()}.{uuid.uuid4().hex}.so"
                     try:
-                        command = [
-                            str(nvcc),
-                            *flags,
-                            str(source),
-                            "-o",
-                            str(tmp_output),
-                        ]
+                        command = [str(nvcc), *flags, str(source), "-o", str(tmp_output)]
                         run = subprocess.run(command, text=True, capture_output=True)
                         (root / "build.log").write_text(
                             run.stdout + run.stderr, encoding="utf-8"

@@ -27,17 +27,26 @@ from invariant_kernel.kernels.qwen38.spec import ALL_QWEN4_SPECS
 
 
 # Pinned vLLM releases with verified native PLE layer sources.
-_SUPPORTED_VLLM_VERSIONS = {"0.32.0"}
+_SUPPORTED_VLLM_VERSIONS = {"0.28.1rc1.dev132+ge126687a9", "0.29.0", "0.32.0", "0.35.0rc1", "0.35.0"}
 _EXPECTED_PLE_SOURCE_SHA256 = (
     "30dfc38af374b5e922306f51c6c0c14002f0b1dbb90c027c34d7787d78066d74"
 )
 _V32_PLE_SOURCE_SHA256 = (
     "4e7c1ec9cefaf8188eff2348c82b61722be93f133df2b2e30a62b25129f04c46"
 )
+_V35_PLE_SOURCE_SHA256 = (
+    "b344ea19def91955d54e43df517b605f39d5029ffb7332c43e8676699ee49bbd"
+)
+_V32_PLUS_PLE_SOURCE_SHA256S = frozenset(
+    {
+        _V32_PLE_SOURCE_SHA256,
+        _V35_PLE_SOURCE_SHA256,
+    }
+)
 _EXPECTED_PLE_SOURCE_SHA256S = frozenset(
     {
         _EXPECTED_PLE_SOURCE_SHA256,
-        _V32_PLE_SOURCE_SHA256,
+        *_V32_PLUS_PLE_SOURCE_SHA256S,
     }
 )
 _PROVIDER = "vllm_e126687_grouped_gemma_rmsnorm_hc4"
@@ -385,10 +394,9 @@ def install_qwen38_ple_norm_vllm() -> bool:
             f"expected one of {sorted(_EXPECTED_PLE_SOURCE_SHA256S)}"
         )
 
-    target_ple_forward = (
-        _ple_forward_v32 if actual == _V32_PLE_SOURCE_SHA256 else _ple_forward
-    )
-    if actual == _V32_PLE_SOURCE_SHA256:
+    is_v32_plus = actual in _V32_PLUS_PLE_SOURCE_SHA256S
+    target_ple_forward = _ple_forward_v32 if is_v32_plus else _ple_forward
+    if is_v32_plus:
         _ensure_v32_ple_custom_ops()
     cls = ple_layer.Qwen4ExpPLEGroupedNorm
     if _INSTALLED:
@@ -408,7 +416,7 @@ def install_qwen38_ple_norm_vllm() -> bool:
     _PLE_NORM_CLASS = cls
     _PLE_CLASS = ple_layer.Qwen4ExpPLELayer
     _PLE_CLASS.forward = target_ple_forward
-    if actual == _V32_PLE_SOURCE_SHA256 and hasattr(_PLE_CLASS, "start_prefetch"):
+    if is_v32_plus and hasattr(_PLE_CLASS, "start_prefetch"):
         if _PLE_CLASS.start_prefetch is not _v32_start_prefetch:
             _ORIG_V32_START_PREFETCH = _PLE_CLASS.start_prefetch
             _PLE_CLASS.start_prefetch = _v32_start_prefetch

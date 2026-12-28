@@ -82,8 +82,8 @@ def test_causal_wy_static_hygiene_and_sm100_compiler_guardrails():
     for fname in ("causal_wy_common.py", "causal_wy_prefill.py", "causal_wy_decode.py"):
         src = (KERNELS_DIR / fname).read_text(encoding="utf-8")
         tree = ast.parse(src)
-        assert "os.environ" not in src, f"{fname} must not read os.environ (docs/implementation/knobs.md)"
-        assert "os.getenv" not in src, f"{fname} must not read os.getenv (docs/implementation/knobs.md)"
+        assert "os.environ" not in src, f"{fname} must not read os.environ (Decision 0011)"
+        assert "os.getenv" not in src, f"{fname} must not read os.getenv (Decision 0011)"
         assert "L2::cache_hint" not in src, f"{fname} must not use cp.async L2::cache_hint (ptxas sm_100a bug)"
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):

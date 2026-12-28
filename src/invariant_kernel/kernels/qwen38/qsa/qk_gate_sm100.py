@@ -76,38 +76,46 @@ def _build_qk_gate_sm100_classes() -> tuple[type, type]:
 
     @dsl_user_op
     def _exact_inv_rms_256_warp(u0, u1, u2, u3, eps, *, loc=None, ip=None):
-        """Bit-exact match to vLLM 0.32 ``_qsa_prepare_kernel`` (1D(256), ``num_warps=1``) ``inv_rms``.
+        """Bit-exact match to vLLM 0.35 / Triton 3.8 ``_qsa_prepare_kernel`` (1D(256), ``num_warps=1``) ``inv_rms``.
 
-        Reproduces the exact thread-local FMA chain over each lane's 8 consecutive BF16
-        elements ``(f1^2 + f0^2 + f2^2 + f3^2 + f4^2 + f5^2 + f6^2 + f7^2)`` followed by
-        the 5-step warp butterfly reduction ``(16 -> 8 -> 4 -> 2 -> 1)``, zero SMEM, zero
-        ``bar.sync``, explicit ``shfl.sync.bfly.b32`` mask ``0xffffffff`` for CUTLASS 4.6.2+.
+        Reproduces Triton 3.8's SM100 Blackwell ``f32x2`` pairwise lane reduction over each
+        lane's 8 consecutive BF16 elements:
+        ``((f0^2 + f2^2) + (f4^2 + f6^2)) + ((f1^2 + f3^2) + (f5^2 + f7^2))``
+        (note ``BF16^2`` has <=16 significand bits so ``fma.rn.f32(f_i, f_i, f_j^2)`` and
+        ``add.rn.f32(f_i^2, f_j^2)`` are bit-identical for all normal FP32 squares, matching
+        both vLLM ``_qsa_prepare_kernel`` and ``_qwen38_qsa_contiguous_qk_gate_kernel``),
+        followed by the 5-step warp butterfly reduction ``(16 -> 8 -> 4 -> 2 -> 1)`` and
+        ``fma.rn.f32(acc, 1/256, eps)``, zero SMEM, zero ``bar.sync``, explicit
+        ``shfl.sync.bfly.b32`` mask ``0xffffffff`` for CUTLASS 4.6.2+.
         """
         asm = """{
             .reg .b16 b0, b1, b2, b3, b4, b5, b6, b7;
             .reg .f32 f0, f1, f2, f3, f4, f5, f6, f7;
-            .reg .f32 acc, t, mean, veps;
+            .reg .f32 s2, s3, s6, s7, e0, o0, e1, o1, s_even, s_odd;
+            .reg .f32 acc, t, veps;
             mov.b32 {b0, b1}, $1; mov.b32 {b2, b3}, $2;
             mov.b32 {b4, b5}, $3; mov.b32 {b6, b7}, $4;
             cvt.f32.bf16 f0, b0; cvt.f32.bf16 f1, b1;
             cvt.f32.bf16 f2, b2; cvt.f32.bf16 f3, b3;
             cvt.f32.bf16 f4, b4; cvt.f32.bf16 f5, b5;
             cvt.f32.bf16 f6, b6; cvt.f32.bf16 f7, b7;
-            mul.rn.f32 acc, f1, f1;
-            fma.rn.f32 acc, f0, f0, acc;
-            fma.rn.f32 acc, f2, f2, acc;
-            fma.rn.f32 acc, f3, f3, acc;
-            fma.rn.f32 acc, f4, f4, acc;
-            fma.rn.f32 acc, f5, f5, acc;
-            fma.rn.f32 acc, f6, f6, acc;
-            fma.rn.f32 acc, f7, f7, acc;
+            mul.rn.f32 s2, f2, f2;
+            mul.rn.f32 s3, f3, f3;
+            mul.rn.f32 s6, f6, f6;
+            mul.rn.f32 s7, f7, f7;
+            fma.rn.f32 e0, f0, f0, s2;
+            fma.rn.f32 o0, f1, f1, s3;
+            fma.rn.f32 e1, f4, f4, s6;
+            fma.rn.f32 o1, f5, f5, s7;
+            add.rn.f32 s_even, e0, e1;
+            add.rn.f32 s_odd, o0, o1;
+            add.rn.f32 acc, s_even, s_odd;
             shfl.sync.bfly.b32 t, acc, 16, 31, 0xffffffff; add.rn.f32 acc, acc, t;
             shfl.sync.bfly.b32 t, acc,  8, 31, 0xffffffff; add.rn.f32 acc, acc, t;
             shfl.sync.bfly.b32 t, acc,  4, 31, 0xffffffff; add.rn.f32 acc, acc, t;
             shfl.sync.bfly.b32 t, acc,  2, 31, 0xffffffff; add.rn.f32 acc, acc, t;
             shfl.sync.bfly.b32 t, acc,  1, 31, 0xffffffff; add.rn.f32 acc, acc, t;
-            div.full.f32 mean, acc, 0f43800000;
-            add.rn.f32 veps, mean, $5;
+            fma.rn.f32 veps, acc, 0f3B800000, $5;
             rsqrt.approx.ftz.f32 $0, veps;
         }"""
         return cutlass.Float32(

@@ -287,6 +287,10 @@ def install_qwen38_bf16_3d_routed_experts_loader(
     routed_experts._qwen38_bf16_owner = owner_i
     routed_experts._qwen38_bf16_local_experts = local_e
     routed_experts._qwen38_bf16_global_experts = global_e
+    # _bf16_moe_load_weights copies directly into live GPU w13_weight/w2_weight storage
+    # preserving data_ptr() for CUDA Graphs; skip layerwise meta-tensor replacement so
+    # Step 1+ reloads never silently no-op on meta tensors.
+    routed_experts._skip_layerwise_reload = True
     routed_experts.load_weights = types.MethodType(_bf16_moe_load_weights, routed_experts)  # type: ignore[method-assign]
     return routed_experts
 
@@ -472,12 +476,13 @@ def install_qwen38_complete_moe():
         pass
     import vllm.models.qwen4_exp.nvidia.model as model
     installed_version = version('vllm')
-    supported = {'0.32.0'}
+    supported = {'0.28.1rc1.dev132+ge126687a9', '0.29.0', '0.32.0', '0.35.0rc1', '0.35.0'}
     if installed_version not in supported and installed_version.partition('+')[0] not in supported:
-        raise RuntimeError('Q38 complete MoE requires pinned vLLM v0.32.0')
+        raise RuntimeError('Q38 complete MoE requires pinned vLLM e126687a, v0.29.0, v0.32.0, or v0.35.0')
     expected_digests = {
         'e9ee63d7921d1fba937a3674320225a1f914e668d5a2f91dbde11dfc70e2214e',
         '57db5f72c89dcecd9f595b466e7f87cb4efc6063cf55b1c99a536fd6e5f807c5',
+        '2260e898d1960a8f71bc30d0a810ac3bdedb23bab478d89a21fc5e9e2e61526a',
     }
     if hashlib.sha256(Path(model.__file__).read_bytes()).hexdigest() not in expected_digests:
         raise RuntimeError('Q38 native model source digest differs from the declared candidate')

@@ -9,6 +9,7 @@ from typing import Any
 
 SM90: tuple[int, int] = (9, 0)
 SM100: tuple[int, int] = (10, 0)
+SUPPORTED_CUTE_DSL_VERSIONS: frozenset[str] = frozenset({"4.6.2", "4.7.1", "4.8.0"})
 
 _SM_COUNTS: dict[int, int] = {}
 _SM_CAPABILITIES: dict[int, tuple[Any, tuple[int, int]]] = {}
@@ -136,6 +137,7 @@ def is_sm90(device: Any = None) -> bool:
 __all__ = [
     "SM90",
     "SM100",
+    "SUPPORTED_CUTE_DSL_VERSIONS",
     "is_sm90",
     "is_sm100",
     "sm_capability",

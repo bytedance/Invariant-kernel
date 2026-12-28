@@ -82,16 +82,14 @@ def _bwd_preprocess_d512_kernel(
     HEAD_DIM: tl.constexpr,
 ):
     """Fused single-pass preprocess computing lse_log2 and rowsum(O * dO) without FP32 tensor intermediates."""
-    q_blk = tl.program_id(0)
-    bh = tl.program_id(1)
-    h_idx = bh % N_Q_HEADS
-    b_idx = bh // N_Q_HEADS
-    b64 = b_idx.to(tl.int64)
-    h64 = h_idx.to(tl.int64)
+    pid = tl.program_id(0).to(tl.int64)
+    h64 = tl.program_id(1).to(tl.int64)
+    n_q_blks = tl.cdiv(SEQ_LEN + tl.zeros((), dtype=tl.int64), BLOCK_Q)
+    b64 = pid // n_q_blks
+    q_blk = pid % n_q_blks
 
-    q_offs = q_blk * BLOCK_Q + tl.arange(0, BLOCK_Q)
-    q_mask = q_offs < SEQ_LEN
-    q64 = q_offs.to(tl.int64)
+    q64 = q_blk * BLOCK_Q + tl.arange(0, BLOCK_Q).to(tl.int64)
+    q_mask = q64 < SEQ_LEN
     d_offs = tl.arange(0, HEAD_DIM).to(tl.int64)
 
     o_ptrs = O_ptr + b64 * stride_ob + h64 * stride_oh + q64[:, None] * stride_on + d_offs[None, :] * stride_od
@@ -371,18 +369,26 @@ class Sm100D512BackwardDQKernel:
         self.tilePlikeFP32 = self.qk_mma_tiler[1] // Float32.width * self.q_dtype.width
 
         grid_s_q = max_seqlen_q if cutlass.const_expr(max_seqlen_q is not None) else s_q
+        num_head = cute.size(dq.shape[2][0])
         if cutlass.const_expr(self.use_clc_scheduler):
-            self.tile_sched_params, grid = compute_grid_clc(
+            self.tile_sched_params, clc_grid = compute_grid_clc(
                 (grid_s_q, dq.shape[1], dq.shape[2]) if cum_seqlen_q is not None else dq.shape,
                 self.cta_tiler,
                 (*self.cluster_shape_mn, 1),
             )
+            grid_x = cute.round_up(clc_grid[0], self.cluster_shape_mn[0])
+            grid_y = 1
+            grid_z = num_head
         else:
-            self.tile_sched_params, grid = compute_grid(
+            self.tile_sched_params, static_grid = compute_grid(
                 (grid_s_q, dq.shape[1], dq.shape[2]) if cum_seqlen_q is not None else dq.shape,
                 self.cta_tiler,
                 self.is_persistent,
+                cluster_shape_m=self.cluster_shape_mn[0],
             )
+            grid_x = cute.round_up(static_grid[0], self.cluster_shape_mn[0])
+            grid_y = 1 if cutlass.const_expr(self.is_persistent) else num_head
+            grid_z = 1
 
         self.q_major_mode = utils.LayoutEnum.from_tensor(q).mma_major_mode()
         self.do_major_mode = utils.LayoutEnum.from_tensor(do).mma_major_mode()
@@ -612,8 +618,7 @@ class Sm100D512BackwardDQKernel:
 
         self.shared_storage = SharedStorage
 
-        grid = cute.round_up(grid, self.cluster_shape_mnk)
-        # Launch the kernel synchronously
+        # Launch the kernel synchronously (grid_x folds num_m_blocks_even * b)
         self.kernel(
             qk_tiled_mma,
             dov_tiled_mma,
@@ -651,7 +656,7 @@ class Sm100D512BackwardDQKernel:
             sum_odo_smem_layout,
             self.tile_sched_params,
         ).launch(
-            grid=grid,
+            grid=(grid_x, grid_y, grid_z),
             block=[self.threads_per_cta, 1, 1],
             cluster=self.cluster_shape_mnk,
             stream=stream,
@@ -2502,7 +2507,7 @@ class Sm100D512BackwardDKDVFastKernel:
         self.shared_storage = SharedStorage
         grid_s_k = max_seqlen_k if cutlass.const_expr(max_seqlen_k is not None) else S_K
         num_k_clusters = cute.ceil_div(grid_s_k, self.tile_shape_K * 2)
-        grid = (num_k_clusters * h_k * 2, 1, b)
+        grid = (num_k_clusters * b * 2, h_k, 1)
 
         self.dkdv_kernel(
             KQ_tiled_mma, VdO_tiled_mma, PdO_tiled_mma, dSQ_tiled_mma,
@@ -2556,16 +2561,17 @@ class Sm100D512BackwardDKDVFastKernel:
         P_epi_layout: cute.ComposedLayout,
         LSE_smem_layout: cute.Layout, sum_OdO_smem_layout: cute.Layout,
     ):
-        bidx, _, bidz = cute.arch.block_idx()
+        bidx, bidy, _ = cute.arch.block_idx()
         tidx, _, _ = cute.arch.thread_idx()
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         h_k = problem_shape[3][0][1]
         h_r = problem_shape[3][0][0]
+        b_size = problem_shape[3][1]
         mma_tile_coord_v = bidx % cute.size(KQ_tiled_mma.thr_id.shape)
         cluster_m = bidx // 2
-        mma_tile_coord_m = cluster_m // h_k
-        blk_coord_h_k = cluster_m % h_k
-        blk_coord_b = bidz
+        mma_tile_coord_m = cluster_m // b_size
+        blk_coord_b = cluster_m % b_size
+        blk_coord_h_k = bidy
         blk_coord_k = mma_tile_coord_m * 2 + mma_tile_coord_v
         is_leader_cta = mma_tile_coord_v == 0
 
@@ -3329,7 +3335,7 @@ def _compile_bwd_kernels(device_index: int):
         Path(_sm100_bwd_helpers.__file__).with_name("fa4-helper-sha256.json"),
     )
     fn_dq = load_or_compile_cute_aot(
-        key_parts=("gemma4_d512_bwd_dq_sm100_b39",),
+        key_parts=("gemma4_d512_bwd_dq_sm100_b39_v2",),
         source_files=_bwd_aot_sources,
         compile_options="--enable-tvm-ffi",
         cuda_arch="sm_100a",
@@ -3413,7 +3419,7 @@ def gemma4_d512_backward_sm100(
     dpsum = torch.empty((b, h_q, seq_len), dtype=torch.float32, device=q.device)
 
     block_q = 8
-    grid_pre = (triton.cdiv(seq_len, block_q), b * h_q)
+    grid_pre = (b * triton.cdiv(seq_len, block_q), h_q)
     _bwd_preprocess_d512_kernel[grid_pre](
         o,
         do,
@@ -3532,7 +3538,7 @@ def _compile_bwd_varlen_kernels(device_index: int, total_is_1: bool = False):
     )
     suffix = "t1" if total_is_1 else "tn"
     fn_dq = load_or_compile_cute_aot(
-        key_parts=(f"gemma4_d512_bwd_dq_varlen_sm100_v3_{suffix}",),
+        key_parts=(f"gemma4_d512_bwd_dq_varlen_sm100_v4_{suffix}",),
         source_files=_bwd_aot_sources,
         compile_options="--enable-tvm-ffi",
         cuda_arch="sm_100a",

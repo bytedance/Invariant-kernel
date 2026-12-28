@@ -5,12 +5,49 @@
 
 from __future__ import annotations
 
+import math
+import struct
+
 import cutlass
 import cutlass.cute as cute
 from cutlass._mlir import ir as _mlir_ir
 from cutlass._mlir.dialects import arith, llvm, math as mlir_math
 from cutlass.cutlass_dsl import dsl_user_op
 from cutlass.cute.typing import Float32, Int32, Int64, Uint32
+
+# Exact IEEE-754 float32 UE8M0 amax floors:
+# - Forward Pass-1 MUST keep 1e-4 (0f38D1B717) for bit-exact 0-ULP rollout-vs-trainer parity.
+# - Backward-only quantizers use 1e-12 (0f2B8CBCCC) so tiny RL gradients (~1e-8..1e-10) stay in
+#   normal E4M3 range instead of flushing to subnormal/zero below 3.7e-9 / 2.3e-10.
+UE8M0_AMAX_FLOOR_FWD: float = 1e-4
+UE8M0_AMAX_FLOOR_FWD_HEX: str = "0f38D1B717"
+UE8M0_AMAX_FLOOR_BWD: float = 1e-12
+UE8M0_AMAX_FLOOR_BWD_HEX: str = "0f2B8CBCCC"
+
+
+def _resolve_ue8m0_amax_floor_hex(
+    amax_floor: float = UE8M0_AMAX_FLOOR_FWD,
+    amax_floor_hex: str | None = None,
+) -> str:
+    """Resolve a compile-time UE8M0 ``amax_floor`` to its exact PTX ``0fXXXXXXXX`` hex literal."""
+    if amax_floor_hex is not None:
+        if (
+            not isinstance(amax_floor_hex, str)
+            or len(amax_floor_hex) != 10
+            or not amax_floor_hex.startswith("0f")
+        ):
+            raise ValueError(f"Invalid PTX float32 hex literal: {amax_floor_hex!r}")
+        int(amax_floor_hex[2:], 16)
+        return amax_floor_hex
+    val = float(amax_floor)
+    if val == UE8M0_AMAX_FLOOR_FWD:
+        return UE8M0_AMAX_FLOOR_FWD_HEX
+    if val == UE8M0_AMAX_FLOOR_BWD:
+        return UE8M0_AMAX_FLOOR_BWD_HEX
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError(f"UE8M0 amax_floor must be finite and positive, got {val!r}")
+    bits = struct.unpack("<I", struct.pack("<f", val))[0]
+    return f"0f{bits:08X}"
 
 
 @dsl_user_op
@@ -1047,14 +1084,22 @@ def _pack_halfwarp_exps(e_first, e_second, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def _quant8_bf16_halfwarp_ue8m0_fast(u0, u1, u2, u3, *, loc=None, ip=None):
+def _quant8_bf16_halfwarp_ue8m0_fast(
+    u0,
+    u1,
+    u2,
+    u3,
+    *,
+    amax_floor: float = UE8M0_AMAX_FLOOR_FWD,
+    amax_floor_hex: str | None = None,
+    loc=None,
+    ip=None,
+):
     """Exact 0-ULP 1x128 BF16->FP8 E4M3 + 3-insn bit-exact UE8M0 exponent."""
+    floor_hex = _resolve_ue8m0_amax_floor_hex(amax_floor, amax_floor_hex)
     u32 = cutlass.Uint32.mlir_type
     struct_ty = llvm.StructType.get_literal([u32, u32, u32])
-    res = llvm.inline_asm(
-        struct_ty,
-        [cutlass.Uint32(v).ir_value(loc=loc, ip=ip) for v in (u0, u1, u2, u3)],
-        """{
+    ptx = """{
             .reg .u32 lo0, hi0, lo1, hi1, lo2, hi2, lo3, hi3;
             .reg .f32 f0, f1, f2, f3, f4, f5, f6, f7;
             .reg .f32 a0, a1, a2, a3, a4, a5, a6, a7;
@@ -1094,7 +1139,11 @@ def _quant8_bf16_halfwarp_ue8m0_fast(u0, u1, u2, u3, *, loc=None, ip=None):
             cvt.rn.satfinite.e4m3x2.f32 p3, q7, q6;
             mov.b32 $0, {p0, p1};
             mov.b32 $1, {p2, p3};
-        }""",
+        }""".replace("0f38D1B717", floor_hex)
+    res = llvm.inline_asm(
+        struct_ty,
+        [cutlass.Uint32(v).ir_value(loc=loc, ip=ip) for v in (u0, u1, u2, u3)],
+        ptx,
         "=r,=r,=r,r,r,r,r",
         has_side_effects=True,
         is_align_stack=False,
@@ -1284,17 +1333,26 @@ def _round8_f32_to_bf16x2_and_amax_f32(
 
 
 @dsl_user_op
-def _fp8_quant16_bf16_qwarp_ue8m0(u0, u1, u2, u3, u4, u5, u6, u7, *, loc=None, ip=None):
+def _fp8_quant16_bf16_qwarp_ue8m0(
+    u0,
+    u1,
+    u2,
+    u3,
+    u4,
+    u5,
+    u6,
+    u7,
+    *,
+    amax_floor: float = UE8M0_AMAX_FLOOR_FWD,
+    amax_floor_hex: str | None = None,
+    loc=None,
+    ip=None,
+):
     """Quantize 16 BF16 values/lane across an 8-lane quarter-warp -> (q0..q3, exp_byte)."""
+    floor_hex = _resolve_ue8m0_amax_floor_hex(amax_floor, amax_floor_hex)
     u32 = cutlass.Uint32.mlir_type
     struct_ty = llvm.StructType.get_literal([u32, u32, u32, u32, u32])
-    res = llvm.inline_asm(
-        struct_ty,
-        [
-            cutlass.Uint32(v).ir_value(loc=loc, ip=ip)
-            for v in (u0, u1, u2, u3, u4, u5, u6, u7)
-        ],
-        """{
+    ptx = """{
             .reg .b32 ba0, ba1, ba2, ba3, ba4, ba5, ba6, ba7, bm0, bm1, bm2, bm3;
             .reg .u32 lo0, hi0, lo1, hi1, lo2, hi2, lo3, hi3;
             .reg .f32 f0, f1, f2, f3, f4, f5, f6, f7;
@@ -1362,7 +1420,14 @@ def _fp8_quant16_bf16_qwarp_ue8m0(u0, u1, u2, u3, u4, u5, u6, u7, *, loc=None, i
             cvt.rn.satfinite.e4m3x2.f32 p3, q7, q6;
             mov.b32 $2, {p0, p1};
             mov.b32 $3, {p2, p3};
-        }""",
+        }""".replace("0f38D1B717", floor_hex)
+    res = llvm.inline_asm(
+        struct_ty,
+        [
+            cutlass.Uint32(v).ir_value(loc=loc, ip=ip)
+            for v in (u0, u1, u2, u3, u4, u5, u6, u7)
+        ],
+        ptx,
         "=r,=r,=r,=r,=r,r,r,r,r,r,r,r,r",
         has_side_effects=True,
         is_align_stack=False,
@@ -1408,15 +1473,20 @@ def _fp8_pack_qwarp_exps(e_local, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def _fp8_ue8m0_from_amax_f32(mx_f32, *, loc=None, ip=None):
+def _fp8_ue8m0_from_amax_f32(
+    mx_f32,
+    *,
+    amax_floor: float = UE8M0_AMAX_FLOOR_FWD,
+    amax_floor_hex: str | None = None,
+    loc=None,
+    ip=None,
+):
     """Exact 3-instruction UE8M0 (inv_scale_f32, exp_byte_u32) from scalar block amax."""
+    floor_hex = _resolve_ue8m0_amax_floor_hex(amax_floor, amax_floor_hex)
     f32 = cutlass.Float32.mlir_type
     u32 = cutlass.Uint32.mlir_type
     struct_ty = llvm.StructType.get_literal([f32, u32])
-    res = llvm.inline_asm(
-        struct_ty,
-        [cutlass.Float32(mx_f32).ir_value(loc=loc, ip=ip)],
-        """{
+    ptx = """{
             .reg .f32 mx;
             .reg .u32 mx_bits, exp_bits, inv_bits;
             max.f32 mx, $2, 0f38D1B717;
@@ -1427,7 +1497,11 @@ def _fp8_ue8m0_from_amax_f32(mx_f32, *, loc=None, ip=None):
             sub.u32 inv_bits, 0x7f000000, exp_bits;
             mov.b32 $0, inv_bits;
             shr.u32 $1, exp_bits, 23;
-        }""",
+        }""".replace("0f38D1B717", floor_hex)
+    res = llvm.inline_asm(
+        struct_ty,
+        [cutlass.Float32(mx_f32).ir_value(loc=loc, ip=ip)],
+        ptx,
         "=f,=r,f",
         has_side_effects=False,
         is_align_stack=False,
@@ -1681,20 +1755,23 @@ def _interleave_bf16x2_u32(g_u32, u_u32, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def _fp8_ue8m0_from_4_warp_max(m0, m1, m2, m3, *, loc=None, ip=None):
+def _fp8_ue8m0_from_4_warp_max(
+    m0,
+    m1,
+    m2,
+    m3,
+    *,
+    amax_floor: float = UE8M0_AMAX_FLOOR_FWD,
+    amax_floor_hex: str | None = None,
+    loc=None,
+    ip=None,
+):
     """Exact 3-instruction UE8M0 (inv_scale_f32, exp_rep_u32) from 4 FP32 warp maxes."""
+    floor_hex = _resolve_ue8m0_amax_floor_hex(amax_floor, amax_floor_hex)
     f32 = Float32.mlir_type
     u32 = Uint32.mlir_type
     struct_ty = llvm.StructType.get_literal([f32, u32])
-    res = llvm.inline_asm(
-        struct_ty,
-        [
-            Float32(m0).ir_value(loc=loc, ip=ip),
-            Float32(m1).ir_value(loc=loc, ip=ip),
-            Float32(m2).ir_value(loc=loc, ip=ip),
-            Float32(m3).ir_value(loc=loc, ip=ip),
-        ],
-        """{
+    ptx = """{
             .reg .f32 a0, a1, mx;
             .reg .u32 mx_bits, exp_bits, inv_bits, eb;
             max.f32 a0, $2, $3;
@@ -1709,7 +1786,16 @@ def _fp8_ue8m0_from_4_warp_max(m0, m1, m2, m3, *, loc=None, ip=None):
             mov.b32 $0, inv_bits;
             shr.u32 eb, exp_bits, 23;
             mul.lo.u32 $1, eb, 0x01010101;
-        }""",
+        }""".replace("0f38D1B717", floor_hex)
+    res = llvm.inline_asm(
+        struct_ty,
+        [
+            Float32(m0).ir_value(loc=loc, ip=ip),
+            Float32(m1).ir_value(loc=loc, ip=ip),
+            Float32(m2).ir_value(loc=loc, ip=ip),
+            Float32(m3).ir_value(loc=loc, ip=ip),
+        ],
+        ptx,
         "=f,=r,f,f,f,f",
         has_side_effects=False,
         is_align_stack=False,
@@ -1774,26 +1860,394 @@ def _f32_to_desc_i64(val: Float32, eid: Int32) -> Int64:
     return (Int64(key_i32) << Int64(32)) | Int64(eid)
 
 
+@dsl_user_op
+def _bf16x2_abs_max_acc(val, cur_mx, *, loc=None, ip=None) -> Uint32:
+    return Uint32(
+        llvm.inline_asm(
+            Uint32.mlir_type,
+            [Uint32(val).ir_value(loc=loc, ip=ip), Uint32(cur_mx).ir_value(loc=loc, ip=ip)],
+            """{
+                .reg .b32 av;
+                abs.bf16x2 av, $1;
+                max.bf16x2 $0, av, $2;
+            }""",
+            "=r,r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _bf16x2_abs_max4(u0, u1, u2, u3, *, loc=None, ip=None) -> Uint32:
+    return Uint32(
+        llvm.inline_asm(
+            Uint32.mlir_type,
+            [Uint32(v).ir_value(loc=loc, ip=ip) for v in (u0, u1, u2, u3)],
+            """{
+                .reg .b32 a0, a1, a2, a3, m0, m1;
+                abs.bf16x2 a0, $1; abs.bf16x2 a1, $2;
+                abs.bf16x2 a2, $3; abs.bf16x2 a3, $4;
+                max.bf16x2 m0, a0, a1;
+                max.bf16x2 m1, a2, a3;
+                max.bf16x2 $0, m0, m1;
+            }""",
+            "=r,r,r,r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _bf16x2_max2(a, b, *, loc=None, ip=None) -> Uint32:
+    return Uint32(
+        llvm.inline_asm(
+            Uint32.mlir_type,
+            [Uint32(a).ir_value(loc=loc, ip=ip), Uint32(b).ir_value(loc=loc, ip=ip)],
+            "max.bf16x2 $0, $1, $2;",
+            "=r,r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _quant4_bf16x2_col_scales(u01, u23, inv0, inv1, inv2, inv3, *, loc=None, ip=None) -> Uint32:
+    """Quantize 4 BF16 values (2 u32) using 4 distinct per-column FP32 inverse scales."""
+    return Uint32(
+        llvm.inline_asm(
+            Uint32.mlir_type,
+            [
+                Uint32(u01).ir_value(loc=loc, ip=ip),
+                Uint32(u23).ir_value(loc=loc, ip=ip),
+                Float32(inv0).ir_value(loc=loc, ip=ip),
+                Float32(inv1).ir_value(loc=loc, ip=ip),
+                Float32(inv2).ir_value(loc=loc, ip=ip),
+                Float32(inv3).ir_value(loc=loc, ip=ip),
+            ],
+            """{
+                .reg .u32 l0, h0, l1, h1;
+                .reg .f32 f0, f1, f2, f3;
+                .reg .b16 p01, p23;
+                shl.b32 l0, $1, 16; and.b32 h0, $1, 0xffff0000;
+                shl.b32 l1, $2, 16; and.b32 h1, $2, 0xffff0000;
+                mov.b32 f0, l0; mov.b32 f1, h0;
+                mov.b32 f2, l1; mov.b32 f3, h1;
+                mul.f32 f0, f0, $3; mul.f32 f1, f1, $4;
+                mul.f32 f2, f2, $5; mul.f32 f3, f3, $6;
+                cvt.rn.satfinite.e4m3x2.f32 p01, f1, f0;
+                cvt.rn.satfinite.e4m3x2.f32 p23, f3, f2;
+                mov.b32 $0, {p01, p23};
+            }""",
+            "=r,r,r,f,f,f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _transpose_4x4_u8(r0, r1, r2, r3, *, loc=None, ip=None):
+    """Transpose a 4x4 byte matrix held in 4 Uint32 rows into 4 Uint32 columns via prmt.b32."""
+    u32 = Uint32.mlir_type
+    struct_ty = llvm.StructType.get_literal([u32, u32, u32, u32])
+    res = llvm.inline_asm(
+        struct_ty,
+        [Uint32(v).ir_value(loc=loc, ip=ip) for v in (r0, r1, r2, r3)],
+        """{
+            .reg .b32 t0, t1, t2, t3;
+            prmt.b32 t0, $4, $5, 0x5140;
+            prmt.b32 t1, $6, $7, 0x5140;
+            prmt.b32 t2, $4, $5, 0x7362;
+            prmt.b32 t3, $6, $7, 0x7362;
+            prmt.b32 $0, t0, t1, 0x5410;
+            prmt.b32 $1, t0, t1, 0x7632;
+            prmt.b32 $2, t2, t3, 0x5410;
+            prmt.b32 $3, t2, t3, 0x7632;
+        }""",
+        "=r,=r,=r,=r,r,r,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(Uint32(llvm.extractvalue(u32, res, [i], loc=loc, ip=ip)) for i in range(4))
+
+
+@dsl_user_op
+def _dswiglu_bf16x2_step(g_u32, u_u32, da_u32, *, loc=None, ip=None):
+    """Compute (dgate_bf16x2, dup_bf16x2, act_bf16x2) from (gate, up, d_act) BF16x2."""
+    u32 = Uint32.mlir_type
+    struct_ty = llvm.StructType.get_literal([u32, u32, u32])
+    res = llvm.inline_asm(
+        struct_ty,
+        [
+            Uint32(g_u32).ir_value(loc=loc, ip=ip),
+            Uint32(u_u32).ir_value(loc=loc, ip=ip),
+            Uint32(da_u32).ir_value(loc=loc, ip=ip),
+        ],
+        """{
+            .reg .u32 gl, gh, ul, uh, dl, dh;
+            .reg .f32 fg0, fg1, fu0, fu1, fd0, fd1;
+            .reg .f32 e0, e1, s0, s1, silu0, silu1, dsilu0, dsilu1;
+            .reg .f32 dg0, dg1, du0, du1, act0, act1, t0, t1;
+            shl.b32 gl, $3, 16; and.b32 gh, $3, 0xffff0000;
+            shl.b32 ul, $4, 16; and.b32 uh, $4, 0xffff0000;
+            shl.b32 dl, $5, 16; and.b32 dh, $5, 0xffff0000;
+            mov.b32 fg0, gl; mov.b32 fg1, gh;
+            mov.b32 fu0, ul; mov.b32 fu1, uh;
+            mov.b32 fd0, dl; mov.b32 fd1, dh;
+            mul.f32 e0, fg0, 0fBFB8AA3B;
+            mul.f32 e1, fg1, 0fBFB8AA3B;
+            ex2.approx.ftz.f32 e0, e0;
+            ex2.approx.ftz.f32 e1, e1;
+            add.f32 e0, e0, 0f3F800000;
+            add.f32 e1, e1, 0f3F800000;
+            rcp.approx.ftz.f32 s0, e0;
+            rcp.approx.ftz.f32 s1, e1;
+            mul.f32 silu0, fg0, s0;
+            mul.f32 silu1, fg1, s1;
+            mul.f32 act0, silu0, fu0;
+            mul.f32 act1, silu1, fu1;
+            mul.f32 du0, fd0, silu0;
+            mul.f32 du1, fd1, silu1;
+            sub.f32 t0, 0f3F800000, s0;
+            sub.f32 t1, 0f3F800000, s1;
+            fma.rn.f32 t0, fg0, t0, 0f3F800000;
+            fma.rn.f32 t1, fg1, t1, 0f3F800000;
+            mul.f32 dsilu0, s0, t0;
+            mul.f32 dsilu1, s1, t1;
+            mul.f32 dg0, fd0, fu0;
+            mul.f32 dg1, fd1, fu1;
+            mul.f32 dg0, dg0, dsilu0;
+            mul.f32 dg1, dg1, dsilu1;
+            cvt.rn.bf16x2.f32 $0, dg1, dg0;
+            cvt.rn.bf16x2.f32 $1, du1, du0;
+            cvt.rn.bf16x2.f32 $2, act1, act0;
+        }""",
+        "=r,=r,=r,r,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(u32, res, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(u32, res, [1], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(u32, res, [2], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _bf16x2_fma_rn(a, b, c, *, loc=None, ip=None) -> Uint32:
+    """Packed BF16x2 round-to-nearest-even FMA ``fma.rn.bf16x2``."""
+    return Uint32(
+        llvm.inline_asm(
+            Uint32.mlir_type,
+            [
+                Uint32(a).ir_value(loc=loc, ip=ip),
+                Uint32(b).ir_value(loc=loc, ip=ip),
+                Uint32(c).ir_value(loc=loc, ip=ip),
+            ],
+            "fma.rn.bf16x2 $0, $1, $2, $3;",
+            "=r,r,r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _bf16x2_mul_rn(a, b, *, loc=None, ip=None) -> Uint32:
+    """Packed BF16x2 round-to-nearest-even multiply ``mul.rn.bf16x2``."""
+    return Uint32(
+        llvm.inline_asm(
+            Uint32.mlir_type,
+            [Uint32(a).ir_value(loc=loc, ip=ip), Uint32(b).ir_value(loc=loc, ip=ip)],
+            "mul.rn.bf16x2 $0, $1, $2;",
+            "=r,r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _bf16x2_bcast_lo(u, *, loc=None, ip=None) -> Uint32:
+    """Broadcast low BF16 lane across both halves of a packed BF16x2 u32 word."""
+    return Uint32(
+        llvm.inline_asm(
+            Uint32.mlir_type,
+            [Uint32(u).ir_value(loc=loc, ip=ip)],
+            "prmt.b32 $0, $1, $1, 0x1010;",
+            "=r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _bf16x2_bcast_hi(u, *, loc=None, ip=None) -> Uint32:
+    """Broadcast high BF16 lane across both halves of a packed BF16x2 u32 word."""
+    return Uint32(
+        llvm.inline_asm(
+            Uint32.mlir_type,
+            [Uint32(u).ir_value(loc=loc, ip=ip)],
+            "prmt.b32 $0, $1, $1, 0x3232;",
+            "=r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _rsqrt_approx_noftz(val, *, loc=None, ip=None) -> Float32:
+    """Hardware approximate reciprocal square root without FTZ (``rsqrt.approx.f32``)."""
+    return Float32(
+        llvm.inline_asm(
+            Float32.mlir_type,
+            [Float32(val).ir_value(loc=loc, ip=ip)],
+            "rsqrt.approx.f32 $0, $1;",
+            "=f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _sqrt_rn_f32(a, *, loc=None, ip=None) -> Float32:
+    """IEEE-754 round-to-nearest-even FP32 square root (``sqrt.rn.f32``)."""
+    return Float32(
+        llvm.inline_asm(
+            Float32.mlir_type,
+            [Float32(a).ir_value(loc=loc, ip=ip)],
+            "sqrt.rn.f32 $0, $1;",
+            "=f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _div_rn_f32(a, b, *, loc=None, ip=None) -> Float32:
+    """IEEE-754 round-to-nearest-even FP32 division (``div.rn.f32``)."""
+    return Float32(
+        llvm.inline_asm(
+            Float32.mlir_type,
+            [Float32(a).ir_value(loc=loc, ip=ip), Float32(b).ir_value(loc=loc, ip=ip)],
+            "div.rn.f32 $0, $1, $2;",
+            "=f,f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _nv_expf_triton(a, *, loc=None, ip=None) -> Float32:
+    """Bitwise-exact match to Triton ``libdevice.exp`` (CUDA ``__nv_expf``) on SM100."""
+    return Float32(
+        llvm.inline_asm(
+            Float32.mlir_type,
+            [Float32(a).ir_value(loc=loc, ip=ip)],
+            """{
+                .reg .f32 r0, r1, r2, r3, r4, r5, r6, r7, r8;
+                .reg .b32 b0, b1;
+                fma.rn.ftz.f32 r0, $1, 0f3BBB989D, 0f3F000000;
+                cvt.ftz.sat.f32.f32 r1, r0;
+                fma.rm.ftz.f32 r2, r1, 0f437C0000, 0f4B400001;
+                add.rn.f32 r3, r2, 0fCB40007F;
+                neg.f32 r4, r3;
+                fma.rn.ftz.f32 r5, $1, 0f3FB8AA3B, r4;
+                fma.rn.ftz.f32 r6, $1, 0f32A57060, r5;
+                mov.b32 b0, r2;
+                shl.b32 b1, b0, 23;
+                ex2.approx.ftz.f32 r7, r6;
+                mov.b32 r8, b1;
+                mul.rn.f32 $0, r7, r8;
+            }""",
+            "=f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
 bf16x16_max_bf16x2 = _bf16x16_max_bf16x2
+bf16x2_abs_max4 = _bf16x2_abs_max4
+bf16x2_abs_max_acc = _bf16x2_abs_max_acc
+bf16x2_max2 = _bf16x2_max2
 bf16x2_to_max_f32 = _bf16x2_to_max_f32
 bf16x2_add_rn = _bf16x2_add_rn
+bf16x2_fma_rn = _bf16x2_fma_rn
+bf16x2_mul_rn = _bf16x2_mul_rn
+bf16x2_bcast_lo = _bf16x2_bcast_lo
+bf16x2_bcast_hi = _bf16x2_bcast_hi
 bf16x4_add_rn_i64 = _bf16x4_add_rn_i64
+div_rn_f32 = _div_rn_f32
+sqrt_rn_f32 = _sqrt_rn_f32
+nv_expf_triton = _nv_expf_triton
+rsqrt_approx_noftz = _rsqrt_approx_noftz
 cvt_f32x4_to_e4m3x4 = _cvt_f32x4_to_e4m3x4
+dswiglu_bf16x2_step = _dswiglu_bf16x2_step
 interleave_bf16x2_u32 = _interleave_bf16x2_u32
 fp8_ue8m0_from_4_warp_max = _fp8_ue8m0_from_4_warp_max
+quant4_bf16x2_col_scales = _quant4_bf16x2_col_scales
 tcgen05_mma_ws_ts = _tcgen05_mma_ws_ts
 tcgen05_mma_ws_ss = _tcgen05_mma_ws_ss
+transpose_4x4_u8 = _transpose_4x4_u8
 f32_to_ordered_u32 = _f32_to_ordered_u32
 f32_to_desc_i64 = _f32_to_desc_i64
 
 __all__ = [
+    "UE8M0_AMAX_FLOOR_BWD",
+    "UE8M0_AMAX_FLOOR_BWD_HEX",
+    "UE8M0_AMAX_FLOOR_FWD",
+    "UE8M0_AMAX_FLOOR_FWD_HEX",
     "_abs_f32",
     "_add_rn",
     "_atomic_add_i32",
     "_atomic_exch_i32",
     "_bar_warp_sync",
     "_bf16x16_max_bf16x2",
+    "_bf16x2_abs_max4",
+    "_bf16x2_abs_max_acc",
     "_bf16x2_add_rn",
+    "_bf16x2_bcast_hi",
+    "_bf16x2_bcast_lo",
+    "_bf16x2_fma_rn",
+    "_bf16x2_max2",
+    "_bf16x2_mul_rn",
     "_bf16x2_to_max_f32",
     "_bf16x4_add_rn_i64",
     "_bitcast_f32_to_i32",
@@ -1803,6 +2257,8 @@ __all__ = [
     "_cvt_f32x4_to_e4m3x4",
     "_div_approx",
     "_div_full",
+    "_div_rn_f32",
+    "_dswiglu_bf16x2_step",
     "_ex2_ftz",
     "_ex2_noftz",
     "_f32_add",
@@ -1832,11 +2288,13 @@ __all__ = [
     "_min_f32",
     "_mma_m16n8k16_bf16",
     "_mul_rn",
+    "_nv_expf_triton",
     "_nv_log2f",
     "_nv_logf",
     "_pack_bf16x2",
     "_pack_halfwarp_exps",
     "_popc_u32",
+    "_quant4_bf16x2_col_scales",
     "_quant8_bf16_halfwarp_ue8m0_fast",
     "_quant8_bf16x2_with_inv_scale",
     "_rcp_approx_noftz_f32",
@@ -1844,6 +2302,7 @@ __all__ = [
     "_round8_f32_to_bf16x2_and_amax_bf16x2",
     "_round8_f32_to_bf16x2_and_amax_f32",
     "_round_bf16_f32",
+    "_rsqrt_approx_noftz",
     "_shfl_bfly_f32",
     "_shfl_bfly_s32",
     "_shfl_bfly_s64",
@@ -1851,6 +2310,7 @@ __all__ = [
     "_shfl_idx_f32",
     "_shfl_idx_s32",
     "_shfl_up_s32",
+    "_sqrt_rn_f32",
     "_stmatrix_x2",
     "_stmatrix_x4",
     "_sub_rn",
@@ -1858,6 +2318,7 @@ __all__ = [
     "_tcgen05_gemm_zero_init",
     "_tcgen05_mma_ws_ss",
     "_tcgen05_mma_ws_ts",
+    "_transpose_4x4_u8",
     "_unpack_bf16x2",
     "_warp_redux_max_f32",
     "_warp_sum_f32",
@@ -1867,7 +2328,14 @@ __all__ = [
     "atomic_exch_i32",
     "bar_warp_sync",
     "bf16x16_max_bf16x2",
+    "bf16x2_abs_max4",
+    "bf16x2_abs_max_acc",
     "bf16x2_add_rn",
+    "bf16x2_bcast_hi",
+    "bf16x2_bcast_lo",
+    "bf16x2_fma_rn",
+    "bf16x2_max2",
+    "bf16x2_mul_rn",
     "bf16x2_to_max_f32",
     "bf16x4_add_rn_i64",
     "bitcast_f32_to_i32",
@@ -1877,6 +2345,8 @@ __all__ = [
     "cvt_f32x4_to_e4m3x4",
     "div_approx",
     "div_full",
+    "div_rn_f32",
+    "dswiglu_bf16x2_step",
     "ex2_ftz",
     "ex2_noftz",
     "f32_add",
@@ -1906,11 +2376,13 @@ __all__ = [
     "min_f32",
     "mma_m16n8k16_bf16",
     "mul_rn",
+    "nv_expf_triton",
     "nv_log2f",
     "nv_logf",
     "pack_bf16x2",
     "pack_halfwarp_exps",
     "popc_u32",
+    "quant4_bf16x2_col_scales",
     "quant8_bf16_halfwarp_ue8m0_fast",
     "quant8_bf16x2_with_inv_scale",
     "rcp_approx_noftz_f32",
@@ -1918,6 +2390,7 @@ __all__ = [
     "round8_f32_to_bf16x2_and_amax_bf16x2",
     "round8_f32_to_bf16x2_and_amax_f32",
     "round_bf16_f32",
+    "rsqrt_approx_noftz",
     "shfl_bfly_f32",
     "shfl_bfly_s32",
     "shfl_bfly_s64",
@@ -1925,6 +2398,7 @@ __all__ = [
     "shfl_idx_f32",
     "shfl_idx_s32",
     "shfl_up_s32",
+    "sqrt_rn_f32",
     "stmatrix_x2",
     "stmatrix_x4",
     "sub_rn",
@@ -1932,6 +2406,7 @@ __all__ = [
     "tcgen05_gemm_zero_init",
     "tcgen05_mma_ws_ss",
     "tcgen05_mma_ws_ts",
+    "transpose_4x4_u8",
     "unpack_bf16x2",
     "warp_redux_max_f32",
     "warp_sum_f32",

@@ -264,6 +264,130 @@ class TestSftBenchmarkAndRecipeContractsCpu:
         assert healthy["anomalies"] == []
 
 
+class TestInkling2RealismContractsCpu:
+    def test_inkling2_moe_routing_balanced_skewed_and_hot_expert_distributions(self) -> None:
+        """Inkling-2 E=384, K=8 MoE routing benchmarks & router stay realistic under skew and hot experts."""
+        torch = pytest.importorskip("torch")
+        from invariant_kernel.kernels.inkling2.moe import (
+            INKLING2_LOCAL_SM100_MOE,
+            INKLING2_MOE_NUM_EXPERTS,
+            INKLING2_MOE_TOP_K,
+        )
+        from invariant_kernel.kernels.inkling2.router import inkling2_moe_router
+        from tools.kernel_benchmark._bases import make_moe_routing
+
+        experts = INKLING2_MOE_NUM_EXPERTS  # 384
+        top_k = INKLING2_MOE_TOP_K  # 8
+        tokens = 4096
+        mean_load = (tokens * top_k) / float(experts)
+
+        # 1. Balanced uniform distribution: unique top-8 IDs, low imbalance, all 384 experts active.
+        u_ids, u_rw = make_moe_routing("uniform", tokens, 42, experts=experts, top_k=top_k)
+        assert tuple(u_ids.shape) == (tokens, top_k)
+        assert int(u_ids.min().item()) >= 0 and int(u_ids.max().item()) < experts
+        u_sorted = torch.sort(u_ids, dim=-1).values
+        assert bool((u_sorted[:, 1:] > u_sorted[:, :-1]).all()), "duplicate expert IDs in uniform routing"
+        assert torch.allclose(u_rw.sum(dim=-1), torch.ones(tokens), atol=1e-5)
+        u_counts = torch.bincount(u_ids.reshape(-1).long(), minlength=experts)
+        assert int((u_counts > 0).sum().item()) == experts
+        assert float(u_counts.max().item()) / mean_load < 1.8
+
+        # 2. Zipf-skewed distribution (zipf=1.1): genuine heavy-tailed imbalance (never trivially flat).
+        s_ids, s_rw = make_moe_routing("skewed", tokens, 42, experts=experts, top_k=top_k, zipf=1.1)
+        s_sorted = torch.sort(s_ids, dim=-1).values
+        assert bool((s_sorted[:, 1:] > s_sorted[:, :-1]).all()), "duplicate expert IDs in skewed routing"
+        assert torch.allclose(s_rw.sum(dim=-1), torch.ones(tokens), atol=1e-5)
+        s_counts = torch.bincount(s_ids.reshape(-1).long(), minlength=experts)
+        assert float(s_counts.max().item()) / mean_load > 4.0
+        top10_share = float(torch.topk(s_counts, k=experts // 10).values.sum().item()) / float(tokens * top_k)
+        assert top10_share > 0.40, f"Zipf-1.1 top-10% expert share too flat: {top10_share:.3f}"
+
+        # 3. Empty-50% / hot-expert stress across full E=384 and EP=8 local slice (E_local=48).
+        e_ids, _ = make_moe_routing("skewed", tokens, 42, experts=experts // 2, top_k=top_k, zipf=1.3)
+        e_ids = (e_ids * 2).to(torch.int32)
+        e_counts = torch.bincount(e_ids.reshape(-1).long(), minlength=experts)
+        assert int((e_counts == 0).sum().item()) >= experts // 2
+        assert float(e_counts.max().item()) / mean_load > 6.0
+        assert experts % INKLING2_LOCAL_SM100_MOE.local_experts == 0
+
+        # 4. Live Inkling-2 router handles both balanced and extreme hot-expert correction biases cleanly.
+        gen = torch.Generator(device="cpu").manual_seed(77)
+        x = (torch.randn((64, 64), generator=gen, dtype=torch.float32) * 0.25).bfloat16()
+        w = (torch.randn((experts, 64), generator=gen, dtype=torch.float32) * 0.05).bfloat16()
+        bal_bias = torch.zeros((experts,), dtype=torch.float32)
+        w_bal, ids_bal = inkling2_moe_router(x, w, bal_bias, top_k=top_k)
+        assert tuple(ids_bal.shape) == (64, top_k) and torch.isfinite(w_bal).all()
+        assert bool((torch.sort(ids_bal, dim=-1).values[:, 1:] > torch.sort(ids_bal, dim=-1).values[:, :-1]).all())
+
+        hot_bias = torch.zeros((experts,), dtype=torch.float32)
+        hot_bias[:top_k] = 10.0
+        w_hot, ids_hot = inkling2_moe_router(x, w, hot_bias, top_k=top_k)
+        assert torch.isfinite(w_hot).all()
+        assert set(ids_hot.reshape(-1).tolist()) == set(range(top_k))
+
+    def test_inkling2_campaign_realism_and_recipe_settings(self) -> None:
+        """inkling2.toml declares realistic controls, baselines, and full 10-family geometry; recipes stay safe."""
+        from tools.kernel_benchmark import campaign
+
+        toml_path = REPO_ROOT / "tools" / "kernel_benchmark" / "campaigns" / "inkling2.toml"
+        cfg = campaign.load_config(toml_path)
+        assert cfg["campaign"]["name"] == "inkling2_small_594b"
+        assert cfg["campaign"]["aa_band"] == [0.985, 1.015]
+        assert cfg["campaign"]["known_2x_band"] == [0.475, 0.525]
+
+        by_name = {f["name"]: f for f in cfg["families"]}
+        expected_families = {
+            "inkling2_rms_norm",
+            "inkling2_swa_attention",
+            "inkling2_full_attention",
+            "inkling2_sconv",
+            "inkling2_attn_res",
+            "inkling2_moe_route",
+            "inkling2_moe",
+            "inkling2_linear",
+            "inkling2_vision",
+            "inkling2_selected_head",
+        }
+        assert expected_families.issubset(set(by_name)), (
+            f"Missing Inkling-2 families in inkling2.toml: {sorted(expected_families - set(by_name))}"
+        )
+        for name in expected_families:
+            fam = by_name[name]
+            assert fam["model"] == "inkling2"
+            assert fam["controls"] == ["aa", "known_2x"]
+            assert fam["controls_first"] is True
+
+        rms = by_name["inkling2_rms_norm"]
+        assert rms["enabled"] is True
+        assert set(rms["baselines"]) >= {"liger_rms", "quack_rms"}
+        assert rms["concurrencies"][0] == 1 and rms["concurrencies"][-1] >= 256
+
+        moe_fam = by_name["inkling2_moe"]
+        for tok in ("E=384", "E_local=48", "K=8", "H=4608", "I=2304", "SiTU"):
+            assert tok in moe_fam["baseline_name"], (tok, moe_fam["baseline_name"])
+
+        # Model profile & 8-GPU Tier-B recipe guardrails (frozen ViT, BF16 KV cache, FULL_AND_PIECEWISE, no async offload).
+        model_cfg = yaml.safe_load((REPO_ROOT / "configs/rl/models/inkling2.yaml").read_text(encoding="utf-8"))
+        assert model_cfg["actor_rollout_ref"]["actor"]["freeze_vision_tower"] is True
+        vllm_kw = model_cfg["actor_rollout_ref"]["rollout"]["engine_kwargs"]["vllm"]
+        assert vllm_kw["kv_cache_dtype"] == "bfloat16"
+        assert vllm_kw["compilation_config"]["cudagraph_mode"] == "FULL_AND_PIECEWISE"
+        for arm in ("native_veomni", "invariant_veomni"):
+            veomni_arm = model_cfg["_arm_overrides"][arm]["actor_rollout_ref"]["actor"]["veomni"]
+            assert veomni_arm["enable_async_activation_offload"] is False
+            assert veomni_arm["expert_parallel_size"] == 8
+        fp8_vllm = model_cfg["_arm_overrides"]["invariant_veomni_fp8"]["actor_rollout_ref"]["rollout"]["engine_kwargs"]["vllm"]
+        assert fp8_vllm["additional_config"]["inkling2_fp8_w8a8"] is True
+
+        tierb_cfg = yaml.safe_load(
+            (REPO_ROOT / "configs/rl/recipes/inkling2_small_tierb_8gpu.yaml").read_text(encoding="utf-8")
+        )
+        tierb_v = tierb_cfg["actor_rollout_ref"]["actor"]["veomni"]
+        assert tierb_v["enable_async_activation_offload"] is False
+        assert tierb_v["expert_parallel_size"] == 8
+        assert tierb_v["fsdp_size"] == 8
+
+
 # ---------------------------------------------------------------------------
 # Layer 1 GPU Cliff Guardrail Tests (@pytest.mark.full — 1x SM100/B200 GPU)
 # ---------------------------------------------------------------------------
@@ -404,6 +528,7 @@ class TestCrossModelKernelCliffsGpu:
             ("qwen38", 512, 10, 2560, 640),
             ("qwen35", 256, 8, 2048, 512),
             ("gemma4", 128, 8, 2816, 704),
+            ("inkling2", 48, 8, 4608, 2304),
         ],
     )
     def test_moe_skewed_and_empty_expert_cliffs_bounded(
@@ -444,6 +569,28 @@ class TestCrossModelKernelCliffsGpu:
                 ms_b = _gpu_bench_ms(
                     torch, lambda: g4_moe_bwd.gemma4_moe_gather_backward_from_state(st, dy, dw_dtype=torch.bfloat16)
                 )
+            elif model_name == "inkling2":
+                rw_d = rw_cpu.to(dev, dtype=torch.float32)
+                fwd_kw = {
+                    "activation": sm100_moe.W13_ACTIVATION_SITU,
+                    "gate_softcap": sm100_moe.INKLING2_GATE_SOFTCAP,
+                    "up_softcap": sm100_moe.INKLING2_UP_SOFTCAP,
+                }
+                bwd_kw = {
+                    "act": "situ",
+                    "gate_softcap": sm100_moe.INKLING2_GATE_SOFTCAP,
+                    "up_softcap": sm100_moe.INKLING2_UP_SOFTCAP,
+                }
+                ms_f = _gpu_bench_ms(
+                    torch, lambda: sm100_moe.sm100_swiglu_moe_forward_with_state(x, w13, w2, rw_d, ids_d, **fwd_kw)
+                )
+                _, st = sm100_moe.sm100_swiglu_moe_forward_with_state(x, w13, w2, rw_d, ids_d, **fwd_kw)
+                ms_b = _gpu_bench_ms(
+                    torch,
+                    lambda: sm100_moe_bwd.sm100_swiglu_moe_backward_from_state(
+                        st, dy, dw_dtype=torch.bfloat16, droute_dtype=torch.float32, release_state=False, **bwd_kw
+                    ),
+                )
             else:
                 rw_d = rw_cpu.to(dev, dtype=torch.bfloat16)
                 ms_f = _gpu_bench_ms(
@@ -471,6 +618,44 @@ class TestCrossModelKernelCliffsGpu:
         assert (sb / ub) <= MOE_SKEWED_MAX_RATIO, f"{model_name} MoE skewed bwd cliff ({sb/ub:.2f}x)"
         assert (ef / uf) <= MOE_SKEWED_MAX_RATIO, f"{model_name} MoE empty50 fwd cliff ({ef/uf:.2f}x)"
         assert (eb / ub) <= MOE_SKEWED_MAX_RATIO, f"{model_name} MoE empty50 bwd cliff ({eb/ub:.2f}x)"
+
+    def test_inkling2_moe_fp8_skewed_and_empty_expert_cliffs_bounded(self) -> None:
+        torch = pytest.importorskip("torch")
+        if not torch.cuda.is_available():
+            pytest.skip("CUDA required for @pytest.mark.full kernel cliff test")
+
+        from invariant_kernel.kernels.inkling2 import moe as ink_moe
+        from tools.kernel_benchmark._bases import make_moe_routing
+
+        dev = torch.device("cuda")
+        experts, top_k, hidden, inter = 48, 8, 4608, 2304
+        tokens = 16384
+        x = torch.randn((tokens, hidden), device=dev, dtype=torch.bfloat16)
+        w13 = torch.randn((experts, 2 * inter, hidden), device=dev, dtype=torch.bfloat16) * 0.02
+        w2 = torch.randn((experts, hidden, inter), device=dev, dtype=torch.bfloat16) * 0.02
+        (w13_fp8, w13_sc), (w2_fp8, w2_sc) = ink_moe.fp8_moe_prepare_expert_weights(w13, w2, use_ue8m0=True)
+
+        def _measure(ids_cpu, rw_cpu) -> float:
+            ids_d = ids_cpu.to(dev)
+            rw_d = rw_cpu.to(dev, dtype=torch.float32)
+            return _gpu_bench_ms(
+                torch,
+                lambda: ink_moe.inkling2_moe_forward(
+                    x, w13_fp8, w2_fp8, rw_d, ids_d,
+                    fp8_w8a8=True, use_ue8m0=True, gate_up_scale=w13_sc, down_scale=w2_sc,
+                ),
+            )
+
+        u_ids, u_rw = make_moe_routing("uniform", tokens, 42, experts=experts, top_k=top_k)
+        s_ids, s_rw = make_moe_routing("skewed", tokens, 42, experts=experts, top_k=top_k, zipf=1.1)
+        e_ids, e_rw = make_moe_routing("skewed", tokens, 42, experts=experts // 2, top_k=top_k, zipf=1.3)
+        e_ids = (e_ids * 2).to(torch.int32)
+
+        uf = _measure(u_ids, u_rw)
+        sf = _measure(s_ids, s_rw)
+        ef = _measure(e_ids, e_rw)
+        assert (sf / uf) <= MOE_SKEWED_MAX_RATIO, f"inkling2 FP8 MoE skewed fwd cliff ({sf/uf:.2f}x)"
+        assert (ef / uf) <= MOE_SKEWED_MAX_RATIO, f"inkling2 FP8 MoE empty50 fwd cliff ({ef/uf:.2f}x)"
 
     def test_qwen38_qsa_heterogeneous_route_cliff_target_gate(self) -> None:
         torch = pytest.importorskip("torch")

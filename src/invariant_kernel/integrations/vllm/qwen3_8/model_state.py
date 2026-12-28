@@ -199,6 +199,8 @@ def build_qwen38_invariant_model_state_cls() -> type:
             if len(set(self._qwen38_gdn_prefixes)) != self._qwen38_expected_gdn_layers:
                 raise RuntimeError("Qwen4 GDN layer prefixes are not unique")
             self._qwen38_gdn_states_cache: list[Any] | None = None
+            self._qwen35_workspace: Any = None
+            self._qwen35_runner: Any = None
             self._qwen38_batch_resync_copy = True
             self._qwen38_resync_copy_plan = None
             self._qwen38_slots_by_request: dict[str, int] = {}
@@ -218,6 +220,9 @@ def build_qwen38_invariant_model_state_cls() -> type:
             # Write directly to ``__dict__`` to bypass slow ``nn.Module.__setattr__``.
             md = self.model.__dict__
             md["_batch_invariant_qwen38_gdn_model_state"] = True
+            md["_batch_invariant_qwen38_gdn_native_pages"] = (
+                self._qwen35_workspace is not None
+            )
             md["_batch_invariant_qwen38_gdn_batch_resync_copy"] = self._qwen38_batch_resync_copy
             md["_batch_invariant_qwen38_gdn_metadata_rewrites"] = self._qwen38_metadata_rewrites
             md["_batch_invariant_qwen38_gdn_preprocess_calls"] = self._qwen38_preprocess_calls
@@ -247,6 +252,10 @@ def build_qwen38_invariant_model_state_cls() -> type:
 
         def add_request(self, req_index: int, new_req_data: Any) -> None:
             super().add_request(req_index, new_req_data)
+            if self._qwen35_workspace is not None:
+                # NativePagedGDN owns request tails in NativeGDNWorkspace.owner
+                # while vLLM's MambaHybridModelState owns physical Mamba pages.
+                return
             if getattr(self, "_align_mode", False):
                 # Native V2 seeds this column using the attention block size.
                 # QSA pages and C64 recurrent snapshots have different token
@@ -287,6 +296,11 @@ def build_qwen38_invariant_model_state_cls() -> type:
 
         def remove_request(self, req_id: str) -> None:
             super().remove_request(req_id)
+            if self._qwen35_workspace is not None:
+                self._qwen35_workspace.release(str(req_id))
+                self._qwen38_release_calls += 1
+                self._publish_route_state()
+                return
             request_id = str(req_id)
             slot = self._qwen38_slots_by_request.pop(request_id, None)
             if slot is None:
@@ -372,6 +386,25 @@ def build_qwen38_invariant_model_state_cls() -> type:
             kv_cache_config: Any,
             num_computed_tokens: torch.Tensor,
         ) -> None:
+            workspace = self._qwen35_workspace
+            runner = self._qwen35_runner
+            if workspace is not None and runner is not None:
+                # Native V2 align pre-copy migrates (conv, [running,] entry) across
+                # block boundaries for both GDN and PLE groups first; NativeGDNWorkspace
+                # then updates per-group page_to_row/row_to_page mappings, zeroes cold
+                # rows, and syncs H_pool on prefix-cache hits.
+                try:
+                    super().preprocess_state(
+                        input_batch, block_tables, kv_cache_config, num_computed_tokens
+                    )
+                    workspace.prepare_v2(runner, input_batch)
+                except BaseException:
+                    self._qwen38_in_real_step = False
+                    raise
+                self._qwen38_in_real_step = True
+                self._qwen38_preprocess_calls += 1
+                self._publish_route_state()
+                return
             num_reqs = int(input_batch.num_reqs)
             idx_slice = input_batch.idx_mapping_np[:num_reqs]
             idx_list = idx_slice.tolist() if hasattr(idx_slice, "tolist") else [int(v) for v in idx_slice]  # host-sync-ok: idx_mapping_np is a CPU NumPy array (zero GPU sync)
@@ -472,6 +505,68 @@ def build_qwen38_invariant_model_state_cls() -> type:
             self._publish_route_state()
 
         def prepare_attn(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            if self._qwen35_workspace is not None:
+                # NativePagedGDN consumes each GDN KV group's real physical Mamba
+                # page IDs directly (no canonical-group rewrite to idx_mapping + 1).
+                is_real_step = self._qwen38_in_real_step
+                self._qwen38_in_real_step = False
+                try:
+                    attn_metadata = super().prepare_attn(*args, **kwargs)
+                    gdn_entries = []
+                    for prefix in self._qwen38_gdn_prefixes:
+                        metadata = attn_metadata.get(prefix)
+                        if metadata is None:
+                            continue
+                        if not isinstance(metadata, GDNAttentionMetadata):
+                            raise RuntimeError(
+                                f"Qwen3.8 GDN metadata type changed for {prefix!r}"
+                            )
+                        gdn_entries.append((prefix, metadata))
+                    if gdn_entries and len(gdn_entries) != self._qwen38_expected_gdn_layers:
+                        raise RuntimeError(
+                            "Qwen3.8 NativePagedGDN attention metadata contains only "
+                            f"{len(gdn_entries)}/{self._qwen38_expected_gdn_layers} GDN layers"
+                        )
+                    if not gdn_entries:
+                        if any(
+                            isinstance(metadata, GDNAttentionMetadata)
+                            for metadata in attn_metadata.values()
+                        ):
+                            raise RuntimeError("Qwen3.8 GDN metadata prefixes changed")
+                        if is_real_step:
+                            raise RuntimeError(
+                                "Qwen3.8 NativePagedGDN received zero GDN metadata entries on a "
+                                f"real step (expected {self._qwen38_expected_gdn_layers})"
+                            )
+                        self._publish_route_state()
+                        return attn_metadata
+                    seen_metadata: set[int] = set()
+                    for _, metadata in gdn_entries:
+                        metadata_id = id(metadata)
+                        if metadata_id in seen_metadata:
+                            continue
+                        seen_metadata.add(metadata_id)
+                        if metadata.spec_sequence_masks is not None:
+                            raise RuntimeError(
+                                "Qwen3.8 invariant GDN model state is non-speculative"
+                            )
+                        if metadata.spec_state_indices_tensor is not None:
+                            raise RuntimeError(
+                                "Qwen3.8 invariant GDN received speculative state indices"
+                            )
+                except BaseException:
+                    ws_step = getattr(self._qwen35_workspace, "step", None)
+                    if isinstance(ws_step, dict):
+                        ws_step.clear()
+                    ws_groups = getattr(self._qwen35_workspace, "groups", None)
+                    if isinstance(ws_groups, dict):
+                        for mapping in ws_groups.values():
+                            if hasattr(mapping, "in_real_step"):
+                                mapping.in_real_step = False
+                    raise
+                self._qwen38_metadata_rewrites += 1
+                self._publish_route_state()
+                return attn_metadata
             input_batch = args[0] if args else kwargs["input_batch"]
             cudagraph_mode = args[1] if len(args) > 1 else kwargs["cudagraph_mode"]
 

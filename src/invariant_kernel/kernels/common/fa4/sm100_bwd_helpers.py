@@ -116,7 +116,13 @@ class Sm100FmhaStaticTileScheduler:
                 1,
                 1,
             )
-        return params.problem_shape_mbh
+        # Fold (num_m_blocks_even, b) onto gridDim.x so arbitrary batch / packed-doc
+        # counts b > 65,535 never overflow CUDA gridDim.z while preserving 2-CTA parity.
+        return (
+            params.problem_shape_mbh[0] * params.problem_shape_mbh[2],
+            params.problem_shape_mbh[1],
+            1,
+        )
 
     @staticmethod
     def check_valid_work_for_seqlen_q(
@@ -138,7 +144,12 @@ class Sm100FmhaStaticTileScheduler:
                 self._current_work_linear_idx, loc=loc, ip=ip
             )
         else:
-            blk_coord = self._blk_coord
+            num_m_blocks = self._params.problem_shape_mbh[0]
+            blk_coord = (
+                self._blk_coord[0] % num_m_blocks,
+                self._blk_coord[1],
+                self._blk_coord[0] // num_m_blocks,
+            )
 
         cur_tile_coord = (
             blk_coord[0],
@@ -186,12 +197,21 @@ def compute_sm100_fmha_grid(
     o_shape: cute.Shape,
     cta_tiler: Tuple[int, int, int],
     is_persistent: bool,
+    cluster_shape_m: int = 2,
 ) -> Tuple[Sm100FmhaStaticTileSchedulerParams, Tuple[int, int, int]]:
-    """Compute static grid parameters for FMHA output shape (s, d, ((h_r, h_k), b))."""
+    """Compute static grid parameters for FMHA output shape (s, d, ((h_r, h_k), b)).
+
+    Rounds ``num_m_blocks`` up to ``cluster_shape_m`` (2-CTA parity) and folds
+    ``(num_m_blocks_even, b)`` onto ``gridDim.x`` so ``grid = (num_m_blocks_even * b,
+    num_head, 1)`` stays within CUDA ``gridDim.y/z <= 65,535`` for arbitrary ``b``.
+    """
+    num_m_blocks = cute.ceil_div(cute.size(o_shape[0]), cta_tiler[0])
+    if cutlass.const_expr(cluster_shape_m > 1):
+        num_m_blocks = cute.round_up(num_m_blocks, cluster_shape_m)
     tile_sched_params = Sm100FmhaStaticTileSchedulerParams(
         is_persistent,
         (
-            cute.ceil_div(cute.size(o_shape[0]), cta_tiler[0]),
+            num_m_blocks,
             cute.size(o_shape[2][0]),
             cute.size(o_shape[2][1]),
         ),
@@ -211,16 +231,21 @@ class Sm100FmhaClcDynamicTileSchedulerParams:
         loc=None,
         ip=None,
     ):
-        self.problem_shape_mbh = problem_shape_mbh
+        num_m_blocks_even = cute.round_up(problem_shape_mbh[0], cluster_shape_mnk[0])
+        self.problem_shape_mbh = (
+            num_m_blocks_even,
+            problem_shape_mbh[1],
+            problem_shape_mbh[2],
+        )
         self._cluster_shape_mnk = cluster_shape_mnk
         self.cluster_shape_mn = cluster_shape_mnk[:2]
         self._loc = loc
         self._ip = ip
 
         self.problem_shape_ntile_mnl = (
-            problem_shape_mbh[0],
+            num_m_blocks_even * problem_shape_mbh[2],
             1,
-            problem_shape_mbh[1] * problem_shape_mbh[2],
+            problem_shape_mbh[1],
         )
         self.problem_layout_ncluster_mnl = cute.make_layout(
             cute.ceil_div(self.problem_shape_ntile_mnl, cluster_shape_mnk[:2]),
@@ -346,13 +371,15 @@ class Sm100FmhaClcDynamicTileScheduler:
     def work_tile_info_from_clc_response(self, result_addr: cute.Pointer, *, loc=None, ip=None):
         m_idx, _n_idx, l_idx, vld = cute.arch.clc_response(result_addr, loc=loc, ip=ip)
         cute.arch.fence_proxy("async.shared", space="cta")
-        hid = l_idx % self.params.problem_shape_mbh[2]
-        bid = l_idx // self.params.problem_shape_mbh[2]
+        num_m_blocks = self.params.problem_shape_mbh[0]
+        bidb = m_idx // num_m_blocks
+        m_block = m_idx % num_m_blocks
+        bidh = l_idx
         cta_idx_in_cluster, _cta_idy_in_cluster, _ = self.cta_id_in_cluster
         cur_tile_coord = (
-            m_idx + cta_idx_in_cluster,
+            m_block + cta_idx_in_cluster,
             0,
-            (bid, hid),
+            (bidh, bidb),
         )
         return cutlass.utils.WorkTileInfo(cur_tile_coord, vld)
 
@@ -361,9 +388,11 @@ class Sm100FmhaClcDynamicTileScheduler:
 
     def initial_work_tile_info(self, *, loc=None, ip=None):
         bidx, _bidy, bidz = self._block_idx
-        hid = bidz % self.params.problem_shape_mbh[2]
-        bid = bidz // self.params.problem_shape_mbh[2]
-        return cutlass.utils.WorkTileInfo((bidx, 0, (bid, hid)), True)
+        num_m_blocks = self.params.problem_shape_mbh[0]
+        bidb = bidx // num_m_blocks
+        m_block = bidx % num_m_blocks
+        bidh = bidz
+        return cutlass.utils.WorkTileInfo((m_block, 0, (bidh, bidb)), True)
 
     def advance_to_next_work(self, *, loc=None, ip=None):
         self.clc.consumer_wait(loc=loc, ip=ip)

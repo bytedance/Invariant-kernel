@@ -4,7 +4,7 @@
 """Single-copy SM100 FP8 W8A8 vLLM integration for Qwen3.8-Flash-Next.
 
 Policy is controlled strictly via ``vllm_config.additional_config`` (no non-I/O
-environment variables per docs/implementation/knobs.md):
+environment variables per Decision 0011):
 - ``qwen38_fp8_w8a8`` (bool, default ``False``)
 - ``qwen38_fp8_use_ue8m0`` (bool, default ``True``)
 - ``qwen38_fp8_include_gdn`` (bool, default ``False``)
@@ -39,6 +39,7 @@ from ..fp8_weights import (
     copy_fp8_slice,
     init_dummy_fp8_buffers,
     quantize_for_fp8_dst,
+    register_discardable_weight_attrs,
     wrap_fp8_module_apply,
 )
 
@@ -530,6 +531,9 @@ def convert_qwen38_routed_experts_to_fp8(
     routed_experts._w13_scale = w13_scale
     routed_experts._w2_fp8 = w2_fp8
     routed_experts._w2_scale = w2_scale
+    register_discardable_weight_attrs(
+        routed_experts, ("_w13_fp8", "_w13_scale", "_w2_fp8", "_w2_scale")
+    )
     routed_experts._qwen38_fp8_w8a8 = True
     routed_experts._fp8_use_ue8m0 = bool(use_ue8m0)
     routed_experts._fp8_owner = int(owner)
@@ -763,8 +767,12 @@ def convert_qwen38_routed_experts_to_fp8(
 
     routed_experts.weight_loader = _fp8_moe_weight_loader  # type: ignore[method-assign]
     routed_experts.load_weights = types.MethodType(_fp8_moe_load_weights, routed_experts)  # type: ignore[method-assign]
+    routed_experts._skip_layerwise_reload = True
     routed_experts.refresh_fp8_buffers = types.MethodType(
         _refresh_fp8_buffers, routed_experts
+    )
+    routed_experts.process_weights_after_loading = (  # type: ignore[method-assign]
+        routed_experts.refresh_fp8_buffers
     )
     routed_experts.mark_weights_updated = types.MethodType(
         _mark_weights_updated, routed_experts
@@ -855,6 +863,7 @@ def convert_linear_to_fp8(
     )
     layer._fp8_weight = w_fp8
     layer._fp8_scale = w_scale
+    register_discardable_weight_attrs(layer, ("_fp8_weight", "_fp8_scale"))
     layer._qwen38_fp8_w8a8 = True
     layer._fp8_use_ue8m0 = bool(use_ue8m0)
     layer._fp8_weight_shape = (n_local, k_local)
@@ -1162,7 +1171,9 @@ def convert_linear_to_fp8(
     layer.register_parameter("weight", placeholder)
     layer.weight_loader = _fp8_weight_loader  # type: ignore[method-assign]
     layer.weight_loader_v2 = _fp8_weight_loader  # type: ignore[method-assign]
+    layer._skip_layerwise_reload = True
     layer.refresh_fp8_buffers = types.MethodType(_refresh_fp8_buffers, layer)
+    layer.process_weights_after_loading = layer.refresh_fp8_buffers  # type: ignore[method-assign]
     layer.mark_weights_updated = types.MethodType(_mark_weights_updated, layer)
 
     wrap_fp8_module_apply(

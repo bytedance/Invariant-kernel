@@ -27,20 +27,22 @@ def get_dummy_out_buf(device: torch.device | str, dtype: torch.dtype) -> torch.T
         )
         key = ("cuda", idx, dtype)
         buf = _DUMMY_OUT_BUF_CACHE.get(key)
-        if buf is None:
-            if cuda_ok:
-                with torch.cuda.device(dev):
+        if buf is None or buf.is_inference():
+            with torch.inference_mode(False), torch.no_grad():
+                if cuda_ok:
+                    with torch.cuda.device(dev):
+                        buf = torch.empty((1,), dtype=dtype, device=dev)
+                    if not torch.cuda.is_current_stream_capturing():
+                        _DUMMY_OUT_BUF_CACHE[key] = buf
+                else:
                     buf = torch.empty((1,), dtype=dtype, device=dev)
-                if not torch.cuda.is_current_stream_capturing():
-                    _DUMMY_OUT_BUF_CACHE[key] = buf
-            else:
-                buf = torch.empty((1,), dtype=dtype, device=dev)
         return buf
 
     key = (dev.type, dev.index, dtype)
     buf = _DUMMY_OUT_BUF_CACHE.get(key)
-    if buf is None:
-        buf = torch.empty((1,), dtype=dtype, device=dev)
+    if buf is None or buf.is_inference():
+        with torch.inference_mode(False), torch.no_grad():
+            buf = torch.empty((1,), dtype=dtype, device=dev)
         _DUMMY_OUT_BUF_CACHE[key] = buf
     return buf
 

@@ -96,7 +96,7 @@ def test_private_pool_runtime_uses_caller_only_for_pure_decode(monkeypatch, pref
         SimpleNamespace(get_forward_context=lambda: SimpleNamespace(attn_metadata={"test": md})),
     )
     monkeypatch.setattr(runtime, "gdn_metadata", lambda *a, **kw: md)
-    monkeypatch.setattr(runtime, "materialized_prefix_page_plan", lambda prefix: None)
+    monkeypatch.setattr(runtime, "_materialized_prefix_page_plan", lambda prefix: None)
     monkeypatch.setattr(runtime, "gdn_layer_core", core)
     monkeypatch.setattr(q38_gdn, "_get_qwen38_layer_state", lambda layer: state)
     monkeypatch.setattr(q38_pc, "chunked_prefix_page_plan", lambda prefix: None)

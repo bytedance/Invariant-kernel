@@ -1607,6 +1607,68 @@ def p2p_sys_barrier(
 
 
 @triton.jit
+def load_and_reduce_tree(
+    p0_ptr,
+    p1_ptr,
+    p2_ptr,
+    p3_ptr,
+    p4_ptr,
+    p5_ptr,
+    p6_ptr,
+    p7_ptr,
+    offs,
+    mask,
+    NUM_LEAVES: tl.constexpr,
+    ROUND_BF16: tl.constexpr,
+):
+    """Load ``NUM_LEAVES`` planes and reduce in exact canonical binary-tree order.
+
+    When ``ROUND_BF16=True``, each binary-tree internal node rounds to BF16
+    (``(left.f32 + right.f32).bf16``). When ``ROUND_BF16=False``, all internal
+    additions remain strictly in IEEE FP32 (``add.rn.f32``).
+    """
+    l0 = tl.load(p0_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    if NUM_LEAVES == 1:
+        if ROUND_BF16:
+            res = l0.to(tl.bfloat16)
+        else:
+            res = l0
+    else:
+        l1 = tl.load(p1_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        if ROUND_BF16:
+            s01 = (l0 + l1).to(tl.bfloat16)
+        else:
+            s01 = l0 + l1
+        if NUM_LEAVES == 2:
+            res = s01
+        else:
+            l2 = tl.load(p2_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+            l3 = tl.load(p3_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+            if ROUND_BF16:
+                p23 = (l2 + l3).to(tl.bfloat16)
+                q03 = (s01.to(tl.float32) + p23.to(tl.float32)).to(tl.bfloat16)
+            else:
+                q03 = s01 + (l2 + l3)
+            if NUM_LEAVES == 4:
+                res = q03
+            else:
+                l4 = tl.load(p4_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+                l5 = tl.load(p5_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+                l6 = tl.load(p6_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+                l7 = tl.load(p7_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+                if ROUND_BF16:
+                    p45 = (l4 + l5).to(tl.bfloat16).to(tl.float32)
+                    p67 = (l6 + l7).to(tl.bfloat16).to(tl.float32)
+                    q47 = (p45 + p67).to(tl.bfloat16)
+                    res = (q03.to(tl.float32) + q47.to(tl.float32)).to(tl.bfloat16)
+                else:
+                    s45 = l4 + l5
+                    s67 = l6 + l7
+                    res = q03 + (s45 + s67)
+    return res
+
+
+@triton.jit
 def load_and_reduce_bf16_tree(
     p0_ptr,
     p1_ptr,
@@ -1621,27 +1683,54 @@ def load_and_reduce_bf16_tree(
     NUM_LEAVES: tl.constexpr,
 ):
     """Load ``NUM_LEAVES`` BF16 slices and reduce in exact canonical binary-tree order."""
-    l0 = tl.load(p0_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    l1 = tl.load(p1_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    p01 = (l0 + l1).to(tl.bfloat16)
-    if NUM_LEAVES == 2:
-        return p01
+    return load_and_reduce_tree(
+        p0_ptr,
+        p1_ptr,
+        p2_ptr,
+        p3_ptr,
+        p4_ptr,
+        p5_ptr,
+        p6_ptr,
+        p7_ptr,
+        offs,
+        mask,
+        NUM_LEAVES=NUM_LEAVES,
+        ROUND_BF16=True,
+    )
 
-    l2 = tl.load(p2_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    l3 = tl.load(p3_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    p23 = (l2 + l3).to(tl.bfloat16)
-    q03 = (p01.to(tl.float32) + p23.to(tl.float32)).to(tl.bfloat16)
-    if NUM_LEAVES == 4:
-        return q03
 
-    l4 = tl.load(p4_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    l5 = tl.load(p5_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    l6 = tl.load(p6_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    l7 = tl.load(p7_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    p45 = (l4 + l5).to(tl.bfloat16).to(tl.float32)
-    p67 = (l6 + l7).to(tl.bfloat16).to(tl.float32)
-    q47 = (p45 + p67).to(tl.bfloat16)
-    return (q03.to(tl.float32) + q47.to(tl.float32)).to(tl.bfloat16)
+@triton.jit(do_not_specialize=["elem_count"])
+def canonical_tree_reduce_kernel(
+    leaves_ptr,
+    out_ptr,
+    elem_count,
+    stride_plane,
+    NUM_LEAVES: tl.constexpr,
+    BLOCK: tl.constexpr,
+    ROUND_BF16: tl.constexpr,
+) -> None:
+    """Reduce ``[NUM_LEAVES, ...]`` leaves in exact canonical BF16 or FP32 binary-tree order."""
+    pid = tl.program_id(0).to(tl.int64)
+    offs = pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+    n64 = elem_count + tl.zeros((), dtype=tl.int64)
+    ps64 = stride_plane + tl.zeros((), dtype=tl.int64)
+    mask = offs < n64
+
+    res = load_and_reduce_tree(
+        leaves_ptr,
+        leaves_ptr + ps64,
+        leaves_ptr + 2 * ps64,
+        leaves_ptr + 3 * ps64,
+        leaves_ptr + 4 * ps64,
+        leaves_ptr + 5 * ps64,
+        leaves_ptr + 6 * ps64,
+        leaves_ptr + 7 * ps64,
+        offs,
+        mask,
+        NUM_LEAVES=NUM_LEAVES,
+        ROUND_BF16=ROUND_BF16,
+    )
+    tl.store(out_ptr + offs, res, mask=mask)
 
 
 @triton.jit
@@ -1660,7 +1749,7 @@ def _canonical_bf16_tree_reduce_kernel(
     ps64 = stride_plane + tl.zeros((), dtype=tl.int64)
     mask = offs < n64
 
-    res = load_and_reduce_bf16_tree(
+    res = load_and_reduce_tree(
         leaves_ptr,
         leaves_ptr + ps64,
         leaves_ptr + 2 * ps64,
@@ -1672,6 +1761,46 @@ def _canonical_bf16_tree_reduce_kernel(
         offs,
         mask,
         NUM_LEAVES=NUM_LEAVES,
+        ROUND_BF16=True,
+    )
+    tl.store(out_ptr + offs, res, mask=mask)
+
+
+@triton.jit(do_not_specialize=["elem_count"])
+def p2p_tree_reduce_kernel(
+    p0_ptr,
+    p1_ptr,
+    p2_ptr,
+    p3_ptr,
+    p4_ptr,
+    p5_ptr,
+    p6_ptr,
+    p7_ptr,
+    out_ptr,
+    elem_count,
+    TP_SIZE: tl.constexpr,
+    BLOCK: tl.constexpr,
+    ROUND_BF16: tl.constexpr,
+) -> None:
+    """Reduce ``TP_SIZE`` NVLink P2P peer BF16 or FP32 buffers in canonical binary-tree order."""
+    pid = tl.program_id(0).to(tl.int64)
+    offs = pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+    n64 = elem_count + tl.zeros((), dtype=tl.int64)
+    mask = offs < n64
+
+    res = load_and_reduce_tree(
+        p0_ptr,
+        p1_ptr,
+        p2_ptr,
+        p3_ptr,
+        p4_ptr,
+        p5_ptr,
+        p6_ptr,
+        p7_ptr,
+        offs,
+        mask,
+        NUM_LEAVES=TP_SIZE,
+        ROUND_BF16=ROUND_BF16,
     )
     tl.store(out_ptr + offs, res, mask=mask)
 
@@ -1697,7 +1826,7 @@ def _p2p_tree_reduce_kernel(
     n64 = elem_count + tl.zeros((), dtype=tl.int64)
     mask = offs < n64
 
-    res = load_and_reduce_bf16_tree(
+    res = load_and_reduce_tree(
         p0_ptr,
         p1_ptr,
         p2_ptr,
@@ -1709,6 +1838,7 @@ def _p2p_tree_reduce_kernel(
         offs,
         mask,
         NUM_LEAVES=TP_SIZE,
+        ROUND_BF16=True,
     )
     tl.store(out_ptr + offs, res, mask=mask)
 
@@ -3605,12 +3735,15 @@ __all__ = [
     "align_up",
     "bounded_all_gather_fallback",
     "canonical_bf16_tree_reduce",
+    "canonical_tree_reduce_kernel",
     "compute_bounded_comm_chunk_rows",
     "compute_symm_chunk_rows",
     "launch_tree_reduce",
     "load_and_reduce_bf16_tree",
+    "load_and_reduce_tree",
     "p2p_allreduce_into",
     "p2p_reduce_slot_into",
     "p2p_sys_barrier",
+    "p2p_tree_reduce_kernel",
     "pad8",
 ]

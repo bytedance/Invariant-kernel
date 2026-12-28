@@ -817,7 +817,7 @@ def try_qwen38_qsa_cute_paged_forward(
         v_tma_k = d_kv_tma
         v_tma_mn = d_v_tma_mn
 
-    if group_size in (6, 8) and (rows <= 128 or (rows <= num_reqs * 4 and rows <= 65535)):
+    if group_size in (6, 8) and (rows <= 128 or rows <= num_reqs * 4):
         n_sms = sm_count(q.device)
         eff_rows = rows * hkv
         if eff_rows > n_sms:

@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import hashlib
 import inspect
@@ -12,6 +13,7 @@ import os
 from pathlib import Path
 import tempfile
 import threading
+import time
 from typing import Any, Callable, Sequence
 
 DEFAULT_CUTE_AOT_DIR = "~/.cache/invariant_kernel/cute_aot"
@@ -69,6 +71,25 @@ def _resolve_cache_dir(cache_dir: str | os.PathLike[str] | None) -> Path:
     return Path(_default_cute_aot_dir()).expanduser().resolve()
 
 
+def _canonicalize_source_path(path: str | os.PathLike[str]) -> str:
+    """Normalize source file path to a worktree/tarball-invariant relative key.
+
+    Because versioned code tarballs (e.g. ``code_dsv41_<sha8>``) and git worktrees
+    place identical source files under different absolute prefixes, hashing raw
+    ``str(p)`` invalidated 100% of the NVMe CuTe AOT cache on every commit even when
+    kernel sources were byte-for-byte unchanged. Canonicalizing to package-relative
+    POSIX paths while still hashing full file SHA256 bytes preserves cryptographic
+    invalidation on any 1-byte source edit while achieving 100% cross-worktree hits.
+    """
+    p = Path(path).resolve()
+    parts = p.parts
+    for marker in ("invariant_kernel", "tools", "flash_attn"):
+        if marker in parts:
+            idx = len(parts) - 1 - parts[::-1].index(marker)
+            return "/".join(parts[idx:])
+    return p.name
+
+
 def _compute_key_digest(
     *,
     key_parts: Any,
@@ -82,7 +103,9 @@ def _compute_key_digest(
         "cuda_arch": str(cuda_arch),
         "compile_options": str(compile_options),
         "enable_tvm_ffi": bool(enable_tvm_ffi),
-        "source_files": sorted((str(p), _sha256_bytes(p)) for p in source_files),
+        "source_files": sorted(
+            (_canonicalize_source_path(p), _sha256_bytes(p)) for p in source_files
+        ),
         "key_parts": repr(key_parts),
     }
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -149,6 +172,39 @@ def _load_aot_symbol(
     return module_obj, fn
 
 
+def _acquire_flock_fuse_safe(lock_fd: int, *, timeout_s: float = 120.0) -> bool:
+    """Acquire an advisory exclusive lock, falling back to non-blocking polling on FUSE ``ENOSYS``.
+
+    Returns True when a file lock was acquired (caller must unlock), or False when the
+    filesystem does not support ``flock`` at all (caller may proceed lockless because
+    export + ``os.replace`` is atomic and preserves both disk and in-memory caching).
+    """
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        return True
+    except OSError as exc:
+        if exc.errno not in (errno.ENOSYS, errno.EOPNOTSUPP):
+            raise
+    deadline = time.monotonic() + float(timeout_s)
+    while True:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.05)
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                if time.monotonic() >= deadline:
+                    return False
+                time.sleep(0.05)
+                continue
+            if exc.errno in (errno.ENOSYS, errno.EOPNOTSUPP):
+                return False
+            raise
+
+
 def load_or_compile_cute_aot(
     *,
     key_parts: Any,
@@ -197,8 +253,9 @@ def load_or_compile_cute_aot(
 
         obj_path = resolved_cache_dir / f"{prefix}.o"
         try:
+            locked = False
             try:
-                fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                locked = _acquire_flock_fuse_safe(lock_fd)
             except OSError:
                 return build_fn()
 
@@ -241,9 +298,143 @@ def load_or_compile_cute_aot(
                     _LOADED_MODULES[mem_key] = (module_obj, fn)
                 return fn
             finally:
-                try:
-                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
-                except OSError:
-                    pass
+                if locked:
+                    try:
+                        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                    except OSError:
+                        pass
         finally:
             os.close(lock_fd)
+
+
+def is_aligned_16b(tensor: Any) -> bool:
+    """Return True when ``tensor`` has unit last-dim stride, 16B base ptr, and 16B-aligned outer strides."""
+    if tensor.stride(-1) != 1 or (tensor.data_ptr() % 16) != 0:
+        return False
+    elem_bytes = int(tensor.element_size())
+    if elem_bytes <= 0 or 16 % elem_bytes != 0:
+        return False
+    align_elems = 16 // elem_bytes
+    return all((int(tensor.stride(dim)) % align_elems) == 0 for dim in range(tensor.ndim - 1))
+
+
+def make_fake_3d_bf16(
+    d2: int,
+    *,
+    align_d0: int = 8,
+    align_d1: int = 8,
+    assumed_align: int = 16,
+) -> Any:
+    """Build a dynamic-shape 3D BF16 CuTe fake tensor for offline AOT compilation."""
+    from cutlass import BFloat16
+    import cutlass.cute as cute
+
+    return cute.runtime.make_fake_tensor(
+        BFloat16,
+        (cute.sym_int32(), cute.sym_int32(), d2),
+        stride=(
+            cute.sym_int64(divisibility=align_d0),
+            cute.sym_int64(divisibility=align_d1),
+            1,
+        ),
+        assumed_align=assumed_align,
+    )
+
+
+def make_fake_4d_bf16(
+    d1: int,
+    d3: int,
+    *,
+    align: int = 8,
+    assumed_align: int = 16,
+) -> Any:
+    """Build a dynamic-shape 4D paged-KV BF16 CuTe fake tensor for offline AOT compilation."""
+    from cutlass import BFloat16
+    import cutlass.cute as cute
+
+    return cute.runtime.make_fake_tensor(
+        BFloat16,
+        (cute.sym_int32(), d1, cute.sym_int32(), d3),
+        stride=(
+            cute.sym_int64(divisibility=align),
+            cute.sym_int64(divisibility=align),
+            cute.sym_int64(divisibility=align),
+            1,
+        ),
+        assumed_align=assumed_align,
+    )
+
+
+def make_fake_2d(dtype: Any, *, assumed_align: int = 4) -> Any:
+    """Build a dynamic-shape 2D row-major CuTe fake tensor for offline AOT compilation."""
+    import cutlass.cute as cute
+
+    return cute.runtime.make_fake_tensor(
+        dtype,
+        (cute.sym_int32(), cute.sym_int32()),
+        stride=(cute.sym_int64(), 1),
+        assumed_align=assumed_align,
+    )
+
+
+def make_fake_2d_fixed(
+    dtype: Any,
+    d0: int,
+    d1: int,
+    *,
+    align_d0: int | None = None,
+    assumed_align: int = 4,
+) -> Any:
+    """Build a fixed-shape 2D row-major CuTe fake tensor for offline AOT compilation."""
+    import cutlass.cute as cute
+
+    s0 = cute.sym_int64() if align_d0 is None else cute.sym_int64(divisibility=align_d0)
+    return cute.runtime.make_fake_tensor(
+        dtype,
+        (d0, d1),
+        stride=(s0, 1),
+        assumed_align=assumed_align,
+    )
+
+
+def make_fake_3d_f32(d1: int, d2: int, *, assumed_align: int = 16) -> Any:
+    """Build a 3D contiguous FP32 CuTe fake tensor with dynamic dim-0 for offline AOT compilation."""
+    from cutlass import Float32
+    import cutlass.cute as cute
+
+    return cute.runtime.make_fake_tensor(
+        Float32,
+        (cute.sym_int32(), d1, d2),
+        stride=(d1 * d2, d2, 1),
+        assumed_align=assumed_align,
+    )
+
+
+def make_fake_1d(dtype: Any, *, assumed_align: int = 4, compact: bool = False) -> Any:
+    """Build a dynamic-shape 1D CuTe fake tensor for offline AOT compilation."""
+    import cutlass.cute as cute
+
+    if compact:
+        return cute.runtime.make_fake_compact_tensor(
+            dtype, (cute.sym_int32(),), assumed_align=assumed_align
+        )
+    return cute.runtime.make_fake_tensor(
+        dtype,
+        (cute.sym_int32(),),
+        stride=(1,),
+        assumed_align=assumed_align,
+    )
+
+
+__all__ = [
+    "DEFAULT_CUTE_AOT_DIR",
+    "ENV_CUTE_AOT_DIR",
+    "is_aligned_16b",
+    "load_or_compile_cute_aot",
+    "make_fake_1d",
+    "make_fake_2d",
+    "make_fake_2d_fixed",
+    "make_fake_3d_bf16",
+    "make_fake_3d_f32",
+    "make_fake_4d_bf16",
+]

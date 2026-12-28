@@ -16,7 +16,7 @@ while matching or beating TRTLLM-Gen BF16 MoE on B200:
   PDL-chained multi-CTA histogram/scan/scatter + token-level X gather for
   intermediate batches (``BN = 64``).
 - 128-bit vectorized SMEM-staged W2 scatter into ``routed[M, K, H]``.
-- Zero environment switches (docs/implementation/knobs.md): dispatch purely from SM capability
+- Zero environment switches (Decision 0011): dispatch purely from SM capability
   and runtime tensor geometry; compiled cubins are cached on local NVMe via
   ``load_or_compile_cute_aot(..., enable_tvm_ffi=True)``.
 """

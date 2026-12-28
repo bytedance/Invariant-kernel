@@ -4,7 +4,7 @@
 """Tests for GLM-5 / GLM-5.3 0-ULP BF16/FP32 DSA Lightning Indexer kernels.
 
 Covers:
-- Pure-CPU static hygiene, acyclic dependency, zero-env-knob (knobs.md), and int64 contracts.
+- Pure-CPU static hygiene, acyclic dependency, Decision 0011, and int64 contracts.
 - Gate 1 (P == D == F exact 0-ULP equality on topk_indices and scores):
   T=1, 17, 129, 513, 2049, 4097; top_k=17, 129, 2048; chunked prefill splits;
   mixed-length batched paged decode (B=1, 8, 16) with shuffled block tables and
@@ -31,10 +31,15 @@ from invariant_kernel.kernels.glm5.indexer import (
     GLM5_INDEXER_DEFAULT_TOPK,
     GLM5_INDEXER_HEAD_DIM,
     GLM5_INDEXER_HEADS,
+    GLM5_INDEXER_UINT16_MAX_SEQ_LEN,
+    GLM5_INDEXER_UINT16_SENTINEL,
+    glm5_can_pack_topk_uint16,
     glm5_indexer_scores_and_topk_contiguous,
     glm5_indexer_scores_paged,
     glm5_indexer_topk_paged,
     glm5_indexer_write_k_cache,
+    glm5_pack_topk_indices_uint16,
+    glm5_unpack_topk_indices_int32,
 )
 
 INDEXER_PATH = (
@@ -193,8 +198,8 @@ def test_glm5_indexer_static_hygiene_and_acyclic_contracts() -> None:
     lines = src.splitlines()
     assert lines[0] == "# Copyright (c) 2026 ByteDance Ltd. and/or its affiliates"
     assert lines[1] == "# SPDX-License-Identifier: MIT"
-    assert "os.environ" not in src, "knobs.md: no env var switches in kernels/glm5/indexer.py"
-    assert "os.getenv" not in src, "knobs.md: no env var switches in kernels/glm5/indexer.py"
+    assert "os.environ" not in src, "Decision 0011: no env var switches in kernels/glm5/indexer.py"
+    assert "os.getenv" not in src, "Decision 0011: no env var switches in kernels/glm5/indexer.py"
     assert "L2::cache_hint" not in src, "Avoid sm_100a ptxas L2::cache_hint odd-register LDGSTS hazard"
     assert "torch.cuda.set_device" not in src, "Use `with torch.cuda.device(...)`, never bare set_device"
     assert "with torch.cuda.device(" in src
@@ -222,6 +227,51 @@ def test_glm5_indexer_cpu_input_validation() -> None:
     w = torch.randn(4, 32, dtype=torch.float32)
     with pytest.raises(ValueError, match="CUDA"):
         glm5_indexer_scores_and_topk_contiguous(q, k, w, top_k=16)
+
+
+@pytest.mark.contract
+@pytest.mark.kernel
+def test_glm5_indexer_uint16_pack_cpu_roundtrip_and_65535_fallback() -> None:
+    """Verify uint16 packing eligibility, CPU round-trip, and >=65535 int32 fallback safety."""
+    assert GLM5_INDEXER_UINT16_SENTINEL == 0xFFFF
+    assert GLM5_INDEXER_UINT16_MAX_SEQ_LEN == 65535
+    assert glm5_can_pack_topk_uint16(0) is True
+    assert glm5_can_pack_topk_uint16(32768) is True
+    assert glm5_can_pack_topk_uint16(65534) is True
+    assert glm5_can_pack_topk_uint16(65535) is False
+    assert glm5_can_pack_topk_uint16(65536) is False
+    assert glm5_can_pack_topk_uint16(-1) is False
+    assert glm5_can_pack_topk_uint16(None) is False
+
+    # Cover values across signed int16 boundary (>=32768), max valid (65533), and -1 sentinels.
+    edge = torch.tensor(
+        [
+            [0, 1, 2047, 32767, 32768, 32769, 65533, -1],
+            [-1, -1, 0, 16384, 49152, 65532, 65533, -1],
+        ],
+        dtype=torch.int32,
+    )
+    packed = glm5_pack_topk_indices_uint16(edge, max_doc_len=65534)
+    assert packed.dtype is torch.uint16
+    assert packed.nbytes * 2 == edge.nbytes
+    # Idempotency check
+    assert glm5_pack_topk_indices_uint16(packed, max_doc_len=65534) is packed
+    unpacked = glm5_unpack_topk_indices_int32(packed)
+    assert unpacked.dtype is torch.int32
+    assert torch.equal(unpacked, edge)
+
+    # Empty tensor round-trip
+    empty_i32 = torch.empty((0, 16), dtype=torch.int32)
+    empty_u16 = glm5_pack_topk_indices_uint16(empty_i32, max_doc_len=32768)
+    assert empty_u16.dtype is torch.uint16 and empty_u16.shape == (0, 16)
+    assert glm5_unpack_topk_indices_int32(empty_u16).dtype is torch.int32
+
+    # Fallback safety: max_doc_len >= 65535 keeps int32 so index 65535 never collides with 0xFFFF.
+    long_idx = torch.tensor([[0, 32768, 65534, 65535, 131071, -1]], dtype=torch.int32)
+    for boundary in (65535, 65536, 131072):
+        kept = glm5_pack_topk_indices_uint16(long_idx, max_doc_len=boundary)
+        assert kept.dtype is torch.int32
+        assert torch.equal(kept, long_idx)
 
 
 # ============================================================================
@@ -944,4 +994,536 @@ def test_packed_varlen_max_doc_kv_slab_0ulp() -> None:
     )
     assert torch.equal(tk_slab, tk_ref), "Packed return_scores=False diverged from return_scores=True"
     assert torch.equal(tk_explicit, tk_ref), "Packed max_seqlen_k diverged from return_scores=True"
+
+
+@pytest.mark.gpu
+@pytest.mark.sm100
+@pytest.mark.kernel
+@pytest.mark.gate1
+def test_packed_64k_indexer_launch_consolidation_and_zero_ulp() -> None:
+    """Packed 2x32K indexer stays 0-ULP while consolidating ScoreContig launches by ~4x (<=36 vs 111)."""
+    if not torch.cuda.is_available() or not is_sm100():
+        pytest.skip("SM100/B200 CUDA required")
+    device = torch.device("cuda", torch.cuda.current_device())
+    doc_len = 32768
+    t_total = doc_len * 2
+    top_k = GLM5_INDEXER_DEFAULT_TOPK
+    cu = torch.tensor([0, doc_len, t_total], device=device, dtype=torch.int32)
+    q, k, w = _make_inputs(t_total, t_total, device=device, seed=65536)
+
+    # Warmup outside profiler
+    _, tk = glm5_indexer_scores_and_topk_contiguous(
+        q, k, w, top_k=top_k, cu_seqlens_q=cu, cu_seqlens_k=cu, return_scores=False
+    )
+    torch.cuda.synchronize(device)
+
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
+        _, tk = glm5_indexer_scores_and_topk_contiguous(
+            q, k, w, top_k=top_k, cu_seqlens_q=cu, cu_seqlens_k=cu, return_scores=False
+        )
+        torch.cuda.synchronize(device)
+
+    score_calls = sum(
+        ev.count for ev in prof.key_averages() if "Glm5ScoreContigSm100" in ev.key
+    )
+    assert 1 <= score_calls <= 36, (
+        f"Expected consolidated <=36 Glm5ScoreContigSm100 launches at 2x32K (baseline was 111), got {score_calls}"
+    )
+
+    # 0-ULP spot-check across both docs: peeled short prefix, crossover 2048, mid, and tail rows.
+    for doc_idx, d_start in enumerate((0, doc_len)):
+        k_doc = k[d_start : d_start + doc_len]
+        k_cache, bt, seq_lens = _build_shuffled_paged_cache([k_doc], block_size=64, seed=65537 + doc_idx)
+        probe_local = torch.tensor([0, 17, 2047, 2048, 2049, 16384, doc_len - 1], device=device, dtype=torch.int32)
+        probe_global = probe_local + d_start
+        tk_probe = glm5_indexer_topk_paged(
+            q[probe_global], k_cache, w[probe_global], bt, seq_lens, q_positions=probe_local, top_k=top_k
+        )
+        assert torch.equal(tk[probe_global], tk_probe), (
+            f"2x32K consolidated slab diverged from paged decode on doc {doc_idx}"
+        )
+
+
+@pytest.mark.gpu
+@pytest.mark.kernel
+@pytest.mark.gate1
+@pytest.mark.parametrize("top_k", [17, 127, 2048, 4097])
+def test_radix_topk_pass4_signed_i32_and_smem_staging_exact(top_k: int) -> None:
+    """Verify Pass-4 signed-i32 (tau>=0), ordered-u32 (tau<0), SMEM staging (<=4096) & direct (>4096)."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    device = torch.device("cuda", torch.cuda.current_device())
+    from invariant_kernel.kernels.glm5.indexer import _run_radix_topk
+
+    n_vis_len = max(top_k + 257, 4609)
+    g = torch.Generator(device="cpu").manual_seed(9400 + top_k)
+    # Row 0: positive scores (tau >= 0x80000000 -> signed-int32 fast path, tie-free)
+    # Row 1: all negative scores (tau < 0x80000000 -> ordered-u32 fallback path)
+    # Row 2: mixed positive/negative with exact +0.0 / -0.0 and -inf boundary
+    # Row 3: heavy cutoff ties (tie_needed > 0 path)
+    scores_cpu = torch.empty((4, n_vis_len), dtype=torch.float32)
+    scores_cpu[0] = torch.rand((n_vis_len,), generator=g) * 10.0 + 0.01
+    scores_cpu[1] = -(torch.rand((n_vis_len,), generator=g) * 10.0 + 0.01)
+    scores_cpu[2] = torch.randn((n_vis_len,), generator=g) * 2.0
+    scores_cpu[2, :128:2] = 0.0
+    scores_cpu[2, 1:128:2] = -0.0
+    scores_cpu[2, 128:160] = float("-inf")
+    scores_cpu[3] = torch.randint(-3, 4, (n_vis_len,), generator=g).to(torch.float32)
+
+    scores = scores_cpu.to(device)
+    n_vis = torch.full((4,), n_vis_len, device=device, dtype=torch.int32)
+    out = torch.full((4, top_k), -99, device=device, dtype=torch.int32)
+    _run_radix_topk(scores, n_vis, out, q_start=0, m_slab=4, top_k=top_k)
+
+    raw_cpu = scores_cpu.view(torch.int32).tolist()
+    out_cpu = out.cpu().tolist()
+    for r in range(4):
+        keys = []
+        for j, bits in enumerate(raw_cpu[r]):
+            u32 = bits & 0xFFFFFFFF
+            canon = 0 if (u32 & 0x7FFFFFFF) == 0 else u32
+            ordered = ((~canon) & 0xFFFFFFFF) if (canon & 0x80000000) else (canon ^ 0x80000000)
+            keys.append((-ordered, j))
+        keys.sort()
+        expected = sorted(j for _, j in keys[:top_k])
+        assert out_cpu[r] == expected, f"Pass-4 radix topk mismatch row={r} top_k={top_k}"
+
+
+@pytest.mark.gpu
+@pytest.mark.kernel
+@pytest.mark.gate1
+def test_gate1_uint16_topk_roundtrip_plus1_packed64k_and_65535_fallback() -> None:
+    """Verify uint16 round-trip 0-ULP on -1/+1/packed 2x32K, exact HBM halving, and >=65535 int32 fallback."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    device = torch.device("cuda", torch.cuda.current_device())
+
+    # 1. Exact CUDA Triton pack/unpack across signed-int16 boundary (>=32768), max valid, and -1.
+    edge = torch.tensor(
+        [
+            [0, 1, 2047, 32767, 32768, 32769, 65533, -1],
+            [-1, -1, 0, 16384, 49152, 65532, 65533, -1],
+        ],
+        device=device,
+        dtype=torch.int32,
+    )
+    packed_edge = glm5_pack_topk_indices_uint16(edge, max_doc_len=65534)
+    assert packed_edge.dtype is torch.uint16
+    assert torch.equal(glm5_unpack_topk_indices_int32(packed_edge), edge)
+
+    # 2. +1 lengths via glm5_indexer_scores_and_topk_contiguous(..., pack_uint16=True)
+    for seq_len in (1, 17, 129, 2049, 4097):
+        q, k, w = _make_inputs(seq_len, seq_len, device=device, seed=8100 + seq_len)
+        _, tk_i32 = glm5_indexer_scores_and_topk_contiguous(
+            q, k, w, top_k=2048, return_scores=False, pack_uint16=False
+        )
+        _, tk_u16 = glm5_indexer_scores_and_topk_contiguous(
+            q, k, w, top_k=2048, return_scores=False, pack_uint16=True
+        )
+        assert tk_i32.dtype is torch.int32 and tk_u16.dtype is torch.uint16
+        assert tk_u16.nbytes * 2 == tk_i32.nbytes
+        assert torch.equal(glm5_unpack_topk_indices_int32(tk_u16), tk_i32), (
+            f"uint16 round-trip diverged at seq_len={seq_len}"
+        )
+
+    # 3. Packed varlen M=65536 (2x32768): in-doc local indices fit in uint16 -> exact 2x HBM saving!
+    doc_len = 32768
+    t_total = doc_len * 2
+    cu = torch.tensor([0, doc_len, t_total], device=device, dtype=torch.int32)
+    q64, k64, w64 = _make_inputs(t_total, t_total, device=device, seed=65538)
+    torch.cuda.synchronize(device)
+    mem_before_i32 = torch.cuda.memory_allocated(device)
+    _, tk64_i32 = glm5_indexer_scores_and_topk_contiguous(
+        q64,
+        k64,
+        w64,
+        top_k=GLM5_INDEXER_DEFAULT_TOPK,
+        cu_seqlens_q=cu,
+        cu_seqlens_k=cu,
+        max_seqlen_k=doc_len,
+        return_scores=False,
+        pack_uint16=False,
+    )
+    torch.cuda.synchronize(device)
+    hbm_i32 = torch.cuda.memory_allocated(device) - mem_before_i32
+
+    mem_before_u16 = torch.cuda.memory_allocated(device)
+    _, tk64_u16 = glm5_indexer_scores_and_topk_contiguous(
+        q64,
+        k64,
+        w64,
+        top_k=GLM5_INDEXER_DEFAULT_TOPK,
+        cu_seqlens_q=cu,
+        cu_seqlens_k=cu,
+        max_seqlen_k=doc_len,
+        return_scores=False,
+        pack_uint16=True,
+    )
+    torch.cuda.synchronize(device)
+    hbm_u16 = torch.cuda.memory_allocated(device) - mem_before_u16
+
+    assert tk64_i32.dtype is torch.int32 and tk64_u16.dtype is torch.uint16
+    assert tk64_i32.nbytes == 512 * 1024 * 1024
+    assert tk64_u16.nbytes == 256 * 1024 * 1024
+    assert hbm_i32 == 512 * 1024 * 1024 and hbm_u16 == 256 * 1024 * 1024
+    assert torch.equal(glm5_unpack_topk_indices_int32(tk64_u16), tk64_i32)
+    del q64, k64, w64, tk64_i32, tk64_u16
+
+    # 4. Real T_kv >= 65535 fallback safety: key index 65535 must NOT collide with 0xFFFF == -1!
+    for t_kv_long in (65535, 65536):
+        q_l, k_l, w_l = _make_inputs(4, t_kv_long, device=device, seed=70000 + t_kv_long)
+        # Boost the last key so index (t_kv_long - 1) is guaranteed to be selected into top_k!
+        k_l[-1].fill_(8.0)
+        q_l.fill_(2.0)
+        w_l.fill_(1.0)
+        q_pos_l = torch.tensor(
+            [t_kv_long - 4, t_kv_long - 3, t_kv_long - 2, t_kv_long - 1],
+            device=device,
+            dtype=torch.int32,
+        )
+        _, tk_long = glm5_indexer_scores_and_topk_contiguous(
+            q_l,
+            k_l,
+            w_l,
+            top_k=128,
+            q_positions=q_pos_l,
+            return_scores=False,
+            pack_uint16=True,
+        )
+        assert tk_long.dtype is torch.int32, f"T_kv={t_kv_long} must fall back to int32"
+        assert int(tk_long[-1, -1].item()) == t_kv_long - 1, (
+            f"Last key index {t_kv_long - 1} must be preserved without 0xFFFF collision"
+        )
+
+
+@pytest.mark.gpu
+@pytest.mark.kernel
+@pytest.mark.gate1
+def test_gate1_checkpoint_full_indexer_recompute_skip_0ulp_and_hbm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Pass-1 0-ULP, 0 Pass-2 ScoreContig/RadixTopk calls, dQ/dKV parity, and HBM release."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    device = torch.device("cuda", torch.cuda.current_device())
+
+    import gc
+
+    from transformers import GlmMoeDsaConfig, GlmMoeDsaForCausalLM
+
+    import invariant_kernel.integrations.transformers.glm5.modeling as glm5_modeling
+    import invariant_kernel.kernels.glm5.indexer as idx_mod
+    import invariant_kernel.kernels.glm5.sparse_mla as sm_mod
+
+    def _diff_bits_tensor(a: torch.Tensor, b: torch.Tensor) -> int:
+        assert a.shape == b.shape and a.dtype == b.dtype
+        if a.dtype is torch.bfloat16:
+            return int((a.contiguous().view(torch.int16) != b.contiguous().view(torch.int16)).sum().item())
+        return int((a.contiguous().view(torch.int32) != b.contiguous().view(torch.int32)).sum().item())
+
+    cfg = GlmMoeDsaConfig(
+        vocab_size=512,
+        hidden_size=512,
+        intermediate_size=1024,
+        moe_intermediate_size=256,
+        num_hidden_layers=5,
+        first_k_dense_replace=2,
+        num_attention_heads=16,
+        num_key_value_heads=16,
+        q_lora_rank=256,
+        kv_lora_rank=512,
+        qk_nope_head_dim=192,
+        qk_rope_head_dim=64,
+        v_head_dim=256,
+        n_routed_experts=8,
+        num_experts_per_tok=2,
+        n_group=1,
+        topk_group=1,
+        n_shared_experts=1,
+        index_n_heads=32,
+        index_head_dim=128,
+        index_topk=128,
+        indexer_types=["full", "full", "shared", "full", "shared"],
+        mlp_layer_types=["dense", "dense", "sparse", "sparse", "sparse"],
+    )
+
+    def _build_model(seed: int) -> GlmMoeDsaForCausalLM:
+        torch.manual_seed(seed)
+        m = GlmMoeDsaForCausalLM(cfg).to(device=device, dtype=torch.bfloat16)
+        for name, param in m.named_parameters():
+            if name.endswith(".mlp.gate.weight") or name.endswith(".indexer.weights_proj.weight"):
+                param.data = param.data.float()
+        for name, buf in m.named_buffers():
+            if name.endswith("e_score_correction_bias"):
+                buf.data = buf.data.float()
+        return m
+
+    m_skip = _build_model(2026)
+    m_noskip = _build_model(2026)
+    m_noskip.load_state_dict(m_skip.state_dict())
+
+    glm5_modeling.install_glm5_hf_forward(m_skip, strict=False)
+    glm5_modeling.install_glm5_hf_forward(m_noskip, strict=False)
+    m_skip.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    m_noskip.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    # Attach a no-op forward hook on m_noskip indexers to exercise the hook/aux-loss safety gate
+    # (which forces full Pass-2 indexer recomputation as the reference control).
+    for layer in m_noskip.model.layers:
+        if layer.self_attn.indexer is not None:
+            layer.self_attn.indexer.register_forward_hook(lambda _mod, _inp, out: out)
+    m_skip.train()
+    m_noskip.train()
+
+    # Count ScoreContig & RadixTopk launches during forward vs backward recomputation.
+    counts = {"fwd_score": 0, "bwd_score": 0, "fwd_radix": 0, "bwd_radix": 0}
+    phase = {"cur": "fwd"}
+    orig_score = idx_mod._launch_contig_score_slab
+    orig_radix = idx_mod._run_radix_topk
+
+    def _count_score(*args, **kwargs):
+        counts[f"{phase['cur']}_score"] += 1
+        return orig_score(*args, **kwargs)
+
+    def _count_radix(*args, **kwargs):
+        counts[f"{phase['cur']}_radix"] += 1
+        return orig_radix(*args, **kwargs)
+
+    monkeypatch.setattr(idx_mod, "_launch_contig_score_slab", _count_score)
+    monkeypatch.setattr(idx_mod, "_run_radix_topk", _count_radix)
+
+    # Also capture exact backward inputs handed to _try_cute_sparse_mla_backward on the top layer.
+    bwd_tk_captured: list[torch.Tensor] = []
+    orig_mla_bwd = sm_mod._try_cute_sparse_mla_backward
+
+    def _capture_bwd(*args, **kwargs):
+        # args[6] is topk_i32
+        bwd_tk_captured.append(args[6].detach().clone())
+        return orig_mla_bwd(*args, **kwargs)
+
+    monkeypatch.setattr(sm_mod, "_try_cute_sparse_mla_backward", _capture_bwd)
+
+    seq_len = 257  # +1 non-aligned > index_topk=128 so ScoreContig + RadixTopk execute
+    g = torch.Generator(device="cpu").manual_seed(909)
+    input_ids = torch.randint(0, cfg.vocab_size, (2, seq_len), generator=g).to(device)
+    grad_w = torch.randn((2, seq_len, cfg.vocab_size), generator=g).to(device=device, dtype=torch.bfloat16)
+
+    # 1. Run m_skip with gc.disable() to verify deterministic refcount cleanup!
+    gc.disable()
+    try:
+        phase["cur"] = "fwd"
+        logits_skip = m_skip(input_ids=input_ids).logits
+        # All 3 full-indexer layers cached in uint16 (zero extra HBM over prev_topk_indices).
+        assert len(glm5_modeling._CHECKPOINT_INDEXER_TOPK_CACHE) == 3
+        for per_attn in glm5_modeling._CHECKPOINT_INDEXER_TOPK_CACHE.values():
+            for entries in per_attn.values():
+                assert len(entries) == 1 and entries[0].dtype is torch.uint16
+        loss_skip = (logits_skip.float() * grad_w.float()).sum()
+        phase["cur"] = "bwd"
+        loss_skip.backward()
+        del loss_skip
+        assert len(glm5_modeling._CHECKPOINT_INDEXER_TOPK_CACHE) == 0, (
+            "Checkpoint indexer cache must release deterministically on backward even with gc.disable()"
+        )
+    finally:
+        gc.enable()
+
+    skip_counts = dict(counts)
+    skip_bwd_tks = list(bwd_tk_captured)
+    for k in counts:
+        counts[k] = 0
+    bwd_tk_captured.clear()
+
+    # 2. Run reference m_noskip (full Pass-2 indexer recomputation)
+    phase["cur"] = "fwd"
+    logits_ref = m_noskip(input_ids=input_ids).logits
+    loss_ref = (logits_ref.float() * grad_w.float()).sum()
+    phase["cur"] = "bwd"
+    loss_ref.backward()
+    ref_counts = dict(counts)
+    ref_bwd_tks = list(bwd_tk_captured)
+
+    # Assert Pass-1 Forward exact 0-ULP!
+    assert _diff_bits_tensor(logits_skip.detach(), logits_ref.detach()) == 0
+    # Assert 0 ScoreContig and 0 RadixTopk calls during Pass-2 recompute (vs >0 on ref)!
+    assert skip_counts["fwd_score"] > 0 and skip_counts["fwd_radix"] > 0
+    assert skip_counts["bwd_score"] == 0 and skip_counts["bwd_radix"] == 0, (
+        f"Expected 0 Pass-2 indexer recompute calls, got {skip_counts}"
+    )
+    assert ref_counts["bwd_score"] == ref_counts["fwd_score"] > 0
+    assert ref_counts["bwd_radix"] == ref_counts["fwd_radix"] > 0
+    # Assert every single layer's unpacked int32 topk_indices handed to MLA backward is 0-ULP identical!
+    assert len(skip_bwd_tks) == len(ref_bwd_tks) == cfg.num_hidden_layers
+    for li, (tk_s, tk_r) in enumerate(zip(skip_bwd_tks, ref_bwd_tks)):
+        assert torch.equal(tk_s, tk_r), f"Layer backward call {li} topk_i32 diverged"
+    # Assert deterministic top-layer dQ/O/KV-proj grads match at exact 0-ULP and all indexer grads are None!
+    for suffix in (
+        "model.layers.4.self_attn.q_a_proj.weight",
+        "model.layers.4.self_attn.q_b_proj.weight",
+        "model.layers.4.self_attn.kv_b_proj.weight",
+        "model.layers.4.self_attn.o_proj.weight",
+    ):
+        p_s = dict(m_skip.named_parameters())[suffix]
+        p_r = dict(m_noskip.named_parameters())[suffix]
+        assert p_s.grad is not None and p_r.grad is not None
+        assert _diff_bits_tensor(p_s.grad, p_r.grad) == 0, f"{suffix} grad diverged"
+    for name, p_s in m_skip.named_parameters():
+        if ".indexer." in name:
+            assert p_s.grad is None, f"Indexer parameter {name} must stay @torch.no_grad()"
+
+    # 3. Single-query T_q=1 checkpointed full-indexer layer: ZERO atomicAdd race -> exact 0-ULP on
+    #    BOTH dQ AND dKV AND hidden_states.grad!
+    attn_skip = m_skip.model.layers[0].self_attn
+    attn_ref = m_noskip.model.layers[0].self_attn
+    attn_skip.zero_grad(set_to_none=True)
+    attn_ref.zero_grad(set_to_none=True)
+    h_in = torch.randn((1, 1, cfg.hidden_size), generator=g).to(device=device, dtype=torch.bfloat16) * 0.2
+    dout_1 = torch.randn((1, 1, cfg.hidden_size), generator=g).to(device=device, dtype=torch.bfloat16) * 0.2
+    pos_1 = torch.zeros((1, 1), device=device, dtype=torch.long)
+
+    x_s = h_in.clone().requires_grad_(True)
+    out_s, _, tk_s1 = torch.utils.checkpoint.checkpoint(
+        lambda h: attn_skip(h, position_ids=pos_1), x_s, use_reentrant=False
+    )
+    assert tk_s1.dtype is torch.uint16
+    out_s.backward(dout_1)
+
+    x_r = h_in.clone().requires_grad_(True)
+    out_r, _, tk_r1 = torch.utils.checkpoint.checkpoint(
+        lambda h: attn_ref(h, position_ids=pos_1), x_r, use_reentrant=False
+    )
+    out_r.backward(dout_1)
+
+    assert _diff_bits_tensor(out_s.detach(), out_r.detach()) == 0
+    assert _diff_bits_tensor(x_s.grad, x_r.grad) == 0
+    for pname in (
+        "q_a_proj.weight",
+        "q_b_proj.weight",
+        "q_a_layernorm.weight",
+        "kv_a_proj_with_mqa.weight",
+        "kv_a_layernorm.weight",
+        "kv_b_proj.weight",
+        "o_proj.weight",
+    ):
+        ps = dict(attn_skip.named_parameters())[pname]
+        pr = dict(attn_ref.named_parameters())[pname]
+        assert ps.grad is not None and pr.grad is not None
+        assert _diff_bits_tensor(ps.grad, pr.grad) == 0, f"T_q=1 {pname} grad diff_bits != 0"
+
+    # 4. Multi-microbatch (2 concurrent forwards) + retain_graph=True safety without collisions.
+    for k in counts:
+        counts[k] = 0
+    m_skip.zero_grad(set_to_none=True)
+    ids_a = torch.randint(0, cfg.vocab_size, (1, 193), generator=g).to(device)
+    ids_b = torch.randint(0, cfg.vocab_size, (1, 211), generator=g).to(device)
+    phase["cur"] = "fwd"
+    la = m_skip(input_ids=ids_a).logits.float().sum()
+    lb = m_skip(input_ids=ids_b).logits.float().sum()
+    assert len(glm5_modeling._CHECKPOINT_INDEXER_TOPK_CACHE) == 6
+    phase["cur"] = "bwd"
+    la.backward(retain_graph=True)
+    la.backward()
+    lb.backward()
+    del la, lb
+    assert counts["bwd_score"] == 0 and counts["bwd_radix"] == 0
+    assert len(glm5_modeling._CHECKPOINT_INDEXER_TOPK_CACHE) == 0
+
+
+@pytest.mark.gpu
+@pytest.mark.kernel
+@pytest.mark.gate1
+def test_packed_100plus_docs_zero_host_sync_and_0ulp() -> None:
+    """Verify >64 packed docs (100 docs, mixed short <=top_k and long >top_k) stay 0-ULP with zero host sync."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    device = torch.device("cuda", torch.cuda.current_device())
+    # 100 packed docs (>64 cutoff): 90 short docs (<=128) + 10 longer docs (160..320), top_k=128.
+    doc_lens = [(32 + (i * 11) % 97) if (i % 10 != 0) else (160 + (i // 10) * 16) for i in range(100)]
+    t_total = sum(doc_lens)
+    max_doc = max(doc_lens)
+    offsets = [0]
+    for dl in doc_lens:
+        offsets.append(offsets[-1] + dl)
+    cu = torch.tensor(offsets, device=device, dtype=torch.int32)
+    q, k, w = _make_inputs(t_total, t_total, device=device, seed=9199)
+    top_k = 128
+
+    _, tk_ref = glm5_indexer_scores_and_topk_contiguous(
+        q, k, w, top_k=top_k, cu_seqlens_q=cu, cu_seqlens_k=cu, return_scores=True
+    )
+    # Warmup once before strict sync-error guard.
+    _, tk_warm = glm5_indexer_scores_and_topk_contiguous(
+        q, k, w, top_k=top_k, cu_seqlens_q=cu, cu_seqlens_k=cu, max_seqlen_k=max_doc, return_scores=False
+    )
+    assert torch.equal(tk_warm, tk_ref), "100-doc packed warmup diverged from return_scores=True"
+    torch.cuda.synchronize(device)
+
+    prev_mode = torch.cuda.get_sync_debug_mode()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        _, tk_nosync = glm5_indexer_scores_and_topk_contiguous(
+            q,
+            k,
+            w,
+            top_k=top_k,
+            cu_seqlens_q=cu,
+            cu_seqlens_k=cu,
+            max_seqlen_k=max_doc,
+            return_scores=False,
+        )
+    finally:
+        torch.cuda.set_sync_debug_mode(prev_mode)
+    assert torch.equal(tk_nosync, tk_ref), "100-doc zero-sync packed indexer diverged from 0-ULP reference"
+
+
+def test_r2_p0_8_glm5_torch_topk_fallback_signed_order_and_padding_invariance_cpu() -> None:
+    """R2-P0-8 + R2-P2-4: Torch fallback selects identical valid indices across [0, 2), negatives, ties, and padding widths."""
+    from invariant_kernel.kernels.glm5.indexer import _deterministic_topk_torch_fallback
+
+    def _py_oracle(row_scores: list[float], n_vis_i: int, top_k_i: int) -> list[int]:
+        if n_vis_i <= 0:
+            return [-1] * top_k_i
+        if n_vis_i <= top_k_i:
+            return list(range(n_vis_i)) + [-1] * (top_k_i - n_vis_i)
+        pairs = [(-(0.0 if v == 0.0 else v), j) for j, v in enumerate(row_scores[:n_vis_i])]
+        pairs.sort()
+        return sorted(j for _, j in pairs[:top_k_i])
+
+    # 1. Direct Round-2 repro: 4 visible zero scores, top_k=1, slab width 4 -> 8 with padded cols.
+    n_vis_zero = torch.tensor([4], dtype=torch.int32)
+    out_w4 = torch.full((1, 1), -99, dtype=torch.int32)
+    out_w8 = torch.full((1, 1), -99, dtype=torch.int32)
+    _deterministic_topk_torch_fallback(
+        torch.zeros((1, 4), dtype=torch.float32), n_vis_zero, out_w4, 0, 1, 1
+    )
+    scores_w8 = torch.tensor([[0.0, 0.0, 0.0, 0.0, 1e9, float("inf"), 0.5, -1.0]], dtype=torch.float32)
+    _deterministic_topk_torch_fallback(scores_w8, n_vis_zero, out_w8, 0, 1, 1)
+    assert out_w4.tolist() == [[0]]
+    assert out_w8.tolist() == [[0]], "Padding slab width 4 -> 8 must NEVER replace index 0 with -1"
+
+    # 2. Mixed negative, -0.0, +0.0, [0.0, 2.0), >= 2.0, -inf, and exact ties across widths 8 vs 19.
+    rows = [
+        [0.0, -0.0, 0.0, 0.0, -1.0, -0.5, 0.0, -float("inf")],
+        [0.25, 1.5, 0.0, -0.25, 1.5, 1.999, 0.25, -10.0],
+        [-5.0, -2.0, -0.001, -2.0, -100.0, -0.0, -3.5, -0.001],
+        [3.0, 0.5, 0.5, 1.0, 0.0, 2.0, 0.5, 1.0],
+    ]
+    n_vis = torch.tensor([8, 7, 6, 8], dtype=torch.int32)
+    top_k = 3
+    base_slab = torch.tensor(rows, dtype=torch.float32)
+    pad_tail = torch.full((len(rows), 11), 9999.0, dtype=torch.float32)
+    padded_slab = torch.cat([base_slab, pad_tail], dim=1)
+
+    out_base = torch.empty((len(rows), top_k), dtype=torch.int32)
+    out_pad = torch.empty((len(rows), top_k), dtype=torch.int32)
+    _deterministic_topk_torch_fallback(base_slab, n_vis, out_base, 0, len(rows), top_k)
+    _deterministic_topk_torch_fallback(padded_slab, n_vis, out_pad, 0, len(rows), top_k)
+
+    expected = [_py_oracle(r, int(nv), top_k) for r, nv in zip(rows, n_vis.tolist())]
+    assert out_base.tolist() == expected
+    assert out_pad.tolist() == expected
+
+    # 3. R2-P2-4: Docstring accurately documents the omitted max_seqlen_k packed-doc host sync.
+    doc = glm5_indexer_scores_and_topk_contiguous.__doc__ or ""
+    assert "glm5_max_seqlen_k_missing_sync" in doc
+    assert "max().item()" in doc
 

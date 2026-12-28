@@ -25,14 +25,14 @@ import triton
 import triton.language as tl
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["M"])
 def l2norm_fwd_kernel2(
     X, Y, eps, M, N: tl.constexpr, BD: tl.constexpr, MBLOCK: tl.constexpr
 ):
-    xoffset = tl.program_id(0) * MBLOCK
-    row_idx = xoffset + tl.arange(0, MBLOCK)[:, None]
+    xoffset = tl.program_id(0).to(tl.int64) * MBLOCK
+    row_idx = xoffset + tl.arange(0, MBLOCK).to(tl.int64)[:, None]
     xmask = row_idx < M
-    rindex = tl.arange(0, BD)[None, :]
+    rindex = tl.arange(0, BD).to(tl.int64)[None, :]
     cmask = rindex < N
     mask = xmask & cmask
     xs = tl.load(X + (rindex + N * row_idx), mask, other=0.0).to(tl.float32)

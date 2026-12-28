@@ -1,10 +1,10 @@
 # Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
 # SPDX-License-Identifier: MIT
 
-"""Zero-upgrade vLLM 0.32.0 runtime bridge for ``Qwen4MoeForConditionalGeneration``.
+"""Zero-upgrade vLLM 0.35.0 runtime bridge for ``Qwen4MoeForConditionalGeneration``.
 
 Mirrors upstream vLLM PR #71659 (``[Model] Add Qwen4 MoE``) at runtime so pinned
-``vllm==0.32.0`` loads ``Qwen/Qwen4-35B-A3B`` via ``vllm.models.qwen4_exp`` with
+``vllm==0.35.0`` loads ``Qwen/Qwen4-35B-A3B`` via ``vllm.models.qwen4_exp`` with
 zero edits to site-packages or ``provenance/sources.toml``.
 """
 
@@ -35,7 +35,9 @@ def install_vllm_qwen4_moe_bridge() -> bool:
             return False
         raise
 
-    # 1. ModelRegistry: map Qwen4Moe* -> vllm.models.qwen4_exp:Qwen4Exp*
+    # 1. ModelRegistry: map Qwen4Moe* -> vllm.models.qwen4_exp:Qwen4Exp* only when
+    # absent (avoids colliding with future vLLM releases that register Qwen4Moe* natively).
+    supported_archs = set(ModelRegistry.get_supported_archs())
     for arch, target in (
         (
             "Qwen4MoeForConditionalGeneration",
@@ -46,7 +48,8 @@ def install_vllm_qwen4_moe_bridge() -> bool:
             "vllm.models.qwen4_exp:Qwen4ExpForCausalLM",
         ),
     ):
-        ModelRegistry.register_model(arch, target)
+        if arch not in supported_archs:
+            ModelRegistry.register_model(arch, target)
 
     # 2. MODELS_CONFIG_MAP (mirrors upstream PR #71659)
     models_cfg_map = getattr(vllm_models_config, "MODELS_CONFIG_MAP", None)

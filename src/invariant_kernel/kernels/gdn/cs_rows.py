@@ -15,17 +15,18 @@ import triton
 import triton.language as tl
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["n", "map_n"])
 def _cs_rows_kernel(
     slots_ptr,
     map_ptr,
     rows_ptr,
     rows32_ptr,
-    n,
-    map_n,
+    n: tl.int64,
+    map_n: tl.int64,
     BLK: tl.constexpr,
 ):
-    offs = tl.program_id(0) * BLK + tl.arange(0, BLK)
+    tl.device_assert(map_n > 0, "cs_rows: map_n must be positive")
+    offs = tl.program_id(0).to(tl.int64) * BLK + tl.arange(0, BLK).to(tl.int64)
     m = offs < n
     s = tl.load(slots_ptr + offs, mask=m, other=0).to(tl.int64)
     # Matches ``slots.long().clamp_(0, map_n - 1)``; for lo <= hi the min/max order is irrelevant.
@@ -39,15 +40,25 @@ def cs_resolve_rows(slots: torch.Tensor, slot2row: torch.Tensor):
     """``(rows_int64, rows_int32)`` for a decode batch's engine slot ids, in one launch.
 
     Equivalent to ``slot2row[slots.long().clamp_(0, slot2row.numel() - 1)]`` plus its int32 cast.
-    Returns ``None`` for unexpected shapes/dtypes so the caller falls back to the ATen chain.
+    Returns ``None`` for unexpected/non-contiguous layouts so the caller falls back to the ATen
+    chain; raises ``ValueError`` if ``slot2row`` is empty while ``slots`` is non-empty.
     """
     if slots.dim() != 1 or slot2row.dim() != 1 or slot2row.dtype != torch.int64:
         return None
     n = slots.numel()
+    map_n = slot2row.numel()
+    if n > 0 and map_n == 0:
+        raise ValueError(
+            "cs_resolve_rows requires a non-empty slot2row map when slots is non-empty"
+        )
+    if not slots.is_contiguous() or not slot2row.is_contiguous():
+        return None
     if n == 0:
         # Avoid handing Triton a zero-sized grid at capture time.
         z = torch.empty(0, dtype=torch.int64, device=slot2row.device)
         return z, z.to(torch.int32)
+    if not (slots.is_cuda and slot2row.is_cuda and slots.device == slot2row.device):
+        return None
     rows = torch.empty(n, dtype=torch.int64, device=slot2row.device)
     rows32 = torch.empty(n, dtype=torch.int32, device=slot2row.device)
     blk = min(1024, max(32, triton.next_power_of_2(max(n, 1))))
@@ -57,7 +68,7 @@ def cs_resolve_rows(slots: torch.Tensor, slot2row: torch.Tensor):
         rows,
         rows32,
         n,
-        slot2row.numel(),
+        map_n,
         BLK=blk,
         num_warps=4,
     )

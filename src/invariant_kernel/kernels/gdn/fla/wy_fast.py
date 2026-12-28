@@ -59,27 +59,30 @@ def recompute_w_u_fwd_kernel(
     BV: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
-    i_t, i_bh = tl.program_id(0), tl.program_id(1)
-    i_b, i_h = i_bh // H, i_bh % H
+    i_tb = tl.program_id(0).to(tl.int64)
+    i_h = tl.program_id(1).to(tl.int64)
     if IS_VARLEN:
-        i_n, i_t = (
-            tl.load(chunk_indices + i_t * 2).to(tl.int32),
-            tl.load(chunk_indices + i_t * 2 + 1).to(tl.int32),
-        )
+        i_n = tl.load(chunk_indices + i_tb * 2).to(tl.int64)
+        i_t = tl.load(chunk_indices + i_tb * 2 + 1).to(tl.int64)
         bos, eos = (
             tl.load(cu_seqlens + i_n).to(tl.int64),
             tl.load(cu_seqlens + i_n + 1).to(tl.int64),
         )
         T = (eos - bos).to(tl.int32)
     else:
-        bos = i_b.to(tl.int64) * T
-        eos = bos + T
+        T_i64 = T + tl.zeros((), dtype=tl.int64)
+        nt_b = tl.cdiv(T_i64, BT)
+        i_b = i_tb // nt_b
+        i_t = i_tb % nt_b
+        bos = i_b * T_i64
+        eos = bos + T_i64
+    t_off = i_t * BT
     p_beta = tl.make_block_ptr(
-        beta + bos * H + i_h, (T,), (H,), (i_t * BT,), (BT,), (0,)
+        beta + bos * H + i_h, (T,), (H,), (t_off,), (BT,), (0,)
     )
-    p_g = tl.make_block_ptr(g + (bos * H + i_h), (T,), (H,), (i_t * BT,), (BT,), (0,))
+    p_g = tl.make_block_ptr(g + (bos * H + i_h), (T,), (H,), (t_off,), (BT,), (0,))
     p_A = tl.make_block_ptr(
-        A + (bos * H + i_h) * BT, (T, BT), (H * BT, 1), (i_t * BT, 0), (BT, BT), (1, 0)
+        A + (bos * H + i_h) * BT, (T, BT), (H * BT, 1), (t_off, 0), (BT, BT), (1, 0)
     )
     b_beta = tl.load(p_beta, boundary_check=(0,))
     b_A = tl.load(p_A, boundary_check=(0, 1))
@@ -90,7 +93,7 @@ def recompute_w_u_fwd_kernel(
             v + (bos * H + i_h) * V,
             (T, V),
             (H * V, 1),
-            (i_t * BT, i_v * BV),
+            (t_off, i_v * BV),
             (BT, BV),
             (1, 0),
         )
@@ -98,7 +101,7 @@ def recompute_w_u_fwd_kernel(
             u + (bos * H + i_h) * V,
             (T, V),
             (H * V, 1),
-            (i_t * BT, i_v * BV),
+            (t_off, i_v * BV),
             (BT, BV),
             (1, 0),
         )
@@ -112,7 +115,7 @@ def recompute_w_u_fwd_kernel(
             k + (bos * Hg + i_h // (H // Hg)) * K,
             (T, K),
             (Hg * K, 1),
-            (i_t * BT, i_k * BK),
+            (t_off, i_k * BK),
             (BT, BK),
             (1, 0),
         )
@@ -120,7 +123,7 @@ def recompute_w_u_fwd_kernel(
             w + (bos * H + i_h) * K,
             (T, K),
             (H * K, 1),
-            (i_t * BT, i_k * BK),
+            (t_off, i_k * BK),
             (BT, BK),
             (1, 0),
         )
@@ -140,6 +143,10 @@ def recompute_w_u_fwd(
     chunk_indices: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     B, T, Hg, K, V = *k.shape, v.shape[-1]
+    if cu_seqlens is not None and B != 1:
+        raise ValueError(
+            f"recompute_w_u_fwd requires batch size 1 when cu_seqlens is provided, got {B}"
+        )
     H = v.shape[-2]
     BT = A.shape[-1]
 
@@ -150,7 +157,7 @@ def recompute_w_u_fwd(
     BV = 64
     u = torch.empty_like(v)
     w = k.new_empty(B, T, H, K)
-    recompute_w_u_fwd_kernel[(NT, B * H)](
+    recompute_w_u_fwd_kernel[(NT * B, H)](
         k=k,
         v=v,
         beta=beta,

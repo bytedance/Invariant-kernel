@@ -6,7 +6,7 @@
 Retains vLLM's checkpoint-native merged down/injection Parameter, replicated TP
 placement, grouped RMSNorm custom op, and S10/SM100 Linear dispatch. On SM100
 (B200), fused PDL combine+norm, SiLU, and gate-mix kernels execute
-unconditionally without environment-variable switches (docs/implementation/knobs.md).
+unconditionally without environment-variable switches (Decision 0011).
 """
 
 from __future__ import annotations
@@ -20,23 +20,31 @@ import torch
 import torch.nn.functional as F
 
 
-_SUPPORTED_VLLM_VERSIONS = {"0.32.0"}
+_SUPPORTED_VLLM_VERSIONS = {"0.28.1rc1.dev132+ge126687a9", "0.29.0", "0.32.0", "0.35.0rc1", "0.35.0"}
 _EXPECTED_HYPERCONNECTION_SHA256 = (
     "3cf42672bbf21b97a070fc8901ddb4eacfa66db4e05913187e5431f9ee905601"
+)
+_V35_HYPERCONNECTION_SHA256 = (
+    "7ec1ba499fc11eaceb630ea2edbf04fb0ba8ea9152c699b31355dd18d29b9ee7"
 )
 _EXPECTED_HYPERCONNECTION_SHA256S = frozenset(
     {
         "6457124bb3710630bae671848c50864b1d0fc9217135bcec955659e0a0e38f28",
         _EXPECTED_HYPERCONNECTION_SHA256,
+        _V35_HYPERCONNECTION_SHA256,
     }
 )
 _EXPECTED_HC_OPS_SHA256 = (
     "f4af1d4bf4564c6ce18b59f5aa3bc6e4c07a8e785a671de26ff4a92f62927813"
 )
+_V35_HC_OPS_SHA256 = (
+    "de73d0404cf7d9a4342bf5241a148037bbf7b6bcacb27ff2741c16f9d178e0c3"
+)
 _EXPECTED_HC_OPS_SHA256S = frozenset(
     {
         "1de6e4780d25aecbaf3e36394cef4ac8d58375c708cc41891be36577341393fc",
         _EXPECTED_HC_OPS_SHA256,
+        _V35_HC_OPS_SHA256,
     }
 )
 _PROVIDER = "qwen38_gr_cute_s10_inductor_eager_numerics_v1"
@@ -157,6 +165,42 @@ def _qwen38_gr_gate_pdl_fake(
     return normalized.new_empty((normalized.shape[0], normalized.shape[-1] // _HC_COUNT))
 
 
+@torch.library.custom_op(
+    "invariant_kernel::qwen38_gr_grouped_gemma_rmsnorm", mutates_args=()
+)
+def qwen38_gr_grouped_gemma_rmsnorm(
+    hidden_states: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    hc_count: int,
+) -> torch.Tensor:
+    """Opaque wrapper around vLLM's ``grouped_gemma_rmsnorm`` Triton kernel.
+
+    Prevents TorchDynamo from tracing into ``vllm>=0.35`` ``hc.py::grouped_gemma_rmsnorm``,
+    which calls ``@functools.lru_cache``-wrapped ``current_platform.is_arch_support_pdl()``
+    (fatal ``gb0177`` graph break under ``VLLM_COMPILE mode=3``), while preserving exact
+    0-ULP kernel dispatch.
+    """
+    from vllm.models.qwen4_exp.nvidia.ops.hc import grouped_gemma_rmsnorm
+
+    if hidden_states.stride(-1) != 1:
+        hidden_states = hidden_states.contiguous()
+    if not weight.is_contiguous():
+        weight = weight.contiguous()
+    return grouped_gemma_rmsnorm(hidden_states, weight, eps, hc_count)
+
+
+@qwen38_gr_grouped_gemma_rmsnorm.register_fake
+def _qwen38_gr_grouped_gemma_rmsnorm_fake(
+    hidden_states: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    hc_count: int,
+) -> torch.Tensor:
+    del weight, eps, hc_count
+    return torch.empty_like(hidden_states, memory_format=torch.contiguous_format)
+
+
 def _sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:
@@ -165,11 +209,19 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _module_lowrank(module: Any) -> int:
+    """Resolve GatedResidual low-rank width across vLLM <=0.32 (`lora_rank`) and >=0.35 (`hc_lowrank`)."""
+    rank = getattr(module, "hc_lowrank", None)
+    if rank is None:
+        rank = module.lora_rank
+    return int(rank)
+
+
 def _validate_instance(module: Any, hidden_states: torch.Tensor) -> tuple[int, int, int]:
     observed = (
         int(module.hc_count),
         int(module.hidden_size),
-        int(module.lora_rank),
+        _module_lowrank(module),
     )
     if observed not in _ALLOWED_GR_GEOMETRIES:
         raise RuntimeError(
@@ -253,7 +305,7 @@ def _project_gate(module: Any, normalized: torch.Tensor):
     )
 
     if module.use_combine:
-        split_sizes = [module.lora_rank, module.hc_count, module.pad_size]
+        split_sizes = [_module_lowrank(module), module.hc_count, module.pad_size]
         projected = qwen38_gr_linear_forward(
             normalized, module.input_mix_weight_down_block_inject.weight
         )
@@ -300,13 +352,11 @@ def _mix(
     hidden_states: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     _validate_instance(self, hidden_states)
-    from vllm.models.qwen4_exp.nvidia.ops.hc import grouped_gemma_rmsnorm
-
-    normalized = grouped_gemma_rmsnorm(
+    normalized = qwen38_gr_grouped_gemma_rmsnorm(
         hidden_states,
         self.hc_norm.weight,
-        self.config.rms_norm_eps,
-        self.hc_count,
+        float(self.config.rms_norm_eps),
+        int(self.hc_count),
     )
     block_input, injection_logits = _project_gate(self, normalized)
     return hidden_states, block_input, injection_logits
@@ -318,8 +368,6 @@ def _combine_and_mix(
     prev_block_output: torch.Tensor,
     prev_injection: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
-    from vllm.models.qwen4_exp.nvidia.ops.hc import grouped_gemma_rmsnorm
-
     on_sm100 = (
         _FUSED_GLUE
         if torch.compiler.is_compiling()
@@ -340,11 +388,11 @@ def _combine_and_mix(
     hidden_states = _combine_from_logits(
         self, hidden_states, prev_block_output, prev_injection
     )
-    normalized = grouped_gemma_rmsnorm(
+    normalized = qwen38_gr_grouped_gemma_rmsnorm(
         hidden_states,
         self.hc_norm.weight,
-        self.config.rms_norm_eps,
-        self.hc_count,
+        float(self.config.rms_norm_eps),
+        int(self.hc_count),
     )
     block_input, injection_logits = _project_gate(self, normalized)
     return hidden_states, block_input, injection_logits

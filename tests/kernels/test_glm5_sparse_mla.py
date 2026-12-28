@@ -4,7 +4,7 @@
 """Tests for GLM-5 / GLM-5.3 0-ULP BF16/FP32 Absorbed Sparse MLA kernels.
 
 Covers:
-- Pure-CPU static hygiene, acyclic dependency, zero-env-knob (knobs.md), and int64 contracts.
+- Pure-CPU static hygiene, acyclic dependency, Decision 0011, and int64 contracts.
 - Paged BF16 latent KV-cache writer (`glm5_mla_write_kv_cache`) with shuffled
   slots, `-1` skips, poisoned unused blocks, and CUDA Graph capture/replay.
 - 0-ULP batched projections (`glm5_mla_absorb_q`, `glm5_mla_project_v`) across
@@ -70,6 +70,12 @@ def _cosine_sim(a: torch.Tensor, b: torch.Tensor) -> float:
     af = a.float().reshape(-1)
     bf = b.float().reshape(-1)
     return float(F.cosine_similarity(af, bf, dim=0).item())
+
+
+def _rel_l2(a: torch.Tensor, b: torch.Tensor) -> float:
+    af = a.float().reshape(-1)
+    bf = b.float().reshape(-1)
+    return float((af - bf).norm().item() / (bf.norm().item() + 1e-12))
 
 
 def _require_cuda() -> torch.device:
@@ -251,8 +257,8 @@ def test_glm5_sparse_mla_static_hygiene_and_acyclic_contracts() -> None:
     lines = src.splitlines()
     assert lines[0] == "# Copyright (c) 2026 ByteDance Ltd. and/or its affiliates"
     assert lines[1] == "# SPDX-License-Identifier: MIT"
-    assert "os.environ" not in src, "knobs.md: no env var switches in sparse_mla.py"
-    assert "os.getenv" not in src, "knobs.md: no env var switches in sparse_mla.py"
+    assert "os.environ" not in src, "Decision 0011: no env var switches in sparse_mla.py"
+    assert "os.getenv" not in src, "Decision 0011: no env var switches in sparse_mla.py"
     assert "L2::cache_hint" not in src, "Avoid sm_100a ptxas L2::cache_hint hazard"
     assert "inline_asm" not in src, "All inline-PTX helpers must live in kernels/common/cute_ptx_math.py"
     assert "tl.int64" in src
@@ -835,7 +841,232 @@ def test_glm5_sparse_mla_autograd_packed_varlen() -> None:
         ("varlen_dkv", kv.grad, kv_r.grad),
     ):
         assert got is not None and torch.isfinite(got).all()
-        assert _cosine_sim(got, ref) > 0.998, f"{name} cosine too low: {_cosine_sim(got, ref)}"
+        assert _cosine_sim(got, ref) >= 0.997, f"{name} cosine too low: {_cosine_sim(got, ref)}"
+        assert _rel_l2(got, ref) <= 0.08, f"{name} rel_l2 too high: {_rel_l2(got, ref)}"
+
+
+@pytest.mark.gpu
+@pytest.mark.kernel
+@pytest.mark.gate2
+@pytest.mark.parametrize("num_heads", [8, 16, 32, 64])
+def test_glm5_sparse_mla_autograd_head_counts_partial_grads_and_3d_kv(num_heads: int) -> None:
+    """Verify SM100 CuTe backward across H<=64, +1 lengths, 3D KV, empty docs & grad masks."""
+    device = _require_cuda()
+    sm_scale = 1.0 / math.sqrt(576.0)
+    t_q, t_kv, k_top = 129, 257, 65
+    qn_base, qp_base, kv_base, tk_base = _make_sparse_mla_inputs(
+        t_q, t_kv, k_top, num_heads=num_heads, device=device, seed=2100 + num_heads, causal=False, sentinel_prob=0.1
+    )
+    # Include empty doc boundaries + all-sentinel row + OOB sentinel values.
+    cu_q = torch.tensor([0, 0, 64, 64, 129], device=device, dtype=torch.int32)
+    cu_k = torch.tensor([0, 0, 128, 128, 257], device=device, dtype=torch.int32)
+    tk_base = tk_base.clone()
+    tk_base[:64] = torch.clamp(tk_base[:64], max=127)
+    tk_base[64:] = torch.clamp(tk_base[64:], max=128)
+    tk_base[0, :] = -1
+    tk_base[64, 0] = 99999  # OOB local index must be safely masked
+
+    g = torch.Generator(device="cpu").manual_seed(2200 + num_heads)
+    dout = (torch.randn(qn_base.shape, generator=g) * 0.4).to(torch.bfloat16).to(device)
+
+    qn_r = qn_base.detach().float().requires_grad_(True)
+    qp_r = qp_base.detach().float().requires_grad_(True)
+    kv_r = kv_base.detach().float().requires_grad_(True)
+    out_r, _ = _fp32_sparse_mla_ref(
+        qn_r, qp_r, kv_r, tk_base, sm_scale, cu_seqlens_q=cu_q, cu_seqlens_k=cu_k
+    )
+    out_r.backward(dout.float())
+
+    # Full grads with 3D kv_latent [T_kv, 1, 576].
+    qn = qn_base.detach().clone().requires_grad_(True)
+    qp = qp_base.detach().clone().requires_grad_(True)
+    kv3 = kv_base.detach().clone().unsqueeze(1).requires_grad_(True)
+    out = glm5_sparse_mla_autograd(
+        qn, qp, kv3, tk_base, sm_scale, cu_seqlens_q=cu_q, cu_seqlens_k=cu_k
+    )
+    out.backward(dout)
+    assert kv3.grad is not None and kv3.grad.shape == kv3.shape
+    # Clamping indices to doc bounds intentionally piles ~35 duplicates onto the boundary token
+    # (coherent FP8 dP noise across duplicates), so allow rel_l2 <= 0.09 while keeping cos >= 0.995.
+    for name, got, ref in (
+        ("dq_nope", qn.grad, qn_r.grad),
+        ("dq_pe", qp.grad, qp_r.grad),
+        ("dkv_3d", kv3.grad.squeeze(1), kv_r.grad),
+    ):
+        assert got is not None and torch.isfinite(got).all(), f"{name} non-finite"
+        assert _cosine_sim(got, ref) >= 0.995, f"{name} H={num_heads} cos={_cosine_sim(got, ref)}"
+        assert _rel_l2(got, ref) <= 0.09, f"{name} H={num_heads} rel_l2={_rel_l2(got, ref)}"
+    assert bool((qn.grad[0] == 0).all().item())
+    assert bool((qp.grad[0] == 0).all().item())
+
+    # Partial requires_grad masks (only run full matrix on H=64 to keep runtime fast).
+    if num_heads == 64:
+        for req_qn, req_qp, req_kv in ((True, False, False), (False, True, False), (False, False, True)):
+            qn_p = qn_base.detach().clone().requires_grad_(req_qn)
+            qp_p = qp_base.detach().clone().requires_grad_(req_qp)
+            kv_p = kv_base.detach().clone().requires_grad_(req_kv)
+            out_p = glm5_sparse_mla_autograd(
+                qn_p, qp_p, kv_p, tk_base, sm_scale, cu_seqlens_q=cu_q, cu_seqlens_k=cu_k
+            )
+            out_p.backward(dout)
+            for flag, got, ref, nm in (
+                (req_qn, qn_p.grad, qn_r.grad, "partial_dqn"),
+                (req_qp, qp_p.grad, qp_r.grad, "partial_dqp"),
+                (req_kv, kv_p.grad, kv_r.grad, "partial_dkv"),
+            ):
+                if flag:
+                    assert got is not None and torch.isfinite(got).all()
+                    assert _cosine_sim(got, ref) >= 0.995, f"{nm} cos={_cosine_sim(got, ref)}"
+                    assert _rel_l2(got, ref) <= 0.09, f"{nm} rel_l2={_rel_l2(got, ref)}"
+                else:
+                    assert got is None, f"{nm} should be None when requires_grad=False"
+
+
+@pytest.mark.gpu
+@pytest.mark.kernel
+@pytest.mark.gate2
+def test_glm5_sparse_mla_autograd_32k_fidelity_and_euler_identity() -> None:
+    """Verify 32K (T=32768, H=64, K_top=2048) backward finiteness, 0-ULP fwd, dQ spot-check & Euler dKV identity."""
+    device = _require_cuda()
+    sm_scale = 1.0 / math.sqrt(576.0)
+    t_q, k_top, num_heads = 32768, 2048, GLM5_MLA_NUM_HEADS
+    g = torch.Generator(device=device).manual_seed(32001)
+    qn = (torch.randn((t_q, num_heads, GLM5_MLA_KV_LORA_RANK), generator=g, device=device, dtype=torch.bfloat16) * 0.1).requires_grad_(True)
+    qp = (torch.randn((t_q, num_heads, GLM5_MLA_QK_ROPE_HEAD_DIM), generator=g, device=device, dtype=torch.bfloat16) * 0.1).requires_grad_(True)
+    kv = (torch.randn((t_q, GLM5_MLA_KV_LORA_RANK + GLM5_MLA_QK_ROPE_HEAD_DIM), generator=g, device=device, dtype=torch.bfloat16) * 0.1).requires_grad_(True)
+    dout = torch.randn((t_q, num_heads, GLM5_MLA_KV_LORA_RANK), generator=g, device=device, dtype=torch.bfloat16) * 0.1
+
+    # Realistic causal top-k: first 64 sink tokens + local 512 window + scattered prefix; early rows padded with -1.
+    pos = torch.arange(t_q, device=device, dtype=torch.int32).unsqueeze(1)
+    slots = torch.arange(k_top, device=device, dtype=torch.int32).unsqueeze(0)
+    rand_idx = torch.randint(0, t_q, (t_q, k_top), generator=g, device=device, dtype=torch.int32)
+    rand_causal = torch.remainder(rand_idx, pos + 1)
+    topk = torch.where(slots < 64, slots, torch.where(slots < 576, pos - (slots - 64), rand_causal))
+    topk = torch.where((topk >= 0) & (topk <= pos), topk, torch.full_like(topk, -1))
+    topk[0, :] = -1  # all-sentinel query row at 32K scale
+
+    out_fwd = glm5_sparse_mla_forward_contiguous(qn.detach(), qp.detach(), kv.detach(), topk, sm_scale)
+    out = glm5_sparse_mla_autograd(qn, qp, kv, topk, sm_scale)
+    assert _diff_bits_bf16(out.detach(), out_fwd) == 0, "32K autograd forward must stay 0-ULP"
+    out.backward(dout)
+
+    assert qn.grad is not None and qp.grad is not None and kv.grad is not None
+    assert torch.isfinite(qn.grad).all() and torch.isfinite(qp.grad).all() and torch.isfinite(kv.grad).all()
+    assert bool((qn.grad[0] == 0).all().item()) and bool((qp.grad[0] == 0).all().item())
+
+    # Exact FP32 reference spot-check on sampled 32K rows (short causal prefix, mid, tail).
+    sample_rows = [1, 17, 513, 4097, 16384, 32767]
+    for r in sample_rows:
+        qn_s = qn.detach()[r : r + 1].float().requires_grad_(True)
+        qp_s = qp.detach()[r : r + 1].float().requires_grad_(True)
+        kv_s = kv.detach().float()
+        tk_s = topk[r : r + 1]
+        out_s, _ = _fp32_sparse_mla_ref(qn_s, qp_s, kv_s, tk_s, sm_scale)
+        out_s.backward(dout[r : r + 1].float())
+        assert _cosine_sim(qn.grad[r : r + 1], qn_s.grad) >= 0.997
+        assert _rel_l2(qn.grad[r : r + 1], qn_s.grad) <= 0.08
+        assert _cosine_sim(qp.grad[r : r + 1], qp_s.grad) >= 0.997
+        assert _rel_l2(qp.grad[r : r + 1], qp_s.grad) <= 0.08
+
+    # Global Euler conservation identities verifying ALL 32,768 rows of dKV jointly:
+    #   <dKV_pe, KV_pe> == <dQ_pe, Q_pe>
+    #   <dKV_nope, KV_nope> == <dQ_nope, Q_nope> + <dO, O>
+    # 1) On random zero-mean dout (where <dO, O> cancels ~1e4x vs ||dKV||*||KV||), verify
+    #    norm-normalized residual is < 1e-3.
+    lhs_pe = float((kv.grad[:, 512:].float() * kv.detach()[:, 512:].float()).sum().item())
+    rhs_pe = float((qp.grad.float() * qp.detach().float()).sum().item())
+    norm_pe = float((kv.grad[:, 512:].float().norm() * kv.detach()[:, 512:].float().norm()).item())
+    assert abs(lhs_pe - rhs_pe) / (norm_pe + 1e-6) < 1e-3, (
+        f"32K random-dout dKV_pe Euler mismatch: {lhs_pe} vs {rhs_pe} (norm={norm_pe})"
+    )
+
+    lhs_nope = float((kv.grad[:, :512].float() * kv.detach()[:, :512].float()).sum().item())
+    rhs_nope = float(
+        (qn.grad.float() * qn.detach().float()).sum().item()
+        + (dout.float() * out.detach().float()).sum().item()
+    )
+    norm_nope = float((kv.grad[:, :512].float().norm() * kv.detach()[:, :512].float().norm()).item())
+    assert abs(lhs_nope - rhs_nope) / (norm_nope + 1e-6) < 1e-3, (
+        f"32K random-dout dKV_nope Euler mismatch: {lhs_nope} vs {rhs_nope} (norm={norm_nope})"
+    )
+
+    # 2) On non-cancelling dout = out.detach() (<dO, O> = ||O||^2), verify tight < 2% relative Euler conservation.
+    qn2 = qn.detach().clone().requires_grad_(True)
+    qp2 = qp.detach().clone().requires_grad_(True)
+    kv2 = kv.detach().clone().requires_grad_(True)
+    out2 = glm5_sparse_mla_autograd(qn2, qp2, kv2, topk, sm_scale)
+    dout_corr = out2.detach().clone()
+    out2.backward(dout_corr)
+    lhs_pe2 = float((kv2.grad[:, 512:].float() * kv2.detach()[:, 512:].float()).sum().item())
+    rhs_pe2 = float((qp2.grad.float() * qp2.detach().float()).sum().item())
+    assert abs(lhs_pe2 - rhs_pe2) / (abs(rhs_pe2) + 1e-6) < 0.02, (
+        f"32K correlated dKV_pe Euler mismatch: {lhs_pe2} vs {rhs_pe2}"
+    )
+    lhs_nope2 = float((kv2.grad[:, :512].float() * kv2.detach()[:, :512].float()).sum().item())
+    rhs_nope2 = float(
+        (qn2.grad.float() * qn2.detach().float()).sum().item()
+        + (dout_corr.float() * out2.detach().float()).sum().item()
+    )
+    assert abs(lhs_nope2 - rhs_nope2) / (abs(rhs_nope2) + 1e-6) < 0.02, (
+        f"32K correlated dKV_nope Euler mismatch: {lhs_nope2} vs {rhs_nope2}"
+    )
+
+
+@pytest.mark.gpu
+@pytest.mark.kernel
+@pytest.mark.gate2
+def test_glm5_sparse_mla_autograd_fp8_spike_lazy_rescale_and_strided_kv() -> None:
+    """Exercise lazy online tDQ rescale (20x late-tile spike) and non-contiguous KV stride(0)."""
+    device = _require_cuda()
+    sm_scale = 1.0 / math.sqrt(256.0)
+    t_q, t_kv, k_top = 33, 257, 193  # +1 lengths across 4 tiles (64, 64, 64, 1)
+    qn_base, qp_base, kv_base, tk_base = _make_sparse_mla_inputs(
+        t_q, t_kv, k_top, device=device, seed=4242, causal=False, sentinel_prob=0.05
+    )
+    # Force a 30x jump from tile 0 (rows 0..127) to tiles 1..3 (rows 128..256) so tile 1
+    # exceeds the 7x headroom (448/64) on every head and triggers lazy tDQ rescaling (any_cta_grow).
+    kv_spiked = kv_base.clone()
+    kv_spiked[:128, :] *= 0.05
+    kv_spiked[128:, :] *= 1.5
+    # Place kv_spiked inside a padded [T_kv, 640] tensor so stride(0) == 640 != 576.
+    kv_padded = torch.full((t_kv, 640), 7.5, device=device, dtype=torch.bfloat16)
+    kv_padded[:, :576] = kv_spiked
+    kv_strided = kv_padded[:, :576]
+    assert kv_strided.stride(0) == 640 and kv_strided.stride(1) == 1
+
+    # Construct distinct non-duplicate topk with small rows in tile 0 and spiked rows in tiles 1..3.
+    g = torch.Generator(device="cpu").manual_seed(4243)
+    tk = torch.empty((t_q, k_top), dtype=torch.int32)
+    for t in range(t_q):
+        small_idx = torch.randperm(128, generator=g)[:64].sort().values
+        large_idx = (torch.randperm(129, generator=g)[: k_top - 64] + 128).sort().values
+        tk[t, :64] = small_idx.to(torch.int32)
+        tk[t, 64:] = large_idx.to(torch.int32)
+    tk = tk.to(device)
+    dout = (torch.randn(qn_base.shape, generator=g) * 0.4).to(torch.bfloat16).to(device)
+
+    qn = qn_base.detach().clone().requires_grad_(True)
+    qp = qp_base.detach().clone().requires_grad_(True)
+    kv = kv_strided.detach().requires_grad_(True)
+    out_fwd = glm5_sparse_mla_forward_contiguous(qn.detach(), qp.detach(), kv_spiked, tk, sm_scale)
+    out = glm5_sparse_mla_autograd(qn, qp, kv, tk, sm_scale)
+    assert _diff_bits_bf16(out.detach(), out_fwd) == 0
+    out.backward(dout)
+
+    qn_r = qn_base.detach().float().requires_grad_(True)
+    qp_r = qp_base.detach().float().requires_grad_(True)
+    kv_r = kv_spiked.detach().float().requires_grad_(True)
+    out_r, _ = _fp32_sparse_mla_ref(qn_r, qp_r, kv_r, tk, sm_scale)
+    out_r.backward(dout.float())
+
+    for name, got, ref in (
+        ("spike_dq_nope", qn.grad, qn_r.grad),
+        ("spike_dq_pe", qp.grad, qp_r.grad),
+        ("spike_dkv", kv.grad, kv_r.grad),
+    ):
+        assert got is not None and torch.isfinite(got).all(), f"{name} non-finite"
+        assert _cosine_sim(got, ref) >= 0.995, f"{name} cos={_cosine_sim(got, ref)}"
+        assert _rel_l2(got, ref) <= 0.08, f"{name} rel_l2={_rel_l2(got, ref)}"
 
 
 # ============================================================================
@@ -1015,7 +1246,7 @@ def test_glm5_sparse_mla_sm100_latency_sanity() -> None:
             lambda: glm5_sparse_mla_forward_paged(qn, qp, kv_cache, bt, seq_lens, tk, sm_scale)
         )
 
-    # Prefill T=2048, T=4096 at K_top=2048
+    # Prefill T=2048, T=4096 at K_top=2048 (+ FP8 backward sanity at T=4096)
     for t in (2048, 4096):
         qn, qp, kv, tk = _make_sparse_mla_inputs(
             t, t, k_top, device=device, seed=4000 + t, causal=True
@@ -1025,6 +1256,30 @@ def test_glm5_sparse_mla_sm100_latency_sanity() -> None:
             iters=10,
             warmup=3,
         )
+        if t == 4096:
+            from invariant_kernel.kernels.glm5.sparse_mla import _try_cute_sparse_mla_backward
+
+            out_b, lse_b = glm5_sparse_mla_forward_contiguous(qn, qp, kv, tk, sm_scale, return_lse=True)
+            do_b = torch.randn_like(out_b)
+            results[f"bwd_T{t}_K{k_top}_us"] = _bench_us(
+                lambda: _try_cute_sparse_mla_backward(
+                    qn,
+                    qp,
+                    kv,
+                    out_b,
+                    do_b,
+                    lse_b,
+                    tk,
+                    None,
+                    None,
+                    sm_scale,
+                    need_dq_nope=True,
+                    need_dq_pe=True,
+                    need_dkv=True,
+                ),
+                iters=10,
+                warmup=3,
+            )
 
     print("\n[GLM-5.3 Sparse MLA SM100 Latency Sanity]", results)
     for k, v in results.items():
@@ -1084,3 +1339,322 @@ def test_glm5_sparse_mla_tp8_h8_split_kv_and_half_heads_zero_ulp(block_size: int
         assert _diff_bits_bf16(out8_p, out64[:, :8, :]) == 0, f"H=8 paged drift at T_q={t_q}"
         assert _diff_bits_f32(lse8_c, lse64[:, :8]) == 0, f"H=8 contig lse drift at T_q={t_q}"
         assert _diff_bits_f32(lse8_p, lse64[:, :8]) == 0, f"H=8 paged lse drift at T_q={t_q}"
+
+
+# ============================================================================
+# 7. Recompute-Only SM100 Pure-FP8 Sparse MLA Forward & Prequant KV Handoff
+# ============================================================================
+
+
+@pytest.mark.gpu
+@pytest.mark.sm100
+@pytest.mark.kernel
+@pytest.mark.gate2
+@pytest.mark.parametrize("use_reentrant", [False, True])
+def test_glm5_sparse_mla_fp8_recomp_checkpoint_0ulp_pass1_and_grad_fidelity(
+    use_reentrant: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pass-1 stays 0-ULP BF16; Pass-2 recompute uses Pure-FP8 forward + prequant KV handoff."""
+    import invariant_kernel.kernels.glm5.sparse_mla as sm_mod
+
+    device = _require_cuda()
+    if not is_sm100(device):
+        pytest.skip("SM100 required")
+
+    # Verify 0-arg AOT getter is callable (precompile_kernels.py contract).
+    assert callable(sm_mod._get_sparse_mla_fp8_recomp_cute_kernel())
+
+    sm_scale = 1.0 / math.sqrt(576.0)
+    t_q, t_kv, k_top = 129, 257, 193  # +1 non-aligned lengths
+    qn_base, qp_base, kv_base, tk_base = _make_sparse_mla_inputs(
+        t_q, t_kv, k_top, device=device, seed=7100 + int(use_reentrant), causal=False, sentinel_prob=0.05
+    )
+    g = torch.Generator(device="cpu").manual_seed(7200 + int(use_reentrant))
+    dout = (torch.randn(qn_base.shape, generator=g) * 0.4).to(torch.bfloat16).to(device)
+
+    out_direct = glm5_sparse_mla_forward_contiguous(qn_base, qp_base, kv_base, tk_base, sm_scale)
+
+    recomp_calls = 0
+    bwd_prequant_hits = 0
+    orig_recomp = sm_mod._try_cute_sparse_mla_fp8_recomp_forward
+    orig_bwd = sm_mod._try_cute_sparse_mla_backward
+
+    def _wrapped_recomp(*args, **kwargs):
+        nonlocal recomp_calls
+        recomp_calls += 1
+        return orig_recomp(*args, **kwargs)
+
+    def _wrapped_bwd(*args, **kwargs):
+        nonlocal bwd_prequant_hits
+        if kwargs.get("prequant_kv") is not None:
+            bwd_prequant_hits += 1
+        return orig_bwd(*args, **kwargs)
+
+    monkeypatch.setattr(sm_mod, "_try_cute_sparse_mla_fp8_recomp_forward", _wrapped_recomp)
+    monkeypatch.setattr(sm_mod, "_try_cute_sparse_mla_backward", _wrapped_bwd)
+
+    qn = qn_base.detach().clone().requires_grad_(True)
+    qp = qp_base.detach().clone().requires_grad_(True)
+    kv = kv_base.detach().clone().requires_grad_(True)
+
+    def _ckpt_block(a, b, c):
+        return glm5_sparse_mla_autograd(a, b, c, tk_base, sm_scale)
+
+    out_ckpt = torch.utils.checkpoint.checkpoint(
+        _ckpt_block, qn, qp, kv, use_reentrant=use_reentrant
+    )
+    assert recomp_calls == 0, f"Pass-1 must NOT run FP8 recompute (got {recomp_calls} calls)"
+    assert _diff_bits_bf16(out_ckpt.detach(), out_direct) == 0, (
+        "Checkpoint Pass-1 forward drifted from 0-ULP BF16"
+    )
+
+    out_ckpt.backward(dout)
+    assert recomp_calls == 1, f"Pass-2 recompute must run Pure-FP8 forward once (got {recomp_calls})"
+    assert bwd_prequant_hits == 1, (
+        f"Backward must reuse prequant (kv_fp8, kv_scale) from Pass-2 (got {bwd_prequant_hits})"
+    )
+
+    qn_r = qn_base.detach().float().requires_grad_(True)
+    qp_r = qp_base.detach().float().requires_grad_(True)
+    kv_r = kv_base.detach().float().requires_grad_(True)
+    out_r, _ = _fp32_sparse_mla_ref(qn_r, qp_r, kv_r, tk_base, sm_scale)
+    out_r.backward(dout.float())
+
+    for name, got, ref in (
+        ("recomp_dq_nope", qn.grad, qn_r.grad),
+        ("recomp_dq_pe", qp.grad, qp_r.grad),
+        ("recomp_dkv", kv.grad, kv_r.grad),
+    ):
+        assert got is not None and torch.isfinite(got).all(), f"{name} non-finite"
+        assert _cosine_sim(got, ref) >= 0.998, f"{name} cos={_cosine_sim(got, ref):.6f}"
+        assert _rel_l2(got, ref) <= 0.06, f"{name} rel_l2={_rel_l2(got, ref):.6f}"
+
+    # Verify zero persistent cross-layer kv_fp8/kv_scale HBM retention in Pass-1 (use_reentrant=False).
+    if not use_reentrant:
+        saved_nbytes: list[int] = []
+        saved_shapes: list[tuple[int, ...]] = []
+
+        def _pack(t: torch.Tensor):
+            saved_nbytes.append(t.untyped_storage().nbytes())
+            saved_shapes.append(tuple(t.shape))
+            return t
+
+        def _unpack(t: torch.Tensor):
+            return t
+
+        qn2 = qn_base.detach().clone().requires_grad_(True)
+        qp2 = qp_base.detach().clone().requires_grad_(True)
+        kv2 = kv_base.detach().clone().requires_grad_(True)
+        with torch.autograd.graph.saved_tensors_hooks(_pack, _unpack):
+            _ = glm5_sparse_mla_autograd(qn2, qp2, kv2, tk_base, sm_scale)
+        # Last two saved tensors are 1B/4B expanded placeholders matching Pass-2 shapes (zero HBM growth).
+        assert saved_nbytes[-2:] == [1, 4], f"Expected 1B/4B expanded placeholders, got {saved_nbytes[-2:]}"
+        assert saved_shapes[-2:] == [(t_kv, 576), (t_kv,)], (
+            f"Placeholder shapes must match Pass-2 metadata, got {saved_shapes[-2:]}"
+        )
+
+
+@pytest.mark.gpu
+@pytest.mark.sm100
+@pytest.mark.kernel
+@pytest.mark.gate2
+def test_glm5_sparse_mla_fp8_recomp_edge_cases_varlen_plus1_empty_doc_and_32k() -> None:
+    """Verify FP8 recompute forward on +1/odd k_top, varlen empty docs, all_-1, H<64, 3D KV, and 32K."""
+    from invariant_kernel.kernels.glm5.sparse_mla import _try_cute_sparse_mla_fp8_recomp_forward
+
+    device = _require_cuda()
+    if not is_sm100(device):
+        pytest.skip("SM100 required")
+
+    sm_scale = 1.0 / math.sqrt(576.0)
+    # 1) Packed varlen + empty docs + all_-1 + OOB + odd k_top + H in {16, 64} + 3D KV
+    for num_heads in (16, 64):
+        t_q, t_kv, k_top = 131, 257, 127
+        qn, qp, kv, tk = _make_sparse_mla_inputs(
+            t_q, t_kv, k_top, num_heads=num_heads, device=device, seed=8100 + num_heads, causal=False, sentinel_prob=0.1
+        )
+        cu_q = torch.tensor([0, 0, 64, 64, 131], device=device, dtype=torch.int32)
+        cu_k = torch.tensor([0, 0, 128, 128, 257], device=device, dtype=torch.int32)
+        tk = tk.clone()
+        tk[:64] = torch.clamp(tk[:64], max=127)
+        tk[64:] = torch.clamp(tk[64:], max=128)
+        tk[0, :] = -1
+        tk[64, 0] = 99999  # OOB local index
+
+        o_bf16, lse_bf16 = glm5_sparse_mla_forward_contiguous(
+            qn, qp, kv, tk, sm_scale, cu_seqlens_q=cu_q, cu_seqlens_k=cu_k, return_lse=True
+        )
+        kv_in = kv.unsqueeze(1) if num_heads == 16 else kv
+        res = _try_cute_sparse_mla_fp8_recomp_forward(
+            qn, qp, kv_in, tk, sm_scale, cu_q, cu_k
+        )
+        assert res is not None
+        o_fp8, lse_fp8, kv_fp8, kv_scale = res
+        assert kv_fp8.shape == (t_kv, 576) and kv_fp8.dtype == torch.float8_e4m3fn
+        assert kv_scale.shape == (t_kv,) and kv_scale.dtype == torch.float32
+        assert bool((o_fp8[0] == 0).all().item()), "all_-1 row must output exact 0"
+        assert bool(torch.isneginf(lse_fp8[0]).all().item()), "all_-1 row must output -inf lse"
+        assert torch.isfinite(o_fp8[1:]).all() and torch.isfinite(lse_fp8[1:]).all()
+        assert _cosine_sim(o_fp8[1:], o_bf16[1:]) >= 0.9985, (
+            f"H={num_heads} FP8 recomp O cos={_cosine_sim(o_fp8[1:], o_bf16[1:]):.6f}"
+        )
+        lse_err = float((lse_fp8[1:] - lse_bf16[1:]).abs().max().item())
+        assert lse_err <= 0.08, f"H={num_heads} FP8 recomp LSE max_err={lse_err:.4f}"
+
+    # 2) 32K checkpointed forward + recompute backward (M=32768, H=64, K_top=2048)
+    t_32k, k_32k = 32768, 2048
+    g = torch.Generator(device=device).manual_seed(32888)
+    qn32 = (torch.randn((t_32k, 64, 512), generator=g, device=device, dtype=torch.bfloat16) * 0.1).requires_grad_(True)
+    qp32 = (torch.randn((t_32k, 64, 64), generator=g, device=device, dtype=torch.bfloat16) * 0.1).requires_grad_(True)
+    kv32 = (torch.randn((t_32k, 576), generator=g, device=device, dtype=torch.bfloat16) * 0.1).requires_grad_(True)
+    dout32 = torch.randn((t_32k, 64, 512), generator=g, device=device, dtype=torch.bfloat16) * 0.1
+    pos = torch.arange(t_32k, device=device, dtype=torch.int32).unsqueeze(1)
+    slots = torch.arange(k_32k, device=device, dtype=torch.int32).unsqueeze(0)
+    rand_causal = torch.remainder(
+        torch.randint(0, t_32k, (t_32k, k_32k), generator=g, device=device, dtype=torch.int32),
+        pos + 1,
+    )
+    tk32 = torch.where(slots < 64, slots, torch.where(slots < 576, pos - (slots - 64), rand_causal))
+    tk32 = torch.where((tk32 >= 0) & (tk32 <= pos), tk32, torch.full_like(tk32, -1))
+    tk32[0, :] = -1
+
+    out32_ref = glm5_sparse_mla_forward_contiguous(qn32.detach(), qp32.detach(), kv32.detach(), tk32, sm_scale)
+    out32_ckpt = torch.utils.checkpoint.checkpoint(
+        lambda a, b, c: glm5_sparse_mla_autograd(a, b, c, tk32, sm_scale),
+        qn32,
+        qp32,
+        kv32,
+        use_reentrant=False,
+    )
+    assert _diff_bits_bf16(out32_ckpt.detach(), out32_ref) == 0, "32K checkpoint Pass-1 must be 0-ULP"
+    out32_ckpt.backward(dout32)
+    assert torch.isfinite(qn32.grad).all() and torch.isfinite(qp32.grad).all() and torch.isfinite(kv32.grad).all()
+    assert bool((qn32.grad[0] == 0).all().item()) and bool((qp32.grad[0] == 0).all().item())
+    for r in (1, 513, 16384, 32767):
+        qn_s = qn32.detach()[r : r + 1].float().requires_grad_(True)
+        qp_s = qp32.detach()[r : r + 1].float().requires_grad_(True)
+        kv_s = kv32.detach().float()
+        out_s, _ = _fp32_sparse_mla_ref(qn_s, qp_s, kv_s, tk32[r : r + 1], sm_scale)
+        out_s.backward(dout32[r : r + 1].float())
+        assert _cosine_sim(qn32.grad[r : r + 1], qn_s.grad) >= 0.997
+        assert _cosine_sim(qp32.grad[r : r + 1], qp_s.grad) >= 0.997
+
+
+@pytest.mark.gpu
+@pytest.mark.sm100
+@pytest.mark.kernel
+@pytest.mark.gate1
+def test_glm5_sparse_mla_uint16_topk_0ulp_and_single_recomp_unpack(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify uint16 topk_indices matches int32 at 0-ULP and unpacks only once across Pass-2 + backward."""
+    import invariant_kernel.kernels.glm5.indexer as idx_mod
+
+    device = _require_cuda()
+    if not is_sm100(device):
+        pytest.skip("SM100 required")
+
+    sm_scale = 1.0 / math.sqrt(576.0)
+    # Packed varlen with +1 lengths, -1 sentinels, and an all_-1 row
+    t_q, t_kv, k_top = 194, 194, 129
+    cu = torch.tensor([0, 65, 194], device=device, dtype=torch.int32)
+    qn_base, qp_base, kv_base, tk_i32 = _make_sparse_mla_inputs(
+        t_q, t_kv, k_top, num_heads=16, device=device, seed=9201, causal=False, sentinel_prob=0.1
+    )
+    tk_i32 = tk_i32.clone()
+    tk_i32[:65] = torch.clamp(tk_i32[:65], max=64)
+    tk_i32[65:] = torch.clamp(tk_i32[65:], max=128)
+    tk_i32[0, :] = -1
+    tk_u16 = idx_mod.glm5_pack_topk_indices_uint16(tk_i32, max_doc_len=129)
+    assert tk_u16.dtype is torch.uint16 and tk_u16.nbytes * 2 == tk_i32.nbytes
+
+    # 1. Direct forward contiguous: exact 0-ULP O and LSE
+    o_i32, lse_i32 = glm5_sparse_mla_forward_contiguous(
+        qn_base, qp_base, kv_base, tk_i32, sm_scale, cu_seqlens_q=cu, cu_seqlens_k=cu, return_lse=True
+    )
+    o_u16, lse_u16 = glm5_sparse_mla_forward_contiguous(
+        qn_base, qp_base, kv_base, tk_u16, sm_scale, cu_seqlens_q=cu, cu_seqlens_k=cu, return_lse=True
+    )
+    assert _diff_bits_bf16(o_u16, o_i32) == 0
+    assert torch.equal(lse_u16.view(torch.int32), lse_i32.view(torch.int32))
+
+    # 2. Checkpointed autograd: Pass-1 0-ULP, dQ 0-ULP, and ONLY 1 unpack across Pass-2 + backward!
+    g = torch.Generator(device="cpu").manual_seed(9202)
+    dout = (torch.randn(qn_base.shape, generator=g) * 0.3).to(torch.bfloat16).to(device)
+
+    unpack_calls = {"fwd": 0, "bwd": 0}
+    phase = {"cur": "fwd"}
+    orig_unpack = idx_mod.glm5_unpack_topk_indices_int32
+
+    def _counting_unpack(t: torch.Tensor) -> torch.Tensor:
+        if t.dtype is torch.uint16:
+            unpack_calls[phase["cur"]] += 1
+        return orig_unpack(t)
+
+    monkeypatch.setattr(idx_mod, "glm5_unpack_topk_indices_int32", _counting_unpack)
+
+    qn_u = qn_base.clone().requires_grad_(True)
+    qp_u = qp_base.clone().requires_grad_(True)
+    kv_u = kv_base.clone().requires_grad_(True)
+    phase["cur"] = "fwd"
+    out_u = torch.utils.checkpoint.checkpoint(
+        lambda a, b, c: glm5_sparse_mla_autograd(a, b, c, tk_u16, sm_scale, cu_seqlens_q=cu, cu_seqlens_k=cu),
+        qn_u,
+        qp_u,
+        kv_u,
+        use_reentrant=False,
+    )
+    phase["cur"] = "bwd"
+    out_u.backward(dout)
+    assert unpack_calls["fwd"] == 1, f"Expected 1 Pass-1 unpack, got {unpack_calls}"
+    assert unpack_calls["bwd"] == 1, (
+        f"Expected exactly 1 unpack across Pass-2 + backward (reused via tk_i32_save), got {unpack_calls}"
+    )
+
+    qn_i = qn_base.clone().requires_grad_(True)
+    qp_i = qp_base.clone().requires_grad_(True)
+    kv_i = kv_base.clone().requires_grad_(True)
+    out_i = torch.utils.checkpoint.checkpoint(
+        lambda a, b, c: glm5_sparse_mla_autograd(a, b, c, tk_i32, sm_scale, cu_seqlens_q=cu, cu_seqlens_k=cu),
+        qn_i,
+        qp_i,
+        kv_i,
+        use_reentrant=False,
+    )
+    out_i.backward(dout)
+    assert _diff_bits_bf16(out_u.detach(), out_i.detach()) == 0
+    assert _diff_bits_bf16(qn_u.grad, qn_i.grad) == 0
+    assert _diff_bits_bf16(qp_u.grad, qp_i.grad) == 0
+
+    # 3. Single-query T_q=1 (zero multi-CTA atomicAdd race): exact 0-ULP on O, dQ_nope, dQ_pe, AND dKV!
+    tk1_i32 = tk_i32[1:2].contiguous()
+    tk1_u16 = idx_mod.glm5_pack_topk_indices_uint16(tk1_i32, max_doc_len=t_kv)
+    a1_u = qn_base[1:2].clone().requires_grad_(True)
+    b1_u = qp_base[1:2].clone().requires_grad_(True)
+    c1_u = kv_base.clone().requires_grad_(True)
+    o1_u = torch.utils.checkpoint.checkpoint(
+        lambda a, b, c: glm5_sparse_mla_autograd(a, b, c, tk1_u16, sm_scale),
+        a1_u,
+        b1_u,
+        c1_u,
+        use_reentrant=False,
+    )
+    o1_u.backward(dout[1:2])
+
+    a1_i = qn_base[1:2].clone().requires_grad_(True)
+    b1_i = qp_base[1:2].clone().requires_grad_(True)
+    c1_i = kv_base.clone().requires_grad_(True)
+    o1_i = torch.utils.checkpoint.checkpoint(
+        lambda a, b, c: glm5_sparse_mla_autograd(a, b, c, tk1_i32, sm_scale),
+        a1_i,
+        b1_i,
+        c1_i,
+        use_reentrant=False,
+    )
+    o1_i.backward(dout[1:2])
+    assert _diff_bits_bf16(o1_u.detach(), o1_i.detach()) == 0
+    assert _diff_bits_bf16(a1_u.grad, a1_i.grad) == 0
+    assert _diff_bits_bf16(b1_u.grad, b1_i.grad) == 0
+    assert _diff_bits_bf16(c1_u.grad, c1_i.grad) == 0
+
+

@@ -17,6 +17,10 @@ kernels across Gemma 4, Qwen3.5, Qwen3.8, and GLM-5.3, parameterized by:
 
 from __future__ import annotations
 
+from pathlib import Path
+import threading
+from typing import Any
+
 import torch
 import triton
 import triton.language as tl
@@ -24,6 +28,7 @@ from triton.language.extra import libdevice as _extra_libdevice
 from triton.language.extra.cuda import libdevice
 
 from .arch import sm_count as _arch_sm_count
+from .cute_aot_cache import load_or_compile_cute_aot
 from .rms_norm_cute_bwd import (
     is_sm100_cute_rms_norm_bwd_eligible,
     sm100_cute_rms_norm_backward_narrow,
@@ -31,7 +36,14 @@ from .rms_norm_cute_bwd import (
 )
 
 
-SM100_RMS_NORM_WIDTHS = (256, 512, 2048, 2560, 2816, 6144)
+# Supported SM100 RMSNorm hidden widths (standard ``tl.rsqrt`` / ``1/sqrt`` contract).
+# Width 128 is retained for standard ``D=128`` head-dim RMSNorm consumers; Inkling-2's
+# weightless V-norm (``kernels/inkling2/prologue.py::inkling2_v_rms_norm``) intentionally
+# keeps its own 1-warp non-FTZ ``rsqrt.approx.f32`` + ``tl.div_rn`` + ``enable_fp_fusion=False``
+# kernel to match vLLM ``ops/norm.py`` bit-for-bit across arbitrary power-of-2 ``D``.
+SM100_RMS_NORM_WIDTHS = (128, 256, 512, 1280, 2048, 2560, 2816, 4608, 5120, 6144)
+_CUTE_4608_WIDTH: int = 4608
+_CUTE_4608_COMPILE_LOCK = threading.Lock()
 
 
 def _validate_sm100_rms_norm_width(width: int, *, operation: str) -> None:
@@ -48,7 +60,7 @@ _LIGER_CASTING_MODE_LLAMA: tl.constexpr = tl.constexpr(0)
 _LIGER_CASTING_MODE_GEMMA: tl.constexpr = tl.constexpr(1)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["n_rows"])
 def _int64_block_rms_norm_forward_kernel(
     Y_ptr,
     Y_row_stride,
@@ -120,7 +132,8 @@ def _int64_block_rms_norm_forward_kernel(
 @triton.jit
 def _norm_sum(v, WIDTH: tl.constexpr, B: tl.constexpr, USE_GEMMA_SUM: tl.constexpr):
     if USE_GEMMA_SUM and B == 8192:
-        # Ordered 1024-wide tile reduction inside an 8192-wide block (GLM-5.3 D=6144 -> 6 tiles).
+        # Ordered 1024-wide tile reduction inside an 8192-wide block
+        # (Inkling-2 D=4608 -> 5 tiles; GLM-5.3 D=6144 -> 6 tiles).
         n_tiles: tl.constexpr = (WIDTH + 1023) // 1024
         p = tl.sum(tl.reshape(v, (8, 1024)), 1)
         t = tl.full((1,), 0, tl.float32)
@@ -140,6 +153,20 @@ def _norm_sum(v, WIDTH: tl.constexpr, B: tl.constexpr, USE_GEMMA_SUM: tl.constex
         # inter-tile reduction trees for both num_warps=4 (prefill) and num_warps=8
         # (low-latency decode & large fused-add prefill), preserving 0-ULP P-D-F parity.
         return tl.sum(tl.sum(tl.reshape(v, (8, 256)), 1), 0)
+    elif B == 512:
+        # Explicit (2 tiles x 32 lanes x 8 contiguous elems) reduction matches
+        # _sm100_rms_norm_block_2d_direct bit-for-bit across all (BLOCK_R, num_warps)
+        # schedules and has_weight regimes.
+        p_lanes = tl.sum(tl.reshape(v, (2, 32, 8)), 2)
+        return tl.sum(tl.sum(tl.reshape(p_lanes, (2, 32)), 1), 0)
+    elif B == 256:
+        # Explicit (32 lanes x 8 contiguous elems) reduction matches
+        # _sm100_rms_norm_block_2d_direct bit-for-bit across all (BLOCK_R, num_warps).
+        return tl.sum(tl.sum(tl.reshape(v, (32, 8)), 1), 0)
+    elif B == 128:
+        # Explicit (32 lanes x 4 contiguous elems) reduction matches
+        # _sm100_rms_norm_block_2d_direct (block_r == num_warps) bit-for-bit.
+        return tl.sum(tl.sum(tl.reshape(v, (32, 4)), 1), 0)
     else:
         return tl.sum(v, 0)
 
@@ -335,7 +362,23 @@ def _sm100_rms_norm_block_2d_direct(
                 w2d = tl.load(W + c, eviction_policy="evict_last").to(tl.float32)[None, :]
             else:
                 w2d = tl.load(W + c).to(tl.float32)[None, :]
-    total = tl.sum(v * v, 1)
+    sq = v * v
+    if H == 512:
+        # Explicit (2 tiles x 32 lanes x 8 elems) reduction locks the exact FP32
+        # summation tree across all (BLOCK_R, num_warps, HAS_WEIGHT) schedules and
+        # matches rows == 1 (_norm_sum B=512, num_warps=2) at 0-ULP with zero overhead.
+        total = tl.sum(tl.sum(tl.sum(tl.reshape(sq, (BLOCK_R, 2, 32, 8)), 3), 2), 1)
+    elif H == 256:
+        # Explicit (32 lanes x 8 elems) reduction locks the exact 5-stage warp-butterfly
+        # tree across all (BLOCK_R, num_warps, HAS_WEIGHT) schedules and matches
+        # rows == 1 (_norm_sum B=256, num_warps=1) at 0-ULP with zero overhead.
+        total = tl.sum(tl.sum(tl.reshape(sq, (BLOCK_R, 32, 8)), 2), 1)
+    elif H == 128:
+        # Explicit (32 lanes x 4 elems) paired with block_r == num_warps locks the exact
+        # 5-stage warp-butterfly tree matching rows == 1 (_norm_sum B=128, num_warps=1).
+        total = tl.sum(tl.sum(tl.reshape(sq, (BLOCK_R, 32, 4)), 2), 1)
+    else:
+        total = tl.sum(sq, 1)
     inv = tl.rsqrt(total / H + EPS) if USE_RSQRT else (1.0 / tl.sqrt(total / H + EPS))
     y = v * inv[:, None]
     if HAS_WEIGHT:
@@ -601,6 +644,679 @@ def can_use_int32_offsets(
     return (rows + 16) * row_stride < 0x7FFF_FFFF
 
 
+# ============================================================================
+# SM100 CuTe DSL 5-Slice (4x1024 + 512) H=4608 Forward & Fused-Add Kernels
+# ============================================================================
+#
+# Why a dedicated SM100 CuTe DSL schedule for H=4608:
+# - Triton's B=8192 / num_warps=8 path masks off 3,584/8,192 lanes (43.75% dead
+#   threads/registers) and lowers the 5-iteration `tl.gather` loop in `_norm_sum`
+#   into 11 full-CTA `bar.sync` barriers (only 4 resident CTAs/SM -> 1.36x slower
+#   than `quack_rms` on long prefill L=64K..512K).
+# - H=4608 decomposes into exactly 18 unmasked 256-element warp chunks
+#   (4+4+4+4+2 = 18 = 2 warps * 9 chunks/warp, 100% active lanes, 0 masks).
+# - Warp 0 owns even sub-chunks (0, 2) of slices 0..3 + sub-chunk 0 of slice 4;
+#   Warp 1 owns odd sub-chunks (1, 3) of slices 0..3 + sub-chunk 1 of slice 4.
+#   After 1 single 2-warp barrier exchanging 5 FP32 partial sums, both warps
+#   evaluate the exact bit-for-bit same 4-warp butterfly + 5-slice ordered tree
+#   as `_sm100_rms_norm_resident_fast` (0-ULP identical across all M=1..524288+).
+# - Issuing 9x 16B `cp.async.cg.L2::256B` in 5 slice-aligned commit groups into
+#   9.28 KiB SMEM overlaps slice 0..3 reductions with HBM arrival while holding
+#   registers at 35-36/thread (40 for fused-add; zero spills, ~22 independent
+#   resident CTAs/SM = 44 warps/SM), keeping L1 dedicated to the 9.2 KiB weight
+#   vector and streaming outputs via `st.global.cs.v4.u32` (zero L2 RFO pollution).
+
+
+def _cute_4608_cache() -> dict[tuple[Any, ...], Any]:
+    cache = getattr(_cute_4608_cache, "_store", None)
+    if cache is None:
+        cache = {}
+        _cute_4608_cache._store = cache
+    return cache
+
+
+def _cute_4608_cls_holder() -> list[tuple[type, type] | None]:
+    holder = getattr(_cute_4608_cls_holder, "_holder", None)
+    if holder is None:
+        holder = [None]
+        _cute_4608_cls_holder._holder = holder
+    return holder
+
+
+def _as_base_2d_view_4608(tensor: torch.Tensor) -> torch.Tensor:
+    """Zero-copy (1, 4608) view anchoring the tensor's exact base data_ptr()."""
+    return tensor.as_strided((1, _CUTE_4608_WIDTH), (_CUTE_4608_WIDTH, 1), tensor.storage_offset())
+
+
+def is_sm100_cute_rms_norm_4608_eligible(
+    width: int,
+    x: torch.Tensor,
+    w: torch.Tensor | None,
+    out: torch.Tensor,
+    *,
+    use_rsqrt: bool,
+    use_gemma_sum: bool,
+    heads: int,
+    row_stride: int,
+    token_stride: int,
+) -> bool:
+    """Return True iff inputs satisfy zero-copy 16B-aligned SM100 CuTe H=4608 forward."""
+    if width != _CUTE_4608_WIDTH or not use_rsqrt or not use_gemma_sum:
+        return False
+    if x.dtype is not torch.bfloat16 or out.dtype is not torch.bfloat16:
+        return False
+    if not out.is_contiguous():
+        return False
+    if (x.data_ptr() & 15) != 0 or (out.data_ptr() & 15) != 0:
+        return False
+    if (
+        row_stride < 0
+        or (row_stride & 7) != 0
+        or (heads != 0 and (token_stride < 0 or (token_stride & 7) != 0))
+    ):
+        return False
+    if w is not None:
+        if (
+            not w.is_contiguous()
+            or w.dtype not in (torch.bfloat16, torch.float32)
+            or (w.data_ptr() & 15) != 0
+        ):
+            return False
+    return True
+
+
+def is_sm100_cute_fused_add_rms_norm_4608_eligible(
+    width: int,
+    x: torch.Tensor,
+    r: torch.Tensor,
+    w: torch.Tensor | None,
+    e: torch.Tensor | None,
+    out: torch.Tensor,
+    added: torch.Tensor,
+    *,
+    use_rsqrt: bool,
+    use_gemma_sum: bool,
+    x_rs: int,
+    r_rs: int,
+    e_rs: int,
+) -> bool:
+    """Return True iff inputs satisfy zero-copy 16B-aligned SM100 CuTe H=4608 fused-add forward."""
+    if not is_sm100_cute_rms_norm_4608_eligible(
+        width,
+        x,
+        w,
+        out,
+        use_rsqrt=use_rsqrt,
+        use_gemma_sum=use_gemma_sum,
+        heads=0,
+        row_stride=x_rs,
+        token_stride=0,
+    ):
+        return False
+    if r.dtype is not torch.bfloat16 or added.dtype is not torch.bfloat16:
+        return False
+    if not added.is_contiguous():
+        return False
+    if (r.data_ptr() & 15) != 0 or (added.data_ptr() & 15) != 0 or r_rs < 0 or (r_rs & 7) != 0:
+        return False
+    if e is not None:
+        if e.dtype is not torch.bfloat16 or (e.data_ptr() & 15) != 0 or e_rs < 0 or (e_rs & 7) != 0:
+            return False
+    return True
+
+
+def _build_cute_4608_fwd_classes() -> tuple[type, type]:
+    """Construct SM100 CuTe DSL H=4608 forward & fused-add classes lazily."""
+    import cutlass
+    import cutlass.cute as cute
+    from cutlass.cute.typing import Float32, Int32, Int64, Uint32
+
+    from .cute_ptx_math import (
+        _add_rn,
+        _bf16x2_add_rn,
+        _div_full,
+        _fma_rn,
+        _mul_rn,
+        _pack_bf16x2,
+        _unpack_bf16x2,
+        _warp_sum_f32,
+    )
+    from .cute_ptx_mem import (
+        cp_async_cg_256,
+        cp_async_commit,
+        cp_async_wait_group,
+        ld_global_cs_v4_u32,
+        ld_global_v4_f32,
+        ld_global_v4_u32,
+        ld_shared_f32,
+        ld_shared_v4_u32,
+        st_global_cs_v4_u32,
+        st_shared_f32,
+        st_shared_v4_u32,
+    )
+
+    # 9216 bytes (4608 BF16) for row SMEM + 64 bytes (2 warps x 8 FP32) for reduction exchange.
+    _ROW_SMEM_BYTES = 9216
+    _RED_SMEM_BYTES = 64
+    _TOTAL_SMEM_BYTES = _ROW_SMEM_BYTES + _RED_SMEM_BYTES
+
+    def _chunk_sum_sq(u0, u1, u2, u3):
+        """Bit-exact match to Triton's 8-element f32x2 sum-of-squares leaf tree."""
+        e0, e1 = _unpack_bf16x2(u0)
+        e2, e3 = _unpack_bf16x2(u1)
+        e4, e5 = _unpack_bf16x2(u2)
+        e6, e7 = _unpack_bf16x2(u3)
+        a_ev = _fma_rn(e0, e0, _mul_rn(e2, e2))
+        a_od = _fma_rn(e1, e1, _mul_rn(e3, e3))
+        b_ev = _fma_rn(e4, e4, _mul_rn(e6, e6))
+        b_od = _fma_rn(e5, e5, _mul_rn(e7, e7))
+        return _add_rn(_add_rn(a_ev, b_ev), _add_rn(a_od, b_od))
+
+    @cute.jit
+    def _finish_5slice_inv(sr_base, wid, lane, p0, p1, p2, p3, p4, eps):
+        """Exchange 5 FP32 partials across the 2 warps via 1 barrier and compute exact rsqrt."""
+        if lane == Int32(0):
+            mb = sr_base + Uint32(wid * Int32(32))
+            st_shared_f32(mb, p0)
+            st_shared_f32(mb + Uint32(4), p1)
+            st_shared_f32(mb + Uint32(8), p2)
+            st_shared_f32(mb + Uint32(12), p3)
+            st_shared_f32(mb + Uint32(16), p4)
+        cute.arch.barrier()
+
+        s0 = _add_rn(ld_shared_f32(sr_base + Uint32(0)), ld_shared_f32(sr_base + Uint32(32)))
+        s1 = _add_rn(ld_shared_f32(sr_base + Uint32(4)), ld_shared_f32(sr_base + Uint32(36)))
+        s2 = _add_rn(ld_shared_f32(sr_base + Uint32(8)), ld_shared_f32(sr_base + Uint32(40)))
+        s3 = _add_rn(ld_shared_f32(sr_base + Uint32(12)), ld_shared_f32(sr_base + Uint32(44)))
+        s4 = _add_rn(ld_shared_f32(sr_base + Uint32(16)), ld_shared_f32(sr_base + Uint32(48)))
+        total = _add_rn(_add_rn(_add_rn(_add_rn(s0, s1), s2), s3), s4)
+        return cute.math.rsqrt(_add_rn(_div_full(total, Float32(4608.0)), eps), fastmath=True)
+
+    def _emit_chunk(u0, u1, u2, u3, w_addr, inv, out_addr, has_weight, w_is_fp32, zero_centered):
+        e0, e1 = _unpack_bf16x2(u0)
+        e2, e3 = _unpack_bf16x2(u1)
+        e4, e5 = _unpack_bf16x2(u2)
+        e6, e7 = _unpack_bf16x2(u3)
+
+        y0 = _mul_rn(e0, inv)
+        y1 = _mul_rn(e1, inv)
+        y2 = _mul_rn(e2, inv)
+        y3 = _mul_rn(e3, inv)
+        y4 = _mul_rn(e4, inv)
+        y5 = _mul_rn(e5, inv)
+        y6 = _mul_rn(e6, inv)
+        y7 = _mul_rn(e7, inv)
+
+        if cutlass.const_expr(has_weight):
+            if cutlass.const_expr(w_is_fp32):
+                w0, w1, w2, w3 = ld_global_v4_f32(w_addr)
+                w4, w5, w6, w7 = ld_global_v4_f32(w_addr + Int64(16))
+            else:
+                wu0, wu1, wu2, wu3 = ld_global_v4_u32(w_addr)
+                w0, w1 = _unpack_bf16x2(wu0)
+                w2, w3 = _unpack_bf16x2(wu1)
+                w4, w5 = _unpack_bf16x2(wu2)
+                w6, w7 = _unpack_bf16x2(wu3)
+            if cutlass.const_expr(zero_centered):
+                one = Float32(1.0)
+                w0 = _add_rn(one, w0)
+                w1 = _add_rn(one, w1)
+                w2 = _add_rn(one, w2)
+                w3 = _add_rn(one, w3)
+                w4 = _add_rn(one, w4)
+                w5 = _add_rn(one, w5)
+                w6 = _add_rn(one, w6)
+                w7 = _add_rn(one, w7)
+            y0 = _mul_rn(y0, w0)
+            y1 = _mul_rn(y1, w1)
+            y2 = _mul_rn(y2, w2)
+            y3 = _mul_rn(y3, w3)
+            y4 = _mul_rn(y4, w4)
+            y5 = _mul_rn(y5, w5)
+            y6 = _mul_rn(y6, w6)
+            y7 = _mul_rn(y7, w7)
+
+        o0 = _pack_bf16x2(y0, y1)
+        o1 = _pack_bf16x2(y2, y3)
+        o2 = _pack_bf16x2(y4, y5)
+        o3 = _pack_bf16x2(y6, y7)
+        st_global_cs_v4_u32(out_addr, o0, o1, o2, o3)
+
+    def _add_store_sum_chunk(
+        xp, rp, ep, ap, sp, k_idx, has_extra
+    ):
+        off_i64 = Int64(k_idx * 1024)
+        off_u32 = Uint32(k_idx * 1024)
+        x0, x1, x2, x3 = ld_global_cs_v4_u32(xp + off_i64)
+        r0, r1, r2, r3 = ld_global_cs_v4_u32(rp + off_i64)
+        if cutlass.const_expr(has_extra):
+            e0, e1, e2, e3 = ld_global_cs_v4_u32(ep + off_i64)
+            x0 = _bf16x2_add_rn(x0, e0)
+            x1 = _bf16x2_add_rn(x1, e1)
+            x2 = _bf16x2_add_rn(x2, e2)
+            x3 = _bf16x2_add_rn(x3, e3)
+        a0 = _bf16x2_add_rn(x0, r0)
+        a1 = _bf16x2_add_rn(x1, r1)
+        a2 = _bf16x2_add_rn(x2, r2)
+        a3 = _bf16x2_add_rn(x3, r3)
+        st_global_cs_v4_u32(ap + off_i64, a0, a1, a2, a3)
+        st_shared_v4_u32(sp + off_u32, a0, a1, a2, a3)
+        return _warp_sum_f32(_chunk_sum_sq(a0, a1, a2, a3))
+
+    class _Sm100RmsNorm4608Fwd:
+        def __init__(
+            self,
+            has_weight: bool,
+            w_is_fp32: bool,
+            zero_centered: bool,
+            has_3d_stride: bool,
+        ):
+            self.has_weight = bool(has_weight)
+            self.w_is_fp32 = bool(w_is_fp32 and has_weight)
+            self.zero_centered = bool(zero_centered and has_weight)
+            self.has_3d_stride = bool(has_3d_stride)
+
+        @cute.jit
+        def __call__(
+            self,
+            mX,
+            mW,
+            mY,
+            rows,
+            row_stride,
+            token_stride,
+            heads,
+            eps,
+            stream,
+        ):
+            self.kernel(
+                mX.iterator.toint(),
+                mW.iterator.toint(),
+                mY.iterator.toint(),
+                row_stride,
+                token_stride,
+                heads,
+                eps,
+            ).launch(
+                grid=(rows, 1, 1),
+                block=(64, 1, 1),
+                stream=stream,
+            )
+
+        @cute.kernel
+        def kernel(
+            self,
+            x_base,
+            w_base,
+            y_base,
+            row_stride,
+            token_stride,
+            heads,
+            eps,
+        ):
+            smem_ptr = cute.arch.alloc_smem(cutlass.Uint8, _TOTAL_SMEM_BYTES, alignment=128)
+            sx_base = Uint32(smem_ptr.toint())
+            sr_base = sx_base + Uint32(_ROW_SMEM_BYTES)
+
+            row64 = Int64(cute.arch.block_idx()[0])
+            tid = Int32(cute.arch.thread_idx()[0])
+            wid = tid >> Int32(5)
+            lane = tid & Int32(31)
+
+            if cutlass.const_expr(self.has_3d_stride):
+                heads64 = Int64(heads)
+                x_row_off = (row64 // heads64) * token_stride + (row64 % heads64) * row_stride
+            else:
+                x_row_off = row64 * row_stride
+
+            col0_i32 = wid * Int32(256) + lane * Int32(8)
+            col0 = Int64(col0_i32)
+            xp = x_base + (x_row_off + col0) * Int64(2)
+            sp = sx_base + Uint32(col0_i32 * Int32(2))
+
+            # Issue all 9 16B cp.async transfers upfront in 5 slice-aligned groups so
+            # all HBM requests fly in parallel while slice 0..3 reductions overlap arrival.
+            cp_async_cg_256(sp + Uint32(0), xp + Int64(0))
+            cp_async_cg_256(sp + Uint32(1024), xp + Int64(1024))
+            cp_async_commit()
+            cp_async_cg_256(sp + Uint32(2048), xp + Int64(2048))
+            cp_async_cg_256(sp + Uint32(3072), xp + Int64(3072))
+            cp_async_commit()
+            cp_async_cg_256(sp + Uint32(4096), xp + Int64(4096))
+            cp_async_cg_256(sp + Uint32(5120), xp + Int64(5120))
+            cp_async_commit()
+            cp_async_cg_256(sp + Uint32(6144), xp + Int64(6144))
+            cp_async_cg_256(sp + Uint32(7168), xp + Int64(7168))
+            cp_async_commit()
+            cp_async_cg_256(sp + Uint32(8192), xp + Int64(8192))
+            cp_async_commit()
+
+            cp_async_wait_group(4)
+            p0 = _add_rn(
+                _warp_sum_f32(_chunk_sum_sq(*ld_shared_v4_u32(sp + Uint32(0)))),
+                _warp_sum_f32(_chunk_sum_sq(*ld_shared_v4_u32(sp + Uint32(1024)))),
+            )
+            cp_async_wait_group(3)
+            p1 = _add_rn(
+                _warp_sum_f32(_chunk_sum_sq(*ld_shared_v4_u32(sp + Uint32(2048)))),
+                _warp_sum_f32(_chunk_sum_sq(*ld_shared_v4_u32(sp + Uint32(3072)))),
+            )
+            cp_async_wait_group(2)
+            p2 = _add_rn(
+                _warp_sum_f32(_chunk_sum_sq(*ld_shared_v4_u32(sp + Uint32(4096)))),
+                _warp_sum_f32(_chunk_sum_sq(*ld_shared_v4_u32(sp + Uint32(5120)))),
+            )
+            cp_async_wait_group(1)
+            p3 = _add_rn(
+                _warp_sum_f32(_chunk_sum_sq(*ld_shared_v4_u32(sp + Uint32(6144)))),
+                _warp_sum_f32(_chunk_sum_sq(*ld_shared_v4_u32(sp + Uint32(7168)))),
+            )
+            cp_async_wait_group(0)
+            p4 = _warp_sum_f32(_chunk_sum_sq(*ld_shared_v4_u32(sp + Uint32(8192))))
+
+            inv = _finish_5slice_inv(sr_base, wid, lane, p0, p1, p2, p3, p4, eps)
+
+            w_elem_bytes = Int64(4) if cutlass.const_expr(self.w_is_fp32) else Int64(2)
+            wp = w_base + col0 * w_elem_bytes
+            w_step = Int64(512) * w_elem_bytes
+            yp = y_base + (row64 * Int64(4608) + col0) * Int64(2)
+            for k in cutlass.range_constexpr(9):
+                u0, u1, u2, u3 = ld_shared_v4_u32(sp + Uint32(k * 1024))
+                _emit_chunk(
+                    u0,
+                    u1,
+                    u2,
+                    u3,
+                    wp + Int64(k) * w_step,
+                    inv,
+                    yp + Int64(k * 1024),
+                    self.has_weight,
+                    self.w_is_fp32,
+                    self.zero_centered,
+                )
+
+    class _Sm100FusedAddRmsNorm4608Fwd:
+        def __init__(
+            self,
+            has_weight: bool,
+            w_is_fp32: bool,
+            zero_centered: bool,
+            has_extra: bool,
+        ):
+            self.has_weight = bool(has_weight)
+            self.w_is_fp32 = bool(w_is_fp32 and has_weight)
+            self.zero_centered = bool(zero_centered and has_weight)
+            self.has_extra = bool(has_extra)
+
+        @cute.jit
+        def __call__(
+            self,
+            mX,
+            mR,
+            mW,
+            mE,
+            mY,
+            mAdded,
+            rows,
+            x_rs,
+            r_rs,
+            e_rs,
+            eps,
+            stream,
+        ):
+            self.kernel(
+                mX.iterator.toint(),
+                mR.iterator.toint(),
+                mW.iterator.toint(),
+                mE.iterator.toint(),
+                mY.iterator.toint(),
+                mAdded.iterator.toint(),
+                x_rs,
+                r_rs,
+                e_rs,
+                eps,
+            ).launch(
+                grid=(rows, 1, 1),
+                block=(64, 1, 1),
+                stream=stream,
+            )
+
+        @cute.kernel
+        def kernel(
+            self,
+            x_base,
+            r_base,
+            w_base,
+            e_base,
+            y_base,
+            add_base,
+            x_rs,
+            r_rs,
+            e_rs,
+            eps,
+        ):
+            smem_ptr = cute.arch.alloc_smem(cutlass.Uint8, _TOTAL_SMEM_BYTES, alignment=128)
+            sx_base = Uint32(smem_ptr.toint())
+            sr_base = sx_base + Uint32(_ROW_SMEM_BYTES)
+
+            row64 = Int64(cute.arch.block_idx()[0])
+            tid = Int32(cute.arch.thread_idx()[0])
+            wid = tid >> Int32(5)
+            lane = tid & Int32(31)
+
+            col0_i32 = wid * Int32(256) + lane * Int32(8)
+            col0 = Int64(col0_i32)
+            xp = x_base + (row64 * x_rs + col0) * Int64(2)
+            rp = r_base + (row64 * r_rs + col0) * Int64(2)
+            ep = e_base + (row64 * e_rs + col0) * Int64(2)
+            ap = add_base + (row64 * Int64(4608) + col0) * Int64(2)
+            sp = sx_base + Uint32(col0_i32 * Int32(2))
+
+            p0 = _add_rn(
+                _add_store_sum_chunk(xp, rp, ep, ap, sp, 0, self.has_extra),
+                _add_store_sum_chunk(xp, rp, ep, ap, sp, 1, self.has_extra),
+            )
+            p1 = _add_rn(
+                _add_store_sum_chunk(xp, rp, ep, ap, sp, 2, self.has_extra),
+                _add_store_sum_chunk(xp, rp, ep, ap, sp, 3, self.has_extra),
+            )
+            p2 = _add_rn(
+                _add_store_sum_chunk(xp, rp, ep, ap, sp, 4, self.has_extra),
+                _add_store_sum_chunk(xp, rp, ep, ap, sp, 5, self.has_extra),
+            )
+            p3 = _add_rn(
+                _add_store_sum_chunk(xp, rp, ep, ap, sp, 6, self.has_extra),
+                _add_store_sum_chunk(xp, rp, ep, ap, sp, 7, self.has_extra),
+            )
+            p4 = _add_store_sum_chunk(xp, rp, ep, ap, sp, 8, self.has_extra)
+
+            inv = _finish_5slice_inv(sr_base, wid, lane, p0, p1, p2, p3, p4, eps)
+
+            w_elem_bytes = Int64(4) if cutlass.const_expr(self.w_is_fp32) else Int64(2)
+            wp = w_base + col0 * w_elem_bytes
+            w_step = Int64(512) * w_elem_bytes
+            yp = y_base + (row64 * Int64(4608) + col0) * Int64(2)
+            for k in cutlass.range_constexpr(9):
+                u0, u1, u2, u3 = ld_shared_v4_u32(sp + Uint32(k * 1024))
+                _emit_chunk(
+                    u0,
+                    u1,
+                    u2,
+                    u3,
+                    wp + Int64(k) * w_step,
+                    inv,
+                    yp + Int64(k * 1024),
+                    self.has_weight,
+                    self.w_is_fp32,
+                    self.zero_centered,
+                )
+
+    return _Sm100RmsNorm4608Fwd, _Sm100FusedAddRmsNorm4608Fwd
+
+
+def _get_cute_4608_fwd_runner(
+    has_weight: bool,
+    w_is_fp32: bool,
+    zero_centered: bool,
+    has_3d_stride: bool,
+) -> Any:
+    eff_w_fp32 = bool(w_is_fp32 and has_weight)
+    eff_zc = bool(zero_centered and has_weight)
+    key = ("fwd", bool(has_weight), eff_w_fp32, eff_zc, bool(has_3d_stride))
+    cache = _cute_4608_cache()
+    runner = cache.get(key)
+    if runner is not None:
+        return runner
+    with _CUTE_4608_COMPILE_LOCK:
+        runner = cache.get(key)
+        if runner is not None:
+            return runner
+
+        def _build() -> Any:
+            import cutlass
+            import cutlass.cute as cute
+
+            holder = _cute_4608_cls_holder()
+            if holder[0] is None:
+                holder[0] = _build_cute_4608_fwd_classes()
+            cls = holder[0][0]
+            bf16 = cutlass.BFloat16
+            f32 = cutlass.Float32
+            wdtype = f32 if eff_w_fp32 else bf16
+            mX = cute.runtime.make_fake_tensor(
+                bf16, (1, _CUTE_4608_WIDTH), stride=(_CUTE_4608_WIDTH, 1), assumed_align=16
+            )
+            mW = cute.runtime.make_fake_tensor(
+                wdtype, (_CUTE_4608_WIDTH,), stride=(1,), assumed_align=16
+            )
+            mY = cute.runtime.make_fake_tensor(
+                bf16, (1, _CUTE_4608_WIDTH), stride=(_CUTE_4608_WIDTH, 1), assumed_align=16
+            )
+            return cute.compile(
+                cls(has_weight, eff_w_fp32, eff_zc, has_3d_stride),
+                mX,
+                mW,
+                mY,
+                cutlass.Int32(1),
+                cutlass.Int64(_CUTE_4608_WIDTH),
+                cutlass.Int64(0),
+                cutlass.Int32(0),
+                f32(1e-6),
+                cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
+                options="--enable-tvm-ffi",
+            )
+
+        runner = load_or_compile_cute_aot(
+            key_parts=("sm100_rms_norm_4608_fwd_v1", *key),
+            source_files=(
+                Path(__file__),
+                Path(__file__).with_name("cute_ptx_math.py"),
+                Path(__file__).with_name("cute_ptx_mem.py"),
+            ),
+            compile_options="--enable-tvm-ffi",
+            cuda_arch="sm_100a",
+            enable_tvm_ffi=True,
+            build_fn=_build,
+        )
+        cache[key] = runner
+        return runner
+
+
+def _get_cute_4608_fused_add_runner(
+    has_weight: bool,
+    w_is_fp32: bool,
+    zero_centered: bool,
+    has_extra: bool,
+) -> Any:
+    eff_w_fp32 = bool(w_is_fp32 and has_weight)
+    eff_zc = bool(zero_centered and has_weight)
+    key = ("fused_add", bool(has_weight), eff_w_fp32, eff_zc, bool(has_extra))
+    cache = _cute_4608_cache()
+    runner = cache.get(key)
+    if runner is not None:
+        return runner
+    with _CUTE_4608_COMPILE_LOCK:
+        runner = cache.get(key)
+        if runner is not None:
+            return runner
+
+        def _build() -> Any:
+            import cutlass
+            import cutlass.cute as cute
+
+            holder = _cute_4608_cls_holder()
+            if holder[0] is None:
+                holder[0] = _build_cute_4608_fwd_classes()
+            cls = holder[0][1]
+            bf16 = cutlass.BFloat16
+            f32 = cutlass.Float32
+            wdtype = f32 if eff_w_fp32 else bf16
+            mX = cute.runtime.make_fake_tensor(
+                bf16, (1, _CUTE_4608_WIDTH), stride=(_CUTE_4608_WIDTH, 1), assumed_align=16
+            )
+            mR = cute.runtime.make_fake_tensor(
+                bf16, (1, _CUTE_4608_WIDTH), stride=(_CUTE_4608_WIDTH, 1), assumed_align=16
+            )
+            mW = cute.runtime.make_fake_tensor(
+                wdtype, (_CUTE_4608_WIDTH,), stride=(1,), assumed_align=16
+            )
+            mE = cute.runtime.make_fake_tensor(
+                bf16, (1, _CUTE_4608_WIDTH), stride=(_CUTE_4608_WIDTH, 1), assumed_align=16
+            )
+            mY = cute.runtime.make_fake_tensor(
+                bf16, (1, _CUTE_4608_WIDTH), stride=(_CUTE_4608_WIDTH, 1), assumed_align=16
+            )
+            mAdded = cute.runtime.make_fake_tensor(
+                bf16, (1, _CUTE_4608_WIDTH), stride=(_CUTE_4608_WIDTH, 1), assumed_align=16
+            )
+            return cute.compile(
+                cls(has_weight, eff_w_fp32, eff_zc, has_extra),
+                mX,
+                mR,
+                mW,
+                mE,
+                mY,
+                mAdded,
+                cutlass.Int32(1),
+                cutlass.Int64(_CUTE_4608_WIDTH),
+                cutlass.Int64(_CUTE_4608_WIDTH),
+                cutlass.Int64(_CUTE_4608_WIDTH),
+                f32(1e-6),
+                cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
+                options="--enable-tvm-ffi",
+            )
+
+        runner = load_or_compile_cute_aot(
+            key_parts=("sm100_fused_add_rms_norm_4608_fwd_v1", *key),
+            source_files=(
+                Path(__file__),
+                Path(__file__).with_name("cute_ptx_math.py"),
+                Path(__file__).with_name("cute_ptx_mem.py"),
+            ),
+            compile_options="--enable-tvm-ffi",
+            cuda_arch="sm_100a",
+            enable_tvm_ffi=True,
+            build_fn=_build,
+        )
+        cache[key] = runner
+        return runner
+
+
+def precompile_sm100_rms_norm_4608(
+    device: torch.device | int | None = None,
+) -> int:
+    """Precompile production Inkling-2 SM100 CuTe H=4608 RMSNorm AOT binaries."""
+    if device is not None:
+        torch.cuda.set_device(device)
+    configs = (
+        (True, False, False, False),  # BF16 weight, contiguous / uniform stride
+        (True, True, False, False),   # FP32 weight, contiguous / uniform stride
+    )
+    for cfg in configs:
+        _get_cute_4608_fwd_runner(*cfg)
+    return len(configs)
+
+
 def sm100_rms_norm_forward(
     hidden_states: torch.Tensor,
     weight: torch.Tensor | None,
@@ -634,6 +1350,36 @@ def sm100_rms_norm_forward(
 
     evict_w = rows > 256
     with torch.cuda.device(x.device):
+        if is_sm100_cute_rms_norm_4608_eligible(
+            width,
+            x,
+            w if has_weight else None,
+            out,
+            use_rsqrt=use_rsqrt,
+            use_gemma_sum=use_gemma_sum,
+            heads=heads,
+            row_stride=row_stride,
+            token_stride=token_stride,
+        ):
+            x_base = _as_base_2d_view_4608(x)
+            y_base = _as_base_2d_view_4608(out)
+            w_arg = w if has_weight else x_base[0]
+            w_is_fp32 = bool(has_weight and w.dtype is torch.float32)
+            runner = _get_cute_4608_fwd_runner(
+                has_weight, w_is_fp32, zero_centered, heads != 0
+            )
+            runner(
+                x_base,
+                w_arg,
+                y_base,
+                int(rows),
+                int(row_stride),
+                int(token_stride),
+                int(heads),
+                float(eps),
+            )
+            return out
+
         if width > 1024:
             if width <= 4096:
                 block_size = 2048 if (width == 2048 and use_rsqrt) else 4096
@@ -668,7 +1414,40 @@ def sm100_rms_norm_forward(
             )
             return out
 
-        if width == 256:
+        if width == 128:
+            if rows == 1:
+                _sm100_rms_norm_resident_fast[(1,)](
+                    x,
+                    w,
+                    out,
+                    float(eps),
+                    row_stride,
+                    token_stride,
+                    H=128,
+                    HAS_WEIGHT=has_weight,
+                    B=128,
+                    ZERO_CENTERED=zero_centered,
+                    USE_RSQRT=use_rsqrt,
+                    USE_GEMMA_SUM=use_gemma_sum,
+                    IS_CONTIG=is_contig,
+                    HEADS=heads,
+                    USE_INT32=use_int32,
+                    EVICT_W=False,
+                    num_warps=1,
+                )
+                return out
+            # Keep block_r == num_warps so every 128-wide row maps onto a single
+            # 32-lane warp (4 elems/thread, 5-stage butterfly, zero bar.sync),
+            # matching rows == 1 (B=128, num_warps=1) at exact FP32 0-ULP.
+            # Using block_r > num_warps (e.g. 8, 4) splits a warp across 2 rows
+            # (16 lanes/row, 4-stage butterfly), changing the FP32 reduction tree.
+            if rows < 32:
+                block_r, num_warps = 2, 2
+            elif rows <= 2048:
+                block_r, num_warps = 4, 4
+            else:
+                block_r, num_warps = 8, 8
+        elif width == 256:
             if rows == 1:
                 _sm100_rms_norm_resident_fast[(1,)](
                     x,
@@ -751,7 +1530,7 @@ def sm100_rms_norm_forward(
             USE_INT32=use_int32,
             ALIGNED=(rows % block_r == 0),
             EVICT_W=evict_w,
-            DIRECT_W=(width == 256 or block_r <= num_warps),
+            DIRECT_W=(width <= 256 or block_r <= num_warps),
             num_warps=num_warps,
         )
     return out
@@ -824,6 +1603,10 @@ def sm100_fused_add_rms_norm_forward(
         else:
             num_warps = 4
             num_stages = 1
+    elif width == 128:
+        block_size = 128
+        num_warps = 1
+        num_stages = 1
     elif width == 256:
         block_size = 256
         num_warps = 1
@@ -847,6 +1630,45 @@ def sm100_fused_add_rms_norm_forward(
 
     evict_w = rows > 256
     with torch.cuda.device(x.device):
+        if is_sm100_cute_fused_add_rms_norm_4608_eligible(
+            width,
+            x,
+            r,
+            w if has_weight else None,
+            e if has_extra else None,
+            out,
+            added,
+            use_rsqrt=use_rsqrt,
+            use_gemma_sum=use_gemma_sum,
+            x_rs=x_rs,
+            r_rs=r_rs,
+            e_rs=e_rs,
+        ):
+            x_base = _as_base_2d_view_4608(x)
+            r_base = _as_base_2d_view_4608(r)
+            w_arg = w if has_weight else x_base[0]
+            e_arg = _as_base_2d_view_4608(e) if has_extra else x_base
+            y_base = _as_base_2d_view_4608(out)
+            add_base = _as_base_2d_view_4608(added)
+            w_is_fp32 = bool(has_weight and w.dtype is torch.float32)
+            runner = _get_cute_4608_fused_add_runner(
+                has_weight, w_is_fp32, zero_centered, has_extra
+            )
+            runner(
+                x_base,
+                r_base,
+                w_arg,
+                e_arg,
+                y_base,
+                add_base,
+                int(rows),
+                int(x_rs),
+                int(r_rs),
+                int(e_rs),
+                float(eps),
+            )
+            return out, added
+
         _sm100_fused_add_rms_norm_resident_fast[(rows,)](
             x,
             r,
@@ -981,12 +1803,12 @@ def sm100_rms_norm_backward(
         elif width <= 512:
             if rows <= 256:
                 block_r = 1
-                num_warps = 1 if width == 256 else 2
+                num_warps = 1 if width <= 256 else 2
             elif need_dw:
-                block_r = (16 if rows <= 16384 else 8) if width == 256 else 4
+                block_r = (16 if rows <= 16384 else 8) if width <= 256 else 4
                 num_warps = 2
             else:
-                block_r = 16 if width == 256 else 8
+                block_r = 16 if width <= 256 else 8
                 num_warps = 4
             groups = min(triton.cdiv(rows, block_r), sm_count * 8)
             partial = (
@@ -1103,6 +1925,9 @@ __all__ = [
     "SM100_RMS_NORM_WIDTHS",
     "_int64_block_rms_norm_forward_kernel",
     "can_use_int32_offsets",
+    "is_sm100_cute_fused_add_rms_norm_4608_eligible",
+    "is_sm100_cute_rms_norm_4608_eligible",
+    "precompile_sm100_rms_norm_4608",
     "resolve_rms_norm_layout",
     "sm100_fused_add_rms_norm_forward",
     "sm100_rms_norm_backward",

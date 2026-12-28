@@ -15,6 +15,7 @@ Parameterizes Gemma 4's SM100 gather/epilogue backward design for Qwen3.5
 
 from __future__ import annotations
 
+import functools
 import math
 
 import torch
@@ -27,7 +28,17 @@ from .gather_combine import (
     _gather_combine_k8_1d,
     _inverse_route_permutation,
 )
-from .sm100_swiglu import _patch_quack_sm100
+from .sm100_swiglu import (
+    INKLING2_GATE_SOFTCAP,
+    INKLING2_UP_SOFTCAP,
+    W13_ACTIVATION_GEGLU,
+    W13_ACTIVATION_SITU,
+    W13_ACTIVATION_SWIGLU,
+    _patch_quack_sm100,
+    _resolve_w13_activation,
+    sm100_swiglu_moe_forward,
+    sm100_swiglu_moe_forward_with_state,
+)
 from .triton_sort import (
     _sm100_sort_v2_scan_cu,
     sm100_cast_expert_weights_bf16,
@@ -40,6 +51,7 @@ try:
     from cutlass import BFloat16 as _BFloat16, Float32 as _Float32, const_expr as _const_expr
     from cutlass.cutlass_dsl import dsl_user_op as _dsl_user_op
     from quack.activation import dswiglu as _q_dswiglu
+    from quack.activation import sigmoid as _q_sigmoid
     from quack.activation import tanh as _q_tanh
     from quack.epilogue.frontend import gemm_epilogue as _gemm_epilogue
     from quack.epilogue.frontend import pack as _epi_pack
@@ -57,6 +69,7 @@ except Exception:
     _const_expr = None
     _dsl_user_op = None
     _q_dswiglu = None
+    _q_sigmoid = None
     _q_tanh = None
     _gemm_epilogue = None
     _epi_pack = None
@@ -66,6 +79,59 @@ except Exception:
     _QuackGemmConfig = None
     _quack_gemm_tuned = None
     _HAS_QUACK_BWD = False
+
+
+def _resolve_bwd_activation(
+    act: int | str = "swiglu",
+    gate_softcap: float | None = None,
+    up_softcap: float | None = None,
+) -> tuple[str, float, float]:
+    act_id, gc, uc = _resolve_w13_activation(act, gate_softcap, up_softcap)
+    if act_id == W13_ACTIVATION_SITU:
+        return "situ", gc, uc
+    if act_id == W13_ACTIVATION_GEGLU:
+        return "geglu", 0.0, 0.0
+    return "swiglu", 0.0, 0.0
+
+
+def situ_forward_backward_reference(
+    gate: torch.Tensor,
+    up: torch.Tensor,
+    grad_out: torch.Tensor,
+    *,
+    gate_softcap: float = INKLING2_GATE_SOFTCAP,
+    up_softcap: float = INKLING2_UP_SOFTCAP,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Analytical FP32/FP64 reference for SiTU forward + backward ``(dgate, dup, out)``."""
+    compute_dtype = (
+        torch.float64
+        if (gate.dtype is torch.float64 or up.dtype is torch.float64 or grad_out.dtype is torch.float64)
+        else torch.float32
+    )
+    g = gate.to(compute_dtype)
+    u = up.to(compute_dtype)
+    dout = grad_out.to(compute_dtype)
+    sig = torch.sigmoid(g)
+    if gate_softcap > 0.0:
+        tg = torch.tanh(g / gate_softcap)
+        g_cap = gate_softcap * tg
+        sech2_g = 1.0 - tg * tg
+    else:
+        g_cap = g
+        sech2_g = torch.ones_like(g)
+    if up_softcap > 0.0:
+        tu = torch.tanh(u / up_softcap)
+        u_cap = up_softcap * tu
+        sech2_u = 1.0 - tu * tu
+    else:
+        u_cap = u
+        sech2_u = torch.ones_like(u)
+    fg = g_cap * sig
+    out = (fg * u_cap).to(gate.dtype)
+    dfg = sech2_g * sig + fg * (1.0 - sig)
+    dgate = ((dout * u_cap) * dfg).to(gate.dtype)
+    dup = ((dout * fg) * sech2_u).to(up.dtype)
+    return dgate, dup, out
 
 
 if _HAS_QUACK_BWD:
@@ -197,6 +263,128 @@ if _HAS_QUACK_BWD:
         dx, dy, _ = _dgeglu_aten_bf16_c3_bf16(x, y, acc * score)
         return {"D": _epi_pack(dx, dy)}
 
+    def _make_dsitu_op(gate_softcap: float, up_softcap: float):
+        gc = float(gate_softcap)
+        uc = float(up_softcap)
+        inv_gc = 1.0 / gc if gc > 0.0 else 0.0
+        inv_uc = 1.0 / uc if uc > 0.0 else 0.0
+
+        @_dsl_user_op
+        def _dsitu_bf16(x, y, dout, *, loc=None, ip=None):
+            sig = _q_sigmoid(x, loc=loc, ip=ip)
+            if _const_expr(not isinstance(x, tuple)):
+                if _const_expr(gc > 0.0):
+                    g_scaled = x * _Float32(inv_gc)
+                    tg = _q_tanh(g_scaled, loc=loc, ip=ip)
+                    g_cap = _Float32(gc) * tg
+                    sech2_g = tg * (-tg) + _Float32(1.0)
+                else:
+                    g_cap = x
+                    sech2_g = _Float32(1.0)
+                if _const_expr(uc > 0.0):
+                    u_scaled = y * _Float32(inv_uc)
+                    tu = _q_tanh(u_scaled, loc=loc, ip=ip)
+                    u_cap = _Float32(uc) * tu
+                    sech2_u = tu * (-tu) + _Float32(1.0)
+                else:
+                    u_cap = y
+                    sech2_u = _Float32(1.0)
+                fg = g_cap * sig
+                out = _Float32(_BFloat16(fg * u_cap))
+                dfg = sech2_g * sig + fg * (_Float32(1.0) - sig)
+                dg = (dout * u_cap) * dfg
+                du = (dout * fg) * sech2_u
+                return dg, du, out
+
+            # Pure CuTe/QuACK packed f32x2 arith (zero llvm.inline_asm so QuACK's
+            # `{cutlass.vectorize = true}` epilogue loop vectorizes cleanly on SM100).
+            if _const_expr(gc > 0.0):
+                g_scaled = _cute.arch.mul_packed_f32x2(x, (inv_gc, inv_gc))
+                tg = _q_tanh(g_scaled, loc=loc, ip=ip)
+                g_cap = _cute.arch.mul_packed_f32x2((gc, gc), tg)
+                sech2_g = _cute.arch.fma_packed_f32x2(tg, (-tg[0], -tg[1]), (1.0, 1.0))
+            else:
+                g_cap = x
+                sech2_g = (_Float32(1.0), _Float32(1.0))
+            if _const_expr(uc > 0.0):
+                u_scaled = _cute.arch.mul_packed_f32x2(y, (inv_uc, inv_uc))
+                tu = _q_tanh(u_scaled, loc=loc, ip=ip)
+                u_cap = _cute.arch.mul_packed_f32x2((uc, uc), tu)
+                sech2_u = _cute.arch.fma_packed_f32x2(tu, (-tu[0], -tu[1]), (1.0, 1.0))
+            else:
+                u_cap = y
+                sech2_u = (_Float32(1.0), _Float32(1.0))
+            fg = _cute.arch.mul_packed_f32x2(g_cap, sig)
+            out = _bf16_x2(_cute.arch.mul_packed_f32x2(fg, u_cap))
+            one_minus_sig = _cute.arch.sub_packed_f32x2((1.0, 1.0), sig)
+            dfg = _cute.arch.fma_packed_f32x2(
+                sech2_g,
+                sig,
+                _cute.arch.mul_packed_f32x2(fg, one_minus_sig),
+            )
+            dg = _cute.arch.mul_packed_f32x2(_cute.arch.mul_packed_f32x2(dout, u_cap), dfg)
+            du = _cute.arch.mul_packed_f32x2(_cute.arch.mul_packed_f32x2(dout, fg), sech2_u)
+            return dg, du, out
+
+        return _dsitu_bf16
+
+    @functools.cache
+    def _build_dsitu_epilogues(gate_softcap: float, up_softcap: float):
+        dsitu_op = _make_dsitu_op(gate_softcap, up_softcap)
+
+        @_gemm_epilogue(
+            outputs=("postact",),
+            ops={"score": _ColVecLoad("score")},
+            reduces={"dscore": _ColVecReduce("dscore", scaled=True)},
+            mode="packed_cd_b16x2",
+        )
+        def _epi_dsitu_full(acc, c, score):
+            x, y = _epi_unpack(c)
+            dx, dy, out = dsitu_op(x, y, acc * score)
+            return {"D": _epi_pack(dx, dy), "postact": out * score, "dscore": (out, acc)}
+
+        @_gemm_epilogue(
+            outputs=("postact",),
+            ops={"score": _ColVecLoad("score")},
+            reduces=None,
+            mode="packed_cd_b16x2",
+        )
+        def _epi_dsitu_postact(acc, c, score):
+            x, y = _epi_unpack(c)
+            dx, dy, out = dsitu_op(x, y, acc * score)
+            return {"D": _epi_pack(dx, dy), "postact": out * score}
+
+        @_gemm_epilogue(
+            outputs=(),
+            ops={"score": _ColVecLoad("score")},
+            reduces={"dscore": _ColVecReduce("dscore", scaled=True)},
+            mode="packed_cd_b16x2",
+        )
+        def _epi_dsitu_dscore(acc, c, score):
+            x, y = _epi_unpack(c)
+            dx, dy, out = dsitu_op(x, y, acc * score)
+            return {"D": _epi_pack(dx, dy), "dscore": (out, acc)}
+
+        @_gemm_epilogue(
+            outputs=(),
+            ops={"score": _ColVecLoad("score")},
+            reduces=None,
+            mode="packed_cd_b16x2",
+        )
+        def _epi_dsitu_only(acc, c, score):
+            x, y = _epi_unpack(c)
+            dx, dy, _ = dsitu_op(x, y, acc * score)
+            return {"D": _epi_pack(dx, dy)}
+
+        return (_epi_dsitu_full, _epi_dsitu_postact, _epi_dsitu_dscore, _epi_dsitu_only)
+
+    (
+        _epi_dsitu_full,
+        _epi_dsitu_postact,
+        _epi_dsitu_dscore,
+        _epi_dsitu_only,
+    ) = _build_dsitu_epilogues(INKLING2_GATE_SOFTCAP, INKLING2_UP_SOFTCAP)
+
 else:
     _epi_dswiglu_full = None
     _epi_dswiglu_postact = None
@@ -206,6 +394,11 @@ else:
     _epi_dgeglu_postact = None
     _epi_dgeglu_dscore = None
     _epi_dgeglu_only = None
+    _epi_dsitu_full = None
+    _epi_dsitu_postact = None
+    _epi_dsitu_dscore = None
+    _epi_dsitu_only = None
+    _build_dsitu_epilogues = None
 
 
 def _select_dswiglu_epi(need_postact: bool, need_dscore: bool):
@@ -226,6 +419,25 @@ def _select_dgeglu_epi(need_postact: bool, need_dscore: bool):
     if need_dscore:
         return _epi_dgeglu_dscore
     return _epi_dgeglu_only
+
+
+def _select_dsitu_epi(
+    need_postact: bool,
+    need_dscore: bool,
+    gate_softcap: float = INKLING2_GATE_SOFTCAP,
+    up_softcap: float = INKLING2_UP_SOFTCAP,
+):
+    if gate_softcap == INKLING2_GATE_SOFTCAP and up_softcap == INKLING2_UP_SOFTCAP:
+        epis = (_epi_dsitu_full, _epi_dsitu_postact, _epi_dsitu_dscore, _epi_dsitu_only)
+    else:
+        epis = _build_dsitu_epilogues(float(gate_softcap), float(up_softcap))
+    if need_postact and need_dscore:
+        return epis[0]
+    if need_postact:
+        return epis[1]
+    if need_dscore:
+        return epis[2]
+    return epis[3]
 
 
 @triton.jit
@@ -774,8 +986,9 @@ def _backward_from_sorted_state(
     needs, dw13_dtype, dw2_dtype,
     accumulators=(None, None), *, direct_accumulation=True, overwrite_accumulators=False,
     dx_out=None, dr_out=None, state_holder=None, act: str = "swiglu",
+    gate_softcap: float = 0.0, up_softcap: float = 0.0,
 ):
-    if act not in ("swiglu", "geglu"):
+    if act not in ("swiglu", "geglu", "situ"):
         raise ValueError(f"unsupported MoE backward activation: {act!r}")
     tokens, hidden_dim = x.shape
     num_experts = w13.shape[0]
@@ -812,11 +1025,12 @@ def _backward_from_sorted_state(
 
     score_arg = sorted_scores if sorted_scores.dtype == torch.float32 else sorted_scores.float()
     del sorted_scores
-    epi_fn = (
-        _select_dswiglu_epi(needs[2], needs[3])
-        if act == "swiglu"
-        else _select_dgeglu_epi(needs[2], needs[3])
-    )
+    if act == "swiglu":
+        epi_fn = _select_dswiglu_epi(needs[2], needs[3])
+    elif act == "geglu":
+        epi_fn = _select_dgeglu_epi(needs[2], needs[3])
+    else:
+        epi_fn = _select_dsitu_epi(needs[2], needs[3], gate_softcap, up_softcap)
     epi_res = epi_fn(
         dy_c, w2, fc1_buf,
         out=out_map,
@@ -973,6 +1187,7 @@ def _unfused_fallback_vjp(
     hidden_shape, weights_shape, weights_dtype, dw13_dtype, dw2_dtype,
     accumulators, direct_accumulation, overwrite_accumulators, expert_offset,
     *, act: str = "swiglu", act_fwd_fn=None, act_bwd_inplace_fn=None,
+    gate_softcap: float = 0.0, up_softcap: float = 0.0,
 ):
     tokens, hidden_dim = x.shape
     num_experts = w13.shape[0]
@@ -991,6 +1206,14 @@ def _unfused_fallback_vjp(
     if act == "geglu":
         intermediate = torch.empty(gate.shape, device=dev, dtype=x.dtype)
         act_fwd_fn(gate, up, intermediate)
+        silu_g = None
+    elif act == "situ":
+        g_f = gate.to(torch.float32)
+        u_f = up.to(torch.float32)
+        sig_g = torch.sigmoid(g_f)
+        g_cap = gate_softcap * torch.tanh(g_f / gate_softcap) if gate_softcap > 0.0 else g_f
+        u_cap = up_softcap * torch.tanh(u_f / up_softcap) if up_softcap > 0.0 else u_f
+        intermediate = ((g_cap * sig_g) * u_cap).to(x.dtype)
         silu_g = None
     else:
         silu_g = torch.ops.aten.silu(gate)
@@ -1038,6 +1261,13 @@ def _unfused_fallback_vjp(
             act_bwd_inplace_fn(gate, up, dintermediate)
             dfc1 = fc1
             del gate, up, dintermediate
+        elif act == "situ":
+            dgate, dup, _ = situ_forward_backward_reference(
+                gate, up, dintermediate,
+                gate_softcap=gate_softcap, up_softcap=up_softcap,
+            )
+            dfc1 = torch.cat((dgate, dup), dim=-1)
+            del gate, up, dgate, dup, dintermediate
         else:
             dgate = torch.ops.aten.silu_backward(dintermediate * up, gate)
             dup = silu_g * dintermediate
@@ -1076,6 +1306,7 @@ def _swiglu_route_vjp_impl(
     accumulators=(None, None), *, direct_accumulation=True, overwrite_accumulators=False,
     dx_out=None, dr_out=None, expert_offset=0,
     act: str = "swiglu", act_fwd_fn=None, act_bwd_inplace_fn=None,
+    gate_softcap: float = 0.0, up_softcap: float = 0.0,
 ):
     tokens, hidden_dim = x.shape
     num_experts = w13.shape[0]
@@ -1104,6 +1335,7 @@ def _swiglu_route_vjp_impl(
             accumulators, direct_accumulation=direct_accumulation,
             overwrite_accumulators=overwrite_accumulators,
             dx_out=dx_out, dr_out=dr_out, act=act,
+            gate_softcap=gate_softcap, up_softcap=up_softcap,
         )
         for index, acc in zip((1, 2), accumulators, strict=True):
             if acc is not None and res[index] is not None:
@@ -1117,6 +1349,7 @@ def _swiglu_route_vjp_impl(
         hidden_shape, weights.shape, weights.dtype, dw13_dtype, dw2_dtype,
         accumulators, direct_accumulation, overwrite_accumulators, expert_offset,
         act=act, act_fwd_fn=act_fwd_fn, act_bwd_inplace_fn=act_bwd_inplace_fn,
+        gate_softcap=gate_softcap, up_softcap=up_softcap,
     )
 
 
@@ -1135,8 +1368,12 @@ def sm100_swiglu_moe_backward(
     token_chunk: int | None = None,
     direct_accumulation: bool = True,
     expert_offset: int = 0,
+    act: int | str = "swiglu",
+    gate_softcap: float | None = None,
+    up_softcap: float | None = None,
 ) -> tuple[torch.Tensor | None, ...]:
-    """Compute routed SwiGLU MoE gradients ``(dx, dw13, dw2, droute)`` on SM100."""
+    """Compute routed SwiGLU/SiTU MoE gradients ``(dx, dw13, dw2, droute)`` on SM100."""
+    act_name, gate_cap, up_cap = _resolve_bwd_activation(act, gate_softcap, up_softcap)
     if not any(needs):
         return (None, None, None, None)
     if not _HAS_QUACK_BWD:
@@ -1167,6 +1404,7 @@ def sm100_swiglu_moe_backward(
                 w13, w2, weights, grad_output, ids, needs,
                 hidden.shape, target_dw13, target_dw2,
                 expert_offset=expert_offset,
+                act=act_name, gate_softcap=gate_cap, up_softcap=up_cap,
             )
 
         w13_b, w2_b = sm100_cast_expert_weights_bf16(w13, w2)
@@ -1195,6 +1433,7 @@ def sm100_swiglu_moe_backward(
                 (dw13, dw2), direct_accumulation=direct_accumulation,
                 overwrite_accumulators=direct_accumulation and (chunk_idx == 0),
                 dx_out=dx_slice, dr_out=dr_slice, expert_offset=expert_offset,
+                act=act_name, gate_softcap=gate_cap, up_softcap=up_cap,
             )
             if dx is not None and chunk[0] is not dx_slice:
                 dx[rows_slice] = chunk[0]
@@ -1219,8 +1458,12 @@ def sm100_swiglu_moe_backward_from_state(
     dw_dtype: torch.dtype = torch.bfloat16,
     droute_dtype: torch.dtype | None = None,
     release_state: bool = False,
+    act: int | str = "swiglu",
+    gate_softcap: float | None = None,
+    up_softcap: float | None = None,
 ) -> tuple[torch.Tensor | None, ...]:
-    """Run unchunked SM100 SwiGLU backward reusing forward_with_state outputs."""
+    """Run unchunked SM100 SwiGLU/SiTU backward reusing forward_with_state outputs."""
+    act_name, gate_cap, up_cap = _resolve_bwd_activation(act, gate_softcap, up_softcap)
     hidden = state[0]
     weights = state[3]
     target_droute = weights.dtype if droute_dtype is None else droute_dtype
@@ -1264,12 +1507,260 @@ def sm100_swiglu_moe_backward_from_state(
             weights_shape, target_droute, hidden_shape,
             needs, dw_dtype, dw_dtype,
             state_holder=holder,
+            act=act_name,
+            gate_softcap=gate_cap,
+            up_softcap=up_cap,
         )
+
+
+class _Sm100Bf16MoEFn(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        hidden: torch.Tensor,
+        w13: torch.Tensor,
+        w2: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        expert_offset: int,
+        ep_tree_leaves: int,
+        act_id: int,
+        gate_softcap: float,
+        up_softcap: float,
+    ) -> torch.Tensor:
+        dev = hidden.device
+        x_bf16 = (
+            hidden
+            if (hidden.dtype is torch.bfloat16 and hidden.is_contiguous())
+            else hidden.to(torch.bfloat16).contiguous()
+        )
+        w13_b = (
+            w13
+            if (w13.dtype is torch.bfloat16 and w13.is_contiguous())
+            else w13.to(torch.bfloat16).contiguous()
+        )
+        w2_b = (
+            w2
+            if (w2.dtype is torch.bfloat16 and w2.is_contiguous())
+            else w2.to(torch.bfloat16).contiguous()
+        )
+        hidden_dim = int(x_bf16.shape[1])
+        intermediate = int(w13_b.shape[1]) // 2
+        top_k = int(topk_ids.shape[1])
+        can_use_state = (
+            hidden_dim >= 512
+            and intermediate >= 256
+            and (hidden_dim & 7) == 0
+            and (intermediate & 7) == 0
+            and top_k in (1, 2, 4, 8, 10)
+        )
+        ctx.expert_offset = expert_offset
+        ctx.hidden_dtype = hidden.dtype
+        ctx.w13_dtype = w13.dtype
+        ctx.w2_dtype = w2.dtype
+        ctx.weights_dtype = topk_weights.dtype
+        ctx.act_name = "situ" if act_id == W13_ACTIVATION_SITU else "swiglu"
+        ctx.gate_softcap = float(gate_softcap)
+        ctx.up_softcap = float(up_softcap)
+        use_situ = act_id == W13_ACTIVATION_SITU
+        with torch.cuda.device(dev):
+            if can_use_state:
+                out, state = sm100_swiglu_moe_forward_with_state(
+                    x_bf16,
+                    w13_b,
+                    w2_b,
+                    topk_weights,
+                    topk_ids,
+                    expert_offset=expert_offset,
+                    ep_tree_leaves=ep_tree_leaves,
+                    activation=act_id,
+                    gate_softcap=gate_softcap if use_situ else None,
+                    up_softcap=up_softcap if use_situ else None,
+                )
+                ctx.use_state = True
+                ctx.save_for_backward(
+                    state[0],
+                    state[1],
+                    state[2],
+                    state[3],
+                    state[4],
+                    state[5],
+                    state[6],
+                    state[8],
+                    state[9],
+                )
+            else:
+                out = sm100_swiglu_moe_forward(
+                    x_bf16,
+                    w13_b,
+                    w2_b,
+                    topk_weights,
+                    topk_ids,
+                    expert_offset=expert_offset,
+                    ep_tree_leaves=ep_tree_leaves,
+                    activation=act_id,
+                    gate_softcap=gate_softcap if use_situ else None,
+                    up_softcap=up_softcap if use_situ else None,
+                )
+                ctx.use_state = False
+                ctx.save_for_backward(x_bf16, w13_b, w2_b, topk_weights, topk_ids)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        needs = (
+            bool(ctx.needs_input_grad[0]),
+            bool(ctx.needs_input_grad[1]),
+            bool(ctx.needs_input_grad[2]),
+            bool(ctx.needs_input_grad[3]),
+        )
+        if not any(needs):
+            return (None,) * 10
+        if grad_output.is_cuda:
+            torch.cuda.set_device(grad_output.device)
+        grad_bf16 = (
+            grad_output
+            if (grad_output.dtype is torch.bfloat16 and grad_output.is_contiguous())
+            else grad_output.to(torch.bfloat16).contiguous()
+        )
+        if ctx.use_state:
+            (
+                x_bf16,
+                w13_b,
+                w2_b,
+                weights_f32,
+                fc1_compact,
+                cu,
+                rows,
+                inverse_compact,
+                sorted_scores,
+            ) = ctx.saved_tensors
+            state = [
+                x_bf16,
+                w13_b,
+                w2_b,
+                weights_f32,
+                fc1_compact,
+                cu,
+                rows,
+                rows,
+                inverse_compact,
+                sorted_scores,
+                ctx.expert_offset,
+            ]
+            dw_dtype = (
+                torch.float32
+                if (
+                    (needs[1] and ctx.w13_dtype == torch.float32)
+                    or (needs[2] and ctx.w2_dtype == torch.float32)
+                )
+                else torch.bfloat16
+            )
+            droute_dtype = (
+                ctx.weights_dtype
+                if ctx.weights_dtype in (torch.bfloat16, torch.float32)
+                else torch.float32
+            )
+            dx, dw13, dw2, droute = sm100_swiglu_moe_backward_from_state(
+                state,
+                grad_bf16,
+                needs=needs,
+                dw_dtype=dw_dtype,
+                droute_dtype=droute_dtype,
+                release_state=True,
+                act=ctx.act_name,
+                gate_softcap=ctx.gate_softcap,
+                up_softcap=ctx.up_softcap,
+            )
+        else:
+            x_bf16, w13_b, w2_b, topk_weights, topk_ids = ctx.saved_tensors
+            weights_f32 = (
+                topk_weights
+                if (topk_weights.dtype is torch.float32 and topk_weights.is_contiguous())
+                else topk_weights.to(torch.float32).contiguous()
+            )
+            dx, dw13, dw2, droute = sm100_swiglu_moe_backward(
+                x_bf16,
+                w13_b,
+                w2_b,
+                weights_f32,
+                grad_bf16,
+                topk_ids,
+                needs=needs,
+                dw13_dtype=ctx.w13_dtype,
+                dw2_dtype=ctx.w2_dtype,
+                direct_accumulation=True,
+                expert_offset=ctx.expert_offset,
+                act=ctx.act_name,
+                gate_softcap=ctx.gate_softcap,
+                up_softcap=ctx.up_softcap,
+            )
+        if dx is not None and dx.dtype is not ctx.hidden_dtype:
+            dx = dx.to(ctx.hidden_dtype)
+        if dw13 is not None and dw13.dtype is not ctx.w13_dtype:
+            dw13 = dw13.to(ctx.w13_dtype)
+        if dw2 is not None and dw2.dtype is not ctx.w2_dtype:
+            dw2 = dw2.to(ctx.w2_dtype)
+        if droute is not None and droute.dtype is not ctx.weights_dtype:
+            droute = droute.to(ctx.weights_dtype)
+        return dx, dw13, dw2, droute, None, None, None, None, None, None
+
+
+def sm100_swiglu_moe_autograd(
+    hidden: torch.Tensor,
+    w13: torch.Tensor,
+    w2: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    *,
+    expert_offset: int = 0,
+    ep_tree_leaves: int = 0,
+    activation: int | str = W13_ACTIVATION_SWIGLU,
+    gate_softcap: float | None = None,
+    up_softcap: float | None = None,
+) -> torch.Tensor:
+    """Apply SM100 BF16 SwiGLU/SiTU MoE forward with exact SM100 state-reusing backward."""
+    act_id, gate_cap, up_cap = _resolve_w13_activation(activation, gate_softcap, up_softcap)
+    if act_id not in (W13_ACTIVATION_SWIGLU, W13_ACTIVATION_SITU):
+        raise ValueError(
+            f"sm100_swiglu_moe_autograd supports SwiGLU/SiTU activations, got {activation!r}"
+        )
+    requires_grad = torch.is_grad_enabled() and any(
+        isinstance(t, torch.Tensor) and t.requires_grad
+        for t in (hidden, w13, w2, topk_weights)
+    )
+    if requires_grad:
+        return _Sm100Bf16MoEFn.apply(
+            hidden,
+            w13,
+            w2,
+            topk_weights,
+            topk_ids,
+            expert_offset,
+            ep_tree_leaves,
+            act_id,
+            gate_cap,
+            up_cap,
+        )
+    return sm100_swiglu_moe_forward(
+        hidden,
+        w13,
+        w2,
+        topk_weights,
+        topk_ids,
+        expert_offset=expert_offset,
+        ep_tree_leaves=ep_tree_leaves,
+        activation=act_id,
+        gate_softcap=gate_cap if act_id == W13_ACTIVATION_SITU else None,
+        up_softcap=up_cap if act_id == W13_ACTIVATION_SITU else None,
+    )
 
 
 __all__ = [
     "_bitmatrix_moe_sort",
+    "situ_forward_backward_reference",
     "sm100_gather_combine",
+    "sm100_swiglu_moe_autograd",
     "sm100_swiglu_moe_backward",
     "sm100_swiglu_moe_backward_from_state",
 ]

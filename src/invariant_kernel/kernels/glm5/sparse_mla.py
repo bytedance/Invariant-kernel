@@ -13,7 +13,8 @@ Sparse Multi-Head Latent Attention (MLA) forward, paged KV-cache writer,
 * Contiguous / packed varlen forward (:func:`glm5_sparse_mla_forward_contiguous`);
 * Paged decode & chunked paged prefill (:func:`glm5_sparse_mla_forward_paged`);
 * Autograd training wrapper (:func:`glm5_sparse_mla_autograd`) combining the
-  exact 0-ULP contiguous forward with SM100 cuDNN DSA / Triton sparse backward.
+  exact 0-ULP contiguous forward with the native SM100 CuTe ``tcgen05``
+  FP8 E4M3 sparse backward (and Triton fallback for non-SM100 / ``H > 64``).
 
 Frozen 0-ULP arithmetic contract (identical for every query token and head
 across contiguous ``P``/``F``, paged decode ``D``, chunked paged prefill,
@@ -67,41 +68,57 @@ import triton
 import triton.language as tl
 
 from ..common.arch import is_sm100, sm_count
+from ..common.checkpoint_frame import detect_checkpoint_phase
 from ..common.cute_aot_cache import load_or_compile_cute_aot
 from ._common import make_compiled_cache, triton_upper_bound_cu_seqlens
 
 try:
     import cutlass
     import cutlass.cute as cute
-    from cutlass import Boolean, Float32, Int32, Int64, Uint32
+    from cutlass import BFloat16, Boolean, Float32, Float8E4M3FN, Int32, Int64, Uint32
     from cutlass.cute.nvgpu import OperandMajorMode, cpasync, tcgen05
     import cutlass.pipeline as pipeline
+    from cutlass.utils import LayoutEnum
     import cutlass.utils.blackwell_helpers as sm100_utils
     from quack import copy_utils
 
     from ..common import cute_ptx_math as _ptx_math
     from ..common import cute_ptx_mem as _ptx_mem
     from ..common.cute_ptx_math import (
+        _abs_f32,
         _add_rn,
+        _bf16x16_max_bf16x2,
+        _bf16x2_to_max_f32,
         _bitcast_f32_to_i32,
+        _cvt_f32x4_to_e4m3x4,
         _ex2_ftz,
         _max_f32,
         _mul_rn,
         _nv_log2f,
         _pack_bf16x2,
+        _quant8_bf16x2_with_inv_scale,
         _rcp_rn,
+        _shfl_bfly_f32,
+        _shfl_bfly_u32,
         _sub_rn,
+        _unpack_bf16x2,
+        _warp_redux_max_f32,
         tcgen05_mma_ws_ss as _mma_ws_ss,
         tcgen05_mma_ws_ts as _mma_ws_ts,
     )
     from ..common.cute_ptx_mem import (
+        ld_global_cs_v4_u32,
         ld_global_f32,
+        ld_global_s32,
         ld_global_v4_f32,
+        ld_global_v4_u32,
         ld_shared_v4_f32,
+        ld_shared_v4_u32,
         st_global_cs_v2_u32,
         st_global_cs_v4_f32,
         st_global_cs_v4_u32,
         st_global_u32,
+        st_shared_u32,
         st_shared_v4_f32,
         st_shared_v4_u32 as _st_shared_v4_u32,
     )
@@ -120,7 +137,6 @@ try:
     if not _HAS_SM100_CUTE:
         raise ImportError("SM100 CuTe unavailable")
     from cutlass import const_expr
-    from cutlass.utils import LayoutEnum
     from quack import layout_utils
     from quack.compile_utils import make_fake_stream, make_fake_tensor as _quack_fake_tensor
     from quack.cute_dsl_utils import get_max_active_clusters
@@ -157,8 +173,6 @@ _LN2 = tl.constexpr(0.6931471805599453)
 # Explicit split-KV L2-resident cap (64 MiB fits inside B200's 126 MiB L2).
 _SPLIT_KV_MAX_WORKSPACE_BYTES: int = 64 * 1024 * 1024
 _CUTE_COMPILE_OPTS: str = "--opt-level 3 --enable-tvm-ffi"
-
-_CUDNN_BWD_HEADS: frozenset[int] = frozenset({16, 32, 64, 96, 128})
 
 
 def _compiled_cache() -> tuple[threading.Lock, dict[tuple[Any, ...], Any]]:
@@ -2056,10 +2070,16 @@ def _validate_sparse_mla_q_and_topk(
         )
     if topk_indices.dtype == torch.int32:
         tk_i32 = topk_indices
+    elif topk_indices.dtype == torch.uint16:
+        from .indexer import glm5_unpack_topk_indices_int32
+
+        tk_i32 = glm5_unpack_topk_indices_int32(topk_indices)
     elif topk_indices.dtype == torch.int64:
         tk_i32 = topk_indices.to(torch.int32)
     else:
-        raise ValueError(f"topk_indices must be int32 (or int64), got {topk_indices.dtype}")
+        raise ValueError(
+            f"topk_indices must be int32, uint16, or int64, got {topk_indices.dtype}"
+        )
     return t_q, num_heads, int(tk_i32.shape[1]), tk_i32
 
 
@@ -3832,6 +3852,2607 @@ if _HAS_SM100_CUTE:
 
                 tmem_free_bar.arrive_and_wait()
 
+    class _Glm5SparseMlaBwdSm100:
+        """Native SM100 CuTe ``tcgen05`` FP8 E4M3 sparse MLA backward kernel (``1 <= H <= 64``).
+
+        4 warpgroups (512 threads, 1 CTA/SM, <= 226 KiB SMEM, 512 TMEM cols) using
+        FP8 E4M3 ``MmaF8F6F4Op`` (``UMMA_K = 32``) across all five backward MMAs:
+
+        * 16-warp (512-thread, 4 heads/warp) parallel prologue quantizing ``Q_nope``,
+          ``Q_pe``, and ``dO`` in-SMEM to E4M3 with per-head FP32 scales while fusing
+          ``D = sum(O * dO)`` before warpgroup register reallocation ``(192, 112, 96)``.
+        * WG0 (warps 0..3, 192 regs): fused ``S + dP`` TMEM read, softmax/``dS`` with
+          all-valid bitmask fastpath, per-tile scalar ``s_dkv`` and lazy online ``tDQ``
+          rescaling, E4M3 quantization of ``P``, ``dS_dk``, ``dS_dq``, and zero-spill
+          ``dQ_nope`` / ``dQ_pe`` epilogue.
+        * WG1 + WG2 (warps 4..11, 112 regs): pre-scaled ``mul_packed_f32x2`` +
+          128-bit ``red.relaxed.gpu.global.add.v4.f32`` (``dKV0..3``) and 64-bit
+          ``red.v2.f32`` (``dKV4``) into permuted FP32 accumulator (un-permuted and
+          cast to BF16 by :func:`_convert_unpermute_dkv_kernel`).
+        * WG3 (warp 12 = MMA, warps 14..15 = TMA ``gather4``, 96 regs): 2-tile
+          lookahead ``S(t+1) + dP(t+1)`` with fused ``mb_sdp`` and ``mb_dkv014``
+          barriers, hardware ``MN-MN`` ``dKV`` MMAs eliminating WG0 transpose, 64-bit
+          ``Int64`` row addressing, and in-kernel varlen doc binary search.
+        """
+
+        def __init__(self) -> None:
+            self.dtype = Float8E4M3FN
+            self.acc_dtype = Float32
+            self.threads_per_cta = 512
+            self.regs_wg0 = 192
+            self.regs_wg12 = 112
+            self.regs_wg3 = 96
+
+        @cute.jit
+        def _gemm_2k_zero(self, mma_z, mma_a, thr, tAcc, sA, sB) -> None:
+            tCrA = mma_a.make_fragment_A(thr.partition_A(sA))
+            tCrB = mma_a.make_fragment_B(thr.partition_B(sB))
+            cute.gemm(mma_z, tAcc, tCrA[None, None, 0], tCrB[None, None, 0], tAcc)
+            cute.gemm(mma_a, tAcc, tCrA[None, None, 1], tCrB[None, None, 1], tAcc)
+
+        @cute.jit
+        def _gemm_2k_acc(self, mma_a, thr, tAcc, sA, sB) -> None:
+            tCrA = mma_a.make_fragment_A(thr.partition_A(sA))
+            tCrB = mma_a.make_fragment_B(thr.partition_B(sB))
+            cute.gemm(mma_a, tAcc, tCrA[None, None, 0], tCrB[None, None, 0], tAcc)
+            cute.gemm(mma_a, tAcc, tCrA[None, None, 1], tCrB[None, None, 1], tAcc)
+
+        @cute.jit
+        def _gemm_2k_cond(self, mma_z, mma_a, thr, tAcc, sA, sB, is_first: Boolean) -> None:
+            tCrA = mma_a.make_fragment_A(thr.partition_A(sA))
+            tCrB = mma_a.make_fragment_B(thr.partition_B(sB))
+            if is_first:
+                cute.gemm(mma_z, tAcc, tCrA[None, None, 0], tCrB[None, None, 0], tAcc)
+            else:
+                cute.gemm(mma_a, tAcc, tCrA[None, None, 0], tCrB[None, None, 0], tAcc)
+            cute.gemm(mma_a, tAcc, tCrA[None, None, 1], tCrB[None, None, 1], tAcc)
+
+        @cute.jit
+        def _gemm_16k_zero(self, mma_z, mma_a, thr, tAcc, sA, sB) -> None:
+            tCrA = mma_a.make_fragment_A(thr.partition_A(sA))
+            tCrB = mma_a.make_fragment_B(thr.partition_B(sB))
+            cute.gemm(mma_z, tAcc, tCrA[None, None, 0], tCrB[None, None, 0], tAcc)
+            for kb in cutlass.range(1, 16, unroll=2):
+                cute.gemm(mma_a, tAcc, tCrA[None, None, kb], tCrB[None, None, kb], tAcc)
+
+        @cute.jit
+        def _gemm_16k_acc(self, mma_a, thr, tAcc, sA, sB) -> None:
+            tCrA = mma_a.make_fragment_A(thr.partition_A(sA))
+            tCrB = mma_a.make_fragment_B(thr.partition_B(sB))
+            for kb in cutlass.range(0, 16, unroll=2):
+                cute.gemm(mma_a, tAcc, tCrA[None, None, kb], tCrB[None, None, kb], tAcc)
+
+        @cute.jit
+        def __call__(
+            self,
+            mQn: cute.Tensor,
+            mQp: cute.Tensor,
+            mKV8: cute.Tensor,
+            mSk: cute.Tensor,
+            mO: cute.Tensor,
+            mdO: cute.Tensor,
+            mLse: cute.Tensor,
+            mTopK: cute.Tensor,
+            mCuQ: cute.Tensor,
+            mCuK: cute.Tensor,
+            mdQn: cute.Tensor,
+            mdQp: cute.Tensor,
+            mDKVAcc: cute.Tensor,
+            t_q: Int32,
+            t_kv: Int32,
+            num_heads: Int32,
+            k_top: Int32,
+            num_docs: Int32,
+            has_varlen: Int32,
+            grad_mask: Int32,
+            sm_scale: Float32,
+            scale_log2: Float32,
+            qn_stride_t: Int64, qn_stride_h: Int64,
+            qp_stride_t: Int64, qp_stride_h: Int64,
+            o_stride_t: Int64, o_stride_h: Int64,
+            do_stride_t: Int64, do_stride_h: Int64,
+            lse_stride_t: Int64, lse_stride_h: Int64,
+            topk_stride_t: Int64,
+            dqn_stride_t: Int64, dqn_stride_h: Int64,
+            dqp_stride_t: Int64, dqp_stride_h: Int64,
+            stream: Any,
+        ) -> None:
+            tma_op = cpasync.CopyBulkTensorTileG2SOp(tcgen05.CtaGroup.ONE)
+            sw128 = tcgen05.make_smem_layout_atom(tcgen05.SmemLayoutAtomKind.K_SW128, self.dtype).inner
+            sw64 = tcgen05.make_smem_layout_atom(tcgen05.SmemLayoutAtomKind.K_SW64, self.dtype).inner
+
+            tma_kv128, _ = cpasync.make_tiled_tma_atom(
+                tma_op, mKV8, cute.make_composed_layout(sw128, 0, cute.make_layout((1, 128), stride=(128, 1))), (1, 128)
+            )
+            tma_kv64, _ = cpasync.make_tiled_tma_atom(
+                tma_op, mKV8, cute.make_composed_layout(sw64, 0, cute.make_layout((1, 64), stride=(64, 1))), (1, 64)
+            )
+
+            mma64_kk_z = sm100_utils.make_trivial_tiled_mma(
+                self.dtype, self.dtype, OperandMajorMode.K, OperandMajorMode.K, self.acc_dtype, tcgen05.CtaGroup.ONE, (64, 64)
+            )
+            mma64_kk_a = sm100_utils.make_trivial_tiled_mma(
+                self.dtype, self.dtype, OperandMajorMode.K, OperandMajorMode.K, self.acc_dtype, tcgen05.CtaGroup.ONE, (64, 64)
+            )
+            mma64_kk_z.set(tcgen05.Field.ACCUMULATE, False)
+            mma64_kk_a.set(tcgen05.Field.ACCUMULATE, True)
+
+            mma128_mk_z = sm100_utils.make_trivial_tiled_mma(
+                self.dtype, self.dtype, OperandMajorMode.MN, OperandMajorMode.K, self.acc_dtype, tcgen05.CtaGroup.ONE, (128, 64)
+            )
+            mma128_mk_a = sm100_utils.make_trivial_tiled_mma(
+                self.dtype, self.dtype, OperandMajorMode.MN, OperandMajorMode.K, self.acc_dtype, tcgen05.CtaGroup.ONE, (128, 64)
+            )
+            mma128_mk_z.set(tcgen05.Field.ACCUMULATE, False)
+            mma128_mk_a.set(tcgen05.Field.ACCUMULATE, True)
+
+            mma64_mk_z = sm100_utils.make_trivial_tiled_mma(
+                self.dtype, self.dtype, OperandMajorMode.MN, OperandMajorMode.K, self.acc_dtype, tcgen05.CtaGroup.ONE, (64, 64)
+            )
+            mma64_mk_a = sm100_utils.make_trivial_tiled_mma(
+                self.dtype, self.dtype, OperandMajorMode.MN, OperandMajorMode.K, self.acc_dtype, tcgen05.CtaGroup.ONE, (64, 64)
+            )
+            mma64_mk_z.set(tcgen05.Field.ACCUMULATE, False)
+            mma64_mk_a.set(tcgen05.Field.ACCUMULATE, True)
+
+            mma128_mm_z = sm100_utils.make_trivial_tiled_mma(
+                self.dtype, self.dtype, OperandMajorMode.MN, OperandMajorMode.MN, self.acc_dtype, tcgen05.CtaGroup.ONE, (128, 64)
+            )
+            mma128_mm_a = sm100_utils.make_trivial_tiled_mma(
+                self.dtype, self.dtype, OperandMajorMode.MN, OperandMajorMode.MN, self.acc_dtype, tcgen05.CtaGroup.ONE, (128, 64)
+            )
+            mma128_mm_z.set(tcgen05.Field.ACCUMULATE, False)
+            mma128_mm_a.set(tcgen05.Field.ACCUMULATE, True)
+
+            mma64_mm_z = sm100_utils.make_trivial_tiled_mma(
+                self.dtype, self.dtype, OperandMajorMode.MN, OperandMajorMode.MN, self.acc_dtype, tcgen05.CtaGroup.ONE, (64, 64)
+            )
+            mma64_mm_a = sm100_utils.make_trivial_tiled_mma(
+                self.dtype, self.dtype, OperandMajorMode.MN, OperandMajorMode.MN, self.acc_dtype, tcgen05.CtaGroup.ONE, (64, 64)
+            )
+            mma64_mm_z.set(tcgen05.Field.ACCUMULATE, False)
+            mma64_mm_a.set(tcgen05.Field.ACCUMULATE, True)
+
+            mma_ld16 = sm100_utils.make_trivial_tiled_mma(
+                self.dtype, self.dtype, OperandMajorMode.MN, OperandMajorMode.K, self.acc_dtype, tcgen05.CtaGroup.ONE, (128, 16)
+            )
+            mma_ld8 = sm100_utils.make_trivial_tiled_mma(
+                self.dtype, self.dtype, OperandMajorMode.MN, OperandMajorMode.K, self.acc_dtype, tcgen05.CtaGroup.ONE, (128, 8)
+            )
+            mma_ld64x8 = sm100_utils.make_trivial_tiled_mma(
+                self.dtype, self.dtype, OperandMajorMode.MN, OperandMajorMode.K, self.acc_dtype, tcgen05.CtaGroup.ONE, (64, 8)
+            )
+
+            @cute.struct
+            class SharedStorage:
+                sQ_nope: cute.struct.Align[cute.struct.MemRange[self.dtype, 4 * 64 * 128], 1024]
+                sQ_pe: cute.struct.Align[cute.struct.MemRange[self.dtype, 64 * 64], 1024]
+                sdO: cute.struct.Align[cute.struct.MemRange[self.dtype, 4 * 64 * 128], 1024]
+                sKV_nope: cute.struct.Align[cute.struct.MemRange[self.dtype, 3 * 4 * 64 * 128], 1024]
+                sKV_pe: cute.struct.Align[cute.struct.MemRange[self.dtype, 3 * 64 * 64], 1024]
+                sP: cute.struct.Align[cute.struct.MemRange[self.dtype, 2 * 64 * 64], 1024]
+                sdS_dk: cute.struct.Align[cute.struct.MemRange[self.dtype, 2 * 64 * 64], 1024]
+                sdS_dq: cute.struct.Align[cute.struct.MemRange[self.dtype, 2 * 64 * 64], 1024]
+                mb_kv_full: cute.struct.Align[cute.struct.MemRange[cutlass.Int64, 3], 8]
+                mb_kv_empty: cute.struct.Align[cute.struct.MemRange[cutlass.Int64, 3], 8]
+                mb_topk_full: cute.struct.Align[cute.struct.MemRange[cutlass.Int64, 3], 8]
+                mb_topk_empty: cute.struct.Align[cute.struct.MemRange[cutlass.Int64, 3], 8]
+                mb_sdp_full: cute.struct.Align[cute.struct.MemRange[cutlass.Int64, 1], 8]
+                mb_sdp_empty: cute.struct.Align[cute.struct.MemRange[cutlass.Int64, 1], 8]
+                mb_p_ds_full: cute.struct.Align[cute.struct.MemRange[cutlass.Int64, 2], 8]
+                mb_p_ds_empty: cute.struct.Align[cute.struct.MemRange[cutlass.Int64, 2], 8]
+                mb_dkv014_full: cute.struct.Align[cute.struct.MemRange[cutlass.Int64, 1], 8]
+                mb_dkv014_empty: cute.struct.Align[cute.struct.MemRange[cutlass.Int64, 1], 8]
+                mb_dkv23_full: cute.struct.Align[cute.struct.MemRange[cutlass.Int64, 1], 8]
+                mb_dkv23_empty: cute.struct.Align[cute.struct.MemRange[cutlass.Int64, 1], 8]
+                mb_dq_step_done: cute.struct.Align[cute.struct.MemRange[cutlass.Int64, 1], 8]
+                mb_dq_done: cute.struct.Align[cute.struct.MemRange[cutlass.Int64, 1], 8]
+                sTopk: cute.struct.Align[cute.struct.MemRange[Int32, 3 * 64], 16]
+                sKScale: cute.struct.Align[cute.struct.MemRange[Float32, 3 * 64], 16]
+                sDkvScale: cute.struct.Align[cute.struct.MemRange[Float32, 2], 16]
+                sWarpDkvMax: cute.struct.Align[cute.struct.MemRange[Float32, 4], 16]
+                sValidMask: cute.struct.Align[cute.struct.MemRange[Uint32, 3 * 2], 16]
+                sTileValid: cute.struct.Align[cute.struct.MemRange[Int32, 3], 4]
+                sWarpAny: cute.struct.Align[cute.struct.MemRange[Int32, 2], 4]
+                sDocMeta: cute.struct.Align[cute.struct.MemRange[Int32, 2], 4]
+                sNegDeltaSm: cute.struct.Align[cute.struct.MemRange[Float32, 64], 16]
+                sNegLseLog2: cute.struct.Align[cute.struct.MemRange[Float32, 64], 16]
+                sQScale: cute.struct.Align[cute.struct.MemRange[Float32, 64], 16]
+                sQScaleLog2: cute.struct.Align[cute.struct.MemRange[Float32, 64], 16]
+                sDoScale: cute.struct.Align[cute.struct.MemRange[Float32, 64], 16]
+                sDoScaleSm: cute.struct.Align[cute.struct.MemRange[Float32, 64], 16]
+                sDqScale: cute.struct.Align[cute.struct.MemRange[Float32, 64], 16]
+                sDqAlpha: cute.struct.Align[cute.struct.MemRange[Float32, 64], 16]
+                sDqNeedRescale: cute.struct.Align[cute.struct.MemRange[Int32, 4], 4]
+                tmem_holding_buf: cute.struct.Align[cute.struct.MemRange[Int32, 1], 4]
+
+            assert SharedStorage.size_in_bytes() <= 226 * 1024, f"SMEM overflow: {SharedStorage.size_in_bytes()}"
+            self.ss = SharedStorage
+
+            self.kernel(
+                mma64_kk_z, mma64_kk_a, mma128_mk_z, mma128_mk_a, mma64_mk_z, mma64_mk_a,
+                mma128_mm_z, mma128_mm_a, mma64_mm_z, mma64_mm_a,
+                mma_ld16, mma_ld8, mma_ld64x8,
+                sw128, sw64, tma_kv128, tma_kv64,
+                mQn, mQp, mKV8, mSk, mO, mdO, mLse, mTopK, mCuQ, mCuK, mdQn, mdQp, mDKVAcc,
+                t_q, t_kv, num_heads, k_top, num_docs, has_varlen, grad_mask, sm_scale, scale_log2,
+                qn_stride_t, qn_stride_h, qp_stride_t, qp_stride_h, o_stride_t, o_stride_h,
+                do_stride_t, do_stride_h, lse_stride_t, lse_stride_h, topk_stride_t,
+                dqn_stride_t, dqn_stride_h, dqp_stride_t, dqp_stride_h,
+            ).launch(grid=(t_q, 1, 1), block=(self.threads_per_cta, 1, 1), stream=stream, min_blocks_per_mp=1)
+
+        @cute.kernel
+        def kernel(
+            self,
+            mma64_kk_z, mma64_kk_a, mma128_mk_z, mma128_mk_a, mma64_mk_z, mma64_mk_a,
+            mma128_mm_z, mma128_mm_a, mma64_mm_z, mma64_mm_a,
+            mma_ld16, mma_ld8, mma_ld64x8,
+            sw128, sw64, tma_kv128, tma_kv64,
+            mQn, mQp, mKV8, mSk, mO, mdO, mLse, mTopK, mCuQ, mCuK, mdQn, mdQp, mDKVAcc,
+            t_q: Int32, t_kv: Int32, num_heads: Int32, k_top: Int32, num_docs: Int32,
+            has_varlen: Int32, grad_mask: Int32, sm_scale: Float32, scale_log2: Float32,
+            qn_stride_t: Int64, qn_stride_h: Int64, qp_stride_t: Int64, qp_stride_h: Int64,
+            o_stride_t: Int64, o_stride_h: Int64, do_stride_t: Int64, do_stride_h: Int64,
+            lse_stride_t: Int64, lse_stride_h: Int64, topk_stride_t: Int64,
+            dqn_stride_t: Int64, dqn_stride_h: Int64, dqp_stride_t: Int64, dqp_stride_h: Int64,
+        ) -> None:
+            bidx, _, _ = cute.arch.block_idx()
+            tidx, _, _ = cute.arch.thread_idx()
+            warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
+            lane_idx = tidx & Int32(31)
+            tok = bidx
+            tok64 = Int64(tok)
+
+            if warp_idx == Int32(14):
+                cpasync.prefetch_descriptor(tma_kv128)
+                cpasync.prefetch_descriptor(tma_kv64)
+
+            smem = cutlass.utils.SmemAllocator()
+            st = smem.allocate(self.ss)
+
+            sQ_nope_ptr = st.sQ_nope.data_ptr()
+            sQ_pe_ptr = st.sQ_pe.data_ptr()
+            sdO_ptr = st.sdO.data_ptr()
+            sKV_nope_ptr = st.sKV_nope.data_ptr()
+            sKV_pe_ptr = st.sKV_pe.data_ptr()
+            sP_ptr = st.sP.data_ptr()
+            sdS_dk_ptr = st.sdS_dk.data_ptr()
+            sdS_dq_ptr = st.sdS_dq.data_ptr()
+
+            sQn_u32 = Uint32(sQ_nope_ptr.toint())
+            sQp_u32 = Uint32(sQ_pe_ptr.toint())
+            sdO_u32 = Uint32(sdO_ptr.toint())
+            sKV_nope_u32 = Uint32(sKV_nope_ptr.toint())
+            sP_u32 = Uint32(sP_ptr.toint())
+            sdS_dk_u32 = Uint32(sdS_dk_ptr.toint())
+            sdS_dq_u32 = Uint32(sdS_dq_ptr.toint())
+
+            sTopk = st.sTopk.get_tensor(cute.make_layout((3, 64), stride=(64, 1)))
+            sKScale = st.sKScale.get_tensor(cute.make_layout((3, 64), stride=(64, 1)))
+            sDkvScale = st.sDkvScale.get_tensor(cute.make_layout((2,)))
+            sWarpDkvMax = st.sWarpDkvMax.get_tensor(cute.make_layout((4,)))
+            sValidMask = st.sValidMask.get_tensor(cute.make_layout((3, 2), stride=(2, 1)))
+            sTileValid = st.sTileValid.get_tensor(cute.make_layout((3,)))
+            sWarpAny = st.sWarpAny.get_tensor(cute.make_layout((2,)))
+            sDocMeta = st.sDocMeta.get_tensor(cute.make_layout((2,)))
+            sNegDeltaSm = st.sNegDeltaSm.get_tensor(cute.make_layout((64,)))
+            sNegLseLog2 = st.sNegLseLog2.get_tensor(cute.make_layout((64,)))
+            sQScale = st.sQScale.get_tensor(cute.make_layout((64,)))
+            sQScaleLog2 = st.sQScaleLog2.get_tensor(cute.make_layout((64,)))
+            sDoScale = st.sDoScale.get_tensor(cute.make_layout((64,)))
+            sDoScaleSm = st.sDoScaleSm.get_tensor(cute.make_layout((64,)))
+            sDqScale = st.sDqScale.get_tensor(cute.make_layout((64,)))
+            sDqAlpha = st.sDqAlpha.get_tensor(cute.make_layout((64,)))
+            sDqNeedRescale = st.sDqNeedRescale.get_tensor(cute.make_layout((4,)))
+
+            mb_kv_full = st.mb_kv_full.data_ptr()
+            mb_kv_empty = st.mb_kv_empty.data_ptr()
+            mb_topk_full = st.mb_topk_full.data_ptr()
+            mb_topk_empty = st.mb_topk_empty.data_ptr()
+            mb_sdp_full = st.mb_sdp_full.data_ptr()
+            mb_sdp_empty = st.mb_sdp_empty.data_ptr()
+            mb_p_ds_full = st.mb_p_ds_full.data_ptr()
+            mb_p_ds_empty = st.mb_p_ds_empty.data_ptr()
+            mb_dkv014_full = st.mb_dkv014_full.data_ptr()
+            mb_dkv014_empty = st.mb_dkv014_empty.data_ptr()
+            mb_dkv23_full = st.mb_dkv23_full.data_ptr()
+            mb_dkv23_empty = st.mb_dkv23_empty.data_ptr()
+            mb_dq_step_done = st.mb_dq_step_done.data_ptr()
+            mb_dq_done = st.mb_dq_done.data_ptr()
+
+            tmem_bar = pipeline.NamedBarrier(barrier_id=1, num_threads=416)
+            wg0_bar = pipeline.NamedBarrier(barrier_id=2, num_threads=128)
+            tma_bar = pipeline.NamedBarrier(barrier_id=3, num_threads=64)
+            tmem_free_bar = pipeline.NamedBarrier(barrier_id=4, num_threads=512)
+
+            tmem = cutlass.utils.TmemAllocator(
+                st.tmem_holding_buf.data_ptr(),
+                barrier_for_retrieve=tmem_bar,
+                allocator_warp_id=12,
+            )
+            tmem.allocate(512)
+
+            if tidx == Int32(0):
+                for s_i in cutlass.range_constexpr(3):
+                    cute.arch.mbarrier_init(mb_kv_full + s_i, 2)
+                    cute.arch.mbarrier_init(mb_kv_empty + s_i, 1)
+                    cute.arch.mbarrier_init(mb_topk_full + s_i, 2)
+                    cute.arch.mbarrier_init(mb_topk_empty + s_i, 13)
+                for s_i in cutlass.range_constexpr(2):
+                    cute.arch.mbarrier_init(mb_p_ds_full + s_i, 4)
+                    cute.arch.mbarrier_init(mb_p_ds_empty + s_i, 1)
+                cute.arch.mbarrier_init(mb_sdp_full, 1)
+                cute.arch.mbarrier_init(mb_sdp_empty, 4)
+                cute.arch.mbarrier_init(mb_dkv014_full, 1)
+                cute.arch.mbarrier_init(mb_dkv014_empty, 8)
+                cute.arch.mbarrier_init(mb_dkv23_full, 1)
+                cute.arch.mbarrier_init(mb_dkv23_empty, 8)
+                cute.arch.mbarrier_init(mb_dq_step_done, 1)
+                cute.arch.mbarrier_init(mb_dq_done, 1)
+
+                if has_varlen != Int32(0):
+                    total_valid_q = mCuQ[num_docs]
+                    if tok < total_valid_q:
+                        lo = Int32(0)
+                        hi = num_docs - Int32(1)
+                        while lo < hi:
+                            mid = (lo + hi + Int32(1)) >> Int32(1)
+                            if mCuQ[mid] <= tok:
+                                lo = mid
+                            else:
+                                hi = mid - Int32(1)
+                        dk_s = mCuK[lo]
+                        dk_e = mCuK[lo + Int32(1)]
+                        if dk_s < Int32(0):
+                            dk_s = Int32(0)
+                        if dk_e > t_kv:
+                            dk_e = t_kv
+                        dk_l = dk_e - dk_s
+                        if dk_l < Int32(0):
+                            dk_l = Int32(0)
+                        sDocMeta[0] = dk_s
+                        sDocMeta[1] = dk_l
+                    else:
+                        sDocMeta[0] = Int32(0)
+                        sDocMeta[1] = Int32(0)
+                else:
+                    sDocMeta[0] = Int32(0)
+                    sDocMeta[1] = t_kv
+
+            cute.arch.mbarrier_init_fence()
+
+            # ====================================================================
+            # ALL 16 WARPS (512 threads, ONLY 4 heads/warp!) PARALLEL PROLOGUE!
+            # Issue Q + Qp + dO + O ALL TOGETHER per head (cuts serial HBM stalls 4x!)
+            # ====================================================================
+            qn_tok_base = Int64(mQn.iterator.toint()) + tok64 * qn_stride_t * Int64(2)
+            qp_tok_base = Int64(mQp.iterator.toint()) + tok64 * qp_stride_t * Int64(2)
+            o_tok_base = Int64(mO.iterator.toint()) + tok64 * o_stride_t * Int64(2)
+            do_tok_base = Int64(mdO.iterator.toint()) + tok64 * do_stride_t * Int64(2)
+            lse_tok_base = Int64(mLse.iterator.toint()) + tok64 * lse_stride_t * Int64(4)
+
+            z0 = Uint32(0)
+            slab_q = lane_idx >> Int32(3)
+            col16 = lane_idx & Int32(7)
+            inv_448 = Float32(1.0 / 448.0)
+            min_amax = Float32(1e-12)
+            ld_v4 = ld_global_cs_v4_u32
+
+            for r in cutlass.range_constexpr(4):
+                h = warp_idx + Int32(r * 16)
+                h64 = Int64(h)
+                sw_h = (col16 ^ (h & Int32(7))) * Int32(16)
+
+                if h < num_heads:
+                    qn_h_ptr = qn_tok_base + h64 * qn_stride_h * Int64(2) + Int64(lane_idx) * Int64(32)
+                    do_h_ptr = do_tok_base + h64 * do_stride_h * Int64(2) + Int64(lane_idx) * Int64(32)
+                    o_h_ptr = o_tok_base + h64 * o_stride_h * Int64(2) + Int64(lane_idx) * Int64(32)
+
+                    # Fire ALL 6x16B HBM loads for this head in ONE unblocked burst!
+                    q0, q1, q2, q3 = ld_v4(qn_h_ptr)
+                    q4, q5, q6, q7 = ld_v4(qn_h_ptr + Int64(16))
+                    d0, d1, d2, d3 = ld_v4(do_h_ptr)
+                    d4, d5, d6, d7 = ld_v4(do_h_ptr + Int64(16))
+                    o0, o1, o2, o3 = ld_v4(o_h_ptr)
+                    o4, o5, o6, o7 = ld_v4(o_h_ptr + Int64(16))
+                    p0, p1, p2, p3 = z0, z0, z0, z0
+                    p4, p5, p6, p7 = z0, z0, z0, z0
+                    if lane_idx < Int32(4):
+                        qp_h_ptr = qp_tok_base + h64 * qp_stride_h * Int64(2) + Int64(lane_idx) * Int64(32)
+                        p0, p1, p2, p3 = ld_v4(qp_h_ptr)
+                        p4, p5, p6, p7 = ld_v4(qp_h_ptr + Int64(16))
+                    lse_val = ld_global_f32(lse_tok_base + h64 * lse_stride_h * Int64(4)) if lane_idx == Int32(0) else Float32(0.0)
+
+                    mq_bf = _bf16x16_max_bf16x2(q0, q1, q2, q3, q4, q5, q6, q7, z0)
+                    if lane_idx < Int32(4):
+                        mq_bf = _bf16x16_max_bf16x2(p0, p1, p2, p3, p4, p5, p6, p7, mq_bf)
+                    amax_q = _max_f32(_warp_redux_max_f32(_bf16x2_to_max_f32(mq_bf)), min_amax)
+                    sq = amax_q * inv_448
+                    inv_sq = _rcp_rn(sq)
+
+                    qe0, qe1 = _quant8_bf16x2_with_inv_scale(q0, q1, q2, q3, inv_sq)
+                    qe2, qe3 = _quant8_bf16x2_with_inv_scale(q4, q5, q6, q7, inv_sq)
+                    _st_shared_v4_u32(sQn_u32 + Uint32(slab_q * Int32(8192) + h * Int32(128) + sw_h), qe0, qe1, qe2, qe3)
+                    if lane_idx < Int32(4):
+                        pe0, pe1 = _quant8_bf16x2_with_inv_scale(p0, p1, p2, p3, inv_sq)
+                        pe2, pe3 = _quant8_bf16x2_with_inv_scale(p4, p5, p6, p7, inv_sq)
+                        sw_p = (lane_idx ^ ((h >> Int32(1)) & Int32(3))) * Int32(16)
+                        _st_shared_v4_u32(sQp_u32 + Uint32(h * Int32(64) + sw_p), pe0, pe1, pe2, pe3)
+
+                    mdo_bf = _bf16x16_max_bf16x2(d0, d1, d2, d3, d4, d5, d6, d7, z0)
+                    amax_do = _max_f32(_warp_redux_max_f32(_bf16x2_to_max_f32(mdo_bf)), min_amax)
+                    sdo = amax_do * inv_448
+                    inv_sdo = _rcp_rn(sdo)
+
+                    de0, de1 = _quant8_bf16x2_with_inv_scale(d0, d1, d2, d3, inv_sdo)
+                    de2, de3 = _quant8_bf16x2_with_inv_scale(d4, d5, d6, d7, inv_sdo)
+                    _st_shared_v4_u32(sdO_u32 + Uint32(slab_q * Int32(8192) + h * Int32(128) + sw_h), de0, de1, de2, de3)
+
+                    acc_d = Float32(0.0)
+                    for du, ou in (
+                        (d0, o0), (d1, o1), (d2, o2), (d3, o3),
+                        (d4, o4), (d5, o5), (d6, o6), (d7, o7),
+                    ):
+                        df0, df1 = _unpack_bf16x2(du)
+                        of0, of1 = _unpack_bf16x2(ou)
+                        acc_d = acc_d + df0 * of0 + df1 * of1
+
+                    acc_d = acc_d + _shfl_bfly_f32(acc_d, Int32(16))
+                    acc_d = acc_d + _shfl_bfly_f32(acc_d, Int32(8))
+                    acc_d = acc_d + _shfl_bfly_f32(acc_d, Int32(4))
+                    acc_d = acc_d + _shfl_bfly_f32(acc_d, Int32(2))
+                    acc_d = acc_d + _shfl_bfly_f32(acc_d, Int32(1))
+
+                    if lane_idx == Int32(0):
+                        sNegDeltaSm[h] = -(acc_d * sm_scale)
+                        sNegLseLog2[h] = -(lse_val * Float32(_LOG2E)) if lse_val > Float32(-1e30) else Float32(-1e30)
+                        sQScale[h] = sq
+                        sQScaleLog2[h] = sq * scale_log2
+                        sDoScale[h] = sdo
+                        sDoScaleSm[h] = sdo * sm_scale
+                else:
+                    _st_shared_v4_u32(sQn_u32 + Uint32(slab_q * Int32(8192) + h * Int32(128) + sw_h), z0, z0, z0, z0)
+                    _st_shared_v4_u32(sdO_u32 + Uint32(slab_q * Int32(8192) + h * Int32(128) + sw_h), z0, z0, z0, z0)
+                    if lane_idx < Int32(4):
+                        sw_p = (lane_idx ^ ((h >> Int32(1)) & Int32(3))) * Int32(16)
+                        _st_shared_v4_u32(sQp_u32 + Uint32(h * Int32(64) + sw_p), z0, z0, z0, z0)
+                    if lane_idx == Int32(0):
+                        sNegDeltaSm[h] = Float32(0.0)
+                        sNegLseLog2[h] = Float32(-1e30)
+                        sQScale[h] = Float32(1.0)
+                        sQScaleLog2[h] = Float32(0.0)
+                        sDoScale[h] = Float32(1.0)
+                        sDoScaleSm[h] = Float32(0.0)
+
+            cute.arch.fence_proxy("async.shared", space="cta")
+            cute.arch.barrier()
+
+            # ====================================================================
+            # WG0 (warps 0..3): Softmax/dS/Quant + Lazy Rescale + dQ Epilogue
+            # ====================================================================
+            if warp_idx < Int32(4):
+                if cutlass.const_expr(self.regs_wg0 > 128):
+                    cute.arch.setmaxregister_increase(self.regs_wg0)
+                elif cutlass.const_expr(self.regs_wg0 < 128):
+                    cute.arch.setmaxregister_decrease(self.regs_wg0)
+                tmem.wait_for_alloc()
+                tmem_base = tmem.retrieve_ptr(self.acc_dtype)
+
+                acc64_l = mma64_kk_a.make_fragment_C(mma64_kk_a.partition_shape_C((64, 64))).layout
+                tStS = cute.make_tensor(tmem_base + 320, acc64_l)[((None, None), 0, 0)]
+                tdPtdP = cute.make_tensor(tmem_base + 320 + (16 << 16), acc64_l)[((None, None), 0, 0)]
+
+                tmem_ld_s = cute.make_copy_atom(tcgen05.copy.Ld16x256bOp(tcgen05.copy.Repetition(8)), Float32)
+                tiled_t2r_S = tcgen05.make_tmem_copy(tmem_ld_s, tStS)
+                tiled_t2r_dP = tcgen05.make_tmem_copy(tmem_ld_s, tdPtdP)
+                thr_t2r_S = tiled_t2r_S.get_slice(tidx)
+                thr_t2r_dP = tiled_t2r_dP.get_slice(tidx)
+
+                tTR_tS = thr_t2r_S.partition_S(tStS)
+                tTR_tdP = thr_t2r_dP.partition_S(tdPtdP)
+                cS_shape = thr_t2r_S.partition_D(cute.make_identity_tensor((64, 64))).shape
+                tTR_rS = cute.make_rmem_tensor(cS_shape, Float32)
+                tTR_rdP = cute.make_rmem_tensor(cS_shape, Float32)
+
+                acc_layout8 = mma_ld8.make_fragment_C(mma_ld8.partition_shape_C((128, 8))).layout
+                tRef8 = cute.make_tensor(tmem_base, acc_layout8)[((None, None), 0, 0)]
+                tiled_ld8 = tcgen05.make_tmem_copy(
+                    cute.make_copy_atom(tcgen05.Ld32x32bOp(tcgen05.Repetition.x8), Float32), tRef8
+                )
+                tiled_st8 = tcgen05.make_tmem_copy(
+                    cute.make_copy_atom(tcgen05.St32x32bOp(tcgen05.Repetition.x8), Float32), tRef8
+                )
+                thr_ld8 = tiled_ld8.get_slice(tidx)
+                thr_st8 = tiled_st8.get_slice(tidx)
+
+                acc_layout64x8 = mma_ld64x8.make_fragment_C(mma_ld64x8.partition_shape_C((64, 8))).layout
+                tRef64x8 = cute.make_tensor(tmem_base + 256, acc_layout64x8)[((None, None), 0, 0)]
+                tiled_ld64x8 = tcgen05.make_tmem_copy(
+                    cute.make_copy_atom(tcgen05.copy.Ld16x256bOp(tcgen05.copy.Repetition(1)), Float32), tRef64x8
+                )
+                tiled_st64x8 = tcgen05.make_tmem_copy(
+                    cute.make_copy_atom(tcgen05.copy.St16x256bOp(tcgen05.copy.Repetition(1)), Float32), tRef64x8
+                )
+                thr_ld64x8 = tiled_ld64x8.get_slice(tidx)
+                thr_st64x8 = tiled_st64x8.get_slice(tidx)
+                tTR_c64x8 = thr_ld64x8.partition_D(cute.make_identity_tensor((64, 8)))
+
+                acc_layout16 = mma_ld16.make_fragment_C(mma_ld16.partition_shape_C((128, 16))).layout
+                tRef16 = cute.make_tensor(tmem_base, acc_layout16)[((None, None), 0, 0)]
+                tiled_ld16 = tcgen05.make_tmem_copy(
+                    cute.make_copy_atom(tcgen05.Ld32x32bOp(tcgen05.Repetition.x16), Float32), tRef16
+                )
+                thr_ld16 = tiled_ld16.get_slice(tidx)
+
+                acc64_dq_l = mma64_mk_a.make_fragment_C(mma64_mk_a.partition_shape_C((64, 64))).layout
+                tDQ4 = cute.make_tensor(tmem_base + 256, acc64_dq_l)[((None, None), 0, 0)]
+                tiled_ld_dq4 = tcgen05.make_tmem_copy(tmem_ld_s, tDQ4)
+                thr_ld_dq4 = tiled_ld_dq4.get_slice(tidx)
+                tTR_cDQ4 = thr_ld_dq4.partition_D(cute.make_identity_tensor((64, 64)))
+
+                r_lane = lane_idx >> Int32(2)
+                g_lane = lane_idx & Int32(3)
+                h0 = warp_idx * Int32(16) + r_lane
+                h1 = h0 + Int32(8)
+                is_odd_g = (g_lane & Int32(1)) != Int32(0)
+                g_pair = g_lane >> Int32(1)
+                h_wr = h1 if is_odd_g else h0
+                h_sw = (h_wr >> Int32(1)) & Int32(3)
+                h_wr_base = h_wr * Int32(64)
+
+                sq_log2_h0 = sQScaleLog2[h0]
+                sq_log2_h1 = sQScaleLog2[h1]
+                neg_lse_h0 = sNegLseLog2[h0]
+                neg_lse_h1 = sNegLseLog2[h1]
+                sdo_h0 = sDoScale[h0]
+                sdo_h1 = sDoScale[h1]
+                sdo_sm_h0 = sDoScaleSm[h0]
+                sdo_sm_h1 = sDoScaleSm[h1]
+                sq_h0 = sQScale[h0]
+                sq_h1 = sQScale[h1]
+                neg_d_sm_h0 = sNegDeltaSm[h0]
+                neg_d_sm_h1 = sNegDeltaSm[h1]
+
+                zero_f = Float32(0.0)
+                one_f = Float32(1.0)
+                inv_64 = Float32(1.0 / 64.0)
+                min_sc = Float32(1e-20)
+                dq_sc_h0 = zero_f
+                dq_sc_h1 = zero_f
+
+                step = Int32(0)
+                st3 = Int32(0)
+                ph3 = Int32(0)
+                has_any_tile = Int32(0)
+                done = Int32(0)
+                while done == Int32(0):
+                    cute.arch.mbarrier_wait(mb_topk_full + st3, ph3)
+                    if sTileValid[st3] == Int32(0):
+                        cute.arch.sync_warp()
+                        with cute.arch.elect_one():
+                            cute.arch.mbarrier_arrive(mb_topk_empty + st3)
+                        done = Int32(1)
+                    else:
+                        has_any_tile = Int32(1)
+                        v_lo = sValidMask[st3, 0]
+                        v_hi = sValidMask[st3, 1]
+
+                        # 1. FUSED load of tS + tdP -> single release of mb_sdp_empty so MMA launches S(t+1)+dP(t+1)!
+                        cute.arch.mbarrier_wait(mb_sdp_full, step & Int32(1))
+                        cute.copy(tiled_t2r_S, tTR_tS, tTR_rS)
+                        cute.copy(tiled_t2r_dP, tTR_tdP, tTR_rdP)
+                        cute.arch.fence_view_async_tmem_load()
+                        cute.arch.sync_warp()
+                        with cute.arch.elect_one():
+                            cute.arch.mbarrier_arrive(mb_sdp_empty)
+
+                        m_dq_h0 = zero_f
+                        m_dq_h1 = zero_f
+                        m_dkv = zero_f
+                        if (v_lo & v_hi) == Uint32(0xFFFFFFFF):
+                            for kb in cutlass.range_constexpr(8):
+                                kv_e = Int32(kb * 8) + g_lane * Int32(2)
+                                sk0 = sKScale[st3, kv_e]
+                                sk1 = sKScale[st3, kv_e + Int32(1)]
+                                b = kb * 4
+                                e0, e1 = cute.arch.fma_packed_f32x2(
+                                    (tTR_rS[b + 0], tTR_rS[b + 1]),
+                                    (sq_log2_h0 * sk0, sq_log2_h0 * sk1),
+                                    (neg_lse_h0, neg_lse_h0),
+                                )
+                                e2, e3 = cute.arch.fma_packed_f32x2(
+                                    (tTR_rS[b + 2], tTR_rS[b + 3]),
+                                    (sq_log2_h1 * sk0, sq_log2_h1 * sk1),
+                                    (neg_lse_h1, neg_lse_h1),
+                                )
+                                p0 = _ex2_ftz(e0)
+                                p1 = _ex2_ftz(e1)
+                                p2 = _ex2_ftz(e2)
+                                p3 = _ex2_ftz(e3)
+                                tTR_rS[b + 0] = p0
+                                tTR_rS[b + 1] = p1
+                                tTR_rS[b + 2] = p2
+                                tTR_rS[b + 3] = p3
+
+                                dp0, dp1 = cute.arch.fma_packed_f32x2(
+                                    (tTR_rdP[b + 0], tTR_rdP[b + 1]),
+                                    (sdo_sm_h0 * sk0, sdo_sm_h0 * sk1),
+                                    (neg_d_sm_h0, neg_d_sm_h0),
+                                )
+                                dp2, dp3 = cute.arch.fma_packed_f32x2(
+                                    (tTR_rdP[b + 2], tTR_rdP[b + 3]),
+                                    (sdo_sm_h1 * sk0, sdo_sm_h1 * sk1),
+                                    (neg_d_sm_h1, neg_d_sm_h1),
+                                )
+                                ds0 = dp0 * p0
+                                ds1 = dp1 * p1
+                                ds2 = dp2 * p2
+                                ds3 = dp3 * p3
+                                tTR_rdP[b + 0] = ds0
+                                tTR_rdP[b + 1] = ds1
+                                tTR_rdP[b + 2] = ds2
+                                tTR_rdP[b + 3] = ds3
+
+                                m_dq_h0 = _max_f32(m_dq_h0, _max_f32(_abs_f32(ds0 * sk0), _abs_f32(ds1 * sk1)))
+                                m_dq_h1 = _max_f32(m_dq_h1, _max_f32(_abs_f32(ds2 * sk0), _abs_f32(ds3 * sk1)))
+                                m_p_loc = _max_f32(
+                                    _max_f32(p0, p1) * sdo_h0,
+                                    _max_f32(p2, p3) * sdo_h1,
+                                )
+                                m_ds_loc = _max_f32(
+                                    _max_f32(_abs_f32(ds0), _abs_f32(ds1)) * sq_h0,
+                                    _max_f32(_abs_f32(ds2), _abs_f32(ds3)) * sq_h1,
+                                )
+                                m_dkv = _max_f32(m_dkv, _max_f32(m_p_loc, m_ds_loc))
+                        else:
+                            for kb in cutlass.range_constexpr(8):
+                                kv_e = Int32(kb * 8) + g_lane * Int32(2)
+                                sk0 = sKScale[st3, kv_e]
+                                sk1 = sKScale[st3, kv_e + Int32(1)]
+                                b = kb * 4
+                                vm = v_lo if kv_e < Int32(32) else v_hi
+                                bit0 = kv_e & Int32(31)
+                                ok0 = ((vm >> Uint32(bit0)) & Uint32(1)) != Uint32(0)
+                                ok1 = ((vm >> Uint32(bit0 + Int32(1))) & Uint32(1)) != Uint32(0)
+                                e0, e1 = cute.arch.fma_packed_f32x2(
+                                    (tTR_rS[b + 0], tTR_rS[b + 1]),
+                                    (sq_log2_h0 * sk0, sq_log2_h0 * sk1),
+                                    (neg_lse_h0, neg_lse_h0),
+                                )
+                                e2, e3 = cute.arch.fma_packed_f32x2(
+                                    (tTR_rS[b + 2], tTR_rS[b + 3]),
+                                    (sq_log2_h1 * sk0, sq_log2_h1 * sk1),
+                                    (neg_lse_h1, neg_lse_h1),
+                                )
+                                p0 = _ex2_ftz(e0) if ok0 else zero_f
+                                p1 = _ex2_ftz(e1) if ok1 else zero_f
+                                p2 = _ex2_ftz(e2) if ok0 else zero_f
+                                p3 = _ex2_ftz(e3) if ok1 else zero_f
+                                tTR_rS[b + 0] = p0
+                                tTR_rS[b + 1] = p1
+                                tTR_rS[b + 2] = p2
+                                tTR_rS[b + 3] = p3
+
+                                dp0, dp1 = cute.arch.fma_packed_f32x2(
+                                    (tTR_rdP[b + 0], tTR_rdP[b + 1]),
+                                    (sdo_sm_h0 * sk0, sdo_sm_h0 * sk1),
+                                    (neg_d_sm_h0, neg_d_sm_h0),
+                                )
+                                dp2, dp3 = cute.arch.fma_packed_f32x2(
+                                    (tTR_rdP[b + 2], tTR_rdP[b + 3]),
+                                    (sdo_sm_h1 * sk0, sdo_sm_h1 * sk1),
+                                    (neg_d_sm_h1, neg_d_sm_h1),
+                                )
+                                ds0 = dp0 * p0
+                                ds1 = dp1 * p1
+                                ds2 = dp2 * p2
+                                ds3 = dp3 * p3
+                                tTR_rdP[b + 0] = ds0
+                                tTR_rdP[b + 1] = ds1
+                                tTR_rdP[b + 2] = ds2
+                                tTR_rdP[b + 3] = ds3
+
+                                m_dq_h0 = _max_f32(m_dq_h0, _max_f32(_abs_f32(ds0 * sk0), _abs_f32(ds1 * sk1)))
+                                m_dq_h1 = _max_f32(m_dq_h1, _max_f32(_abs_f32(ds2 * sk0), _abs_f32(ds3 * sk1)))
+                                m_p_loc = _max_f32(
+                                    _max_f32(p0, p1) * sdo_h0,
+                                    _max_f32(p2, p3) * sdo_h1,
+                                )
+                                m_ds_loc = _max_f32(
+                                    _max_f32(_abs_f32(ds0), _abs_f32(ds1)) * sq_h0,
+                                    _max_f32(_abs_f32(ds2), _abs_f32(ds3)) * sq_h1,
+                                )
+                                m_dkv = _max_f32(m_dkv, _max_f32(m_p_loc, m_ds_loc))
+
+                        w_dkv = _warp_redux_max_f32(m_dkv)
+                        if lane_idx == Int32(0):
+                            sWarpDkvMax[warp_idx] = w_dkv
+
+                        m_dq_h0 = _max_f32(m_dq_h0, _shfl_bfly_f32(m_dq_h0, Int32(1)))
+                        m_dq_h0 = _max_f32(m_dq_h0, _shfl_bfly_f32(m_dq_h0, Int32(2)))
+                        m_dq_h1 = _max_f32(m_dq_h1, _shfl_bfly_f32(m_dq_h1, Int32(1)))
+                        m_dq_h1 = _max_f32(m_dq_h1, _shfl_bfly_f32(m_dq_h1, Int32(2)))
+
+                        grow0 = (dq_sc_h0 > zero_f) and (m_dq_h0 > Float32(448.0) * dq_sc_h0)
+                        grow1 = (dq_sc_h1 > zero_f) and (m_dq_h1 > Float32(448.0) * dq_sc_h1)
+                        if dq_sc_h0 == zero_f and m_dq_h0 > zero_f:
+                            dq_sc_h0 = _max_f32(m_dq_h0 * inv_64, min_sc)
+                        if dq_sc_h1 == zero_f and m_dq_h1 > zero_f:
+                            dq_sc_h1 = _max_f32(m_dq_h1 * inv_64, min_sc)
+
+                        a0 = one_f
+                        a1 = one_f
+                        if grow0:
+                            new_sc0 = _max_f32(m_dq_h0 * inv_64, min_sc)
+                            a0 = dq_sc_h0 * _rcp_rn(new_sc0)
+                            dq_sc_h0 = new_sc0
+                        if grow1:
+                            new_sc1 = _max_f32(m_dq_h1 * inv_64, min_sc)
+                            a1 = dq_sc_h1 * _rcp_rn(new_sc1)
+                            dq_sc_h1 = new_sc1
+
+                        if g_lane == Int32(0):
+                            sDqAlpha[h0] = a0
+                            sDqAlpha[h1] = a1
+                        any_w = cute.arch.vote_any_sync(grow0 or grow1)
+                        if lane_idx == Int32(0):
+                            sDqNeedRescale[warp_idx] = Int32(1) if any_w else Int32(0)
+
+                        st_p = step & Int32(1)
+                        if step >= Int32(2):
+                            cute.arch.mbarrier_wait(mb_p_ds_empty + st_p, ((step >> Int32(1)) ^ Int32(1)) & Int32(1))
+                        if step > Int32(0):
+                            cute.arch.mbarrier_wait(mb_dq_step_done, (step - Int32(1)) & Int32(1))
+
+                        wg0_bar.arrive_and_wait()
+
+                        any_cta_grow = (sDqNeedRescale[0] | sDqNeedRescale[1] | sDqNeedRescale[2] | sDqNeedRescale[3]) != Int32(0)
+                        if any_cta_grow:
+                            if (grad_mask & Int32(1)) != Int32(0):
+                                rA8 = cute.make_rmem_tensor(thr_ld8.partition_D(cute.make_identity_tensor((128, 8))).shape, Float32)
+                                for s_blk in cutlass.range_constexpr(4):
+                                    for g_blk in cutlass.range_constexpr(8):
+                                        tDQs = cute.make_tensor(tmem_base + s_blk * 64 + g_blk * 8, acc_layout8)[((None, None), 0, 0)]
+                                        cute.copy(tiled_ld8, thr_ld8.partition_S(tDQs), rA8)
+                                        cute.arch.fence_view_async_tmem_load()
+                                        for hk in cutlass.range_constexpr(8):
+                                            rA8[hk] = rA8[hk] * sDqAlpha[Int32(g_blk * 8 + hk)]
+                                        cute.copy(tiled_st8, rA8, thr_st8.partition_D(tDQs))
+                                cute.arch.fence_view_async_tmem_store()
+                            if (grad_mask & Int32(2)) != Int32(0):
+                                rTmp64 = cute.make_rmem_tensor(tTR_c64x8.shape, Float32)
+                                for g_blk in cutlass.range_constexpr(8):
+                                    tDQ4s = cute.make_tensor(tmem_base + 256 + g_blk * 8, acc_layout64x8)[((None, None), 0, 0)]
+                                    cute.copy(tiled_ld64x8, thr_ld64x8.partition_S(tDQ4s), rTmp64)
+                                    cute.arch.fence_view_async_tmem_load()
+                                    for ii in cutlass.range_constexpr(cute.size(rTmp64)):
+                                        hi_4 = Int32(g_blk * 8) + cute.get(tTR_c64x8[ii], mode=[1])
+                                        rTmp64[ii] = rTmp64[ii] * sDqAlpha[hi_4]
+                                    cute.copy(tiled_st64x8, rTmp64, thr_st64x8.partition_D(tDQ4s))
+                                cute.arch.fence_view_async_tmem_store()
+
+                        m_tile = _max_f32(
+                            _max_f32(sWarpDkvMax[0], sWarpDkvMax[1]),
+                            _max_f32(sWarpDkvMax[2], sWarpDkvMax[3]),
+                        )
+                        sc_dkv = _max_f32(m_tile * inv_448, min_sc)
+                        if tidx == Int32(0):
+                            sDkvScale[st_p] = sc_dkv
+                        inv_dkv = _rcp_rn(sc_dkv)
+
+                        p_sc0 = sdo_h0 * inv_dkv
+                        p_sc1 = sdo_h1 * inv_dkv
+                        dk_sc0 = sq_h0 * inv_dkv
+                        dk_sc1 = sq_h1 * inv_dkv
+                        inv_dq_h0 = _rcp_rn(dq_sc_h0) if dq_sc_h0 > zero_f else zero_f
+                        inv_dq_h1 = _rcp_rn(dq_sc_h1) if dq_sc_h1 > zero_f else zero_f
+
+                        p_stage_u32 = sP_u32 + Uint32(st_p * Int32(4096))
+                        dk_stage_u32 = sdS_dk_u32 + Uint32(st_p * Int32(4096))
+                        dq_stage_u32 = sdS_dq_u32 + Uint32(st_p * Int32(4096))
+
+                        for kb in cutlass.range_constexpr(8):
+                            b = kb * 4
+                            kv_e = Int32(kb * 8) + g_lane * Int32(2)
+                            sk0 = sKScale[st3, kv_e]
+                            sk1 = sKScale[st3, kv_e + Int32(1)]
+                            col_dq = Int32(kb * 8) + g_pair * Int32(4)
+                            off_sw = Uint32(h_wr_base + (((col_dq >> Int32(4)) ^ h_sw) << Int32(4)) + (col_dq & Int32(15)))
+
+                            up = _cvt_f32x4_to_e4m3x4(
+                                tTR_rS[b + 0] * p_sc0, tTR_rS[b + 1] * p_sc0,
+                                tTR_rS[b + 2] * p_sc1, tTR_rS[b + 3] * p_sc1,
+                            )
+                            pp = _shfl_bfly_u32(up, Int32(1))
+                            out_p = ((pp >> Uint32(16)) | (up & Uint32(0xFFFF0000))) if is_odd_g else ((up & Uint32(0xFFFF)) | ((pp & Uint32(0xFFFF)) << Uint32(16)))
+                            st_shared_u32(p_stage_u32 + off_sw, out_p)
+
+                            udk = _cvt_f32x4_to_e4m3x4(
+                                tTR_rdP[b + 0] * dk_sc0, tTR_rdP[b + 1] * dk_sc0,
+                                tTR_rdP[b + 2] * dk_sc1, tTR_rdP[b + 3] * dk_sc1,
+                            )
+                            pdk = _shfl_bfly_u32(udk, Int32(1))
+                            out_dk = ((pdk >> Uint32(16)) | (udk & Uint32(0xFFFF0000))) if is_odd_g else ((udk & Uint32(0xFFFF)) | ((pdk & Uint32(0xFFFF)) << Uint32(16)))
+                            st_shared_u32(dk_stage_u32 + off_sw, out_dk)
+
+                            udq = _cvt_f32x4_to_e4m3x4(
+                                tTR_rdP[b + 0] * (sk0 * inv_dq_h0), tTR_rdP[b + 1] * (sk1 * inv_dq_h0),
+                                tTR_rdP[b + 2] * (sk0 * inv_dq_h1), tTR_rdP[b + 3] * (sk1 * inv_dq_h1),
+                            )
+                            pdq = _shfl_bfly_u32(udq, Int32(1))
+                            out_dq = ((pdq >> Uint32(16)) | (udq & Uint32(0xFFFF0000))) if is_odd_g else ((udq & Uint32(0xFFFF)) | ((pdq & Uint32(0xFFFF)) << Uint32(16)))
+                            st_shared_u32(dq_stage_u32 + off_sw, out_dq)
+
+                        cute.arch.fence_proxy("async.shared", space="cta")
+                        cute.arch.sync_warp()
+                        with cute.arch.elect_one():
+                            cute.arch.mbarrier_arrive(mb_topk_empty + st3)
+                            cute.arch.mbarrier_arrive(mb_p_ds_full + st_p)
+
+                        step = step + Int32(1)
+                        st3 = st3 + Int32(1)
+                        if st3 == Int32(3):
+                            st3 = Int32(0)
+                            ph3 = ph3 ^ Int32(1)
+
+                if g_lane == Int32(0):
+                    sDqScale[h0] = dq_sc_h0
+                    sDqScale[h1] = dq_sc_h1
+                wg0_bar.arrive_and_wait()
+
+                # ---- Zero-Spill dQ Epilogue ----
+                cute.arch.mbarrier_wait(mb_dq_done, Int32(0))
+                dqn_tok_base = Int64(mdQn.iterator.toint()) + tok64 * dqn_stride_t * Int64(2)
+                dqp_tok_base = Int64(mdQp.iterator.toint()) + tok64 * dqp_stride_t * Int64(2)
+                sEpi_u32 = sKV_nope_u32
+                need_dqn = (grad_mask & Int32(1)) != Int32(0)
+                need_dqp = (grad_mask & Int32(2)) != Int32(0)
+
+                if has_any_tile == Int32(0):
+                    if need_dqn:
+                        c_v4_n = tidx & Int32(15)
+                        h_b_n = tidx >> Int32(4)
+                        for s in cutlass.range_constexpr(4):
+                            for ih in cutlass.range_constexpr(8):
+                                hh = ih * Int32(8) + h_b_n
+                                if hh < num_heads:
+                                    st_global_cs_v4_u32(
+                                        dqn_tok_base + Int64(hh) * dqn_stride_h * Int64(2) + Int64(s * 128 + c_v4_n * 8) * Int64(2),
+                                        z0, z0, z0, z0,
+                                    )
+                    if need_dqp:
+                        c_v4_p = tidx & Int32(7)
+                        h_b_p = tidx >> Int32(3)
+                        for ih in cutlass.range_constexpr(4):
+                            hh = ih * Int32(16) + h_b_p
+                            if hh < num_heads:
+                                st_global_cs_v4_u32(
+                                    dqp_tok_base + Int64(hh) * dqp_stride_h * Int64(2) + Int64(c_v4_p * 8) * Int64(2),
+                                    z0, z0, z0, z0,
+                                )
+                else:
+                    if need_dqn:
+                        rA16 = cute.make_rmem_tensor(thr_ld16.partition_D(cute.make_identity_tensor((128, 16))).shape, Float32)
+                        is_odd = (tidx & Int32(1)) != Int32(0)
+                        d_pair = tidx >> Int32(1)
+                        c_v4_n = tidx & Int32(15)
+                        h_b_n = tidx >> Int32(4)
+                        for s in cutlass.range_constexpr(4):
+                            for g in cutlass.range_constexpr(4):
+                                tDQs = cute.make_tensor(tmem_base + s * 64 + g * 16, acc_layout16)[((None, None), 0, 0)]
+                                cute.copy(tiled_ld16, thr_ld16.partition_S(tDQs), rA16)
+                                cute.arch.fence_view_async_tmem_load()
+                                for hk in cutlass.range_constexpr(8):
+                                    sc_e = sDqScale[Int32(g * 16 + hk * 2)]
+                                    sc_o = sDqScale[Int32(g * 16 + hk * 2 + 1)]
+                                    v_e = rA16[hk * 2] * sc_e
+                                    v_o = rA16[hk * 2 + 1] * sc_o
+                                    p_e = _shfl_bfly_f32(v_e, Int32(1))
+                                    p_o = _shfl_bfly_f32(v_o, Int32(1))
+                                    lo_v = p_o if is_odd else v_e
+                                    hi_v = v_o if is_odd else p_e
+                                    h_wr_e = Int32(g * 16 + hk * 2) + (tidx & Int32(1))
+                                    st_shared_u32(
+                                        sEpi_u32 + Uint32(h_wr_e * Int32(272) + d_pair * Int32(4)),
+                                        _pack_bf16x2(lo_v, hi_v),
+                                    )
+                            wg0_bar.arrive_and_wait()
+                            for ih in cutlass.range_constexpr(8):
+                                hh = ih * Int32(8) + h_b_n
+                                if hh < num_heads:
+                                    u0, u1, u2, u3 = ld_shared_v4_u32(
+                                        sEpi_u32 + Uint32(hh * Int32(272) + c_v4_n * Int32(16))
+                                    )
+                                    st_global_cs_v4_u32(
+                                        dqn_tok_base + Int64(hh) * dqn_stride_h * Int64(2) + Int64(s * 128 + c_v4_n * 8) * Int64(2),
+                                        u0, u1, u2, u3,
+                                    )
+                            wg0_bar.arrive_and_wait()
+
+                    if need_dqp:
+                        cute.copy(tiled_ld_dq4, thr_ld_dq4.partition_S(tDQ4), tTR_rS)
+                        cute.arch.fence_view_async_tmem_load()
+                        sEpi_dq4 = cute.make_tensor(
+                            cute.recast_ptr(sKV_nope_ptr, dtype=BFloat16),
+                            cute.make_layout((64, 72), stride=(72, 1)),
+                        )
+                        for i in cutlass.range_constexpr(cute.size(tTR_rS)):
+                            d_i = cute.get(tTR_cDQ4[i], mode=[0])
+                            h_i = cute.get(tTR_cDQ4[i], mode=[1])
+                            sEpi_dq4[h_i, d_i] = BFloat16(tTR_rS[i] * sDqScale[h_i])
+                        wg0_bar.arrive_and_wait()
+                        c_v4_p = tidx & Int32(7)
+                        h_b_p = tidx >> Int32(3)
+                        for ih in cutlass.range_constexpr(4):
+                            hh = ih * Int32(16) + h_b_p
+                            if hh < num_heads:
+                                u0, u1, u2, u3 = ld_shared_v4_u32(
+                                    sEpi_u32 + Uint32(hh * Int32(144) + c_v4_p * Int32(16))
+                                )
+                                st_global_cs_v4_u32(
+                                    dqp_tok_base + Int64(hh) * dqp_stride_h * Int64(2) + Int64(c_v4_p * 8) * Int64(2),
+                                    u0, u1, u2, u3,
+                                )
+
+                tmem_free_bar.arrive_and_wait()
+
+            # ====================================================================
+            # WG1 + WG2 (warps 4..11): Pre-scaled packed f32x2 + fused dKV014 + red.v4.f32
+            # ====================================================================
+            elif warp_idx < Int32(12):
+                if cutlass.const_expr(self.regs_wg12 > 128):
+                    cute.arch.setmaxregister_increase(self.regs_wg12)
+                elif cutlass.const_expr(self.regs_wg12 < 128):
+                    cute.arch.setmaxregister_decrease(self.regs_wg12)
+                tmem.wait_for_alloc()
+                tmem_base = tmem.retrieve_ptr(self.acc_dtype)
+
+                tidx_red = tidx - Int32(128)
+                dp_idx = tidx_red & Int32(127)
+                wg_red = tidx_red >> Int32(7)
+
+                acc128_l = mma128_mm_a.make_fragment_C(mma128_mm_a.partition_shape_C((128, 64))).layout
+                acc64_l = mma64_mm_a.make_fragment_C(mma64_mm_a.partition_shape_C((64, 64))).layout
+                tDKV_A = cute.make_tensor(tmem_base + 384, acc128_l)[((None, None), 0, 0)]
+                tDKV_B = cute.make_tensor(tmem_base + 448, acc128_l)[((None, None), 0, 0)]
+                tDKV_4 = cute.make_tensor(tmem_base + 256 + (16 << 16), acc64_l)[((None, None), 0, 0)]
+
+                ld_dkv_atom = cute.make_copy_atom(tcgen05.copy.Ld16x256bOp(tcgen05.copy.Repetition(4)), Float32)
+                tiled_t2r_128 = tcgen05.make_tmem_copy(ld_dkv_atom, tDKV_A)
+                thr_t2r_128 = tiled_t2r_128.get_slice(dp_idx)
+                tTR_c128_full = thr_t2r_128.partition_D(cute.make_identity_tensor((128, 64)))
+                tTR_tA_full = thr_t2r_128.partition_S(tDKV_A)
+                tTR_tB_full = thr_t2r_128.partition_S(tDKV_B)
+
+                tiled_t2r_64 = tcgen05.make_tmem_copy(ld_dkv_atom, tDKV_4)
+                thr_t2r_64 = tiled_t2r_64.get_slice(dp_idx)
+                tTR_c64_full = thr_t2r_64.partition_D(cute.make_identity_tensor((64, 64)))
+                tTR_t4_full = thr_t2r_64.partition_S(tDKV_4)
+
+                def _split2(t: cute.Tensor, wg_i: Int32) -> cute.Tensor:
+                    p = cute.composition(
+                        t, cute.make_layout((t.shape[0], t.shape[1], (cute.size(t, mode=[2]) // 2, 2)))
+                    )
+                    return p[None, None, (None, wg_i)]
+
+                tTR_c128 = _split2(tTR_c128_full, wg_red)
+                tTR_tA = _split2(tTR_tA_full, wg_red)
+                tTR_tB = _split2(tTR_tB_full, wg_red)
+                tTR_t4 = _split2(tTR_t4_full, wg_red)
+
+                r0 = cute.make_rmem_tensor(tTR_c128.shape, Float32)
+                r1 = cute.make_rmem_tensor(tTR_c128.shape, Float32)
+                r4 = cute.make_rmem_tensor(_split2(tTR_c64_full, wg_red).shape, Float32)
+                rTopk = cute.make_rmem_tensor((8,), Int32)
+
+                dkv_base_ptr = mDKVAcc.iterator
+                lane_off4 = Int64((dp_idx >> Int32(2)) * Int32(4))
+                lane_off2 = Int64((dp_idx >> Int32(2)) * Int32(2))
+                need_dkv = (grad_mask & Int32(4)) != Int32(0)
+
+                step = Int32(0)
+                st3 = Int32(0)
+                ph3 = Int32(0)
+                done = Int32(0)
+                while done == Int32(0):
+                    cute.arch.mbarrier_wait(mb_topk_full + st3, ph3)
+                    if sTileValid[st3] == Int32(0):
+                        cute.arch.sync_warp()
+                        with cute.arch.elect_one():
+                            cute.arch.mbarrier_arrive(mb_topk_empty + st3)
+                        done = Int32(1)
+                    else:
+                        if need_dkv:
+                            for i in cutlass.range_constexpr(8):
+                                cb = i * 2 - (i & 1)
+                                kv_loc = cute.get(tTR_c128[cb], mode=[1])
+                                rTopk[i] = sTopk[st3, kv_loc]
+                        cute.arch.sync_warp()
+                        with cute.arch.elect_one():
+                            cute.arch.mbarrier_arrive(mb_topk_empty + st3)
+
+                        st_p = step & Int32(1)
+                        # FUSED wait for dKV01 + dKV4!
+                        cute.arch.mbarrier_wait(mb_dkv014_full, st_p)
+                        sc = sDkvScale[st_p]
+                        if need_dkv:
+                            cute.copy(tiled_t2r_128, tTR_tA, r0)
+                            cute.copy(tiled_t2r_128, tTR_tB, r1)
+                            cute.copy(tiled_t2r_64, tTR_t4, r4)
+                            cute.arch.fence_view_async_tmem_load()
+                        cute.arch.sync_warp()
+                        with cute.arch.elect_one():
+                            cute.arch.mbarrier_arrive(mb_dkv014_empty)
+
+                        if need_dkv:
+                            # Pre-scale all registers in packed f32x2 BEFORE back-to-back REDG burst!
+                            sc2 = (sc, sc)
+                            for k2 in cutlass.range_constexpr(16):
+                                r0[k2 * 2], r0[k2 * 2 + 1] = cute.arch.mul_packed_f32x2((r0[k2 * 2], r0[k2 * 2 + 1]), sc2)
+                                r1[k2 * 2], r1[k2 * 2 + 1] = cute.arch.mul_packed_f32x2((r1[k2 * 2], r1[k2 * 2 + 1]), sc2)
+                            for k2 in cutlass.range_constexpr(8):
+                                r4[k2 * 2], r4[k2 * 2 + 1] = cute.arch.mul_packed_f32x2((r4[k2 * 2], r4[k2 * 2 + 1]), sc2)
+                            for i in cutlass.range_constexpr(8):
+                                kv_row = rTopk[i]
+                                if kv_row >= Int32(0):
+                                    cb = i * 2 - (i & 1)
+                                    f0 = cute.make_rmem_tensor((4,), Float32)
+                                    f0[0], f0[1], f0[2], f0[3] = r0[cb], r0[cb + 2], r0[cb + 16], r0[cb + 18]
+                                    f1 = cute.make_rmem_tensor((4,), Float32)
+                                    f1[0], f1[1], f1[2], f1[3] = r1[cb], r1[cb + 2], r1[cb + 16], r1[cb + 18]
+                                    f4 = cute.make_rmem_tensor((2,), Float32)
+                                    f4[0], f4[1] = r4[cb], r4[cb + 2]
+                                    row_ptr = dkv_base_ptr + Int64(kv_row) * Int64(576)
+                                    cute.arch.red(row_ptr + lane_off4, f0.load(), op="add", dtype=Float32, sem="relaxed", scope="gpu")
+                                    cute.arch.red(row_ptr + Int64(128) + lane_off4, f1.load(), op="add", dtype=Float32, sem="relaxed", scope="gpu")
+                                    cute.arch.red(row_ptr + Int64(512) + lane_off2, f4.load(), op="add", dtype=Float32, sem="relaxed", scope="gpu")
+
+                        cute.arch.mbarrier_wait(mb_dkv23_full, st_p)
+                        if need_dkv:
+                            cute.copy(tiled_t2r_128, tTR_tA, r0)
+                            cute.copy(tiled_t2r_128, tTR_tB, r1)
+                            cute.arch.fence_view_async_tmem_load()
+                        cute.arch.sync_warp()
+                        with cute.arch.elect_one():
+                            cute.arch.mbarrier_arrive(mb_dkv23_empty)
+
+                        if need_dkv:
+                            sc2 = (sc, sc)
+                            for k2 in cutlass.range_constexpr(16):
+                                r0[k2 * 2], r0[k2 * 2 + 1] = cute.arch.mul_packed_f32x2((r0[k2 * 2], r0[k2 * 2 + 1]), sc2)
+                                r1[k2 * 2], r1[k2 * 2 + 1] = cute.arch.mul_packed_f32x2((r1[k2 * 2], r1[k2 * 2 + 1]), sc2)
+                            for i in cutlass.range_constexpr(8):
+                                kv_row = rTopk[i]
+                                if kv_row >= Int32(0):
+                                    cb = i * 2 - (i & 1)
+                                    f2 = cute.make_rmem_tensor((4,), Float32)
+                                    f2[0], f2[1], f2[2], f2[3] = r0[cb], r0[cb + 2], r0[cb + 16], r0[cb + 18]
+                                    f3 = cute.make_rmem_tensor((4,), Float32)
+                                    f3[0], f3[1], f3[2], f3[3] = r1[cb], r1[cb + 2], r1[cb + 16], r1[cb + 18]
+                                    row_ptr = dkv_base_ptr + Int64(kv_row) * Int64(576)
+                                    cute.arch.red(row_ptr + Int64(256) + lane_off4, f2.load(), op="add", dtype=Float32, sem="relaxed", scope="gpu")
+                                    cute.arch.red(row_ptr + Int64(384) + lane_off4, f3.load(), op="add", dtype=Float32, sem="relaxed", scope="gpu")
+
+                        step = step + Int32(1)
+                        st3 = st3 + Int32(1)
+                        if st3 == Int32(3):
+                            st3 = Int32(0)
+                            ph3 = ph3 ^ Int32(1)
+
+                tmem_free_bar.arrive_and_wait()
+
+            # ====================================================================
+            # WG3 (warps 12..15): Warp 12 MMA (Fused Barriers) + Warps 14..15 TMA
+            # ====================================================================
+            else:
+                if cutlass.const_expr(self.regs_wg3 > 128):
+                    cute.arch.setmaxregister_increase(self.regs_wg3)
+                elif cutlass.const_expr(self.regs_wg3 < 128):
+                    cute.arch.setmaxregister_decrease(self.regs_wg3)
+
+                if warp_idx == Int32(12):
+                    tmem.wait_for_alloc()
+                    tmem_base = tmem.retrieve_ptr(self.acc_dtype)
+
+                    acc64_kk_l = mma64_kk_a.make_fragment_C(mma64_kk_a.partition_shape_C((64, 64))).layout
+                    acc128_mk_l = mma128_mk_a.make_fragment_C(mma128_mk_a.partition_shape_C((128, 64))).layout
+                    acc64_mk_l = mma64_mk_a.make_fragment_C(mma64_mk_a.partition_shape_C((64, 64))).layout
+                    acc128_mm_l = mma128_mm_a.make_fragment_C(mma128_mm_a.partition_shape_C((128, 64))).layout
+                    acc64_mm_l = mma64_mm_a.make_fragment_C(mma64_mm_a.partition_shape_C((64, 64))).layout
+
+                    tDQ0 = cute.make_tensor(tmem_base + 0, acc128_mk_l)
+                    tDQ1 = cute.make_tensor(tmem_base + 64, acc128_mk_l)
+                    tDQ2 = cute.make_tensor(tmem_base + 128, acc128_mk_l)
+                    tDQ3 = cute.make_tensor(tmem_base + 192, acc128_mk_l)
+                    tDQ4 = cute.make_tensor(tmem_base + 256, acc64_mk_l)
+                    tDKV4 = cute.make_tensor(tmem_base + 256 + (16 << 16), acc64_mm_l)
+                    tS = cute.make_tensor(tmem_base + 320, acc64_kk_l)
+                    tdP = cute.make_tensor(tmem_base + 320 + (16 << 16), acc64_kk_l)
+                    tDKV_A = cute.make_tensor(tmem_base + 384, acc128_mm_l)
+                    tDKV_B = cute.make_tensor(tmem_base + 448, acc128_mm_l)
+
+                    thr64_kk = mma64_kk_a.get_slice(0)
+                    thr128_mk = mma128_mk_a.get_slice(0)
+                    thr64_mk = mma64_mk_a.get_slice(0)
+                    thr128_mm = mma128_mm_a.get_slice(0)
+                    thr64_mm = mma64_mm_a.get_slice(0)
+
+                    l_64x512_k = cute.make_layout((64, (128, 4)), stride=(128, (1, 8192)))
+                    l_64x64_k = cute.make_layout((64, 64), stride=(64, 1))
+                    l_64x64_mn = cute.make_layout((64, 64), stride=(1, 64))
+                    l_128x64_mn = cute.make_layout((128, 64), stride=(1, 128))
+
+                    sQn_k = cute.make_tensor(cute.recast_ptr(sQ_nope_ptr, sw128, dtype=Float8E4M3FN), l_64x512_k)
+                    sQp_k = cute.make_tensor(cute.recast_ptr(sQ_pe_ptr, sw64, dtype=Float8E4M3FN), l_64x64_k)
+                    sQp_mn = cute.make_tensor(cute.recast_ptr(sQ_pe_ptr, sw64, dtype=Float8E4M3FN), l_64x64_mn)
+                    sdO_k = cute.make_tensor(cute.recast_ptr(sdO_ptr, sw128, dtype=Float8E4M3FN), l_64x512_k)
+
+                    need_dkv = (grad_mask & Int32(4)) != Int32(0)
+                    need_dqn = (grad_mask & Int32(1)) != Int32(0)
+                    need_dqp = (grad_mask & Int32(2)) != Int32(0)
+
+                    # Pre-issue S(0) + dP(0) -> ONE mb_sdp_full commit!
+                    cute.arch.mbarrier_wait(mb_topk_full + Int32(0), Int32(0))
+                    has_next = sTileValid[0] != Int32(0)
+                    cute.arch.sync_warp()
+                    with cute.arch.elect_one():
+                        cute.arch.mbarrier_arrive(mb_topk_empty + Int32(0))
+
+                    if has_next:
+                        cute.arch.mbarrier_wait(mb_kv_full + Int32(0), Int32(0))
+                        self._gemm_2k_zero(
+                            mma64_kk_z, mma64_kk_a, thr64_kk, tS, sQp_k,
+                            cute.make_tensor(cute.recast_ptr(sKV_pe_ptr, sw64, dtype=Float8E4M3FN), l_64x64_k),
+                        )
+                        self._gemm_16k_acc(
+                            mma64_kk_a, thr64_kk, tS, sQn_k,
+                            cute.make_tensor(cute.recast_ptr(sKV_nope_ptr, sw128, dtype=Float8E4M3FN), l_64x512_k),
+                        )
+                        self._gemm_16k_zero(
+                            mma64_kk_z, mma64_kk_a, thr64_kk, tdP, sdO_k,
+                            cute.make_tensor(cute.recast_ptr(sKV_nope_ptr, sw128, dtype=Float8E4M3FN), l_64x512_k),
+                        )
+                        with cute.arch.elect_one():
+                            tcgen05.commit(mb_sdp_full)
+
+                    cur_step = Int32(0)
+                    cur_st3 = Int32(0)
+                    pref_st3 = Int32(1)
+                    pref_ph3 = Int32(0)
+
+                    while has_next:
+                        # 1. Finish dKV23(cur_step - 1) while WG0(cur_step) is running!
+                        if cur_step > Int32(0):
+                            prev_p = (cur_step - Int32(1)) & Int32(1)
+                            cute.arch.mbarrier_wait(mb_dkv014_empty, prev_p)
+                            if need_dkv:
+                                sP_prev = cute.make_tensor(cute.recast_ptr(sP_ptr + prev_p * 4096, sw64, dtype=Float8E4M3FN), l_64x64_mn)
+                                sdS_dk_prev = cute.make_tensor(cute.recast_ptr(sdS_dk_ptr + prev_p * 4096, sw64, dtype=Float8E4M3FN), l_64x64_mn)
+                                self._gemm_2k_zero(
+                                    mma128_mm_z, mma128_mm_a, thr128_mm, tDKV_A,
+                                    cute.make_tensor(cute.recast_ptr(sdO_ptr + 2 * 8192, sw128, dtype=Float8E4M3FN), l_128x64_mn),
+                                    sP_prev,
+                                )
+                                self._gemm_2k_acc(
+                                    mma128_mm_a, thr128_mm, tDKV_A,
+                                    cute.make_tensor(cute.recast_ptr(sQ_nope_ptr + 2 * 8192, sw128, dtype=Float8E4M3FN), l_128x64_mn),
+                                    sdS_dk_prev,
+                                )
+                                self._gemm_2k_zero(
+                                    mma128_mm_z, mma128_mm_a, thr128_mm, tDKV_B,
+                                    cute.make_tensor(cute.recast_ptr(sdO_ptr + 3 * 8192, sw128, dtype=Float8E4M3FN), l_128x64_mn),
+                                    sP_prev,
+                                )
+                                self._gemm_2k_acc(
+                                    mma128_mm_a, thr128_mm, tDKV_B,
+                                    cute.make_tensor(cute.recast_ptr(sQ_nope_ptr + 3 * 8192, sw128, dtype=Float8E4M3FN), l_128x64_mn),
+                                    sdS_dk_prev,
+                                )
+                            with cute.arch.elect_one():
+                                tcgen05.commit(mb_p_ds_empty + prev_p)
+                                tcgen05.commit(mb_dkv23_full)
+
+                        # 2. LOOKAHEAD: Issue S(cur_step+1) + dP(cur_step+1) -> ONE mb_sdp_full!
+                        cute.arch.mbarrier_wait(mb_topk_full + pref_st3, pref_ph3)
+                        next_valid = sTileValid[pref_st3] != Int32(0)
+                        cute.arch.sync_warp()
+                        with cute.arch.elect_one():
+                            cute.arch.mbarrier_arrive(mb_topk_empty + pref_st3)
+
+                        if next_valid:
+                            cute.arch.mbarrier_wait(mb_kv_full + pref_st3, pref_ph3)
+                            kvn_nxt = sKV_nope_ptr + pref_st3 * 32768
+                            kvp_nxt = sKV_pe_ptr + pref_st3 * 4096
+
+                            cute.arch.mbarrier_wait(mb_sdp_empty, cur_step & Int32(1))
+                            self._gemm_2k_zero(
+                                mma64_kk_z, mma64_kk_a, thr64_kk, tS, sQp_k,
+                                cute.make_tensor(cute.recast_ptr(kvp_nxt, sw64, dtype=Float8E4M3FN), l_64x64_k),
+                            )
+                            self._gemm_16k_acc(
+                                mma64_kk_a, thr64_kk, tS, sQn_k,
+                                cute.make_tensor(cute.recast_ptr(kvn_nxt, sw128, dtype=Float8E4M3FN), l_64x512_k),
+                            )
+                            self._gemm_16k_zero(
+                                mma64_kk_z, mma64_kk_a, thr64_kk, tdP, sdO_k,
+                                cute.make_tensor(cute.recast_ptr(kvn_nxt, sw128, dtype=Float8E4M3FN), l_64x512_k),
+                            )
+                            with cute.arch.elect_one():
+                                tcgen05.commit(mb_sdp_full)
+
+                            pref_st3 = pref_st3 + Int32(1)
+                            if pref_st3 == Int32(3):
+                                pref_st3 = Int32(0)
+                                pref_ph3 = pref_ph3 ^ Int32(1)
+
+                        # 3. Consume WG0(cur_step) -> dQ(cur_step) + fused dKV014(cur_step)!
+                        st_p = cur_step & Int32(1)
+                        cute.arch.mbarrier_wait(mb_p_ds_full + st_p, (cur_step >> Int32(1)) & Int32(1))
+                        kvn_cur = sKV_nope_ptr + cur_st3 * 32768
+                        kvp_cur = sKV_pe_ptr + cur_st3 * 4096
+                        is_first_dq = cur_step == Int32(0)
+
+                        if need_dqn or need_dqp:
+                            sdS_dq_cur = cute.make_tensor(cute.recast_ptr(sdS_dq_ptr + st_p * 4096, sw64, dtype=Float8E4M3FN), l_64x64_k)
+                            if need_dqp:
+                                self._gemm_2k_cond(
+                                    mma64_mk_z, mma64_mk_a, thr64_mk, tDQ4,
+                                    cute.make_tensor(cute.recast_ptr(kvp_cur, sw64, dtype=Float8E4M3FN), l_64x64_mn),
+                                    sdS_dq_cur, is_first_dq,
+                                )
+                            if need_dqn:
+                                self._gemm_2k_cond(
+                                    mma128_mk_z, mma128_mk_a, thr128_mk, tDQ0,
+                                    cute.make_tensor(cute.recast_ptr(kvn_cur + 0 * 8192, sw128, dtype=Float8E4M3FN), l_128x64_mn),
+                                    sdS_dq_cur, is_first_dq,
+                                )
+                                self._gemm_2k_cond(
+                                    mma128_mk_z, mma128_mk_a, thr128_mk, tDQ1,
+                                    cute.make_tensor(cute.recast_ptr(kvn_cur + 1 * 8192, sw128, dtype=Float8E4M3FN), l_128x64_mn),
+                                    sdS_dq_cur, is_first_dq,
+                                )
+                                self._gemm_2k_cond(
+                                    mma128_mk_z, mma128_mk_a, thr128_mk, tDQ2,
+                                    cute.make_tensor(cute.recast_ptr(kvn_cur + 2 * 8192, sw128, dtype=Float8E4M3FN), l_128x64_mn),
+                                    sdS_dq_cur, is_first_dq,
+                                )
+                                self._gemm_2k_cond(
+                                    mma128_mk_z, mma128_mk_a, thr128_mk, tDQ3,
+                                    cute.make_tensor(cute.recast_ptr(kvn_cur + 3 * 8192, sw128, dtype=Float8E4M3FN), l_128x64_mn),
+                                    sdS_dq_cur, is_first_dq,
+                                )
+                        with cute.arch.elect_one():
+                            tcgen05.commit(mb_kv_empty + cur_st3)
+                            tcgen05.commit(mb_dq_step_done)
+
+                        if cur_step > Int32(0):
+                            cute.arch.mbarrier_wait(mb_dkv23_empty, (cur_step - Int32(1)) & Int32(1))
+                        if need_dkv:
+                            sP_cur = cute.make_tensor(cute.recast_ptr(sP_ptr + st_p * 4096, sw64, dtype=Float8E4M3FN), l_64x64_mn)
+                            sdS_dk_cur = cute.make_tensor(cute.recast_ptr(sdS_dk_ptr + st_p * 4096, sw64, dtype=Float8E4M3FN), l_64x64_mn)
+                            self._gemm_2k_zero(
+                                mma128_mm_z, mma128_mm_a, thr128_mm, tDKV_A,
+                                cute.make_tensor(cute.recast_ptr(sdO_ptr + 0 * 8192, sw128, dtype=Float8E4M3FN), l_128x64_mn),
+                                sP_cur,
+                            )
+                            self._gemm_2k_acc(
+                                mma128_mm_a, thr128_mm, tDKV_A,
+                                cute.make_tensor(cute.recast_ptr(sQ_nope_ptr + 0 * 8192, sw128, dtype=Float8E4M3FN), l_128x64_mn),
+                                sdS_dk_cur,
+                            )
+                            self._gemm_2k_zero(
+                                mma128_mm_z, mma128_mm_a, thr128_mm, tDKV_B,
+                                cute.make_tensor(cute.recast_ptr(sdO_ptr + 1 * 8192, sw128, dtype=Float8E4M3FN), l_128x64_mn),
+                                sP_cur,
+                            )
+                            self._gemm_2k_acc(
+                                mma128_mm_a, thr128_mm, tDKV_B,
+                                cute.make_tensor(cute.recast_ptr(sQ_nope_ptr + 1 * 8192, sw128, dtype=Float8E4M3FN), l_128x64_mn),
+                                sdS_dk_cur,
+                            )
+                            self._gemm_2k_zero(mma64_mm_z, mma64_mm_a, thr64_mm, tDKV4, sQp_mn, sdS_dk_cur)
+                        with cute.arch.elect_one():
+                            tcgen05.commit(mb_dkv014_full)
+
+                        has_next = next_valid
+                        cur_step = cur_step + Int32(1)
+                        cur_st3 = cur_st3 + Int32(1)
+                        if cur_st3 == Int32(3):
+                            cur_st3 = Int32(0)
+
+                    if cur_step > Int32(0):
+                        last_p = (cur_step - Int32(1)) & Int32(1)
+                        cute.arch.mbarrier_wait(mb_dkv014_empty, last_p)
+                        if need_dkv:
+                            sP_last = cute.make_tensor(cute.recast_ptr(sP_ptr + last_p * 4096, sw64, dtype=Float8E4M3FN), l_64x64_mn)
+                            sdS_dk_last = cute.make_tensor(cute.recast_ptr(sdS_dk_ptr + last_p * 4096, sw64, dtype=Float8E4M3FN), l_64x64_mn)
+                            self._gemm_2k_zero(
+                                mma128_mm_z, mma128_mm_a, thr128_mm, tDKV_A,
+                                cute.make_tensor(cute.recast_ptr(sdO_ptr + 2 * 8192, sw128, dtype=Float8E4M3FN), l_128x64_mn),
+                                sP_last,
+                            )
+                            self._gemm_2k_acc(
+                                mma128_mm_a, thr128_mm, tDKV_A,
+                                cute.make_tensor(cute.recast_ptr(sQ_nope_ptr + 2 * 8192, sw128, dtype=Float8E4M3FN), l_128x64_mn),
+                                sdS_dk_last,
+                            )
+                            self._gemm_2k_zero(
+                                mma128_mm_z, mma128_mm_a, thr128_mm, tDKV_B,
+                                cute.make_tensor(cute.recast_ptr(sdO_ptr + 3 * 8192, sw128, dtype=Float8E4M3FN), l_128x64_mn),
+                                sP_last,
+                            )
+                            self._gemm_2k_acc(
+                                mma128_mm_a, thr128_mm, tDKV_B,
+                                cute.make_tensor(cute.recast_ptr(sQ_nope_ptr + 3 * 8192, sw128, dtype=Float8E4M3FN), l_128x64_mn),
+                                sdS_dk_last,
+                            )
+                        with cute.arch.elect_one():
+                            tcgen05.commit(mb_dkv23_full)
+
+                    with cute.arch.elect_one():
+                        tcgen05.commit(mb_dq_done)
+                    tmem.relinquish_alloc_permit()
+                    tmem_free_bar.arrive_and_wait()
+                    tmem.free(tmem.retrieve_ptr(self.acc_dtype))
+
+                elif warp_idx >= Int32(14):
+                    desc128 = copy_utils.get_tma_desc_addr(tma_kv128)
+                    desc64 = copy_utils.get_tma_desc_addr(tma_kv64)
+                    lw = warp_idx - Int32(14)
+                    g_start = lw * Int32(8)
+                    row_off = lw * Int32(32)
+                    topk_tok_base = Int64(mTopK.iterator.toint()) + tok64 * topk_stride_t * Int64(4)
+                    sk_base = Int64(mSk.iterator.toint())
+                    doc_k_start = sDocMeta[0]
+                    doc_k_len = sDocMeta[1]
+                    num_tiles = (k_top + Int32(63)) >> Int32(6)
+
+                    step = Int32(0)
+                    st3 = Int32(0)
+                    ph3 = Int32(0)
+                    for t in cutlass.range(num_tiles, unroll=1):
+                        my_row = Int32(-1)
+                        slot = t * Int32(64) + row_off + lane_idx
+                        if slot < k_top:
+                            raw = ld_global_s32(topk_tok_base + Int64(slot) * Int64(4))
+                            if raw >= Int32(0) and raw < doc_k_len:
+                                g_idx = doc_k_start + raw
+                                if g_idx >= Int32(0) and g_idx < t_kv:
+                                    my_row = g_idx
+                        ballot = cute.arch.vote_ballot_sync(my_row >= Int32(0))
+                        if lane_idx == Int32(0):
+                            sWarpAny[lw] = Int32(1) if ballot != Uint32(0) else Int32(0)
+                        tma_bar.arrive_and_wait()
+                        tile_active = (sWarpAny[0] | sWarpAny[1]) != Int32(0)
+
+                        if tile_active:
+                            my_sk = ld_global_f32(sk_base + Int64(my_row) * Int64(4)) if my_row >= Int32(0) else Float32(0.0)
+                            if step >= Int32(3):
+                                cute.arch.mbarrier_wait(mb_topk_empty + st3, ph3 ^ Int32(1))
+                            sTopk[st3, row_off + lane_idx] = my_row
+                            sKScale[st3, row_off + lane_idx] = my_sk
+                            if lane_idx == Int32(0):
+                                sValidMask[st3, lw] = ballot
+                                if lw == Int32(0):
+                                    sTileValid[st3] = Int32(1)
+                            cute.arch.sync_warp()
+                            with cute.arch.elect_one():
+                                cute.arch.mbarrier_arrive(mb_topk_full + st3)
+
+                            if step >= Int32(3):
+                                cute.arch.mbarrier_wait(mb_kv_empty + st3, ph3 ^ Int32(1))
+                            with cute.arch.elect_one():
+                                cute.arch.mbarrier_arrive_and_expect_tx(mb_kv_full + st3, (64 * 576) // 2)
+                            kvn_stage = sKV_nope_ptr + st3 * 32768
+                            kvp_stage = sKV_pe_ptr + st3 * 4096
+                            for gl in cutlass.range_constexpr(8):
+                                r0 = cute.arch.shuffle_sync(my_row, gl * 4 + 0)
+                                r1 = cute.arch.shuffle_sync(my_row, gl * 4 + 1)
+                                r2 = cute.arch.shuffle_sync(my_row, gl * 4 + 2)
+                                r3 = cute.arch.shuffle_sync(my_row, gl * 4 + 3)
+                                g4 = g_start + Int32(gl)
+                                with cute.arch.elect_one():
+                                    rows4 = [r0, r1, r2, r3]
+                                    copy_utils.tma_gather4_load(desc64, kvp_stage + g4 * 256, mb_kv_full + st3, Int32(512), rows4)
+                                    for k_sub in cutlass.range_constexpr(4):
+                                        copy_utils.tma_gather4_load(
+                                            desc128,
+                                            kvn_stage + k_sub * 8192 + g4 * 512,
+                                            mb_kv_full + st3,
+                                            Int32(k_sub * 128),
+                                            rows4,
+                                        )
+                            step = step + Int32(1)
+                            st3 = st3 + Int32(1)
+                            if st3 == Int32(3):
+                                st3 = Int32(0)
+                                ph3 = ph3 ^ Int32(1)
+
+                    if step >= Int32(3):
+                        cute.arch.mbarrier_wait(mb_topk_empty + st3, ph3 ^ Int32(1))
+                    if lw == Int32(0) and lane_idx == Int32(0):
+                        sTileValid[st3] = Int32(0)
+                    cute.arch.sync_warp()
+                    with cute.arch.elect_one():
+                        cute.arch.mbarrier_arrive(mb_topk_full + st3)
+                    tmem_free_bar.arrive_and_wait()
+                else:
+                    tmem_free_bar.arrive_and_wait()
+
+    class _Glm5SparseMlaFp8RecompSm100:
+        """4-WG (512T) BN=64 SM100 tcgen05 Pure-FP8 Sparse MLA Forward (grad-ckpt recompute only).
+
+        Used exclusively during ``torch.utils.checkpoint`` Pass-2 recomputation inside
+        :class:`_Glm5SparseMlaAutogradFn` (Pass-1 forward stays 100% 0-ULP BF16).
+        Halves KV TMA gather4 traffic (``576 * 1B`` FP8 E4M3) and uses FP8 ``tcgen05``
+        tensor cores while handing the already-quantized ``(kv_fp8, kv_scale)`` to
+        :class:`_Glm5SparseMlaBwdSm100`:
+
+        * Prologue preloads ``sTopK[2048]`` (coalesced ``v4`` when 16B-aligned), quantizes ``Q``
+          per-head across all 16 warps, and compacts active non-empty ``BN=64`` tiles.
+        * WG0 (warps 0..3): Branchless ``FFMA2`` invalid-key masking (``sKMask = 0.0 / -1e32``),
+          ``pmax``-free dynamic E4M3 ``P`` scaling driven by ``tile_sk_max``, zero-spill
+          register footprint (``REG:128, STACK:0, LOCAL:0``), plus slabs ``0..1`` of O epilogue.
+        * WG1 (warps 4..7): Event-driven lazy TMEM ``O`` rescale (sleeps on ``>99%`` of tiles)
+          plus slabs ``2..3`` of parallel 2-WG O epilogue.
+        * WG2 (warps 8..11): 4-warp TMA ``gather4`` streaming into 4-stage ``sKV`` (``144 KiB``).
+        * WG3 (warps 12..15): Warp 12 MMA (``64x64`` QK + ``4x 128x64`` zero-copy PV);
+          Warps 13..14 async ``mSk`` / ``sKMask`` / ``tile_sk_max`` prefetcher (off TMA path).
+        """
+
+        def __init__(self) -> None:
+            self.dtype = Float8E4M3FN
+            self.acc_dtype = Float32
+            self.threads_per_cta = 512
+            self.kv_stages = 4
+
+        @cute.jit
+        def _gemm_2k_zero(self, mma_z: Any, mma_a: Any, thr: Any, tAcc: Any, sA: Any, sB: Any) -> None:
+            tCrA = mma_a.make_fragment_A(thr.partition_A(sA))
+            tCrB = mma_a.make_fragment_B(thr.partition_B(sB))
+            cute.gemm(mma_z, tAcc, tCrA[None, None, 0], tCrB[None, None, 0], tAcc)
+            cute.gemm(mma_a, tAcc, tCrA[None, None, 1], tCrB[None, None, 1], tAcc)
+
+        @cute.jit
+        def _gemm_2k_acc(self, mma_a: Any, thr: Any, tAcc: Any, sA: Any, sB: Any) -> None:
+            tCrA = mma_a.make_fragment_A(thr.partition_A(sA))
+            tCrB = mma_a.make_fragment_B(thr.partition_B(sB))
+            cute.gemm(mma_a, tAcc, tCrA[None, None, 0], tCrB[None, None, 0], tAcc)
+            cute.gemm(mma_a, tAcc, tCrA[None, None, 1], tCrB[None, None, 1], tAcc)
+
+        @cute.jit
+        def _gemm_16k_acc(self, mma_a: Any, thr: Any, tAcc: Any, sA: Any, sB: Any) -> None:
+            tCrA = mma_a.make_fragment_A(thr.partition_A(sA))
+            tCrB = mma_a.make_fragment_B(thr.partition_B(sB))
+            for kb in cutlass.range(0, 16, unroll=2):
+                cute.gemm(mma_a, tAcc, tCrA[None, None, kb], tCrB[None, None, kb], tAcc)
+
+        @cute.jit
+        def __call__(
+            self,
+            mQn: cute.Tensor,
+            mQp: cute.Tensor,
+            mKV8: cute.Tensor,
+            mSk: cute.Tensor,
+            mTopK: cute.Tensor,
+            mCuQ: cute.Tensor,
+            mCuK: cute.Tensor,
+            mOut: cute.Tensor,
+            mLse: cute.Tensor,
+            t_q: Int32,
+            t_kv: Int32,
+            num_heads: Int32,
+            k_top: Int32,
+            num_docs: Int32,
+            has_varlen: Int32,
+            return_lse: Int32,
+            scale_log2: Float32,
+            qn_stride_t: Int64,
+            qn_stride_h: Int64,
+            qp_stride_t: Int64,
+            qp_stride_h: Int64,
+            topk_stride_t: Int64,
+            out_stride_t: Int64,
+            out_stride_h: Int64,
+            lse_stride_t: Int64,
+            lse_stride_h: Int64,
+            stream: Any,
+        ) -> None:
+            tma_op = cpasync.CopyBulkTensorTileG2SOp(tcgen05.CtaGroup.ONE)
+            sw128 = tcgen05.make_smem_layout_atom(tcgen05.SmemLayoutAtomKind.K_SW128, self.dtype).inner
+            sw64 = tcgen05.make_smem_layout_atom(tcgen05.SmemLayoutAtomKind.K_SW64, self.dtype).inner
+            tma_kv128, _ = cpasync.make_tiled_tma_atom(
+                tma_op,
+                mKV8,
+                cute.make_composed_layout(sw128, 0, cute.make_layout((1, 128), stride=(128, 1))),
+                (1, 128),
+            )
+            tma_kv64, _ = cpasync.make_tiled_tma_atom(
+                tma_op,
+                mKV8,
+                cute.make_composed_layout(sw64, 0, cute.make_layout((1, 64), stride=(64, 1))),
+                (1, 64),
+            )
+            mma64_kk_z = sm100_utils.make_trivial_tiled_mma(
+                self.dtype, self.dtype, OperandMajorMode.K, OperandMajorMode.K, self.acc_dtype, tcgen05.CtaGroup.ONE, (64, 64)
+            )
+            mma64_kk_a = sm100_utils.make_trivial_tiled_mma(
+                self.dtype, self.dtype, OperandMajorMode.K, OperandMajorMode.K, self.acc_dtype, tcgen05.CtaGroup.ONE, (64, 64)
+            )
+            mma64_kk_z.set(tcgen05.Field.ACCUMULATE, False)
+            mma64_kk_a.set(tcgen05.Field.ACCUMULATE, True)
+            mma128_mk_z = sm100_utils.make_trivial_tiled_mma(
+                self.dtype, self.dtype, OperandMajorMode.MN, OperandMajorMode.K, self.acc_dtype, tcgen05.CtaGroup.ONE, (128, 64)
+            )
+            mma128_mk_a = sm100_utils.make_trivial_tiled_mma(
+                self.dtype, self.dtype, OperandMajorMode.MN, OperandMajorMode.K, self.acc_dtype, tcgen05.CtaGroup.ONE, (128, 64)
+            )
+            mma128_mk_z.set(tcgen05.Field.ACCUMULATE, False)
+            mma128_mk_a.set(tcgen05.Field.ACCUMULATE, True)
+            mma_ld16 = sm100_utils.make_trivial_tiled_mma(
+                self.dtype, self.dtype, OperandMajorMode.MN, OperandMajorMode.K, self.acc_dtype, tcgen05.CtaGroup.ONE, (128, 16)
+            )
+
+            @cute.struct
+            class SharedStorage:
+                sQ_nope: cute.struct.Align[cute.struct.MemRange[self.dtype, 4 * 64 * 128], 1024]
+                sQ_pe: cute.struct.Align[cute.struct.MemRange[self.dtype, 64 * 64], 1024]
+                sKV_nope: cute.struct.Align[cute.struct.MemRange[self.dtype, self.kv_stages * 4 * 64 * 128], 1024]
+                sKV_pe: cute.struct.Align[cute.struct.MemRange[self.dtype, self.kv_stages * 64 * 64], 1024]
+                sP: cute.struct.Align[cute.struct.MemRange[self.dtype, 2 * 64 * 64], 1024]
+                sTopK: cute.struct.Align[cute.struct.MemRange[Int32, 2048], 128]
+                mb_meta_full: cute.struct.Align[cute.struct.MemRange[cutlass.Int64, self.kv_stages], 8]
+                mb_meta_empty: cute.struct.Align[cute.struct.MemRange[cutlass.Int64, self.kv_stages], 8]
+                mb_kv_full: cute.struct.Align[cute.struct.MemRange[cutlass.Int64, self.kv_stages], 8]
+                mb_kv_empty: cute.struct.Align[cute.struct.MemRange[cutlass.Int64, self.kv_stages], 8]
+                mb_s_full: cute.struct.Align[cute.struct.MemRange[cutlass.Int64, 2], 8]
+                mb_s_empty: cute.struct.Align[cute.struct.MemRange[cutlass.Int64, 2], 8]
+                mb_p_full: cute.struct.Align[cute.struct.MemRange[cutlass.Int64, 2], 8]
+                mb_p_empty: cute.struct.Align[cute.struct.MemRange[cutlass.Int64, 2], 8]
+                mb_pv_done: cute.struct.Align[cute.struct.MemRange[cutlass.Int64, 1], 8]
+                mb_r_wake: cute.struct.Align[cute.struct.MemRange[cutlass.Int64, 1], 8]
+                mb_r_done: cute.struct.Align[cute.struct.MemRange[cutlass.Int64, 1], 8]
+                sKScale: cute.struct.Align[cute.struct.MemRange[Float32, self.kv_stages * 64], 16]
+                sKMask: cute.struct.Align[cute.struct.MemRange[Float32, self.kv_stages * 64], 16]
+                sTileSkMax: cute.struct.Align[cute.struct.MemRange[Float32, self.kv_stages * 2], 16]
+                sActiveTiles: cute.struct.Align[cute.struct.MemRange[Int32, 32], 16]
+                sTileHasValid: cute.struct.Align[cute.struct.MemRange[Int32, 32], 16]
+                sDocMeta: cute.struct.Align[cute.struct.MemRange[Int32, 4], 16]
+                sQScaleLog2: cute.struct.Align[cute.struct.MemRange[Float32, 64], 16]
+                sAlpha: cute.struct.Align[cute.struct.MemRange[Float32, 64], 16]
+                sNeedRescale: cute.struct.Align[cute.struct.MemRange[Int32, 4], 16]
+                sRescaleCmd: cute.struct.Align[cute.struct.MemRange[Int32, 4], 16]
+                sRescaleStepFlag: cute.struct.Align[cute.struct.MemRange[Int32, 2], 16]
+                sFinalScale: cute.struct.Align[cute.struct.MemRange[Float32, 64], 16]
+                tmem_holding_buf: cute.struct.Align[cute.struct.MemRange[Int32, 1], 4]
+
+            assert SharedStorage.size_in_bytes() <= 226 * 1024, (
+                f"SMEM overflow: {SharedStorage.size_in_bytes()}"
+            )
+            self.ss = SharedStorage
+            self.kernel(
+                mma64_kk_z,
+                mma64_kk_a,
+                mma128_mk_z,
+                mma128_mk_a,
+                mma_ld16,
+                sw128,
+                sw64,
+                tma_kv128,
+                tma_kv64,
+                mQn,
+                mQp,
+                mKV8,
+                mSk,
+                mTopK,
+                mCuQ,
+                mCuK,
+                mOut,
+                mLse,
+                t_q,
+                t_kv,
+                num_heads,
+                k_top,
+                num_docs,
+                has_varlen,
+                return_lse,
+                scale_log2,
+                qn_stride_t,
+                qn_stride_h,
+                qp_stride_t,
+                qp_stride_h,
+                topk_stride_t,
+                out_stride_t,
+                out_stride_h,
+                lse_stride_t,
+                lse_stride_h,
+            ).launch(
+                grid=(t_q, 1, 1),
+                block=(self.threads_per_cta, 1, 1),
+                stream=stream,
+                min_blocks_per_mp=1,
+            )
+
+        @cute.kernel
+        def kernel(
+            self,
+            mma64_kk_z: Any,
+            mma64_kk_a: Any,
+            mma128_mk_z: Any,
+            mma128_mk_a: Any,
+            mma_ld16: Any,
+            sw128: Any,
+            sw64: Any,
+            tma_kv128: Any,
+            tma_kv64: Any,
+            mQn: cute.Tensor,
+            mQp: cute.Tensor,
+            mKV8: cute.Tensor,
+            mSk: cute.Tensor,
+            mTopK: cute.Tensor,
+            mCuQ: cute.Tensor,
+            mCuK: cute.Tensor,
+            mOut: cute.Tensor,
+            mLse: cute.Tensor,
+            t_q: Int32,
+            t_kv: Int32,
+            num_heads: Int32,
+            k_top: Int32,
+            num_docs: Int32,
+            has_varlen: Int32,
+            return_lse: Int32,
+            scale_log2: Float32,
+            qn_stride_t: Int64,
+            qn_stride_h: Int64,
+            qp_stride_t: Int64,
+            qp_stride_h: Int64,
+            topk_stride_t: Int64,
+            out_stride_t: Int64,
+            out_stride_h: Int64,
+            lse_stride_t: Int64,
+            lse_stride_h: Int64,
+        ) -> None:
+            bidx, _, _ = cute.arch.block_idx()
+            tidx, _, _ = cute.arch.thread_idx()
+            warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
+            lane_idx = tidx & Int32(31)
+            tok = (t_q - Int32(1)) - bidx
+            tok64 = Int64(tok)
+
+            if warp_idx == Int32(8):
+                cpasync.prefetch_descriptor(tma_kv128)
+                cpasync.prefetch_descriptor(tma_kv64)
+
+            smem = cutlass.utils.SmemAllocator()
+            st = smem.allocate(self.ss)
+            sQ_nope_ptr = st.sQ_nope.data_ptr()
+            sQ_pe_ptr = st.sQ_pe.data_ptr()
+            sKV_nope_ptr = st.sKV_nope.data_ptr()
+            sKV_pe_ptr = st.sKV_pe.data_ptr()
+            sP_ptr = st.sP.data_ptr()
+            sQn_u32 = Uint32(sQ_nope_ptr.toint())
+            sQp_u32 = Uint32(sQ_pe_ptr.toint())
+            sKV_nope_u32 = Uint32(sKV_nope_ptr.toint())
+            sP_u32 = Uint32(sP_ptr.toint())
+            sTopK = st.sTopK.get_tensor(cute.make_layout((2048,)))
+            sTopK_u32 = Uint32(st.sTopK.data_ptr().toint())
+            sKScale = st.sKScale.get_tensor(cute.make_layout((self.kv_stages, 64), stride=(64, 1)))
+            sKMask = st.sKMask.get_tensor(cute.make_layout((self.kv_stages, 64), stride=(64, 1)))
+            sTileSkMax = st.sTileSkMax.get_tensor(cute.make_layout((self.kv_stages, 2), stride=(2, 1)))
+            sActiveTiles = st.sActiveTiles.get_tensor(cute.make_layout((32,)))
+            sTileHasValid = st.sTileHasValid.get_tensor(cute.make_layout((32,)))
+            sDocMeta = st.sDocMeta.get_tensor(cute.make_layout((4,)))
+            sQScaleLog2 = st.sQScaleLog2.get_tensor(cute.make_layout((64,)))
+            sAlpha = st.sAlpha.get_tensor(cute.make_layout((64,)))
+            sNeedRescale = st.sNeedRescale.get_tensor(cute.make_layout((4,)))
+            sRescaleCmd = st.sRescaleCmd.get_tensor(cute.make_layout((4,)))
+            sRescaleStepFlag = st.sRescaleStepFlag.get_tensor(cute.make_layout((2,)))
+            sFinalScale = st.sFinalScale.get_tensor(cute.make_layout((64,)))
+
+            mb_meta_full = st.mb_meta_full.data_ptr()
+            mb_meta_empty = st.mb_meta_empty.data_ptr()
+            mb_kv_full = st.mb_kv_full.data_ptr()
+            mb_kv_empty = st.mb_kv_empty.data_ptr()
+            mb_s_full = st.mb_s_full.data_ptr()
+            mb_s_empty = st.mb_s_empty.data_ptr()
+            mb_p_full = st.mb_p_full.data_ptr()
+            mb_p_empty = st.mb_p_empty.data_ptr()
+            mb_pv_done = st.mb_pv_done.data_ptr()
+            mb_r_wake = st.mb_r_wake.data_ptr()
+            mb_r_done = st.mb_r_done.data_ptr()
+
+            tmem_bar = pipeline.NamedBarrier(barrier_id=1, num_threads=288)
+            wg0_bar = pipeline.NamedBarrier(barrier_id=2, num_threads=128)
+            wg1_bar = pipeline.NamedBarrier(barrier_id=3, num_threads=128)
+            tmem_free_bar = pipeline.NamedBarrier(barrier_id=4, num_threads=512)
+            tmem = cutlass.utils.TmemAllocator(
+                st.tmem_holding_buf.data_ptr(), barrier_for_retrieve=tmem_bar, allocator_warp_id=12
+            )
+            tmem.allocate(512)
+
+            if tidx == Int32(0):
+                for s_i in cutlass.range_constexpr(self.kv_stages):
+                    cute.arch.mbarrier_init(mb_meta_full + s_i, 2)
+                    cute.arch.mbarrier_init(mb_meta_empty + s_i, 4)
+                    cute.arch.mbarrier_init(mb_kv_full + s_i, 4)
+                    cute.arch.mbarrier_init(mb_kv_empty + s_i, 1)
+                for s_i in cutlass.range_constexpr(2):
+                    cute.arch.mbarrier_init(mb_s_full + s_i, 1)
+                    cute.arch.mbarrier_init(mb_s_empty + s_i, 4)
+                    cute.arch.mbarrier_init(mb_p_full + s_i, 4)
+                    cute.arch.mbarrier_init(mb_p_empty + s_i, 1)
+                cute.arch.mbarrier_init(mb_pv_done, 1)
+                cute.arch.mbarrier_init(mb_r_wake, 4)
+                cute.arch.mbarrier_init(mb_r_done, 4)
+                if has_varlen != Int32(0):
+                    if num_docs > Int32(0):
+                        total_valid_q = mCuQ[num_docs]
+                        if tok < total_valid_q:
+                            lo = Int32(0)
+                            hi = num_docs - Int32(1)
+                            while lo < hi:
+                                mid = (lo + hi + Int32(1)) >> Int32(1)
+                                if mCuQ[mid] <= tok:
+                                    lo = mid
+                                else:
+                                    hi = mid - Int32(1)
+                            dk_s = mCuK[lo]
+                            dk_e = mCuK[lo + Int32(1)]
+                            if dk_s < Int32(0):
+                                dk_s = Int32(0)
+                            if dk_e > t_kv:
+                                dk_e = t_kv
+                            dk_l = dk_e - dk_s
+                            if dk_l < Int32(0):
+                                dk_l = Int32(0)
+                            sDocMeta[0] = dk_s
+                            sDocMeta[1] = dk_l
+                        else:
+                            sDocMeta[0] = Int32(0)
+                            sDocMeta[1] = Int32(0)
+                    else:
+                        sDocMeta[0] = Int32(0)
+                        sDocMeta[1] = Int32(0)
+                else:
+                    sDocMeta[0] = Int32(0)
+                    sDocMeta[1] = t_kv
+
+            # Preload <=2048 topk indices into sTopK (v4 when 16B-aligned, scalar otherwise for +1 k_top)
+            topk_tok_base = Int64(mTopK.iterator.toint()) + tok64 * topk_stride_t * Int64(4)
+            idx4 = tidx * Int32(4)
+            if ((topk_tok_base & Int64(15)) == Int64(0)) and (idx4 + Int32(3) < k_top):
+                v0, v1, v2, v3 = ld_global_cs_v4_u32(topk_tok_base + Int64(idx4) * Int64(4))
+                _st_shared_v4_u32(sTopK_u32 + Uint32(idx4 * Int32(4)), v0, v1, v2, v3)
+            else:
+                for kr in cutlass.range_constexpr(4):
+                    sr = idx4 + Int32(kr)
+                    sTopK[sr] = (
+                        ld_global_s32(topk_tok_base + Int64(sr) * Int64(4))
+                        if sr < k_top
+                        else Int32(-1)
+                    )
+
+            # All 16 warps quantize Q in parallel (4 heads/warp)
+            z0 = Uint32(0)
+            qn_tok_base = Int64(mQn.iterator.toint()) + tok64 * qn_stride_t * Int64(2)
+            qp_tok_base = Int64(mQp.iterator.toint()) + tok64 * qp_stride_t * Int64(2)
+            slab_q = lane_idx >> Int32(3)
+            col16 = lane_idx & Int32(7)
+            inv_448 = Float32(1.0 / 448.0)
+            min_amax = Float32(1e-12)
+            for r in cutlass.range_constexpr(4):
+                h = warp_idx + Int32(r * 16)
+                h64 = Int64(h)
+                sw_h = (col16 ^ (h & Int32(7))) * Int32(16)
+                if h < num_heads:
+                    qn_h_ptr = qn_tok_base + h64 * qn_stride_h * Int64(2) + Int64(lane_idx) * Int64(32)
+                    q0, q1, q2, q3 = ld_global_cs_v4_u32(qn_h_ptr)
+                    q4, q5, q6, q7 = ld_global_cs_v4_u32(qn_h_ptr + Int64(16))
+                    p0, p1, p2, p3 = z0, z0, z0, z0
+                    p4, p5, p6, p7 = z0, z0, z0, z0
+                    if lane_idx < Int32(4):
+                        qp_h_ptr = qp_tok_base + h64 * qp_stride_h * Int64(2) + Int64(lane_idx) * Int64(32)
+                        p0, p1, p2, p3 = ld_global_cs_v4_u32(qp_h_ptr)
+                        p4, p5, p6, p7 = ld_global_cs_v4_u32(qp_h_ptr + Int64(16))
+                    mq_bf = _bf16x16_max_bf16x2(q0, q1, q2, q3, q4, q5, q6, q7, z0)
+                    if lane_idx < Int32(4):
+                        mq_bf = _bf16x16_max_bf16x2(p0, p1, p2, p3, p4, p5, p6, p7, mq_bf)
+                    amax_q = _max_f32(_warp_redux_max_f32(_bf16x2_to_max_f32(mq_bf)), min_amax)
+                    sq = amax_q * inv_448
+                    inv_sq = _rcp_rn(sq)
+                    qe0, qe1 = _quant8_bf16x2_with_inv_scale(q0, q1, q2, q3, inv_sq)
+                    qe2, qe3 = _quant8_bf16x2_with_inv_scale(q4, q5, q6, q7, inv_sq)
+                    _st_shared_v4_u32(
+                        sQn_u32 + Uint32(slab_q * Int32(8192) + h * Int32(128) + sw_h),
+                        qe0,
+                        qe1,
+                        qe2,
+                        qe3,
+                    )
+                    if lane_idx < Int32(4):
+                        pe0, pe1 = _quant8_bf16x2_with_inv_scale(p0, p1, p2, p3, inv_sq)
+                        pe2, pe3 = _quant8_bf16x2_with_inv_scale(p4, p5, p6, p7, inv_sq)
+                        sw_p = (lane_idx ^ ((h >> Int32(1)) & Int32(3))) * Int32(16)
+                        _st_shared_v4_u32(sQp_u32 + Uint32(h * Int32(64) + sw_p), pe0, pe1, pe2, pe3)
+                    if lane_idx == Int32(0):
+                        sQScaleLog2[h] = sq * scale_log2
+                else:
+                    _st_shared_v4_u32(
+                        sQn_u32 + Uint32(slab_q * Int32(8192) + h * Int32(128) + sw_h),
+                        z0,
+                        z0,
+                        z0,
+                        z0,
+                    )
+                    if lane_idx < Int32(4):
+                        sw_p = (lane_idx ^ ((h >> Int32(1)) & Int32(3))) * Int32(16)
+                        _st_shared_v4_u32(sQp_u32 + Uint32(h * Int32(64) + sw_p), z0, z0, z0, z0)
+                    if lane_idx == Int32(0):
+                        sQScaleLog2[h] = Float32(0.0)
+
+            cute.arch.mbarrier_init_fence()
+            cute.arch.fence_proxy("async.shared", space="cta")
+            cute.arch.barrier()
+
+            doc_k_start = sDocMeta[0]
+            doc_k_len = sDocMeta[1]
+            num_tiles = (k_top + Int32(63)) >> Int32(6)
+            for rep in cutlass.range_constexpr(2):
+                t_id = warp_idx + Int32(rep * 16)
+                if t_id < Int32(32):
+                    s0 = t_id * Int32(64) + lane_idx
+                    s1 = s0 + Int32(32)
+                    r0 = sTopK[s0]
+                    r1 = sTopK[s1]
+                    g0 = Int32(-1)
+                    g1 = Int32(-1)
+                    if s0 < k_top and r0 >= Int32(0) and r0 < doc_k_len:
+                        cand0 = doc_k_start + r0
+                        if cand0 >= Int32(0) and cand0 < t_kv:
+                            g0 = cand0
+                    if s1 < k_top and r1 >= Int32(0) and r1 < doc_k_len:
+                        cand1 = doc_k_start + r1
+                        if cand1 >= Int32(0) and cand1 < t_kv:
+                            g1 = cand1
+                    sTopK[s0] = g0
+                    sTopK[s1] = g1
+                    any_t = cute.arch.vote_any_sync((g0 >= Int32(0)) or (g1 >= Int32(0)))
+                    if lane_idx == Int32(0):
+                        sTileHasValid[t_id] = Int32(1) if any_t else Int32(0)
+            cute.arch.barrier()
+
+            if warp_idx == Int32(0):
+                has_t = sTileHasValid[lane_idx] if lane_idx < num_tiles else Int32(0)
+                bm_act = Uint32(cute.arch.vote_ballot_sync(has_t != Int32(0)))
+                if lane_idx == Int32(0):
+                    n_act = Int32(0)
+                    for ti in cutlass.range_constexpr(32):
+                        if ((bm_act >> Uint32(ti)) & Uint32(1)) != Uint32(0):
+                            sActiveTiles[n_act] = Int32(ti)
+                            n_act = n_act + Int32(1)
+                    sDocMeta[2] = n_act
+            cute.arch.barrier()
+            n_active = sDocMeta[2]
+
+            # WG0 (warps 0..3): Branchless, pmax-free Softmax + Epilogue slabs 0..1
+            if warp_idx < Int32(4):
+                tmem.wait_for_alloc()
+                tmem_base = tmem.retrieve_ptr(self.acc_dtype)
+                acc64_l = mma64_kk_a.make_fragment_C(mma64_kk_a.partition_shape_C((64, 64))).layout
+                tS0 = cute.make_tensor(tmem_base + 256, acc64_l)[((None, None), 0, 0)]
+                tS1 = cute.make_tensor(tmem_base + 320, acc64_l)[((None, None), 0, 0)]
+                tiled_t2r_S = tcgen05.make_tmem_copy(
+                    cute.make_copy_atom(tcgen05.copy.Ld16x256bOp(tcgen05.copy.Repetition(8)), Float32),
+                    tS0,
+                )
+                thr_t2r_S = tiled_t2r_S.get_slice(tidx)
+                tTR_tS0 = thr_t2r_S.partition_S(tS0)
+                tTR_tS1 = thr_t2r_S.partition_S(tS1)
+                rS = cute.make_rmem_tensor(
+                    thr_t2r_S.partition_D(cute.make_identity_tensor((64, 64))).shape, Float32
+                )
+
+                r_lane = lane_idx >> Int32(2)
+                g_lane = lane_idx & Int32(3)
+                h0 = warp_idx * Int32(16) + r_lane
+                h1 = h0 + Int32(8)
+                is_odd_g = (g_lane & Int32(1)) != Int32(0)
+                g_pair = g_lane >> Int32(1)
+                h_wr = h1 if is_odd_g else h0
+                h_sw = (h_wr >> Int32(1)) & Int32(3)
+                h_wr_base = h_wr * Int32(64)
+                sq_log2_h0 = sQScaleLog2[h0]
+                sq_log2_h1 = sQScaleLog2[h1]
+                sq0_2 = (sq_log2_h0, sq_log2_h0)
+                sq1_2 = (sq_log2_h1, sq_log2_h1)
+                neg_inf = Float32(-float("inf"))
+                zero_f = Float32(0.0)
+                one_f = Float32(1.0)
+                lazy_thresh = Float32(_LAZY_RESCALE_LOG2)
+                inv_h = Float32(1.0 / 6.0)
+                min_sc = Float32(1e-20)
+                m_h0 = neg_inf
+                m_h1 = neg_inf
+                l_h0 = zero_f
+                l_h1 = zero_f
+                osc_h0 = one_f
+                osc_h1 = one_f
+                inv_osc0 = one_f
+                inv_osc1 = one_f
+                r_seq = Int32(0)
+
+                for step in cutlass.range(n_active, unroll=1):
+                    st4 = step & Int32(3)
+                    ph4 = (step >> Int32(2)) & Int32(1)
+                    st2 = step & Int32(1)
+                    ph2 = (step >> Int32(1)) & Int32(1)
+
+                    cute.arch.mbarrier_wait(mb_meta_full + st4, ph4)
+                    tile_sk_max = _max_f32(sTileSkMax[st4, 0], sTileSkMax[st4, 1])
+                    cute.arch.mbarrier_wait(mb_s_full + st2, ph2)
+                    if st2 == Int32(0):
+                        cute.copy(tiled_t2r_S, tTR_tS0, rS)
+                    else:
+                        cute.copy(tiled_t2r_S, tTR_tS1, rS)
+                    cute.arch.fence_view_async_tmem_load()
+                    cute.arch.sync_warp()
+                    with cute.arch.elect_one():
+                        cute.arch.mbarrier_arrive(mb_s_empty + st2)
+
+                    umax0 = neg_inf
+                    umax1 = neg_inf
+                    for kb in cutlass.range_constexpr(8):
+                        kv_e = Int32(kb * 8) + g_lane * Int32(2)
+                        sk0 = sKScale[st4, kv_e]
+                        sk1 = sKScale[st4, kv_e + Int32(1)]
+                        bm0 = sKMask[st4, kv_e]
+                        bm1 = sKMask[st4, kv_e + Int32(1)]
+                        b = kb * 4
+                        u0, u1 = cute.arch.fma_packed_f32x2((rS[b + 0], rS[b + 1]), (sk0, sk1), (bm0, bm1))
+                        u2, u3 = cute.arch.fma_packed_f32x2((rS[b + 2], rS[b + 3]), (sk0, sk1), (bm0, bm1))
+                        rS[b + 0] = u0
+                        rS[b + 1] = u1
+                        rS[b + 2] = u2
+                        rS[b + 3] = u3
+                        umax0 = _max_f32(umax0, _max_f32(u0, u1))
+                        umax1 = _max_f32(umax1, _max_f32(u2, u3))
+
+                    umax0 = _max_f32(umax0, _shfl_bfly_f32(umax0, Int32(1)))
+                    umax0 = _max_f32(umax0, _shfl_bfly_f32(umax0, Int32(2)))
+                    umax1 = _max_f32(umax1, _shfl_bfly_f32(umax1, Int32(1)))
+                    umax1 = _max_f32(umax1, _shfl_bfly_f32(umax1, Int32(2)))
+                    tmax0 = umax0 * sq_log2_h0
+                    tmax1 = umax1 * sq_log2_h1
+
+                    m_new0 = m_h0
+                    a_sm0 = one_f
+                    if step == Int32(0):
+                        m_new0 = tmax0
+                        a_sm0 = zero_f
+                    elif tmax0 > m_h0 and (tmax0 - m_h0) > lazy_thresh:
+                        m_new0 = tmax0
+                        a_sm0 = _ex2_ftz(m_h0 - m_new0)
+                    m_new1 = m_h1
+                    a_sm1 = one_f
+                    if step == Int32(0):
+                        m_new1 = tmax1
+                        a_sm1 = zero_f
+                    elif tmax1 > m_h1 and (tmax1 - m_h1) > lazy_thresh:
+                        m_new1 = tmax1
+                        a_sm1 = _ex2_ftz(m_h1 - m_new1)
+
+                    if step == Int32(0):
+                        osc_h0 = _max_f32(tile_sk_max * inv_h, min_sc)
+                        osc_h1 = osc_h0
+                        inv_osc0 = _rcp_rn(osc_h0)
+                        inv_osc1 = inv_osc0
+                        if tidx == Int32(0):
+                            sRescaleStepFlag[st2] = Int32(0)
+                    else:
+                        need_r0 = (a_sm0 < one_f) or (tile_sk_max > Float32(6.5) * osc_h0)
+                        need_r1 = (a_sm1 < one_f) or (tile_sk_max > Float32(6.5) * osc_h1)
+                        any_w = cute.arch.vote_any_sync(need_r0 or need_r1)
+                        if lane_idx == Int32(0):
+                            sNeedRescale[warp_idx] = Int32(1) if any_w else Int32(0)
+                        wg0_bar.arrive_and_wait()
+                        any_cta_r = (
+                            sNeedRescale[0] | sNeedRescale[1] | sNeedRescale[2] | sNeedRescale[3]
+                        ) != Int32(0)
+                        if any_cta_r:
+                            if r_seq > Int32(0):
+                                cute.arch.mbarrier_wait(mb_r_done, (r_seq - Int32(1)) & Int32(1))
+                            a_o0 = one_f
+                            a_o1 = one_f
+                            if need_r0:
+                                base_sc0 = osc_h0 * a_sm0
+                                new_sc0 = _max_f32(_max_f32(tile_sk_max * inv_h, base_sc0), min_sc)
+                                a_o0 = base_sc0 * _rcp_rn(new_sc0)
+                                osc_h0 = new_sc0
+                                inv_osc0 = _rcp_rn(osc_h0)
+                            if need_r1:
+                                base_sc1 = osc_h1 * a_sm1
+                                new_sc1 = _max_f32(_max_f32(tile_sk_max * inv_h, base_sc1), min_sc)
+                                a_o1 = base_sc1 * _rcp_rn(new_sc1)
+                                osc_h1 = new_sc1
+                                inv_osc1 = _rcp_rn(osc_h1)
+                            if g_lane == Int32(0):
+                                sAlpha[h0] = a_o0
+                                sAlpha[h1] = a_o1
+                            if tidx == Int32(0):
+                                sRescaleCmd[0] = Int32(1)
+                                sRescaleCmd[1] = (step - Int32(1)) & Int32(1)
+                                sRescaleStepFlag[st2] = Int32(1)
+                            wg0_bar.arrive_and_wait()
+                            with cute.arch.elect_one():
+                                cute.arch.mbarrier_arrive(mb_r_wake)
+                            r_seq = r_seq + Int32(1)
+                        else:
+                            if tidx == Int32(0):
+                                sRescaleStepFlag[st2] = Int32(0)
+
+                    nm0_2 = (-m_new0, -m_new0)
+                    nm1_2 = (-m_new1, -m_new1)
+                    inv0_2 = (inv_osc0, inv_osc0)
+                    inv1_2 = (inv_osc1, inv_osc1)
+                    lsum0_p = (zero_f, zero_f)
+                    lsum1_p = (zero_f, zero_f)
+                    for kb in cutlass.range_constexpr(8):
+                        kv_e = Int32(kb * 8) + g_lane * Int32(2)
+                        sk0 = sKScale[st4, kv_e]
+                        sk1 = sKScale[st4, kv_e + Int32(1)]
+                        b = kb * 4
+                        e0, e1 = cute.arch.fma_packed_f32x2((rS[b + 0], rS[b + 1]), sq0_2, nm0_2)
+                        e2, e3 = cute.arch.fma_packed_f32x2((rS[b + 2], rS[b + 3]), sq1_2, nm1_2)
+                        pf0 = _ex2_ftz(e0)
+                        pf1 = _ex2_ftz(e1)
+                        pf2 = _ex2_ftz(e2)
+                        pf3 = _ex2_ftz(e3)
+                        lsum0_p = cute.arch.add_packed_f32x2(lsum0_p, (pf0, pf1))
+                        lsum1_p = cute.arch.add_packed_f32x2(lsum1_p, (pf2, pf3))
+                        sk0_q, sk1_q = cute.arch.mul_packed_f32x2((sk0, sk1), inv0_2)
+                        sk2_q, sk3_q = cute.arch.mul_packed_f32x2((sk0, sk1), inv1_2)
+                        ps0, ps1 = cute.arch.mul_packed_f32x2((pf0, pf1), (sk0_q, sk1_q))
+                        ps2, ps3 = cute.arch.mul_packed_f32x2((pf2, pf3), (sk2_q, sk3_q))
+                        rS[b + 0] = ps0
+                        rS[b + 1] = ps1
+                        rS[b + 2] = ps2
+                        rS[b + 3] = ps3
+
+                    cute.arch.sync_warp()
+                    with cute.arch.elect_one():
+                        cute.arch.mbarrier_arrive(mb_meta_empty + st4)
+
+                    lsum0 = lsum0_p[0] + lsum0_p[1]
+                    lsum1 = lsum1_p[0] + lsum1_p[1]
+                    lsum0 = lsum0 + _shfl_bfly_f32(lsum0, Int32(1))
+                    lsum0 = lsum0 + _shfl_bfly_f32(lsum0, Int32(2))
+                    lsum1 = lsum1 + _shfl_bfly_f32(lsum1, Int32(1))
+                    lsum1 = lsum1 + _shfl_bfly_f32(lsum1, Int32(2))
+                    l_h0 = lsum0 if step == Int32(0) else (l_h0 * a_sm0 + lsum0)
+                    l_h1 = lsum1 if step == Int32(0) else (l_h1 * a_sm1 + lsum1)
+                    m_h0 = m_new0
+                    m_h1 = m_new1
+
+                    if step >= Int32(2):
+                        cute.arch.mbarrier_wait(mb_p_empty + st2, ph2 ^ Int32(1))
+                    p_stage_u32 = sP_u32 + Uint32(st2 * Int32(4096))
+                    for kb in cutlass.range_constexpr(8):
+                        b = kb * 4
+                        col_p = Int32(kb * 8) + g_pair * Int32(4)
+                        off_sw = Uint32(
+                            h_wr_base + (((col_p >> Int32(4)) ^ h_sw) << Int32(4)) + (col_p & Int32(15))
+                        )
+                        up = _cvt_f32x4_to_e4m3x4(rS[b + 0], rS[b + 1], rS[b + 2], rS[b + 3])
+                        pp = _shfl_bfly_u32(up, Int32(1))
+                        out_p = (
+                            ((pp >> Uint32(16)) | (up & Uint32(0xFFFF0000)))
+                            if is_odd_g
+                            else ((up & Uint32(0xFFFF)) | ((pp & Uint32(0xFFFF)) << Uint32(16)))
+                        )
+                        st_shared_u32(p_stage_u32 + off_sw, out_p)
+                    cute.arch.fence_proxy("async.shared", space="cta")
+                    cute.arch.sync_warp()
+                    with cute.arch.elect_one():
+                        cute.arch.mbarrier_arrive(mb_p_full + st2)
+
+                if r_seq > Int32(0):
+                    cute.arch.mbarrier_wait(mb_r_done, (r_seq - Int32(1)) & Int32(1))
+                ln2_f = Float32(_LN2_FLOAT)
+                if g_lane == Int32(0):
+                    has0 = (n_active > Int32(0)) and (l_h0 > zero_f)
+                    has1 = (n_active > Int32(0)) and (l_h1 > zero_f)
+                    sFinalScale[h0] = (osc_h0 * _rcp_rn(l_h0)) if has0 else zero_f
+                    sFinalScale[h1] = (osc_h1 * _rcp_rn(l_h1)) if has1 else zero_f
+                    if return_lse != Int32(0):
+                        lse_tok_base = Int64(mLse.iterator.toint()) + tok64 * lse_stride_t * Int64(4)
+                        if h0 < num_heads:
+                            lv0 = ((m_h0 + _nv_log2f(l_h0)) * ln2_f) if has0 else neg_inf
+                            st_global_u32(
+                                lse_tok_base + Int64(h0) * lse_stride_h * Int64(4),
+                                Uint32(_bitcast_f32_to_i32(lv0)),
+                            )
+                        if h1 < num_heads:
+                            lv1 = ((m_h1 + _nv_log2f(l_h1)) * ln2_f) if has1 else neg_inf
+                            st_global_u32(
+                                lse_tok_base + Int64(h1) * lse_stride_h * Int64(4),
+                                Uint32(_bitcast_f32_to_i32(lv1)),
+                            )
+                if tidx == Int32(0):
+                    sRescaleCmd[0] = Int32(0)
+                wg0_bar.arrive_and_wait()
+                with cute.arch.elect_one():
+                    cute.arch.mbarrier_arrive(mb_r_wake)
+
+                if n_active > Int32(0):
+                    cute.arch.mbarrier_wait(mb_pv_done, (n_active - Int32(1)) & Int32(1))
+                out_tok_base = Int64(mOut.iterator.toint()) + tok64 * out_stride_t * Int64(2)
+                sEpi_u32 = sKV_nope_u32
+                c_v4_n = tidx & Int32(15)
+                h_b_n = tidx >> Int32(4)
+                if n_active == Int32(0):
+                    for s in cutlass.range_constexpr(2):
+                        for ih in cutlass.range_constexpr(8):
+                            hh = ih * Int32(8) + h_b_n
+                            if hh < num_heads:
+                                st_global_cs_v4_u32(
+                                    out_tok_base
+                                    + Int64(hh) * out_stride_h * Int64(2)
+                                    + Int64(s * 128 + c_v4_n * 8) * Int64(2),
+                                    z0,
+                                    z0,
+                                    z0,
+                                    z0,
+                                )
+                else:
+                    acc_layout16 = mma_ld16.make_fragment_C(mma_ld16.partition_shape_C((128, 16))).layout
+                    tRef16 = cute.make_tensor(tmem_base, acc_layout16)[((None, None), 0, 0)]
+                    tiled_ld16 = tcgen05.make_tmem_copy(
+                        cute.make_copy_atom(tcgen05.Ld32x32bOp(tcgen05.Repetition.x16), Float32), tRef16
+                    )
+                    thr_ld16 = tiled_ld16.get_slice(tidx)
+                    rA16 = cute.make_rmem_tensor(
+                        thr_ld16.partition_D(cute.make_identity_tensor((128, 16))).shape, Float32
+                    )
+                    is_odd = (tidx & Int32(1)) != Int32(0)
+                    d_pair = tidx >> Int32(1)
+                    for s in cutlass.range_constexpr(2):
+                        for g in cutlass.range_constexpr(4):
+                            tOs = cute.make_tensor(tmem_base + s * 64 + g * 16, acc_layout16)[
+                                ((None, None), 0, 0)
+                            ]
+                            cute.copy(tiled_ld16, thr_ld16.partition_S(tOs), rA16)
+                            cute.arch.fence_view_async_tmem_load()
+                            for hk in cutlass.range_constexpr(8):
+                                sc_e = sFinalScale[Int32(g * 16 + hk * 2)]
+                                sc_o = sFinalScale[Int32(g * 16 + hk * 2 + 1)]
+                                v_e = rA16[hk * 2] * sc_e
+                                v_o = rA16[hk * 2 + 1] * sc_o
+                                p_e = _shfl_bfly_f32(v_e, Int32(1))
+                                p_o = _shfl_bfly_f32(v_o, Int32(1))
+                                lo_v = p_o if is_odd else v_e
+                                hi_v = v_o if is_odd else p_e
+                                st_shared_u32(
+                                    sEpi_u32
+                                    + Uint32(
+                                        (Int32(g * 16 + hk * 2) + (tidx & Int32(1))) * Int32(272)
+                                        + d_pair * Int32(4)
+                                    ),
+                                    _pack_bf16x2(lo_v, hi_v),
+                                )
+                        wg0_bar.arrive_and_wait()
+                        for ih in cutlass.range_constexpr(8):
+                            hh = ih * Int32(8) + h_b_n
+                            if hh < num_heads:
+                                u0, u1, u2, u3 = ld_shared_v4_u32(
+                                    sEpi_u32 + Uint32(hh * Int32(272) + c_v4_n * Int32(16))
+                                )
+                                st_global_cs_v4_u32(
+                                    out_tok_base
+                                    + Int64(hh) * out_stride_h * Int64(2)
+                                    + Int64(s * 128 + c_v4_n * 8) * Int64(2),
+                                    u0,
+                                    u1,
+                                    u2,
+                                    u3,
+                                )
+                        wg0_bar.arrive_and_wait()
+                tmem_free_bar.arrive_and_wait()
+
+            # WG1 (warps 4..7): Event-driven rare lazy rescale + Epilogue slabs 2..3
+            elif warp_idx < Int32(8):
+                tmem.wait_for_alloc()
+                tmem_base = tmem.retrieve_ptr(self.acc_dtype)
+                ltid = tidx - Int32(128)
+                acc_layout16 = mma_ld16.make_fragment_C(mma_ld16.partition_shape_C((128, 16))).layout
+                tRef16 = cute.make_tensor(tmem_base, acc_layout16)[((None, None), 0, 0)]
+                tiled_ld16 = tcgen05.make_tmem_copy(
+                    cute.make_copy_atom(tcgen05.Ld32x32bOp(tcgen05.Repetition.x16), Float32), tRef16
+                )
+                tiled_st16 = tcgen05.make_tmem_copy(
+                    cute.make_copy_atom(tcgen05.St32x32bOp(tcgen05.Repetition.x16), Float32), tRef16
+                )
+                thr_ld16 = tiled_ld16.get_slice(ltid)
+                thr_st16 = tiled_st16.get_slice(ltid)
+                rA16 = cute.make_rmem_tensor(
+                    thr_ld16.partition_D(cute.make_identity_tensor((128, 16))).shape, Float32
+                )
+
+                r_seq = Int32(0)
+                r_done = Int32(0)
+                while r_done == Int32(0):
+                    cute.arch.mbarrier_wait(mb_r_wake, r_seq & Int32(1))
+                    if sRescaleCmd[0] == Int32(0):
+                        r_done = Int32(1)
+                    else:
+                        pv_ph = sRescaleCmd[1]
+                        cute.arch.mbarrier_wait(mb_pv_done, pv_ph)
+                        for s_blk in cutlass.range_constexpr(4):
+                            for g_blk in cutlass.range_constexpr(4):
+                                tOs = cute.make_tensor(
+                                    tmem_base + s_blk * 64 + g_blk * 16, acc_layout16
+                                )[((None, None), 0, 0)]
+                                cute.copy(tiled_ld16, thr_ld16.partition_S(tOs), rA16)
+                                cute.arch.fence_view_async_tmem_load()
+                                for hk in cutlass.range_constexpr(16):
+                                    rA16[hk] = rA16[hk] * sAlpha[Int32(g_blk * 16 + hk)]
+                                cute.copy(tiled_st16, rA16, thr_st16.partition_D(tOs))
+                        cute.arch.fence_view_async_tmem_store()
+                        cute.arch.sync_warp()
+                        with cute.arch.elect_one():
+                            cute.arch.mbarrier_arrive(mb_r_done)
+                        r_seq = r_seq + Int32(1)
+
+                if n_active > Int32(0):
+                    cute.arch.mbarrier_wait(mb_pv_done, (n_active - Int32(1)) & Int32(1))
+                out_tok_base = Int64(mOut.iterator.toint()) + tok64 * out_stride_t * Int64(2)
+                sEpi_u32 = sKV_nope_u32 + Uint32(64 * 272)
+                c_v4_n = ltid & Int32(15)
+                h_b_n = ltid >> Int32(4)
+                if n_active == Int32(0):
+                    for s in cutlass.range_constexpr(2, 4):
+                        for ih in cutlass.range_constexpr(8):
+                            hh = ih * Int32(8) + h_b_n
+                            if hh < num_heads:
+                                st_global_cs_v4_u32(
+                                    out_tok_base
+                                    + Int64(hh) * out_stride_h * Int64(2)
+                                    + Int64(s * 128 + c_v4_n * 8) * Int64(2),
+                                    z0,
+                                    z0,
+                                    z0,
+                                    z0,
+                                )
+                else:
+                    is_odd = (ltid & Int32(1)) != Int32(0)
+                    d_pair = ltid >> Int32(1)
+                    for s in cutlass.range_constexpr(2, 4):
+                        for g in cutlass.range_constexpr(4):
+                            tOs = cute.make_tensor(tmem_base + s * 64 + g * 16, acc_layout16)[
+                                ((None, None), 0, 0)
+                            ]
+                            cute.copy(tiled_ld16, thr_ld16.partition_S(tOs), rA16)
+                            cute.arch.fence_view_async_tmem_load()
+                            for hk in cutlass.range_constexpr(8):
+                                sc_e = sFinalScale[Int32(g * 16 + hk * 2)]
+                                sc_o = sFinalScale[Int32(g * 16 + hk * 2 + 1)]
+                                v_e = rA16[hk * 2] * sc_e
+                                v_o = rA16[hk * 2 + 1] * sc_o
+                                p_e = _shfl_bfly_f32(v_e, Int32(1))
+                                p_o = _shfl_bfly_f32(v_o, Int32(1))
+                                lo_v = p_o if is_odd else v_e
+                                hi_v = v_o if is_odd else p_e
+                                st_shared_u32(
+                                    sEpi_u32
+                                    + Uint32(
+                                        (Int32(g * 16 + hk * 2) + (ltid & Int32(1))) * Int32(272)
+                                        + d_pair * Int32(4)
+                                    ),
+                                    _pack_bf16x2(lo_v, hi_v),
+                                )
+                        wg1_bar.arrive_and_wait()
+                        for ih in cutlass.range_constexpr(8):
+                            hh = ih * Int32(8) + h_b_n
+                            if hh < num_heads:
+                                u0, u1, u2, u3 = ld_shared_v4_u32(
+                                    sEpi_u32 + Uint32(hh * Int32(272) + c_v4_n * Int32(16))
+                                )
+                                st_global_cs_v4_u32(
+                                    out_tok_base
+                                    + Int64(hh) * out_stride_h * Int64(2)
+                                    + Int64(s * 128 + c_v4_n * 8) * Int64(2),
+                                    u0,
+                                    u1,
+                                    u2,
+                                    u3,
+                                )
+                        wg1_bar.arrive_and_wait()
+                tmem_free_bar.arrive_and_wait()
+
+            # WG2 (warps 8..11): Pure 4-warp TMA gather4 (zero per-tile barriers)
+            elif warp_idx < Int32(12):
+                desc128 = copy_utils.get_tma_desc_addr(tma_kv128)
+                desc64 = copy_utils.get_tma_desc_addr(tma_kv64)
+                lw = warp_idx - Int32(8)
+                g_start = lw * Int32(4)
+                row_off = lw * Int32(16)
+                for step in cutlass.range(n_active, unroll=1):
+                    st4 = step & Int32(3)
+                    ph4 = (step >> Int32(2)) & Int32(1)
+                    if step >= Int32(4):
+                        cute.arch.mbarrier_wait(mb_kv_empty + st4, ph4 ^ Int32(1))
+                    t_id = sActiveTiles[step]
+                    my_row = (
+                        sTopK[t_id * Int32(64) + row_off + lane_idx]
+                        if lane_idx < Int32(16)
+                        else Int32(-1)
+                    )
+                    cute.arch.sync_warp()
+                    with cute.arch.elect_one():
+                        cute.arch.mbarrier_arrive_and_expect_tx(mb_kv_full + st4, (64 * 576) // 4)
+                    kvn_stage = sKV_nope_ptr + st4 * 32768
+                    kvp_stage = sKV_pe_ptr + st4 * 4096
+                    for gl in cutlass.range_constexpr(4):
+                        r0 = cute.arch.shuffle_sync(my_row, gl * 4 + 0)
+                        r1 = cute.arch.shuffle_sync(my_row, gl * 4 + 1)
+                        r2 = cute.arch.shuffle_sync(my_row, gl * 4 + 2)
+                        r3 = cute.arch.shuffle_sync(my_row, gl * 4 + 3)
+                        g4 = g_start + Int32(gl)
+                        with cute.arch.elect_one():
+                            rows4 = [r0, r1, r2, r3]
+                            copy_utils.tma_gather4_load(
+                                desc64, kvp_stage + g4 * 256, mb_kv_full + st4, Int32(512), rows4
+                            )
+                            for k_sub in cutlass.range_constexpr(4):
+                                copy_utils.tma_gather4_load(
+                                    desc128,
+                                    kvn_stage + k_sub * 8192 + g4 * 512,
+                                    mb_kv_full + st4,
+                                    Int32(k_sub * 128),
+                                    rows4,
+                                )
+                tmem_free_bar.arrive_and_wait()
+
+            # WG3 (warps 12..15): Warp 12 MMA; Warps 13..14 async mSk/sKMask/tile_sk_max loader
+            else:
+                if warp_idx == Int32(12):
+                    tmem.wait_for_alloc()
+                    tmem_base = tmem.retrieve_ptr(self.acc_dtype)
+                    acc64_l = mma64_kk_a.make_fragment_C(mma64_kk_a.partition_shape_C((64, 64))).layout
+                    acc128_l = mma128_mk_a.make_fragment_C(
+                        mma128_mk_a.partition_shape_C((128, 64))
+                    ).layout
+                    tO0 = cute.make_tensor(tmem_base + 0, acc128_l)
+                    tO1 = cute.make_tensor(tmem_base + 64, acc128_l)
+                    tO2 = cute.make_tensor(tmem_base + 128, acc128_l)
+                    tO3 = cute.make_tensor(tmem_base + 192, acc128_l)
+                    tS0 = cute.make_tensor(tmem_base + 256, acc64_l)
+                    tS1 = cute.make_tensor(tmem_base + 320, acc64_l)
+                    thr_qk = mma64_kk_a.get_slice(0)
+                    thr_pv = mma128_mk_a.get_slice(0)
+                    l_64x512_k = cute.make_layout((64, (128, 4)), stride=(128, (1, 8192)))
+                    l_64x64_k = cute.make_layout((64, 64), stride=(64, 1))
+                    l_128x64_mn = cute.make_layout((128, 64), stride=(1, 128))
+                    sQn_k = cute.make_tensor(
+                        cute.recast_ptr(sQ_nope_ptr, sw128, dtype=Float8E4M3FN), l_64x512_k
+                    )
+                    sQp_k = cute.make_tensor(
+                        cute.recast_ptr(sQ_pe_ptr, sw64, dtype=Float8E4M3FN), l_64x64_k
+                    )
+
+                    if n_active > Int32(0):
+                        cute.arch.mbarrier_wait(mb_kv_full + Int32(0), Int32(0))
+                        self._gemm_2k_zero(
+                            mma64_kk_z,
+                            mma64_kk_a,
+                            thr_qk,
+                            tS0,
+                            sQp_k,
+                            cute.make_tensor(
+                                cute.recast_ptr(sKV_pe_ptr, sw64, dtype=Float8E4M3FN), l_64x64_k
+                            ),
+                        )
+                        self._gemm_16k_acc(
+                            mma64_kk_a,
+                            thr_qk,
+                            tS0,
+                            sQn_k,
+                            cute.make_tensor(
+                                cute.recast_ptr(sKV_nope_ptr, sw128, dtype=Float8E4M3FN), l_64x512_k
+                            ),
+                        )
+                        with cute.arch.elect_one():
+                            tcgen05.commit(mb_s_full + Int32(0))
+
+                        r_mma_seq = Int32(0)
+                        for cur_step in cutlass.range(n_active, unroll=1):
+                            nxt_step = cur_step + Int32(1)
+                            cur_st4 = cur_step & Int32(3)
+                            cur_st2 = cur_step & Int32(1)
+                            cur_ph2 = (cur_step >> Int32(1)) & Int32(1)
+                            nxt_st4 = nxt_step & Int32(3)
+                            nxt_ph4 = (nxt_step >> Int32(2)) & Int32(1)
+                            nxt_st2 = nxt_step & Int32(1)
+                            nxt_ph2 = (nxt_step >> Int32(1)) & Int32(1)
+                            if nxt_step < n_active:
+                                cute.arch.mbarrier_wait(mb_kv_full + nxt_st4, nxt_ph4)
+                                if nxt_step >= Int32(2):
+                                    cute.arch.mbarrier_wait(mb_s_empty + nxt_st2, nxt_ph2 ^ Int32(1))
+                                kvn_nxt = sKV_nope_ptr + nxt_st4 * 32768
+                                kvp_nxt = sKV_pe_ptr + nxt_st4 * 4096
+                                if nxt_st2 == Int32(0):
+                                    self._gemm_2k_zero(
+                                        mma64_kk_z,
+                                        mma64_kk_a,
+                                        thr_qk,
+                                        tS0,
+                                        sQp_k,
+                                        cute.make_tensor(
+                                            cute.recast_ptr(kvp_nxt, sw64, dtype=Float8E4M3FN),
+                                            l_64x64_k,
+                                        ),
+                                    )
+                                    self._gemm_16k_acc(
+                                        mma64_kk_a,
+                                        thr_qk,
+                                        tS0,
+                                        sQn_k,
+                                        cute.make_tensor(
+                                            cute.recast_ptr(kvn_nxt, sw128, dtype=Float8E4M3FN),
+                                            l_64x512_k,
+                                        ),
+                                    )
+                                else:
+                                    self._gemm_2k_zero(
+                                        mma64_kk_z,
+                                        mma64_kk_a,
+                                        thr_qk,
+                                        tS1,
+                                        sQp_k,
+                                        cute.make_tensor(
+                                            cute.recast_ptr(kvp_nxt, sw64, dtype=Float8E4M3FN),
+                                            l_64x64_k,
+                                        ),
+                                    )
+                                    self._gemm_16k_acc(
+                                        mma64_kk_a,
+                                        thr_qk,
+                                        tS1,
+                                        sQn_k,
+                                        cute.make_tensor(
+                                            cute.recast_ptr(kvn_nxt, sw128, dtype=Float8E4M3FN),
+                                            l_64x512_k,
+                                        ),
+                                    )
+                                with cute.arch.elect_one():
+                                    tcgen05.commit(mb_s_full + nxt_st2)
+
+                            cute.arch.mbarrier_wait(mb_p_full + cur_st2, cur_ph2)
+                            if sRescaleStepFlag[cur_st2] != Int32(0):
+                                cute.arch.mbarrier_wait(mb_r_done, r_mma_seq & Int32(1))
+                                r_mma_seq = r_mma_seq + Int32(1)
+                            kvn_cur = sKV_nope_ptr + cur_st4 * 32768
+                            sP_cur = cute.make_tensor(
+                                cute.recast_ptr(sP_ptr + cur_st2 * 4096, sw64, dtype=Float8E4M3FN),
+                                l_64x64_k,
+                            )
+                            if cur_step == Int32(0):
+                                self._gemm_2k_zero(
+                                    mma128_mk_z,
+                                    mma128_mk_a,
+                                    thr_pv,
+                                    tO0,
+                                    cute.make_tensor(
+                                        cute.recast_ptr(kvn_cur + 0 * 8192, sw128, dtype=Float8E4M3FN),
+                                        l_128x64_mn,
+                                    ),
+                                    sP_cur,
+                                )
+                                self._gemm_2k_zero(
+                                    mma128_mk_z,
+                                    mma128_mk_a,
+                                    thr_pv,
+                                    tO1,
+                                    cute.make_tensor(
+                                        cute.recast_ptr(kvn_cur + 1 * 8192, sw128, dtype=Float8E4M3FN),
+                                        l_128x64_mn,
+                                    ),
+                                    sP_cur,
+                                )
+                                self._gemm_2k_zero(
+                                    mma128_mk_z,
+                                    mma128_mk_a,
+                                    thr_pv,
+                                    tO2,
+                                    cute.make_tensor(
+                                        cute.recast_ptr(kvn_cur + 2 * 8192, sw128, dtype=Float8E4M3FN),
+                                        l_128x64_mn,
+                                    ),
+                                    sP_cur,
+                                )
+                                self._gemm_2k_zero(
+                                    mma128_mk_z,
+                                    mma128_mk_a,
+                                    thr_pv,
+                                    tO3,
+                                    cute.make_tensor(
+                                        cute.recast_ptr(kvn_cur + 3 * 8192, sw128, dtype=Float8E4M3FN),
+                                        l_128x64_mn,
+                                    ),
+                                    sP_cur,
+                                )
+                            else:
+                                self._gemm_2k_acc(
+                                    mma128_mk_a,
+                                    thr_pv,
+                                    tO0,
+                                    cute.make_tensor(
+                                        cute.recast_ptr(kvn_cur + 0 * 8192, sw128, dtype=Float8E4M3FN),
+                                        l_128x64_mn,
+                                    ),
+                                    sP_cur,
+                                )
+                                self._gemm_2k_acc(
+                                    mma128_mk_a,
+                                    thr_pv,
+                                    tO1,
+                                    cute.make_tensor(
+                                        cute.recast_ptr(kvn_cur + 1 * 8192, sw128, dtype=Float8E4M3FN),
+                                        l_128x64_mn,
+                                    ),
+                                    sP_cur,
+                                )
+                                self._gemm_2k_acc(
+                                    mma128_mk_a,
+                                    thr_pv,
+                                    tO2,
+                                    cute.make_tensor(
+                                        cute.recast_ptr(kvn_cur + 2 * 8192, sw128, dtype=Float8E4M3FN),
+                                        l_128x64_mn,
+                                    ),
+                                    sP_cur,
+                                )
+                                self._gemm_2k_acc(
+                                    mma128_mk_a,
+                                    thr_pv,
+                                    tO3,
+                                    cute.make_tensor(
+                                        cute.recast_ptr(kvn_cur + 3 * 8192, sw128, dtype=Float8E4M3FN),
+                                        l_128x64_mn,
+                                    ),
+                                    sP_cur,
+                                )
+                            with cute.arch.elect_one():
+                                tcgen05.commit(mb_kv_empty + cur_st4)
+                                tcgen05.commit(mb_p_empty + cur_st2)
+                                tcgen05.commit(mb_pv_done)
+                    tmem.relinquish_alloc_permit()
+                    tmem_free_bar.arrive_and_wait()
+                    tmem.free(tmem.retrieve_ptr(self.acc_dtype))
+                elif warp_idx < Int32(15):
+                    sk_lw = warp_idx - Int32(13)
+                    sk_base = Int64(mSk.iterator.toint())
+                    neg_mask = Float32(-1e32)
+                    zero_f = Float32(0.0)
+                    for step in cutlass.range(n_active, unroll=1):
+                        st4 = step & Int32(3)
+                        ph4 = (step >> Int32(2)) & Int32(1)
+                        if step >= Int32(4):
+                            cute.arch.mbarrier_wait(mb_meta_empty + st4, ph4 ^ Int32(1))
+                        t_id = sActiveTiles[step]
+                        my_row = sTopK[t_id * Int32(64) + sk_lw * Int32(32) + lane_idx]
+                        ok = my_row >= Int32(0)
+                        sk_v = ld_global_f32(sk_base + Int64(my_row) * Int64(4)) if ok else zero_f
+                        sKScale[st4, sk_lw * Int32(32) + lane_idx] = sk_v
+                        sKMask[st4, sk_lw * Int32(32) + lane_idx] = zero_f if ok else neg_mask
+                        wmax = _warp_redux_max_f32(sk_v)
+                        if lane_idx == Int32(0):
+                            sTileSkMax[st4, sk_lw] = wmax
+                        cute.arch.sync_warp()
+                        with cute.arch.elect_one():
+                            cute.arch.mbarrier_arrive(mb_meta_full + st4)
+                    tmem_free_bar.arrive_and_wait()
+                else:
+                    tmem_free_bar.arrive_and_wait()
 
 def _get_sparse_mla_cute_kernel(
     is_paged: bool, split_kv: bool, half_heads: bool = False
@@ -4007,6 +6628,210 @@ def _get_sparse_mla_merge_cute_kernel() -> Any:
         return fn
 
 
+def _get_sparse_mla_bwd_cute_kernel() -> Any:
+    key = ("glm5_sparse_mla_bwd_fp8_sm100_v1",)
+    lock, cache = _compiled_cache()
+    cached = cache.get(key)
+    if cached is not None:
+        return cached
+    with lock:
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
+
+        def _build() -> Any:
+            s_bf16_3d = lambda: cute.runtime.make_fake_tensor(
+                cutlass.BFloat16,
+                (cute.sym_int64(), cute.sym_int64(), cute.sym_int64()),
+                (cute.sym_int64(), cute.sym_int64(), 1),
+                assumed_align=16,
+            )
+            fake_kv8 = cute.runtime.make_fake_tensor(
+                Float8E4M3FN,
+                (cute.sym_int64(), _ABSORBED_QK_DIM),
+                (cute.sym_int64(), 1),
+                assumed_align=16,
+            )
+            fake_f32_1d = cute.runtime.make_fake_tensor(
+                Float32,
+                (cute.sym_int64(),),
+                (1,),
+                assumed_align=4,
+            )
+            fake_f32_2d = cute.runtime.make_fake_tensor(
+                Float32,
+                (cute.sym_int64(), cute.sym_int64()),
+                (cute.sym_int64(), 1),
+                assumed_align=4,
+            )
+            fake_i32_2d = cute.runtime.make_fake_tensor(
+                Int32,
+                (cute.sym_int64(), cute.sym_int64()),
+                (cute.sym_int64(), 1),
+                assumed_align=4,
+            )
+            fake_i32_1d = lambda: cute.runtime.make_fake_tensor(
+                Int32,
+                (cute.sym_int64(),),
+                (1,),
+                assumed_align=4,
+            )
+            fake_dkv_acc = cute.runtime.make_fake_tensor(
+                Float32,
+                (cute.sym_int64(), _ABSORBED_QK_DIM),
+                (cute.sym_int64(), 1),
+                assumed_align=16,
+            )
+            stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
+            return cute.compile(
+                _Glm5SparseMlaBwdSm100(),
+                s_bf16_3d(),
+                s_bf16_3d(),
+                fake_kv8,
+                fake_f32_1d,
+                s_bf16_3d(),
+                s_bf16_3d(),
+                fake_f32_2d,
+                fake_i32_2d,
+                fake_i32_1d(),
+                fake_i32_1d(),
+                s_bf16_3d(),
+                s_bf16_3d(),
+                fake_dkv_acc,
+                Int32(1),
+                Int32(1),
+                Int32(64),
+                Int32(64),
+                Int32(1),
+                Int32(0),
+                Int32(7),
+                Float32(0.0),
+                Float32(0.0),
+                Int64(0),
+                Int64(512),
+                Int64(0),
+                Int64(64),
+                Int64(0),
+                Int64(512),
+                Int64(0),
+                Int64(512),
+                Int64(0),
+                Int64(1),
+                Int64(0),
+                Int64(0),
+                Int64(512),
+                Int64(0),
+                Int64(64),
+                stream,
+                options=_CUTE_COMPILE_OPTS,
+            )
+
+        fn = load_or_compile_cute_aot(
+            key_parts=key,
+            source_files=_AOT_SOURCES,
+            compile_options=_CUTE_COMPILE_OPTS,
+            cuda_arch="sm_100a",
+            enable_tvm_ffi=True,
+            build_fn=_build,
+        )
+        cache[key] = fn
+        return fn
+
+
+def _get_sparse_mla_fp8_recomp_cute_kernel() -> Any:
+    """Return cached/AOT SM100 Pure-FP8 recompute-only Sparse MLA Forward kernel (0-arg AOT getter)."""
+    key = ("glm5_sparse_mla_fp8_recomp_sm100_v1",)
+    lock, cache = _compiled_cache()
+    cached = cache.get(key)
+    if cached is not None:
+        return cached
+    with lock:
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
+
+        def _build() -> Any:
+            s_bf16_3d = lambda: cute.runtime.make_fake_tensor(
+                cutlass.BFloat16,
+                (cute.sym_int64(), cute.sym_int64(), cute.sym_int64()),
+                (cute.sym_int64(), cute.sym_int64(), 1),
+                assumed_align=16,
+            )
+            fake_kv8 = cute.runtime.make_fake_tensor(
+                Float8E4M3FN,
+                (cute.sym_int64(), _ABSORBED_QK_DIM),
+                (cute.sym_int64(), 1),
+                assumed_align=16,
+            )
+            fake_f32_1d = cute.runtime.make_fake_tensor(
+                Float32,
+                (cute.sym_int64(),),
+                (1,),
+                assumed_align=4,
+            )
+            fake_f32_2d = cute.runtime.make_fake_tensor(
+                Float32,
+                (cute.sym_int64(), cute.sym_int64()),
+                (cute.sym_int64(), 1),
+                assumed_align=4,
+            )
+            fake_i32_2d = cute.runtime.make_fake_tensor(
+                Int32,
+                (cute.sym_int64(), cute.sym_int64()),
+                (cute.sym_int64(), 1),
+                assumed_align=4,
+            )
+            fake_i32_1d = lambda: cute.runtime.make_fake_tensor(
+                Int32,
+                (cute.sym_int64(),),
+                (1,),
+                assumed_align=4,
+            )
+            stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
+            return cute.compile(
+                _Glm5SparseMlaFp8RecompSm100(),
+                s_bf16_3d(),
+                s_bf16_3d(),
+                fake_kv8,
+                fake_f32_1d,
+                fake_i32_2d,
+                fake_i32_1d(),
+                fake_i32_1d(),
+                s_bf16_3d(),
+                fake_f32_2d,
+                Int32(1),
+                Int32(1),
+                Int32(64),
+                Int32(64),
+                Int32(1),
+                Int32(0),
+                Int32(1),
+                Float32(0.0),
+                Int64(0),
+                Int64(512),
+                Int64(0),
+                Int64(64),
+                Int64(0),
+                Int64(0),
+                Int64(512),
+                Int64(0),
+                Int64(1),
+                stream,
+                options=_CUTE_COMPILE_OPTS,
+            )
+
+        fn = load_or_compile_cute_aot(
+            key_parts=key,
+            source_files=_AOT_SOURCES,
+            compile_options=_CUTE_COMPILE_OPTS,
+            cuda_arch="sm_100a",
+            enable_tvm_ffi=True,
+            build_fn=_build,
+        )
+        cache[key] = fn
+        return fn
+
+
 def _get_sm100_dummy_tensors(
     device: torch.device,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -4035,6 +6860,59 @@ def _get_sm100_dummy_tensors(
         )
         cache[key] = val
         return val
+
+
+def _get_fp8_recomp_placeholders(
+    device: torch.device,
+    t_kv: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return 5-byte broadcast placeholders matching ``(kv_fp8, kv_scale)`` checkpoint metadata."""
+    if device.type != "cuda":
+        d_fp8 = torch.empty((1,), device=device, dtype=torch.float8_e4m3fn)
+        d_f32 = torch.empty((1,), device=device, dtype=torch.float32)
+        return d_fp8.expand(t_kv, _ABSORBED_QK_DIM), d_f32.expand(t_kv)
+    dev_idx = int(device.index if device.index is not None else torch.cuda.current_device())
+    key = ("_fp8_recomp_placeholders", dev_idx)
+    lock, cache = _compiled_cache()
+    cached = cache.get(key)
+    if cached is None:
+        if torch.cuda.is_current_stream_capturing():
+            d_fp8 = torch.empty((1,), device=device, dtype=torch.float8_e4m3fn)
+            d_f32 = torch.empty((1,), device=device, dtype=torch.float32)
+            return d_fp8.expand(t_kv, _ABSORBED_QK_DIM), d_f32.expand(t_kv)
+        with lock:
+            cached = cache.get(key)
+            if cached is None:
+                cached = (
+                    torch.empty((1,), device=device, dtype=torch.float8_e4m3fn),
+                    torch.empty((1,), device=device, dtype=torch.float32),
+                )
+                cache[key] = cached
+    d_fp8, d_f32 = cached
+    return d_fp8.expand(t_kv, _ABSORBED_QK_DIM), d_f32.expand(t_kv)
+
+
+def _get_topk_i32_recomp_placeholder(
+    device: torch.device,
+    t_q: int,
+    k_top: int,
+) -> torch.Tensor:
+    """Return a 4-byte broadcast placeholder matching unpacked ``[T_q, K_top]`` int32 metadata."""
+    if device.type != "cuda":
+        return torch.empty((1,), device=device, dtype=torch.int32).expand(t_q, k_top)
+    dev_idx = int(device.index if device.index is not None else torch.cuda.current_device())
+    key = ("_topk_i32_recomp_placeholder", dev_idx)
+    lock, cache = _compiled_cache()
+    cached = cache.get(key)
+    if cached is None:
+        if torch.cuda.is_current_stream_capturing():
+            return torch.empty((1,), device=device, dtype=torch.int32).expand(t_q, k_top)
+        with lock:
+            cached = cache.get(key)
+            if cached is None:
+                cached = torch.empty((1,), device=device, dtype=torch.int32)
+                cache[key] = cached
+    return cached.expand(t_q, k_top)
 
 
 def _launch_sparse_mla_cute_sm100(
@@ -4981,74 +7859,413 @@ def _resolve_global_topk(
     return global_topk
 
 
-def _try_cudnn_sparse_mla_backward(
+@triton.jit(do_not_specialize=["t_kv", "kv_stride_t"])
+def _quantize_kv_latent_fp8_kernel(
+    kv_ptr,
+    kv_fp8_ptr,
+    sk_ptr,
+    t_kv,
+    kv_stride_t,
+    ROWS_PER_CTA: tl.constexpr,
+) -> None:
+    """Quantize latent KV ``[T_kv, 576]`` per-token to FP8 E4M3 + FP32 scale.
+
+    Uses 64-bit row addressing and reads arbitrary ``stride(0)`` while emitting
+    a contiguous 16-byte-aligned ``[T_kv, 576]`` FP8 buffer for TMA ``gather4``.
+    """
+    pid = tl.program_id(0).to(tl.int64)
+    r0 = pid * ROWS_PER_CTA
+    t_kv_i64 = t_kv + tl.zeros((), dtype=tl.int64)
+    kv_stride_i64 = kv_stride_t + tl.zeros((), dtype=tl.int64)
+    c512 = tl.arange(0, 512)
+    c64 = tl.arange(0, 64)
+    inv_448 = 1.0 / 448.0
+    for dr in tl.static_range(ROWS_PER_CTA):
+        row = r0 + dr
+        if row < t_kv_i64:
+            in_base = kv_ptr + row * kv_stride_i64
+            out_base = kv_fp8_ptr + row * 576
+            x_n = tl.load(in_base + c512).to(tl.float32)
+            x_p = tl.load(in_base + 512 + c64).to(tl.float32)
+            amax_n = tl.max(tl.abs(x_n), axis=0)
+            amax_p = tl.max(tl.abs(x_p), axis=0)
+            amax = tl.maximum(tl.maximum(amax_n, amax_p), 1e-12)
+            sc = amax * inv_448
+            inv_sc = 1.0 / sc
+            tl.store(sk_ptr + row, sc)
+            q_n = tl.clamp(x_n * inv_sc, -448.0, 448.0).to(tl.float8e4nv)
+            q_p = tl.clamp(x_p * inv_sc, -448.0, 448.0).to(tl.float8e4nv)
+            tl.store(out_base + c512, q_n)
+            tl.store(out_base + 512 + c64, q_p)
+
+
+@triton.jit(do_not_specialize=["t_kv"])
+def _convert_unpermute_dkv_kernel(
+    acc_ptr,
+    out_ptr,
+    t_kv,
+    ROWS_PER_CTA: tl.constexpr,
+) -> None:
+    """Un-permute vectorized SM100 dKV FP32 accumulator and cast to BF16.
+
+    Reverses the ``Ld16x256bOp`` lane-grouped layout written by
+    :class:`_Glm5SparseMlaBwdSm100`: 16 chunks of ``[8, 4] -> [4, 8]`` across
+    the 512 NoPE columns and 4 chunks of ``[8, 2] -> [2, 8]`` across the 64
+    RoPE columns, using 64-bit row offsets.
+    """
+    pid = tl.program_id(0).to(tl.int64)
+    r0 = pid * ROWS_PER_CTA
+    t_kv_i64 = t_kv + tl.zeros((), dtype=tl.int64)
+    for dr in tl.static_range(ROWS_PER_CTA):
+        row = r0 + dr
+        if row < t_kv_i64:
+            base_in = acc_ptr + row * 576
+            base_out = out_ptr + row * 576
+            c_n = tl.arange(0, 512)
+            g_n = c_n >> 5
+            rem_n = c_n & 31
+            k_n = rem_n >> 3
+            r_n = rem_n & 7
+            src_n = (g_n << 5) + (r_n << 2) + k_n
+            v_n = tl.load(base_in + src_n).to(tl.bfloat16)
+            tl.store(base_out + c_n, v_n)
+            c_p = tl.arange(0, 64)
+            g_p = c_p >> 4
+            rem_p = c_p & 15
+            k_p = rem_p >> 3
+            r_p = rem_p & 7
+            src_p = 512 + (g_p << 4) + (r_p << 1) + k_p
+            v_p = tl.load(base_in + src_p).to(tl.bfloat16)
+            tl.store(base_out + 512 + c_p, v_p)
+
+
+def _detect_checkpoint_recompute_mode() -> int:
+    """Detect PyTorch activation-checkpointing phase without environment switches.
+
+    Returns:
+        0: normal forward (not inside ``torch.utils.checkpoint``).
+        1: non-reentrant checkpoint Pass 1 (``_checkpoint_hook``; stays 100% 0-ULP BF16).
+        2: checkpoint recomputation Pass 2 (``_recomputation_hook`` or reentrant backward).
+    """
+    return detect_checkpoint_phase(include_reentrant_graph_task=True)
+
+
+def _try_cute_sparse_mla_fp8_recomp_forward(
+    q_nope: torch.Tensor,
+    q_pe: torch.Tensor,
+    kv_latent: torch.Tensor,
+    topk_indices: torch.Tensor,
+    sm_scale: float,
+    cu_seqlens_q: torch.Tensor | None,
+    cu_seqlens_k: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    """Run recompute-only SM100 Pure-FP8 Sparse MLA Forward and return ``(out, lse, kv_fp8, kv_scale)``."""
+    t_q, num_heads, k_top, tk_i32 = _validate_sparse_mla_q_and_topk(
+        q_nope, q_pe, topk_indices, fn_name="glm5_sparse_mla_autograd"
+    )
+    if not kv_latent.is_cuda or kv_latent.device != q_nope.device:
+        raise ValueError("kv_latent must be a CUDA tensor on the same device as queries")
+    if kv_latent.dtype != torch.bfloat16:
+        raise ValueError(f"kv_latent must be BF16, got {kv_latent.dtype}")
+    if kv_latent.ndim == 3 and kv_latent.shape[1] == 1:
+        kv_2d = kv_latent.squeeze(1)
+    elif kv_latent.ndim == 2:
+        kv_2d = kv_latent
+    else:
+        raise ValueError(
+            f"kv_latent must be [T_kv, 576] or [T_kv, 1, 576], got {tuple(kv_latent.shape)}"
+        )
+    if int(kv_2d.shape[1]) != _ABSORBED_QK_DIM:
+        raise ValueError(f"kv_latent last dim must be {_ABSORBED_QK_DIM}, got {kv_2d.shape[1]}")
+    t_kv = int(kv_2d.shape[0])
+    device = q_nope.device
+
+    if (
+        not _HAS_SM100_CUTE
+        or not is_sm100(device)
+        or num_heads <= 0
+        or num_heads > GLM5_MLA_NUM_HEADS
+        or t_q <= 0
+        or t_kv <= 0
+        or k_top <= 0
+        or k_top > 2048
+    ):
+        return None
+
+    def _align_bf16_3d(t: torch.Tensor) -> torch.Tensor:
+        if (
+            t.stride(2) == 1
+            and t.data_ptr() % 16 == 0
+            and t.stride(1) % 8 == 0
+            and t.stride(0) % 8 == 0
+        ):
+            return t
+        return t.clone(memory_format=torch.contiguous_format)
+
+    qn_buf = _align_bf16_3d(q_nope)
+    qp_buf = _align_bf16_3d(q_pe)
+    kv_buf = kv_2d if kv_2d.stride(1) == 1 else kv_2d.clone(memory_format=torch.contiguous_format)
+    tk_buf = tk_i32 if tk_i32.stride(1) == 1 else tk_i32.contiguous()
+
+    dummy_i1, _, _, _ = _get_sm100_dummy_tensors(device)
+    if cu_seqlens_q is not None or cu_seqlens_k is not None:
+        if cu_seqlens_q is None:
+            raise ValueError("cu_seqlens_q must be provided whenever cu_seqlens_k is provided")
+        cu_q_buf = cu_seqlens_q.to(device=device, dtype=torch.int32).contiguous()
+        cu_k_buf = (
+            cu_q_buf
+            if cu_seqlens_k is None
+            else cu_seqlens_k.to(device=device, dtype=torch.int32).contiguous()
+        )
+        if (
+            cu_q_buf.ndim != 1
+            or cu_k_buf.ndim != 1
+            or cu_q_buf.shape[0] != cu_k_buf.shape[0]
+            or cu_q_buf.shape[0] < 2
+        ):
+            raise ValueError(
+                f"cu_seqlens_q and cu_seqlens_k must be 1D tensors of matching length >= 2, "
+                f"got {tuple(cu_q_buf.shape)} and {tuple(cu_k_buf.shape)}"
+            )
+        has_varlen = 1
+        num_docs = int(cu_q_buf.shape[0]) - 1
+    else:
+        has_varlen = 0
+        num_docs = 1
+        cu_q_buf = dummy_i1
+        cu_k_buf = dummy_i1
+
+    out = torch.empty((t_q, num_heads, GLM5_MLA_KV_LORA_RANK), device=device, dtype=torch.bfloat16)
+    lse = torch.empty((t_q, num_heads), device=device, dtype=torch.float32)
+    kv_fp8 = torch.empty((t_kv, _ABSORBED_QK_DIM), device=device, dtype=torch.float8_e4m3fn)
+    kv_scale = torch.empty((t_kv,), device=device, dtype=torch.float32)
+    scale_log2 = float(sm_scale) * _LOG2E
+
+    with torch.cuda.device(device):
+        q_rows_per_cta = 4
+        _quantize_kv_latent_fp8_kernel[(triton.cdiv(t_kv, q_rows_per_cta),)](
+            kv_buf,
+            kv_fp8,
+            kv_scale,
+            t_kv,
+            int(kv_buf.stride(0)),
+            ROWS_PER_CTA=q_rows_per_cta,
+            num_warps=4,
+        )
+        fn = _get_sparse_mla_fp8_recomp_cute_kernel()
+        fn(
+            qn_buf,
+            qp_buf,
+            kv_fp8,
+            kv_scale,
+            tk_buf,
+            cu_q_buf,
+            cu_k_buf,
+            out,
+            lse,
+            int(t_q),
+            int(t_kv),
+            int(num_heads),
+            int(k_top),
+            int(num_docs),
+            int(has_varlen),
+            1,
+            float(scale_log2),
+            int(qn_buf.stride(0)),
+            int(qn_buf.stride(1)),
+            int(qp_buf.stride(0)),
+            int(qp_buf.stride(1)),
+            int(tk_buf.stride(0)),
+            int(out.stride(0)),
+            int(out.stride(1)),
+            int(lse.stride(0)),
+            int(lse.stride(1)),
+        )
+    return out, lse, kv_fp8, kv_scale
+
+
+def _try_cute_sparse_mla_backward(
     q_nope: torch.Tensor,
     q_pe: torch.Tensor,
     kv_2d: torch.Tensor,
     out: torch.Tensor,
     grad_out: torch.Tensor,
     lse: torch.Tensor,
-    global_topk: torch.Tensor,
+    topk_i32: torch.Tensor,
+    cu_seqlens_q: torch.Tensor | None,
+    cu_seqlens_k: torch.Tensor | None,
     sm_scale: float,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
-    """Attempt fast SM100 cuDNN FE DSA backward when eligible."""
+    *,
+    need_dq_nope: bool,
+    need_dq_pe: bool,
+    need_dkv: bool,
+    prequant_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None] | None:
+    """Run native SM100 CuTe ``tcgen05`` sparse MLA backward when eligible."""
     device = q_nope.device
     t_q, num_heads, _ = q_nope.shape
     t_kv = int(kv_2d.shape[0])
-    k_top = int(global_topk.shape[1])
+    k_top = int(topk_i32.shape[1])
     if (
-        not is_sm100(device)
-        or num_heads not in _CUDNN_BWD_HEADS
+        not _HAS_SM100_CUTE
+        or not is_sm100(device)
+        or num_heads <= 0
+        or num_heads > GLM5_MLA_NUM_HEADS
         or t_q <= 0
         or t_kv <= 0
         or k_top <= 0
         or q_nope.dtype != torch.bfloat16
+        or q_pe.dtype != torch.bfloat16
+        or kv_2d.dtype != torch.bfloat16
+        or out.dtype != torch.bfloat16
+        or lse.dtype != torch.float32
     ):
         return None
 
-    try:
-        from cudnn.deepseek_sparse_attention import sparse_attention_backward_wrapper
-    except Exception:
-        return None
+    def _align_bf16_3d(t: torch.Tensor) -> torch.Tensor:
+        if (
+            t.stride(2) == 1
+            and t.data_ptr() % 16 == 0
+            and t.stride(1) % 8 == 0
+            and t.stride(0) % 8 == 0
+        ):
+            return t
+        return t.clone(memory_format=torch.contiguous_format)
 
-    # Pad non-64-aligned topk columns with -1 sentinels so cuDNN's block_tile=64
-    # path handles arbitrary K_top cleanly without OOB reads.
-    rem = k_top % _TILE_N
-    if rem != 0:
-        pad = torch.full((t_q, _TILE_N - rem), -1, device=device, dtype=torch.int32)
-        topk_for_cudnn = torch.cat((global_topk, pad), dim=1).contiguous()
-    else:
-        topk_for_cudnn = global_topk.contiguous()
+    qn_buf = _align_bf16_3d(q_nope)
+    qp_buf = _align_bf16_3d(q_pe)
+    o_buf = _align_bf16_3d(out)
+    do_bf16 = grad_out if grad_out.dtype == torch.bfloat16 else grad_out.to(torch.bfloat16)
+    do_buf = _align_bf16_3d(do_bf16)
+    kv_buf = kv_2d if kv_2d.stride(1) == 1 else kv_2d.clone(memory_format=torch.contiguous_format)
+    lse_buf = lse if lse.stride(1) == 1 else lse.contiguous()
+    tk_buf = topk_i32 if topk_i32.stride(1) == 1 else topk_i32.contiguous()
 
-    q_cat = torch.cat((q_nope, q_pe), dim=-1).contiguous()
-    kv_c = kv_2d.contiguous()
-    out_c = out.contiguous()
-    dout_c = grad_out.to(torch.bfloat16).contiguous()
-    lse_c = lse.contiguous()
-    if lse_c.data_ptr() % 8 != 0:
-        return None
-    attn_sink = torch.full((num_heads,), float("-inf"), device=device, dtype=torch.float32)
-
-    try:
-        res = sparse_attention_backward_wrapper(
-            q_cat,
-            kv_c,
-            out_c,
-            dout_c,
-            lse_c,
-            attn_sink,
-            topk_for_cudnn,
-            softmax_scale=float(sm_scale),
+    dummy_i1, _, _, _ = _get_sm100_dummy_tensors(device)
+    if cu_seqlens_q is not None:
+        cu_q_buf = cu_seqlens_q.to(device=device, dtype=torch.int32).contiguous()
+        cu_k_buf = (
+            cu_q_buf
+            if cu_seqlens_k is None
+            else cu_seqlens_k.to(device=device, dtype=torch.int32).contiguous()
         )
-        dq_cat = res["dq"]
-        dkv = res["dkv"]
-    except Exception:
-        return None
+        if (
+            cu_q_buf.ndim != 1
+            or cu_k_buf.ndim != 1
+            or cu_q_buf.shape[0] != cu_k_buf.shape[0]
+            or cu_q_buf.shape[0] < 2
+        ):
+            raise ValueError(
+                f"cu_seqlens_q and cu_seqlens_k must be 1D tensors of matching length >= 2, "
+                f"got {tuple(cu_q_buf.shape)} and {tuple(cu_k_buf.shape)}"
+            )
+        has_varlen = 1
+        num_docs = int(cu_q_buf.shape[0]) - 1
+    else:
+        has_varlen = 0
+        num_docs = 1
+        cu_q_buf = dummy_i1
+        cu_k_buf = dummy_i1
 
-    dq_nope, dq_pe = torch.split(
-        dq_cat, [GLM5_MLA_KV_LORA_RANK, GLM5_MLA_QK_ROPE_HEAD_DIM], dim=-1
+    dq_nope = torch.empty_like(qn_buf, memory_format=torch.contiguous_format) if need_dq_nope else None
+    dq_pe = torch.empty_like(qp_buf, memory_format=torch.contiguous_format) if need_dq_pe else None
+    dqn_arg = dq_nope if dq_nope is not None else qn_buf
+    dqp_arg = dq_pe if dq_pe is not None else qp_buf
+
+    if need_dkv:
+        dkv_acc = torch.zeros((t_kv, _ABSORBED_QK_DIM), device=device, dtype=torch.float32)
+    else:
+        dkv_acc = torch.empty((1, _ABSORBED_QK_DIM), device=device, dtype=torch.float32)
+
+    use_prequant = (
+        prequant_kv is not None
+        and prequant_kv[0].is_cuda
+        and prequant_kv[1].is_cuda
+        and prequant_kv[0].device == device
+        and prequant_kv[1].device == device
+        and prequant_kv[0].dtype == torch.float8_e4m3fn
+        and prequant_kv[1].dtype == torch.float32
+        and prequant_kv[0].shape == (t_kv, _ABSORBED_QK_DIM)
+        and prequant_kv[1].shape == (t_kv,)
+        and prequant_kv[0].is_contiguous()
+        and prequant_kv[1].is_contiguous()
     )
-    return dq_nope.contiguous(), dq_pe.contiguous(), dkv.contiguous()
+    if use_prequant:
+        assert prequant_kv is not None
+        kv_fp8, kv_scale = prequant_kv
+    else:
+        kv_fp8 = torch.empty((t_kv, _ABSORBED_QK_DIM), device=device, dtype=torch.float8_e4m3fn)
+        kv_scale = torch.empty((t_kv,), device=device, dtype=torch.float32)
+
+    grad_mask = (1 if need_dq_nope else 0) | (2 if need_dq_pe else 0) | (4 if need_dkv else 0)
+    scale_log2 = float(sm_scale) * _LOG2E
+
+    with torch.cuda.device(device):
+        if not use_prequant:
+            q_rows_per_cta = 4
+            _quantize_kv_latent_fp8_kernel[(triton.cdiv(t_kv, q_rows_per_cta),)](
+                kv_buf,
+                kv_fp8,
+                kv_scale,
+                t_kv,
+                int(kv_buf.stride(0)),
+                ROWS_PER_CTA=q_rows_per_cta,
+                num_warps=4,
+            )
+        fn = _get_sparse_mla_bwd_cute_kernel()
+        fn(
+            qn_buf,
+            qp_buf,
+            kv_fp8,
+            kv_scale,
+            o_buf,
+            do_buf,
+            lse_buf,
+            tk_buf,
+            cu_q_buf,
+            cu_k_buf,
+            dqn_arg,
+            dqp_arg,
+            dkv_acc,
+            int(t_q),
+            int(t_kv),
+            int(num_heads),
+            int(k_top),
+            int(num_docs),
+            int(has_varlen),
+            int(grad_mask),
+            float(sm_scale),
+            float(scale_log2),
+            int(qn_buf.stride(0)),
+            int(qn_buf.stride(1)),
+            int(qp_buf.stride(0)),
+            int(qp_buf.stride(1)),
+            int(o_buf.stride(0)),
+            int(o_buf.stride(1)),
+            int(do_buf.stride(0)),
+            int(do_buf.stride(1)),
+            int(lse_buf.stride(0)),
+            int(lse_buf.stride(1)),
+            int(tk_buf.stride(0)),
+            int(dqn_arg.stride(0)),
+            int(dqn_arg.stride(1)),
+            int(dqp_arg.stride(0)),
+            int(dqp_arg.stride(1)),
+        )
+
+        dkv_out: torch.Tensor | None = None
+        if need_dkv:
+            dkv_out = torch.empty((t_kv, _ABSORBED_QK_DIM), device=device, dtype=torch.bfloat16)
+            rows_per_cta = 4
+            _convert_unpermute_dkv_kernel[(triton.cdiv(t_kv, rows_per_cta),)](
+                dkv_acc,
+                dkv_out,
+                t_kv,
+                ROWS_PER_CTA=rows_per_cta,
+                num_warps=4,
+            )
+
+    return dq_nope, dq_pe, dkv_out
 
 
 def _triton_sparse_mla_backward(
@@ -5166,25 +8383,71 @@ class _Glm5SparseMlaAutogradFn(torch.autograd.Function):
         cu_seqlens_q: torch.Tensor | None,
         cu_seqlens_k: torch.Tensor | None,
     ) -> torch.Tensor:
-        out, lse = glm5_sparse_mla_forward_contiguous(
-            q_nope,
-            q_pe,
-            kv_latent,
-            topk_indices,
-            sm_scale,
-            cu_seqlens_q=cu_seqlens_q,
-            cu_seqlens_k=cu_seqlens_k,
-            return_lse=True,
+        recomp_mode = _detect_checkpoint_recompute_mode()
+        need_any_grad = bool(
+            ctx.needs_input_grad[0] or ctx.needs_input_grad[1] or ctx.needs_input_grad[2]
         )
+        fp8_res: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+        tk_i32_recomp: torch.Tensor | None = None
+        if recomp_mode == 2 and need_any_grad:
+            if topk_indices.dtype is torch.uint16:
+                from .indexer import glm5_unpack_topk_indices_int32
+
+                tk_i32_recomp = glm5_unpack_topk_indices_int32(topk_indices)
+            elif topk_indices.dtype is torch.int32:
+                tk_i32_recomp = topk_indices
+            else:
+                tk_i32_recomp = topk_indices.to(torch.int32)
+            if tk_i32_recomp.stride(-1) != 1:
+                tk_i32_recomp = tk_i32_recomp.contiguous()
+            fp8_res = _try_cute_sparse_mla_fp8_recomp_forward(
+                q_nope,
+                q_pe,
+                kv_latent,
+                tk_i32_recomp,
+                sm_scale,
+                cu_seqlens_q,
+                cu_seqlens_k,
+            )
+
+        if fp8_res is not None:
+            out, lse, kv_fp8_save, kv_scale_save = fp8_res
+            assert tk_i32_recomp is not None
+            tk_i32_save = tk_i32_recomp
+        else:
+            out, lse = glm5_sparse_mla_forward_contiguous(
+                q_nope,
+                q_pe,
+                kv_latent,
+                topk_indices,
+                sm_scale,
+                cu_seqlens_q=cu_seqlens_q,
+                cu_seqlens_k=cu_seqlens_k,
+                return_lse=True,
+            )
+            kv_fp8_save, kv_scale_save = _get_fp8_recomp_placeholders(
+                q_nope.device, int(kv_latent.shape[0])
+            )
+            tk_i32_save = _get_topk_i32_recomp_placeholder(
+                q_nope.device, int(topk_indices.shape[0]), int(topk_indices.shape[1])
+            )
+
+        # Pass 1 and Pass 2 save the exact same 11-tensor metadata schema (4B tk_i32 +
+        # 1B/4B kv_fp8/kv_scale expanded placeholders in Pass 1 -> zero persistent
+        # cross-layer HBM growth while satisfying torch.utils.checkpoint(use_reentrant=False)
+        # metadata checks; real tk_i32/kv_fp8/kv_scale are reused directly in Pass-2 backward).
         ctx.save_for_backward(
             q_nope,
             q_pe,
             kv_latent,
             topk_indices,
+            tk_i32_save,
             out,
             lse,
             cu_seqlens_q if cu_seqlens_q is not None else torch.empty(0, device=q_nope.device, dtype=torch.int32),
             cu_seqlens_k if cu_seqlens_k is not None else torch.empty(0, device=q_nope.device, dtype=torch.int32),
+            kv_fp8_save,
+            kv_scale_save,
         )
         ctx.sm_scale = float(sm_scale)
         ctx.has_cu_q = cu_seqlens_q is not None
@@ -5208,38 +8471,85 @@ class _Glm5SparseMlaAutogradFn(torch.autograd.Function):
         if grad_out.is_cuda:
             torch.cuda.set_device(grad_out.device)
 
-        q_nope, q_pe, kv_latent, topk_indices, out, lse, cu_q_saved, cu_k_saved = ctx.saved_tensors
+        (
+            q_nope,
+            q_pe,
+            kv_latent,
+            topk_indices,
+            tk_i32_saved,
+            out,
+            lse,
+            cu_q_saved,
+            cu_k_saved,
+            kv_fp8_saved,
+            kv_scale_saved,
+        ) = ctx.saved_tensors
         cu_q = cu_q_saved if ctx.has_cu_q else None
         cu_k = cu_k_saved if ctx.has_cu_k else None
         kv_2d = kv_latent.squeeze(1) if ctx.kv_was_3d else kv_latent
 
-        t_q, _, k_top = int(q_nope.shape[0]), int(q_nope.shape[1]), int(topk_indices.shape[1])
+        t_q, num_heads, k_top = int(q_nope.shape[0]), int(q_nope.shape[1]), int(topk_indices.shape[1])
         t_kv = int(kv_2d.shape[0])
-        if t_q == 0 or k_top == 0 or t_kv == 0:
+        prequant_kv = (
+            (kv_fp8_saved, kv_scale_saved)
+            if (
+                t_kv > 0
+                and kv_fp8_saved.ndim == 2
+                and kv_fp8_saved.shape[0] == t_kv
+                and kv_fp8_saved.shape[1] == _ABSORBED_QK_DIM
+                and kv_fp8_saved.stride(1) == 1
+                and kv_fp8_saved.untyped_storage().nbytes() >= t_kv * _ABSORBED_QK_DIM
+                and kv_scale_saved.ndim == 1
+                and kv_scale_saved.shape[0] == t_kv
+                and kv_scale_saved.untyped_storage().nbytes() >= t_kv * 4
+            )
+            else None
+        )
+        if t_q == 0 or num_heads == 0 or k_top == 0 or t_kv == 0:
             dq_nope = torch.zeros_like(q_nope) if need_dq_nope else None
             dq_pe = torch.zeros_like(q_pe) if need_dq_pe else None
             dkv = torch.zeros_like(kv_latent) if need_dkv else None
             return dq_nope, dq_pe, dkv, None, None, None, None
 
-        tk_i32 = topk_indices if topk_indices.dtype == torch.int32 else topk_indices.to(torch.int32)
-        global_topk = _resolve_global_topk(tk_i32, t_kv, cu_q, cu_k)
+        if (
+            prequant_kv is not None
+            and tk_i32_saved.dtype is torch.int32
+            and tk_i32_saved.ndim == 2
+            and int(tk_i32_saved.shape[0]) == t_q
+            and int(tk_i32_saved.shape[1]) == k_top
+            and tk_i32_saved.stride(1) == 1
+            and tk_i32_saved.untyped_storage().nbytes() >= t_q * k_top * 4
+        ):
+            tk_i32 = tk_i32_saved
+        elif topk_indices.dtype is torch.int32:
+            tk_i32 = topk_indices
+        elif topk_indices.dtype is torch.uint16:
+            from .indexer import glm5_unpack_topk_indices_int32
 
-        cudnn_res = _try_cudnn_sparse_mla_backward(
+            tk_i32 = glm5_unpack_topk_indices_int32(topk_indices)
+        else:
+            tk_i32 = topk_indices.to(torch.int32)
+
+        cute_res = _try_cute_sparse_mla_backward(
             q_nope,
             q_pe,
             kv_2d,
             out,
             grad_out,
             lse,
-            global_topk,
+            tk_i32,
+            cu_q,
+            cu_k,
             ctx.sm_scale,
+            need_dq_nope=need_dq_nope,
+            need_dq_pe=need_dq_pe,
+            need_dkv=need_dkv,
+            prequant_kv=prequant_kv,
         )
-        if cudnn_res is not None:
-            dq_nope_out, dq_pe_out, dkv_2d_out = cudnn_res
-            dq_nope = dq_nope_out if need_dq_nope else None
-            dq_pe = dq_pe_out if need_dq_pe else None
-            dkv_2d = dkv_2d_out if need_dkv else None
+        if cute_res is not None:
+            dq_nope, dq_pe, dkv_2d = cute_res
         else:
+            global_topk = _resolve_global_topk(tk_i32, t_kv, cu_q, cu_k)
             dq_nope, dq_pe, dkv_2d = _triton_sparse_mla_backward(
                 q_nope,
                 q_pe,
@@ -5273,8 +8583,11 @@ def glm5_sparse_mla_autograd(
 
     Forward delegates bit-for-bit to :func:`glm5_sparse_mla_forward_contiguous`
     (with ``return_lse=True``). Backward returns gradients ``(dq_nope, dq_pe,
-    dkv_latent)`` via SM100 cuDNN FE DSA backward (when eligible) with a
-    rock-solid memory-bounded Triton sparse backward fallback.
+    dkv_latent)`` via the native SM100 CuTe ``tcgen05`` FP8 E4M3 sparse backward
+    (``1 <= H <= 64``, zero-copy ``Q_nope``/``Q_pe``/``dQ_nope``/``dQ_pe``,
+    in-SMEM FP8 quantization of ``Q``/``dO``, fused ``sum(O*dO)``, and in-kernel
+    varlen doc search) with a memory-bounded Triton sparse backward fallback
+    for non-SM100 GPUs or ``H > 64``.
     """
     return _Glm5SparseMlaAutogradFn.apply(
         q_nope,

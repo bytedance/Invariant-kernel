@@ -14,7 +14,7 @@ if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 0
 from invariant_kernel.integrations.vllm.backends.qwen35_fa4 import (  # noqa: E402
     Qwen35FA4PagedAttention,
 )
-from invariant_kernel.integrations.transformers.qwen3_5.attention_fa4 import (  # noqa: E402
+from invariant_kernel.kernels.qwen35.attention import (  # noqa: E402
     qwen35_ragged_attention_forward,
 )
 from invariant_kernel.kernels.qwen35.fa4.runtime import (  # noqa: E402

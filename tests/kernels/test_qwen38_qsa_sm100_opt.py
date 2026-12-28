@@ -1305,7 +1305,7 @@ def test_qwen38_qsa_backward_v2_split_pass_and_int64_contracts() -> None:
     qsa_src = Path(_qsa_d256.__file__).read_text(encoding="utf-8")
     bridge_src = Path(_bridge.__file__).read_text(encoding="utf-8")
     for mod_name, src in (("_qsa_d256.py", qsa_src), ("_bridge.py", bridge_src)):
-        assert "os.environ" not in src and "os.getenv" not in src, f"env knob found in {mod_name} (docs/implementation/knobs.md)"
+        assert "os.environ" not in src and "os.getenv" not in src, f"Decision 0011 env knob found in {mod_name}"
     assert qsa_src.count("Int64(6144)") >= 6, "SM100 v2 Q/O/dO/dQ kernels must widen row offset with Int64(6144)"
 
 

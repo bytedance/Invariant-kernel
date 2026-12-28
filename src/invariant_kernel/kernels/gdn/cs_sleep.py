@@ -64,7 +64,7 @@ def alloc_cs_arena(specs, device):
 
     try:
         # The cumem VMM path must never run under stream capture (it aborts the worker).
-        if torch.cuda.is_current_stream_capturing():
+        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
             return None
         from vllm.device_allocator.cumem import CuMemAllocator
 
@@ -101,14 +101,25 @@ def alloc_cs_arena(specs, device):
         _say(f"arena declined: {total / 2**20:.1f} MiB < {_MIN_LARGE_ALLOC / 2**20:.0f} MiB (splittable segment)")
         return None
 
+    default_tag = getattr(alloc, "default_tag", "default")
     old_tag = alloc.current_tag
-    alloc.current_tag = CS_SLEEP_TAG
-    try:
-        # A current_tag swap, not a nested ``use_memory_pool``: model build already holds an active
-        # cumem MemPool context, so only the tag recorded by the malloc callback needs to change.
-        flat = torch.zeros(total, dtype=torch.uint8, device=device)
-    finally:
-        alloc.current_tag = old_tag
+    with torch.inference_mode(False):
+        if old_tag == default_tag and hasattr(alloc, "use_memory_pool"):
+            # Lazy post-load_model init (e.g., Qwen3.8/Qwen4 ChunkSyncedGDN built during
+            # profile_run()) runs after Worker.load_model() exited use_memory_pool(), so
+            # swapping current_tag alone would allocate from PyTorch's default non-sleepable
+            # pool (0, 0). Enter use_memory_pool(tag=CS_SLEEP_TAG) explicitly and exit
+            # inference_mode so carved state views remain writable outside inference_mode.
+            with alloc.use_memory_pool(tag=CS_SLEEP_TAG):
+                flat = torch.zeros(total, dtype=torch.uint8, device=device)
+        else:
+            # Eager model-build init already holds an active cumem MemPool context, so only
+            # the tag recorded by the malloc callback needs to change (avoiding nested pools).
+            alloc.current_tag = CS_SLEEP_TAG
+            try:
+                flat = torch.zeros(total, dtype=torch.uint8, device=device)
+            finally:
+                alloc.current_tag = old_tag
 
     # Verify exclusivity: base pointer, our tag, exact size.
     try:
@@ -124,13 +135,15 @@ def alloc_cs_arena(specs, device):
         bad = f"could not verify the allocation against cumem's table ({e!r})"
     if bad is not None:
         del flat
-        torch.cuda.empty_cache()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
         _say(f"arena declined: {bad}")
         return None
 
     out = {}
-    for name, off, nbytes, shape, dtype in offsets:
-        out[name] = flat[off : off + nbytes].view(dtype).view(shape)
+    with torch.inference_mode(False):
+        for name, off, nbytes, shape, dtype in offsets:
+            out[name] = flat[off : off + nbytes].view(dtype).view(shape)
     out["_flat"] = flat
     return out
 
@@ -158,16 +171,22 @@ def _reset_layer(layer, zero_arena: bool) -> None:
     ``zero_arena`` is only ever true at wake: at sleep the arena is about to be unmapped, and after
     the sleep its pages are gone, so touching it would be an illegal access.
     """
-    if zero_arena:
-        layer._flat_arena.zero_()  # the state tensors are views of it
-    layer.pos.zero_()
-    for attr in ("slot2row", "last_used"):
-        t = getattr(layer, attr, None)
-        if t is not None:
-            t.zero_()
-    clock = getattr(layer, "_clock", None)
-    if clock is not None:
-        clock.zero_()
+    import torch
+
+    # Lazy profile_run() init runs under @torch.inference_mode(), so layer.pos / slot2row /
+    # last_used / _clock may be inference tensors. Zeroing inside torch.inference_mode()
+    # safely handles both inference and normal (non-grad) tensors during Worker.sleep/wake_up.
+    with torch.inference_mode():
+        if zero_arena:
+            layer._flat_arena.zero_()  # the state tensors are views of it
+        layer.pos.zero_()
+        for attr in ("slot2row", "last_used"):
+            t = getattr(layer, attr, None)
+            if t is not None:
+                t.zero_()
+        clock = getattr(layer, "_clock", None)
+        if clock is not None:
+            clock.zero_()
     layer._slot2row.clear()
     # The batched slot-map outbox goes with the map it feeds: a pending edit surviving this reset
     # would flush after the zeroing above and re-introduce a slot->row meaning that was destroyed.

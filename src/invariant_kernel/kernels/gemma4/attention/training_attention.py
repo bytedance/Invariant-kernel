@@ -41,14 +41,12 @@ def _flash_attn_gqa_bwd_dq_kernel(
     SLIDE_SIZE: tl.constexpr,  # 0 = no sliding window
     STORE_DELTA: tl.constexpr,  # True: fuse delta = rowsum(dO * O) into dQ prologue
 ):
-    q_block_idx = tl.program_id(0)
-    bh_idx = tl.program_id(1)
-    q_h_idx = bh_idx % N_Q_HEADS
-    b_idx = bh_idx // N_Q_HEADS
-    kv_h_idx = q_h_idx * N_KV_HEADS // N_Q_HEADS
-    b_idx_i64 = b_idx.to(tl.int64)
-    q_h_idx_i64 = q_h_idx.to(tl.int64)
-    kv_h_idx_i64 = kv_h_idx.to(tl.int64)
+    pid = tl.program_id(0).to(tl.int64)
+    q_h_idx_i64 = tl.program_id(1).to(tl.int64)
+    n_q_blks = tl.cdiv(SEQ_LEN + tl.zeros((), dtype=tl.int64), BLOCK_Q)
+    b_idx_i64 = pid // n_q_blks
+    q_block_idx = (pid % n_q_blks).to(tl.int32)
+    kv_h_idx_i64 = q_h_idx_i64 * N_KV_HEADS // N_Q_HEADS
 
     q_base = Q_ptr + b_idx_i64 * stride_qb + q_h_idx_i64 * stride_qh
     k_base = K_ptr + b_idx_i64 * stride_kb + kv_h_idx_i64 * stride_kh
@@ -157,13 +155,13 @@ def _flash_attn_gqa_bwd_dkv_packed_kernel(
     SLIDE_SIZE: tl.constexpr,
     Q_SPLITS: tl.constexpr,  # 1 = direct store; >1 = atomic_add (caller pre-zeros dK/dV)
 ):
-    # Grid: (cdiv(SEQ_LEN, BLOCK_KV), B * N_KV_HEADS, Q_SPLITS)
-    kv_block_idx = tl.program_id(0)
-    bkvh_idx = tl.program_id(1)
+    # Grid: (B * cdiv(SEQ_LEN, BLOCK_KV), N_KV_HEADS, Q_SPLITS)
+    pid = tl.program_id(0).to(tl.int64)
+    kv_h_idx = tl.program_id(1)
     split_idx = tl.program_id(2)
-    kv_h_idx = bkvh_idx % N_KV_HEADS
-    b_idx = bkvh_idx // N_KV_HEADS
-    b_idx_i64 = b_idx.to(tl.int64)
+    n_kv_blks = tl.cdiv(SEQ_LEN + tl.zeros((), dtype=tl.int64), BLOCK_KV)
+    b_idx_i64 = pid // n_kv_blks
+    kv_block_idx = (pid % n_kv_blks).to(tl.int32)
     kv_h_idx_i64 = kv_h_idx.to(tl.int64)
 
     k_base = K_ptr + b_idx_i64 * stride_kb + kv_h_idx_i64 * stride_kh
@@ -367,7 +365,7 @@ class FlashAttnGQAFunction(torch.autograd.Function):
         BLOCK_KV_BW = min(dq_cfg["BLOCK_KV"], triton.next_power_of_2(N))
         num_warps_bw = dq_cfg["num_warps"]
         num_stages_bw = dq_cfg["num_stages"]
-        grid_dq = (triton.cdiv(N, BLOCK_Q_BW), B * H_Q)
+        grid_dq = (B * triton.cdiv(N, BLOCK_Q_BW), H_Q)
 
         _flash_attn_gqa_bwd_dq_kernel[grid_dq](
             q, k, v, do, o, dq, lse, delta,
@@ -414,7 +412,7 @@ class FlashAttnGQAFunction(torch.autograd.Function):
         else:
             Q_SPLITS_DKV = 8
 
-        grid_dkv = (triton.cdiv(N, BLOCK_KV_DKV), B * H_KV, Q_SPLITS_DKV)
+        grid_dkv = (B * triton.cdiv(N, BLOCK_KV_DKV), H_KV, Q_SPLITS_DKV)
 
         if Q_SPLITS_DKV > 1:
             dkv = torch.empty((2,) + k.shape, dtype=k.dtype, device=k.device)

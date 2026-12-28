@@ -124,7 +124,12 @@ def install_qwen38_prefix_cache():
                 cache = vllm_config.cache_config
                 cache.block_size = align_mamba_block_size_up(cache.block_size)
             prev_align(cls, vllm_config, backend_cls)
-            if is_q38 and vllm_config.cache_config.mamba_cache_mode == "align":
+            cache_mode = getattr(
+                vllm_config.cache_config,
+                "mamba_cache_mode",
+                "align" if getattr(vllm_config.cache_config, "enable_prefix_caching", False) else "none",
+            )
+            if is_q38 and cache_mode == "align":
                 if is_q38_mat:
                     vllm_config.cache_config.mamba_block_size = GDN_CHUNK_SIZE
                 else:
@@ -258,6 +263,10 @@ def bind_gdn_instance(module):
     # our invariant core never executes. Causal-WY / CPR kernels warm up via
     # the actual candidate prefill/graph route.
     module._prefill_kernels_warmed_up = True
+    # Invariant Causal-WY / CPR GDN writes scheduler-endpoint pages, not vLLM>=0.35
+    # internal prefill checkpoints; returning None keeps MambaManager on endpoint caching.
+    module._checkpoint_alignment = None
+    module.get_cache_checkpoint_alignment = types.MethodType(lambda self: None, module)
     if is_causal_wy_compact_mamba_state():
         return
     shape, dtype = module.get_state_shape, module.get_state_dtype
@@ -275,14 +284,19 @@ def _cached_mamba_groups(owner, config, states, is_materialized: bool):
     cached = getattr(owner, "_qwen38_mamba_group_cache", None)
     if cached is not None and cached[0] == cache_key:
         return cached[1]
-    from vllm.v1.kv_cache_interface import MambaSpec, UniformTypeKVCacheSpecs
+    import vllm.v1.kv_cache_interface as _kvi
+    from vllm.v1.kv_cache_interface import MambaSpec
 
+    uniform_cls = getattr(_kvi, "UniformTypeKVCacheSpecs", None)
     gdn_prefixes = set(owner._qwen38_gdn_prefixes)
     mod_state_pairs = list(zip(owner._qwen38_gdn_modules, states, strict=True)) if states else []
     groups_info = []
     for gi, group in enumerate(config.kv_cache_groups):
-        spec = group.kv_cache_spec
-        if isinstance(spec, UniformTypeKVCacheSpecs):
+        spec = getattr(group, "kv_cache_spec", None)
+        if spec is None:
+            specs = getattr(group, "kv_cache_specs", None)
+            spec = next(iter(specs.values()), None) if specs else None
+        if uniform_cls is not None and isinstance(spec, uniform_cls):
             spec = spec.first_spec
         if not isinstance(spec, MambaSpec):
             continue

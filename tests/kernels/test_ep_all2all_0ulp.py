@@ -307,6 +307,138 @@ def test_ep_all2all_auto_nccl_fallback_when_symm_unavailable_cpu(
     assert called == ["nccl_dispatch"]
 
 
+def test_launch_triton_cached_preserves_constexpr_slots_before_trailing_runtime_args_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Anti-regression (Triton 3.8 CudaLauncher): cache hits pass all kernel.params slots in order."""
+    monkeypatch.setattr(_ep_all2all, "_TRITON_FAST_LAUNCH_CACHE", {})
+
+    real_params = _ep_all2all._ep_combine_home_dx_dedup_fp8_kernel.params
+    assert [p.name for p in real_params] == [
+        "dx_i8_ptr",
+        "dx_bf16_ptr",
+        "tok_inv_perm_ptr",
+        "dx_out_ptr",
+        "H",
+        "ROW_BYTES",
+        "ROW_BF16",
+        "EP_SIZE",
+        "max_dx_rows",
+    ]
+    assert [p.is_constexpr for p in real_params] == [
+        False, False, False, False, True, True, True, True, False,
+    ]
+    assert real_params[-1].default == -1
+
+    cold_calls: list[tuple[tuple[int, ...], tuple[object, ...], dict[str, object]]] = []
+    fast_calls: list[tuple[object, ...]] = []
+
+    class _FakeCompiled:
+        function = "fake_cu_func"
+        packed_metadata = "fake_pmeta"
+
+        def _init_handles(self) -> None:
+            pass
+
+        def run(
+            self,
+            gx,
+            gy,
+            gz,
+            stream,
+            fn_h,
+            pmeta,
+            launch_meta,
+            enter_hook,
+            exit_hook,
+            *run_args,
+        ) -> None:
+            fast_calls.append((gx, gy, gz, stream, fn_h, pmeta, run_args))
+
+    class _FakeKernel:
+        def __init__(self, params):
+            self.params = params
+
+        def __getitem__(self, grid):
+            def _invoke(*args, **kwargs):
+                cold_calls.append((grid, args, dict(kwargs)))
+                return _FakeCompiled()
+
+            return _invoke
+
+    dev = torch.device("cuda", 0)
+    fake_kernel = _FakeKernel(real_params)
+    cache_key = ("test_ep_combine_home_dx_dedup_fp8", 256, 4)
+
+    # 1. Cold miss compiles and populates cache.
+    _ep_all2all._launch_triton_cached(
+        fake_kernel,
+        cache_key,
+        (8,),
+        dev,
+        ("p0", "p1", "p2", "p3"),
+        {"H": 256, "ROW_BYTES": 512, "ROW_BF16": 256, "EP_SIZE": 4, "max_dx_rows": 64},
+        stream_ptr=12345,
+    )
+    assert len(cold_calls) == 1 and len(fast_calls) == 0
+
+    # 2. Cache hit with explicit trailing runtime arg passes ALL 9 kernel.params slots
+    #    (including the 4 intermediate tl.constexpr slots) so max_dx_rows lands at index 8.
+    _ep_all2all._launch_triton_cached(
+        fake_kernel,
+        cache_key,
+        (16,),
+        dev,
+        ("q0", "q1", "q2", "q3"),
+        {"H": 256, "ROW_BYTES": 512, "ROW_BF16": 256, "EP_SIZE": 4, "max_dx_rows": 128},
+        stream_ptr=12345,
+    )
+    assert len(cold_calls) == 1 and len(fast_calls) == 1
+    gx, gy, gz, stream, fn_h, pmeta, run_args = fast_calls[-1]
+    assert (gx, gy, gz, stream, fn_h, pmeta) == (16, 1, 1, 12345, "fake_cu_func", "fake_pmeta")
+    assert len(run_args) == len(real_params)
+    assert run_args[:4] == ("q0", "q1", "q2", "q3")
+    assert run_args[4:8] == (256, 512, 256, 4)
+    assert run_args[8] == 128
+
+    # 3. Cache hit omitting trailing runtime arg falls back to its default (-1) at index 8.
+    _ep_all2all._launch_triton_cached(
+        fake_kernel,
+        cache_key,
+        (4, 2),
+        dev,
+        ("r0", "r1", "r2", "r3"),
+        {"H": 256, "ROW_BYTES": 512, "ROW_BF16": 256, "EP_SIZE": 4},
+        stream_ptr=67890,
+    )
+    assert len(cold_calls) == 1 and len(fast_calls) == 2
+    gx, gy, gz, stream, _, _, run_args = fast_calls[-1]
+    assert (gx, gy, gz, stream) == (4, 2, 1, 67890)
+    assert len(run_args) == len(real_params)
+    assert run_args[:4] == ("r0", "r1", "r2", "r3")
+    assert run_args[4:8] == (256, 512, 256, 4)
+    assert run_args[8] == -1
+
+    # 4. Also cover a defaulted intermediate tl.constexpr omitted from kwargs before a trailing runtime arg.
+    synth_params = (
+        SimpleNamespace(name="a_ptr", is_constexpr=False, default=inspect._empty),
+        SimpleNamespace(name="BLOCK", is_constexpr=True, default=64),
+        SimpleNamespace(name="max_rows", is_constexpr=False, default=-1),
+    )
+    synth_kernel = _FakeKernel(synth_params)
+    synth_key = ("test_synth_default_constexpr",)
+    _ep_all2all._launch_triton_cached(
+        synth_kernel, synth_key, (2,), dev, ("x0",), {"max_rows": 10}, stream_ptr=111,
+    )
+    _ep_all2all._launch_triton_cached(
+        synth_kernel, synth_key, (3,), dev, ("x1",), {"max_rows": 20}, stream_ptr=111,
+    )
+    assert len(fast_calls) == 3
+    run_args = fast_calls[-1][-1]
+    assert len(run_args) == 3
+    assert run_args == ("x1", 64, 20)
+
+
 def test_ep_tree_leaves_validation_cpu() -> None:
     x = torch.empty((3, 2560), dtype=torch.bfloat16)
     routed = torch.empty((3, 10, 2560), dtype=torch.bfloat16)
@@ -360,9 +492,18 @@ def test_ep_tree_leaves_validation_cpu() -> None:
         _ep_all2all._validate_ep_tree_args(
             0, sh4, m_local=3, hidden=2560, top_k=10, e_total=512, device=x.device, dtype=x.dtype,
         )
-    with pytest.raises(ValueError, match="top_k=10"):
+    assert _ep_all2all._validate_ep_tree_args(
+        4, None, m_local=3, hidden=2560, top_k=8, e_total=512, device=x.device, dtype=x.dtype,
+    ) == 4
+    assert _ep_all2all._validate_ep_tree_args(
+        8, None, m_local=3, hidden=4608, top_k=8, e_total=384, device=x.device, dtype=x.dtype,
+    ) == 8
+    assert _ep_all2all._validate_ep_tree_args(
+        8, None, m_local=3, hidden=5120, top_k=6, e_total=384, device=x.device, dtype=x.dtype,
+    ) == 8
+    with pytest.raises(ValueError, match="top_k"):
         _ep_all2all._validate_ep_tree_args(
-            4, None, m_local=3, hidden=2560, top_k=8, e_total=512, device=x.device, dtype=x.dtype,
+            4, None, m_local=3, hidden=2560, top_k=4, e_total=512, device=x.device, dtype=x.dtype,
         )
     with pytest.raises(ValueError, match="contiguous \\[8, M, H\\]"):
         _sm100_moe.sm100_swiglu_moe_combine_slots(
@@ -2531,3 +2672,136 @@ def _comm_overlap_multiwave_and_ragged_m0_worker(rank: int, world_size: int) -> 
 def test_ep_all2all_comm_overlap_multiwave_and_ragged_m0_shared_ep4() -> None:
     _require_ep_sm100_multi_gpu(4)
     run_nccl_mp(_comm_overlap_multiwave_and_ragged_m0_worker, 4)
+
+
+def _run_ep_all2all_fp8_ray_single_gpu_cvd_symm_p2p_0ulp(
+    *,
+    backend: str,
+    expected_ep_backend: str,
+) -> None:
+    """Spawn 2 Ray-style single-GPU-CVD workers and prove `_PosixVmmSymmHandle` 0-ULP activation."""
+    import os
+    import socket
+    import subprocess
+    import sys
+
+    _require_ep_sm100_multi_gpu(2)
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES", "")
+    gpu_ids = [tok.strip() for tok in visible.split(",") if tok.strip()] if visible else ["0", "1"]
+    assert len(gpu_ids) >= 2
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+
+    worker_src = """
+import os, sys
+import torch
+import torch.distributed as dist
+from invariant_kernel.kernels.common import dist_p2p
+from invariant_kernel.kernels.common.fp8.moe import sm100_fp8_swiglu_moe_autograd
+from invariant_kernel.kernels.common.moe import ep_all2all as ep_mod
+from invariant_kernel.kernels.common.moe.ep_all2all import ep_all2all_moe
+
+rank = int(os.environ["RANK"])
+world_size = int(os.environ["WORLD_SIZE"])
+backend = sys.argv[1]
+expected_ep_backend = sys.argv[2]
+assert torch.cuda.device_count() == 1, f"expected 1 GPU, got {torch.cuda.device_count()}"
+torch.cuda.set_device(0)
+dev = torch.device("cuda", 0)
+dist.init_process_group(
+    backend=backend,
+    init_method=f"tcp://127.0.0.1:{os.environ['MASTER_PORT']}",
+    rank=rank,
+    world_size=world_size,
+)
+ep_pg = dist.new_group([0, 1])
+actual_backend = str(dist.get_backend(ep_pg)).lower()
+assert actual_backend == expected_ep_backend, (
+    f"rank {rank}: expected ep_pg backend={expected_ep_backend!r}, got {actual_backend!r}"
+)
+
+torch.manual_seed(1234)
+E, H, I, T, K = 16, 1024, 512, 129, 4
+w13_full = (torch.randn((E, 2 * I, H), device=dev, dtype=torch.bfloat16) * 0.02).contiguous()
+w2_full = (torch.randn((E, H, I), device=dev, dtype=torch.bfloat16) * 0.02).contiguous()
+torch.manual_seed(5678 + rank)
+x = (torch.randn((T, H), device=dev, dtype=torch.bfloat16) * 0.5).requires_grad_(True)
+logits = torch.randn((T, E), device=dev, dtype=torch.float32)
+vals, topk_ids = torch.topk(logits, K, dim=-1)
+topk_w = torch.softmax(vals, dim=-1).float().requires_grad_(True)
+topk_ids = topk_ids.to(torch.int32)
+
+y_ref = sm100_fp8_swiglu_moe_autograd(
+    x.detach(), w13_full, w2_full, topk_w.detach(), topk_ids, use_ue8m0=True, fp8_backward=True
+)
+e_loc = E // world_size
+w13_loc = w13_full[rank * e_loc : (rank + 1) * e_loc].detach().clone().requires_grad_(True)
+w2_loc = w2_full[rank * e_loc : (rank + 1) * e_loc].detach().clone().requires_grad_(True)
+y_ep = ep_all2all_moe(
+    x, w13_loc, w2_loc, topk_w, topk_ids,
+    ep_group=ep_pg, use_symm_p2p=True, fp8_w8a8=True, fp8_use_ue8m0=True, fp8_backward=True,
+)
+diff_bits = int((y_ep.detach().view(torch.uint16) != y_ref.detach().view(torch.uint16)).sum().item())
+assert diff_bits == 0, f"rank {rank}: 0-ULP mismatch diff_bits={diff_bits}"
+y_ep.float().sum().backward()
+torch.cuda.synchronize(dev)
+
+assert len(ep_mod._EP_WS_CACHE) == 1, f"expected SymmP2PPool active, cache={len(ep_mod._EP_WS_CACHE)}"
+ws_obj = next(iter(ep_mod._EP_WS_CACHE.values()))
+assert isinstance(ws_obj.pool.hdl, dist_p2p._PosixVmmSymmHandle)
+assert x.grad is not None and torch.isfinite(x.grad).all()
+assert w13_loc.grad is not None and torch.isfinite(w13_loc.grad).all()
+assert w2_loc.grad is not None and torch.isfinite(w2_loc.grad).all()
+assert topk_w.grad is not None and torch.isfinite(topk_w.grad).all()
+dist.destroy_process_group()
+"""
+
+    from pathlib import Path
+    from invariant_kernel.kernels.common import dist_p2p as _dp
+
+    src_root = str(Path(_dp.__file__).resolve().parents[3])
+    procs = []
+    for r in range(2):
+        env = os.environ.copy()
+        prev_pp = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{src_root}:{prev_pp}" if prev_pp else src_root
+        env["CUDA_VISIBLE_DEVICES"] = gpu_ids[r]
+        env["NCCL_NET"] = "Socket"
+        env["NCCL_DEBUG"] = "WARN"
+        env["RANK"] = str(r)
+        env["WORLD_SIZE"] = "2"
+        env["MASTER_PORT"] = str(port)
+        procs.append(
+            subprocess.Popen(
+                [sys.executable, "-c", worker_src, backend, expected_ep_backend],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+        )
+    outputs = [p.communicate(timeout=120) for p in procs]
+    rcs = [p.returncode for p in procs]
+    assert all(rc == 0 for rc in rcs), f"Ray CVD ({backend}) workers failed: rcs={rcs} out={outputs}"
+
+
+@pytest.mark.gpu
+@pytest.mark.sm100
+def test_ep_all2all_fp8_ray_single_gpu_cvd_symm_p2p_0ulp() -> None:
+    """Verify Ray-style per-worker `CUDA_VISIBLE_DEVICES=<1 GPU>` activates SymmP2PPool 0-ULP."""
+    _run_ep_all2all_fp8_ray_single_gpu_cvd_symm_p2p_0ulp(
+        backend="nccl",
+        expected_ep_backend="nccl",
+    )
+
+
+@pytest.mark.gpu
+@pytest.mark.sm100
+def test_ep_all2all_fp8_ray_single_gpu_cvd_hybrid_gloo_nccl_symm_p2p_0ulp() -> None:
+    """Verify VeRL's hybrid `cpu:gloo,cuda:nccl` backend + Ray single-GPU CVD activates `_PosixVmmSymmHandle` 0-ULP."""
+    _run_ep_all2all_fp8_ray_single_gpu_cvd_symm_p2p_0ulp(
+        backend="cpu:gloo,cuda:nccl",
+        expected_ep_backend="cpu:gloo,cuda:nccl",
+    )

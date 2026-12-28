@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 # Freeze one process-wide value at package import. P, D, and training F all
-# consume this constant without environment-variable overrides.
+# consume this value; environment overrides are retired under Decision 0011.
 GEMMA4_FULL_ATTENTION_REGION_SIZE = 512
 
 

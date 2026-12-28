@@ -864,9 +864,13 @@ def _run_vllm_qsa_pre_indexer(
         if num_tokens == 0:
             return
         num_q_heads, head_dim = q_out.shape[1:]
-        tile_t_q, tile_h_q = (2, 2) if num_tokens <= 4096 else (2, 4)
+        # Freeze (TILE_T_Q, TILE_H_Q) = (2, 2) across all num_tokens: _qsa_prepare_kernel
+        # runs with num_warps=1 and reduces D=128 q_norm across ROWS = TILE_T_Q * TILE_H_Q.
+        # Switching to (2, 4) at num_tokens > 4096 doubles ROWS (4 -> 8) per warp,
+        # altering the FP32 rrms reduction tree and causing 1-ULP / indexer tie drift.
+        TILE_T_Q, TILE_H_Q = 2, 2
         num_k_work = k_work.shape[0]
-        num_q_work = triton.cdiv(num_tokens, tile_t_q) * triton.cdiv(num_q_heads, tile_h_q)
+        num_q_work = triton.cdiv(num_tokens, TILE_T_Q) * triton.cdiv(num_q_heads, TILE_H_Q)
         pos_stride_axis, pos_stride_token = (
             positions.stride() if positions.ndim == 2 else (0, positions.stride(0))
         )
@@ -910,8 +914,8 @@ def _run_vllm_qsa_pre_indexer(
             num_k_work,
             HQ=num_q_heads,
             D=head_dim,
-            TILE_T_Q=tile_t_q,
-            TILE_H_Q=tile_h_q,
+            TILE_T_Q=2,
+            TILE_H_Q=2,
             COMPRESS_RATIO=compress_ratio,
             STATE_SIZE=raw_state.shape[1],
             COMP_PAGE_SIZE=compressed_cache.shape[1],

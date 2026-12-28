@@ -23,6 +23,7 @@ from triton.language.extra import libdevice
 
 from ..arch import is_sm100
 from ..cute_aot_cache import load_or_compile_cute_aot
+from ..triton_ptx_math import tl_ex2_noftz, tl_mul_rn, tl_rcp_approx
 from .quant import (
     FP8_BLOCK_SIZE,
     _alloc_tma_mn_major_scale,
@@ -33,7 +34,7 @@ DEFAULT_SHARED_INTERMEDIATE_SIZE: int = 512
 DEFAULT_SHARED_HIDDEN_SIZE: int = 2048
 
 _SHARED_SILU_QUANT_COMPILE_LOCK = threading.Lock()
-_SHARED_SILU_QUANT_RUNNERS: dict[tuple[int, int], Any] = {}
+_SHARED_SILU_QUANT_RUNNERS: dict[tuple[int, int, float], Any] = {}
 _SHARED_SILU_QUANT_SM100_CLS: type | None = None
 
 _PACK_SGU_COMPILE_LOCK = threading.Lock()
@@ -41,7 +42,10 @@ _PACK_SGU_RUNNER: Any = None
 _PACK_SGU_SM100_CLS: type | None = None
 
 
-@triton.jit
+# ``stride_sk`` is the outer row-dim MN-major scale stride ``aligned_m = ((M + 3) // 4) * 4``,
+# multiplied only by scalar ``pid_k4``; inner ``INTERMEDIATE`` / ``stride_gum`` / ``stride_qm``
+# / ``stride_sm`` stay specialized to preserve LDG.128/STG.128 vectorization.
+@triton.jit(do_not_specialize=["M", "stride_sk"])
 def _fp8_shared_silu_mul_quant_packed_ue8m0_kernel(
     GateUp_ptr,
     Q_ptr,
@@ -54,6 +58,7 @@ def _fp8_shared_silu_mul_quant_packed_ue8m0_kernel(
     stride_sk,
     BLOCK_M: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    SWIGLU_LIMIT: tl.constexpr = 0.0,
 ):
     """Fused bit-exact ``bf16_silu_mul`` + 1x128 packed INT32 UE8M0 quantization on stacked ``[M, 2*I]``."""
     pid_m = tl.program_id(0).to(tl.int64)
@@ -80,23 +85,32 @@ def _fp8_shared_silu_mul_quant_packed_ue8m0_kernel(
                 other=0.0,
             ).to(tl.float32)
 
-            denominator = 1.0 + libdevice.exp(-gate)
-            silu = tl.inline_asm_elementwise(
-                "div.rn.f32 $0, $1, $2;",
-                "=r,r,r",
-                [gate, denominator],
-                dtype=tl.float32,
-                is_pure=True,
-                pack=1,
-            ).to(tl.bfloat16).to(tl.float32)
-            swiglu_f32 = tl.inline_asm_elementwise(
-                "mul.rn.f32 $0, $1, $2;",
-                "=r,r,r",
-                [silu, up],
-                dtype=tl.float32,
-                is_pure=True,
-                pack=1,
-            ).to(tl.bfloat16).to(tl.float32)
+            if SWIGLU_LIMIT > 0.0:
+                gate = tl.minimum(gate, SWIGLU_LIMIT)
+                up = tl.clamp(up, -SWIGLU_LIMIT, SWIGLU_LIMIT)
+                # Exact 0-ULP BF16 SwiGLU matching common/fp8/moe.py (libdevice-free).
+                e_val = tl_ex2_noftz(tl_mul_rn(gate, -1.4426950408889634))
+                rcp_val = tl_rcp_approx(1.0 + e_val)
+                silu = tl_mul_rn(gate, rcp_val).to(tl.bfloat16).to(tl.float32)
+                swiglu_f32 = tl_mul_rn(silu, up).to(tl.bfloat16).to(tl.float32)
+            else:
+                denominator = 1.0 + libdevice.exp(-gate)
+                silu = tl.inline_asm_elementwise(
+                    "div.rn.f32 $0, $1, $2;",
+                    "=r,r,r",
+                    [gate, denominator],
+                    dtype=tl.float32,
+                    is_pure=True,
+                    pack=1,
+                ).to(tl.bfloat16).to(tl.float32)
+                swiglu_f32 = tl.inline_asm_elementwise(
+                    "mul.rn.f32 $0, $1, $2;",
+                    "=r,r,r",
+                    [silu, up],
+                    dtype=tl.float32,
+                    is_pure=True,
+                    pack=1,
+                ).to(tl.bfloat16).to(tl.float32)
 
             amax = tl.maximum(tl.max(tl.abs(swiglu_f32), axis=1), 1e-4)
             scale = _ceil_ue8m0_triton(amax / 448.0)
@@ -137,6 +151,9 @@ def _build_shared_silu_mul_quant_sm100_class() -> type:
         st_global_u32,
         st_global_v2_u32 as _st_global_v2_u32,
     )
+    from .moe import build_swiglu_limit_bf16_scalar
+
+    _swiglu_limit_bf16_scalar = build_swiglu_limit_bf16_scalar()
 
     @dsl_user_op
     def _silu_mul_bf16_exact_f32(
@@ -294,10 +311,17 @@ def _build_shared_silu_mul_quant_sm100_class() -> type:
     class _Fp8SharedSiluMulQuantSm100:
         """One warp per row (4 rows/CTA): fused BF16 SiLU*Up + packed UE8M0 FP8 quant."""
 
-        def __init__(self, warps_per_cta: int = 4, intermediate: int = DEFAULT_SHARED_INTERMEDIATE_SIZE):
+        def __init__(
+            self,
+            warps_per_cta: int = 4,
+            intermediate: int = DEFAULT_SHARED_INTERMEDIATE_SIZE,
+            swiglu_limit: float = 0.0,
+        ):
             self.warps_per_cta = warps_per_cta
             self.threads_per_cta = warps_per_cta * 32
             self.intermediate = intermediate
+            self.swiglu_limit = float(swiglu_limit)
+            self.use_swiglu_limit = self.swiglu_limit > 0.0
 
         @cute.jit
         def __call__(self, mGateUp, mQ, mS, stream):
@@ -347,14 +371,24 @@ def _build_shared_silu_mul_quant_sm100_class() -> type:
                     uf4, uf5 = _unpack_bf16x2(u45)
                     uf6, uf7 = _unpack_bf16x2(u67)
 
-                    v0 = _silu_mul_bf16_exact_f32(gf0, uf0)
-                    v1 = _silu_mul_bf16_exact_f32(gf1, uf1)
-                    v2 = _silu_mul_bf16_exact_f32(gf2, uf2)
-                    v3 = _silu_mul_bf16_exact_f32(gf3, uf3)
-                    v4 = _silu_mul_bf16_exact_f32(gf4, uf4)
-                    v5 = _silu_mul_bf16_exact_f32(gf5, uf5)
-                    v6 = _silu_mul_bf16_exact_f32(gf6, uf6)
-                    v7 = _silu_mul_bf16_exact_f32(gf7, uf7)
+                    if cutlass.const_expr(self.use_swiglu_limit):
+                        v0 = _swiglu_limit_bf16_scalar(gf0, uf0, self.swiglu_limit)
+                        v1 = _swiglu_limit_bf16_scalar(gf1, uf1, self.swiglu_limit)
+                        v2 = _swiglu_limit_bf16_scalar(gf2, uf2, self.swiglu_limit)
+                        v3 = _swiglu_limit_bf16_scalar(gf3, uf3, self.swiglu_limit)
+                        v4 = _swiglu_limit_bf16_scalar(gf4, uf4, self.swiglu_limit)
+                        v5 = _swiglu_limit_bf16_scalar(gf5, uf5, self.swiglu_limit)
+                        v6 = _swiglu_limit_bf16_scalar(gf6, uf6, self.swiglu_limit)
+                        v7 = _swiglu_limit_bf16_scalar(gf7, uf7, self.swiglu_limit)
+                    else:
+                        v0 = _silu_mul_bf16_exact_f32(gf0, uf0)
+                        v1 = _silu_mul_bf16_exact_f32(gf1, uf1)
+                        v2 = _silu_mul_bf16_exact_f32(gf2, uf2)
+                        v3 = _silu_mul_bf16_exact_f32(gf3, uf3)
+                        v4 = _silu_mul_bf16_exact_f32(gf4, uf4)
+                        v5 = _silu_mul_bf16_exact_f32(gf5, uf5)
+                        v6 = _silu_mul_bf16_exact_f32(gf6, uf6)
+                        v7 = _silu_mul_bf16_exact_f32(gf7, uf7)
 
                     am = _max_f32(
                         _abs_max4_f32(v0, v1, v2, v3),
@@ -390,8 +424,10 @@ def _build_shared_silu_mul_quant_sm100_class() -> type:
 def _get_shared_silu_mul_quant_sm100_runner(
     warps_per_cta: int = 4,
     intermediate: int = DEFAULT_SHARED_INTERMEDIATE_SIZE,
+    swiglu_limit: float = 0.0,
 ) -> Any:
-    key = (warps_per_cta, intermediate)
+    lim = float(swiglu_limit)
+    key = (warps_per_cta, intermediate, lim)
     runner = _SHARED_SILU_QUANT_RUNNERS.get(key)
     if runner is not None:
         return runner
@@ -417,20 +453,35 @@ def _get_shared_silu_mul_quant_sm100_runner(
             )
             mS = make_fake_tensor(cutlass.Int32, (m_sym,), divisibility=1, leading_dim=0)
             obj = _SHARED_SILU_QUANT_SM100_CLS(
-                warps_per_cta=warps_per_cta, intermediate=intermediate
+                warps_per_cta=warps_per_cta, intermediate=intermediate, swiglu_limit=lim
             )
             return cute.compile(
                 obj, mGU, mQ, mS, make_fake_stream(), options="--enable-tvm-ffi"
             )
 
         common_dir = Path(__file__).resolve().parents[1]
-        runner = load_or_compile_cute_aot(
-            key_parts=("sm100_fp8_shared_silu_mul_quant_v1", warps_per_cta, intermediate),
-            source_files=(
+        aot_key: tuple[Any, ...] = (
+            ("sm100_fp8_shared_silu_mul_quant_limit_v1", warps_per_cta, intermediate, f"{lim:.8g}")
+            if lim > 0.0
+            else ("sm100_fp8_shared_silu_mul_quant_v1", warps_per_cta, intermediate)
+        )
+        src_files = (
+            (
                 Path(__file__),
                 common_dir / "cute_ptx_math.py",
                 common_dir / "cute_ptx_mem.py",
-            ),
+                Path(__file__).resolve().parent / "moe.py",
+            )
+            if lim > 0.0
+            else (
+                Path(__file__),
+                common_dir / "cute_ptx_math.py",
+                common_dir / "cute_ptx_mem.py",
+            )
+        )
+        runner = load_or_compile_cute_aot(
+            key_parts=aot_key,
+            source_files=src_files,
             compile_options="--enable-tvm-ffi",
             cuda_arch="sm_100a",
             enable_tvm_ffi=True,
@@ -442,8 +493,15 @@ def _get_shared_silu_mul_quant_sm100_runner(
 
 def fp8_shared_silu_mul_quant_packed_ue8m0(
     gate_up_act: torch.Tensor,
+    *,
+    swiglu_limit: float = 0.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run fused bit-exact ``bf16_silu_mul`` + 1x128 packed UE8M0 quantization on ``[M, 2*I]``."""
+    lim = float(swiglu_limit)
+    if not math.isfinite(lim) or lim < 0.0:
+        raise ValueError(
+            f"fp8_shared_silu_mul_quant_packed_ue8m0: swiglu_limit must be finite and >= 0.0, got {swiglu_limit!r}"
+        )
     m, two_i = gate_up_act.shape
     intermediate = two_i // 2
     device = gate_up_act.device
@@ -471,7 +529,7 @@ def fp8_shared_silu_mul_quant_packed_ue8m0(
                 aligned_m = (m + 3) & ~3
                 s_buf = torch.empty((1, aligned_m), dtype=torch.int32, device=device)
                 runner = _get_shared_silu_mul_quant_sm100_runner(
-                    4, DEFAULT_SHARED_INTERMEDIATE_SIZE
+                    4, DEFAULT_SHARED_INTERMEDIATE_SIZE, swiglu_limit=lim
                 )
                 runner(gate_up_act, q_u8, s_buf[0, :m])
                 return q_u8.view(torch.float8_e4m3fn), s_buf[:, :m].transpose(0, 1)
@@ -483,6 +541,15 @@ def fp8_shared_silu_mul_quant_packed_ue8m0(
             m, s_cols, device, dtype=torch.int32, initialize=False
         )
         block_m = 1 if m <= 16 else (4 if m <= 256 else 8)
+        triton_kw: dict[str, Any] = dict(
+            BLOCK_M=block_m,
+            BLOCK_K=FP8_BLOCK_SIZE,
+            num_warps=4,
+            num_stages=2,
+        )
+        if lim > 0.0:
+            triton_kw["SWIGLU_LIMIT"] = lim
+            triton_kw["enable_fp_fusion"] = False
         _fp8_shared_silu_mul_quant_packed_ue8m0_kernel[(triton.cdiv(m, block_m), s_cols)](
             gate_up_act,
             q,
@@ -493,10 +560,7 @@ def fp8_shared_silu_mul_quant_packed_ue8m0(
             q.stride(0),
             s.stride(0),
             s.stride(1),
-            BLOCK_M=block_m,
-            BLOCK_K=FP8_BLOCK_SIZE,
-            num_warps=4,
-            num_stages=2,
+            **triton_kw,
         )
         return q, s
 

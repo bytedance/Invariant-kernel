@@ -75,6 +75,7 @@ def _source_files() -> tuple[Path, ...]:
     common_dir = here.parent.parent
     return (
         here,
+        here.parent / "moe.py",
         common_dir / "cute_ptx_math.py",
         common_dir / "cute_ptx_mem.py",
     )
@@ -107,11 +108,14 @@ def _build_cute_classes() -> tuple[Any, Any, Any]:
     from ..cute_ptx_math import (
         abs_f32,
         add_rn,
+        div_full,
         ex2_noftz,
+        fma_rn,
         fp8_pack_qwarp_exps,
         fp8_quant16_bf16_qwarp_ue8m0,
         fp8_ue8m0_from_4_warp_max as _fp8_sm_ue8m0_from_4_warp_max,
         ld_shared_cluster_f32,
+        max_f32,
         mul_rn,
         rcp_approx_noftz_f32,
         round_bf16_f32,
@@ -494,8 +498,13 @@ def _build_cute_classes() -> tuple[Any, Any, Any]:
                                 st_global_v4_u32(row_ptr + off, z0, z0, z0, z0)
                                 off = off + step
 
+    from .moe import build_situ_bf16_scalar, build_swiglu_limit_bf16_scalar
+
+    _situ_bf16_scalar = build_situ_bf16_scalar()
+    _swiglu_limit_bf16_scalar = build_swiglu_limit_bf16_scalar()
+
     class _Sm100Fp8MoeFusedW13W2:
-        """Persistent swapped-AB MmaMXF8F6F4Op W13 (SwiGLU+Quant) -> dynamic Dual-N W2 -> scatter."""
+        """Persistent swapped-AB MmaMXF8F6F4Op W13 (SwiGLU/SiTU+Quant) -> dynamic Dual-N W2 -> scatter."""
 
         def __init__(
             self,
@@ -504,6 +513,9 @@ def _build_cute_classes() -> tuple[Any, Any, Any]:
             acc_stage: int = 2,
             evict_w: bool = True,
             use_pdl: bool = True,
+            gate_softcap: float = 0.0,
+            up_softcap: float = 0.0,
+            swiglu_limit: float = 0.0,
         ):
             self.tm = 128
             self.bn = int(bn)
@@ -514,6 +526,11 @@ def _build_cute_classes() -> tuple[Any, Any, Any]:
             self.work_stages = 4
             self.evict_w = bool(evict_w)
             self.use_pdl = bool(use_pdl)
+            self.gate_softcap = float(gate_softcap)
+            self.up_softcap = float(up_softcap)
+            self.swiglu_limit = float(swiglu_limit)
+            self.use_situ = (self.gate_softcap > 0.0) or (self.up_softcap > 0.0)
+            self.use_swiglu_limit = self.swiglu_limit > 0.0
             self.threads_per_cta = 192
             self.mma_warp_id = 4
             self.tma_warp_id = 5
@@ -1273,15 +1290,24 @@ def _build_cute_classes() -> tuple[Any, Any, Any]:
                             if (b_off + Int32(b)) < t_len:
                                 g_f = round_bf16_f32(r0[b])
                                 u_f = round_bf16_f32(r1[b])
-                                s_f = round_bf16_f32(
-                                    mul_rn(
-                                        g_f,
-                                        rcp_approx_noftz_f32(
-                                            add_rn(one_f, ex2_noftz(mul_rn(g_f, neg_log2_e)))
-                                        ),
+                                if const_expr(self.use_situ):
+                                    y_f = _situ_bf16_scalar(
+                                        g_f, u_f, self.gate_softcap, self.up_softcap
                                     )
-                                )
-                                y_f = round_bf16_f32(mul_rn(s_f, u_f))
+                                elif const_expr(self.use_swiglu_limit):
+                                    y_f = _swiglu_limit_bf16_scalar(
+                                        g_f, u_f, self.swiglu_limit
+                                    )
+                                else:
+                                    s_f = round_bf16_f32(
+                                        mul_rn(
+                                            g_f,
+                                            rcp_approx_noftz_f32(
+                                                add_rn(one_f, ex2_noftz(mul_rn(g_f, neg_log2_e)))
+                                            ),
+                                        )
+                                    )
+                                    y_f = round_bf16_f32(mul_rn(s_f, u_f))
                                 rY[b] = y_f
                                 w_max = warp_redux_max_f32(abs_f32(y_f))
                                 if lane_id == Int32(0):
@@ -1484,6 +1510,9 @@ def _build_cute_classes() -> tuple[Any, Any, Any]:
             acc_stage: int = 2,
             evict_w: bool = True,
             use_pdl: bool = True,
+            gate_softcap: float = 0.0,
+            up_softcap: float = 0.0,
+            swiglu_limit: float = 0.0,
         ):
             self.tm = 128
             self.bn = int(bn)
@@ -1496,6 +1525,11 @@ def _build_cute_classes() -> tuple[Any, Any, Any]:
             self.work_stages = 4
             self.evict_w = bool(evict_w)
             self.use_pdl = bool(use_pdl)
+            self.gate_softcap = float(gate_softcap)
+            self.up_softcap = float(up_softcap)
+            self.swiglu_limit = float(swiglu_limit)
+            self.use_situ = (self.gate_softcap > 0.0) or (self.up_softcap > 0.0)
+            self.use_swiglu_limit = self.swiglu_limit > 0.0
             self.threads_per_cta = 192
             self.sf_warp_id = 0
             self.allocator_warp_id = 1
@@ -2586,15 +2620,24 @@ def _build_cute_classes() -> tuple[Any, Any, Any]:
                                         peer_epi_u32 + Uint32((b * 128 + tidx) * 4)
                                     )
                                 )
-                                s_f = round_bf16_f32(
-                                    mul_rn(
-                                        g_f,
-                                        rcp_approx_noftz_f32(
-                                            add_rn(one_f, ex2_noftz(mul_rn(g_f, neg_log2_e)))
-                                        ),
+                                if const_expr(self.use_situ):
+                                    y_f = _situ_bf16_scalar(
+                                        g_f, u_f, self.gate_softcap, self.up_softcap
                                     )
-                                )
-                                y_f = round_bf16_f32(mul_rn(s_f, u_f))
+                                elif const_expr(self.use_swiglu_limit):
+                                    y_f = _swiglu_limit_bf16_scalar(
+                                        g_f, u_f, self.swiglu_limit
+                                    )
+                                else:
+                                    s_f = round_bf16_f32(
+                                        mul_rn(
+                                            g_f,
+                                            rcp_approx_noftz_f32(
+                                                add_rn(one_f, ex2_noftz(mul_rn(g_f, neg_log2_e)))
+                                            ),
+                                        )
+                                    )
+                                    y_f = round_bf16_f32(mul_rn(s_f, u_f))
                                 rY[b] = y_f
                                 w_max = warp_redux_max_f32(abs_f32(y_f))
                                 if lane_id == Int32(0):
@@ -2964,8 +3007,36 @@ def _get_sort_quant_runner(bn: int, do_quant: bool, zero_invalid: bool = False) 
         return fn
 
 
-def _get_fused_w13w2_runner(bn: int, ab_stage: int, evict_w: bool = True) -> Any:
-    key = ("fp8_sm_fused_w13w2_v4", int(bn), int(ab_stage), bool(evict_w))
+def _get_fused_w13w2_runner(
+    bn: int,
+    ab_stage: int,
+    evict_w: bool = True,
+    gate_softcap: float = 0.0,
+    up_softcap: float = 0.0,
+    swiglu_limit: float = 0.0,
+) -> Any:
+    gc = float(gate_softcap)
+    uc = float(up_softcap)
+    lim = float(swiglu_limit)
+    if gc > 0.0 or uc > 0.0:
+        key: tuple[Any, ...] = (
+            "fp8_sm_fused_w13w2_situ_v1",
+            int(bn),
+            int(ab_stage),
+            bool(evict_w),
+            gc,
+            uc,
+        )
+    elif lim > 0.0:
+        key = (
+            "fp8_sm_fused_w13w2_limit_v1",
+            int(bn),
+            int(ab_stage),
+            bool(evict_w),
+            lim,
+        )
+    else:
+        key = ("fp8_sm_fused_w13w2_v4", int(bn), int(ab_stage), bool(evict_w))
     fn = _RUNNER_CACHE.get(key)
     if fn is not None:
         return fn
@@ -2985,7 +3056,15 @@ def _get_fused_w13w2_runner(bn: int, ab_stage: int, evict_w: bool = True) -> Any
             m_s, h_s, e_s, ti_s, i_s, mt_s, ns_s, hpk_s, ipk_s, ni_s = [cute.sym_int() for _ in range(10)]
             xsm_s, xsk_s, w13e_s, w13k_s, w2e_s, w2k_s = [cute.sym_int64() for _ in range(6)]
             return cute.compile(
-                fused_cls(bn=bn, ab_stage=ab_stage, acc_stage=2, evict_w=evict_w),
+                fused_cls(
+                    bn=bn,
+                    ab_stage=ab_stage,
+                    acc_stage=2,
+                    evict_w=evict_w,
+                    gate_softcap=gc,
+                    up_softcap=uc,
+                    swiglu_limit=lim,
+                ),
                 make_fake_tensor(fp8, (m_s, h_s), divisibility=16, leading_dim=1),
                 cute.runtime.make_fake_tensor(i32, (m_s, hpk_s), stride=(xsm_s, xsk_s), assumed_align=4),
                 make_fake_tensor(fp8, (ti_s, h_s, e_s), divisibility=16, leading_dim=1),
@@ -3028,9 +3107,35 @@ def _get_fused_w13w2_runner(bn: int, ab_stage: int, evict_w: bool = True) -> Any
 
 
 def _get_fused_w13w2_cluster2_runner(
-    bn: int = 8, ab_stage_w2_s: int = 10, evict_w: bool = True
+    bn: int = 8,
+    ab_stage_w2_s: int = 10,
+    evict_w: bool = True,
+    gate_softcap: float = 0.0,
+    up_softcap: float = 0.0,
+    swiglu_limit: float = 0.0,
 ) -> Any:
-    key = ("fp8_sm_fused_w13w2_cl2_v2", int(bn), int(ab_stage_w2_s), bool(evict_w))
+    gc = float(gate_softcap)
+    uc = float(up_softcap)
+    lim = float(swiglu_limit)
+    if gc > 0.0 or uc > 0.0:
+        key: tuple[Any, ...] = (
+            "fp8_sm_fused_w13w2_cl2_situ_v1",
+            int(bn),
+            int(ab_stage_w2_s),
+            bool(evict_w),
+            gc,
+            uc,
+        )
+    elif lim > 0.0:
+        key = (
+            "fp8_sm_fused_w13w2_cl2_limit_v1",
+            int(bn),
+            int(ab_stage_w2_s),
+            bool(evict_w),
+            lim,
+        )
+    else:
+        key = ("fp8_sm_fused_w13w2_cl2_v2", int(bn), int(ab_stage_w2_s), bool(evict_w))
     fn = _RUNNER_CACHE.get(key)
     if fn is not None:
         return fn
@@ -3052,7 +3157,15 @@ def _get_fused_w13w2_cluster2_runner(
             ]
             xsm_s, xsk_s, w13e_s, w13k_s, w2e_s, w2k_s = [cute.sym_int64() for _ in range(6)]
             return cute.compile(
-                cl2_cls(bn=bn, ab_stage_w2_s=ab_stage_w2_s, acc_stage=2, evict_w=evict_w),
+                cl2_cls(
+                    bn=bn,
+                    ab_stage_w2_s=ab_stage_w2_s,
+                    acc_stage=2,
+                    evict_w=evict_w,
+                    gate_softcap=gc,
+                    up_softcap=uc,
+                    swiglu_limit=lim,
+                ),
                 make_fake_tensor(fp8, (m_s, h_s), divisibility=16, leading_dim=1),
                 cute.runtime.make_fake_tensor(
                     i32, (m_s, hpk_s), stride=(xsm_s, xsk_s), assumed_align=4
@@ -3197,6 +3310,10 @@ def supports_fp8_small_m_cute(
 
 def sm100_fp8_small_m_cute_prepare(
     device: torch.device | int | None = None,
+    *,
+    gate_softcap: float | None = None,
+    up_softcap: float | None = None,
+    swiglu_limit: float = 0.0,
 ) -> dict[str, Any]:
     """Precompile and AOT-cache SM100 CuTe FP8 small-M MoE kernels for default schedules."""
     if device is None:
@@ -3207,6 +3324,13 @@ def sm100_fp8_small_m_cute_prepare(
         dev = device
     if not is_sm100(dev):
         raise RuntimeError(f"sm100_fp8_small_m_cute_prepare requires SM100 CUDA device, got {dev}")
+    gc = 0.0 if gate_softcap is None else float(gate_softcap)
+    uc = 0.0 if up_softcap is None else float(up_softcap)
+    lim = float(swiglu_limit)
+    if lim < 0.0 or (lim > 0.0 and (gc > 0.0 or uc > 0.0)):
+        raise ValueError(
+            f"sm100_fp8_small_m_cute_prepare: invalid swiglu_limit={lim} with softcaps ({gc}, {uc})"
+        )
     configs = (
         (8, 6, True),
         (16, 6, True),
@@ -3219,10 +3343,17 @@ def sm100_fp8_small_m_cute_prepare(
                 for zero_invalid in (False, True):
                     _get_sort_quant_runner(bn, do_quant, zero_invalid)
         for cfg in configs:
-            _get_fused_w13w2_runner(*cfg)
+            _get_fused_w13w2_runner(*cfg, gate_softcap=gc, up_softcap=uc, swiglu_limit=lim)
         for ccfg in cluster2_configs:
-            _get_fused_w13w2_cluster2_runner(*ccfg)
-    return {"device": str(dev), "configs": configs, "cluster2_configs": cluster2_configs}
+            _get_fused_w13w2_cluster2_runner(*ccfg, gate_softcap=gc, up_softcap=uc, swiglu_limit=lim)
+    return {
+        "device": str(dev),
+        "configs": configs,
+        "cluster2_configs": cluster2_configs,
+        "gate_softcap": gc,
+        "up_softcap": uc,
+        "swiglu_limit": lim,
+    }
 
 
 def sm100_fp8_small_m_routed_cute(
@@ -3240,6 +3371,9 @@ def sm100_fp8_small_m_routed_cute(
     zero_invalid_routed: bool = False,
     schedule_override: tuple[int, int, bool] | None = None,
     cluster_override: bool | None = None,
+    gate_softcap: float | None = None,
+    up_softcap: float | None = None,
+    swiglu_limit: float = 0.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run SM100 CuTe fused swapped-AB FP8 small-M MoE returning ``(routed [M*K, H], inv_flat [M*K])``."""
     dev = hidden.device
@@ -3356,11 +3490,22 @@ def sm100_fp8_small_m_routed_cute(
         num_tiles = ws[off3:off4]
         inv_flat = ws[off4:]
 
+        gc = 0.0 if gate_softcap is None else float(gate_softcap)
+        uc = 0.0 if up_softcap is None else float(up_softcap)
+        lim = float(swiglu_limit)
+        if lim < 0.0 or (lim > 0.0 and (gc > 0.0 or uc > 0.0)):
+            raise ValueError(
+                f"sm100_fp8_small_m_routed_cute: invalid swiglu_limit={lim} with softcaps ({gc}, {uc})"
+            )
         sort_quant_fn = _get_sort_quant_runner(bn, do_quant, use_fused_zero)
         fused_fn = (
-            _get_fused_w13w2_cluster2_runner(bn, 10, evict_w)
+            _get_fused_w13w2_cluster2_runner(
+                bn, 10, evict_w, gate_softcap=gc, up_softcap=uc, swiglu_limit=lim
+            )
             if use_cluster2
-            else _get_fused_w13w2_runner(bn, ab_stage, evict_w)
+            else _get_fused_w13w2_runner(
+                bn, ab_stage, evict_w, gate_softcap=gc, up_softcap=uc, swiglu_limit=lim
+            )
         )
 
         sort_quant_fn(

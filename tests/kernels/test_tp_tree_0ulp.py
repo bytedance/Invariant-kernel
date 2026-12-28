@@ -133,7 +133,7 @@ def test_tp_tree_cpu_fail_closed_and_no_env_knobs() -> None:
         tree = ast.parse(src)
         for node in ast.walk(tree):
             if isinstance(node, ast.Attribute) and node.attr in {"environ", "getenv"}:
-                raise AssertionError(f"knobs.md violation: found {node.attr} in {path.name}")
+                raise AssertionError(f"Decision 0011 violation: found {node.attr} in {path.name}")
 
     x_cpu = torch.zeros((4, 1536), dtype=torch.bfloat16)
     w_cpu = torch.zeros((2560, 1536), dtype=torch.bfloat16)

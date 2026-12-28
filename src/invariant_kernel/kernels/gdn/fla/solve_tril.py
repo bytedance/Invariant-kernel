@@ -53,22 +53,25 @@ def merge_16x16_to_64x64_inverse_kernel(
     IS_VARLEN: tl.constexpr,
     DOT_PRECISION: tl.constexpr,
 ):
-    i_t, i_bh = tl.program_id(0), tl.program_id(1)
-    i_b, i_h = i_bh // H, i_bh % H
+    i_tb = tl.program_id(0).to(tl.int64)
+    i_h = tl.program_id(1).to(tl.int64)
     if IS_VARLEN:
-        i_n, i_t = (
-            tl.load(chunk_indices + i_t * 2).to(tl.int32),
-            tl.load(chunk_indices + i_t * 2 + 1).to(tl.int32),
-        )
+        i_n = tl.load(chunk_indices + i_tb * 2).to(tl.int64)
+        i_t = tl.load(chunk_indices + i_tb * 2 + 1).to(tl.int32)
         bos, eos = (
             tl.load(cu_seqlens + i_n).to(tl.int64),
             tl.load(cu_seqlens + i_n + 1).to(tl.int64),
         )
         T = (eos - bos).to(tl.int32)
     else:
-        bos = i_b.to(tl.int64) * T
-        eos = bos + T
+        T_i64 = T + tl.zeros((), dtype=tl.int64)
+        nt_b = tl.cdiv(T_i64, BT)
+        i_b = i_tb // nt_b
+        i_t = (i_tb % nt_b).to(tl.int32)
+        bos = i_b * T_i64
+        eos = bos + T_i64
 
+    t_off = i_t.to(tl.int64) * BT
     o_i = tl.arange(0, 16)
     m_A = o_i[:, None] > o_i[None, :]
     m_I = o_i[:, None] == o_i[None, :]
@@ -76,16 +79,16 @@ def merge_16x16_to_64x64_inverse_kernel(
     Ai += (bos * H + i_h) * BT
 
     p_A_11 = tl.make_block_ptr(
-        A, (T, BT), (H * BT, 1), (i_t * BT, 0), (16, 16), (1, 0)
+        A, (T, BT), (H * BT, 1), (t_off, 0), (16, 16), (1, 0)
     )
     p_A_22 = tl.make_block_ptr(
-        A, (T, BT), (H * BT, 1), (i_t * BT + 16, 16), (16, 16), (1, 0)
+        A, (T, BT), (H * BT, 1), (t_off + 16, 16), (16, 16), (1, 0)
     )
     p_A_33 = tl.make_block_ptr(
-        A, (T, BT), (H * BT, 1), (i_t * BT + 32, 32), (16, 16), (1, 0)
+        A, (T, BT), (H * BT, 1), (t_off + 32, 32), (16, 16), (1, 0)
     )
     p_A_44 = tl.make_block_ptr(
-        A, (T, BT), (H * BT, 1), (i_t * BT + 48, 48), (16, 16), (1, 0)
+        A, (T, BT), (H * BT, 1), (t_off + 48, 48), (16, 16), (1, 0)
     )
     b_Ai_11 = tl.load(p_A_11, boundary_check=(0, 1)).to(tl.float32)
     b_Ai_22 = tl.load(p_A_22, boundary_check=(0, 1)).to(tl.float32)
@@ -99,19 +102,19 @@ def merge_16x16_to_64x64_inverse_kernel(
     b_Ai_44 = -tl.where(m_A, b_Ai_44, 0)
 
     for i in range(2, min(16, T - i_t * BT)):
-        b_a_11 = -tl.load(A + (i_t * BT + i) * H * BT + o_i)
+        b_a_11 = -tl.load(A + (t_off + i) * H * BT + o_i)
         b_a_11 += tl.sum(b_a_11[:, None] * b_Ai_11, 0)
         b_Ai_11 = tl.where((o_i == i)[:, None], b_a_11, b_Ai_11)
     for i in range(16 + 2, min(32, T - i_t * BT)):
-        b_a_22 = -tl.load(A + (i_t * BT + i) * H * BT + o_i + 16)
+        b_a_22 = -tl.load(A + (t_off + i) * H * BT + o_i + 16)
         b_a_22 += tl.sum(b_a_22[:, None] * b_Ai_22, 0)
         b_Ai_22 = tl.where((o_i == i - 16)[:, None], b_a_22, b_Ai_22)
     for i in range(32 + 2, min(48, T - i_t * BT)):
-        b_a_33 = -tl.load(A + (i_t * BT + i) * H * BT + o_i + 32)
+        b_a_33 = -tl.load(A + (t_off + i) * H * BT + o_i + 32)
         b_a_33 += tl.sum(b_a_33[:, None] * b_Ai_33, 0)
         b_Ai_33 = tl.where((o_i == i - 32)[:, None], b_a_33, b_Ai_33)
     for i in range(48 + 2, min(64, T - i_t * BT)):
-        b_a_44 = -tl.load(A + (i_t * BT + i) * H * BT + o_i + 48)
+        b_a_44 = -tl.load(A + (t_off + i) * H * BT + o_i + 48)
         b_a_44 += tl.sum(b_a_44[:, None] * b_Ai_44, 0)
         b_Ai_44 = tl.where((o_i == i - 48)[:, None], b_a_44, b_Ai_44)
     b_Ai_11 += m_I
@@ -120,22 +123,22 @@ def merge_16x16_to_64x64_inverse_kernel(
     b_Ai_44 += m_I
 
     p_A_21 = tl.make_block_ptr(
-        A, (T, BT), (H * BT, 1), (i_t * BT + 16, 0), (16, 16), (1, 0)
+        A, (T, BT), (H * BT, 1), (t_off + 16, 0), (16, 16), (1, 0)
     )
     p_A_31 = tl.make_block_ptr(
-        A, (T, BT), (H * BT, 1), (i_t * BT + 32, 0), (16, 16), (1, 0)
+        A, (T, BT), (H * BT, 1), (t_off + 32, 0), (16, 16), (1, 0)
     )
     p_A_32 = tl.make_block_ptr(
-        A, (T, BT), (H * BT, 1), (i_t * BT + 32, 16), (16, 16), (1, 0)
+        A, (T, BT), (H * BT, 1), (t_off + 32, 16), (16, 16), (1, 0)
     )
     p_A_41 = tl.make_block_ptr(
-        A, (T, BT), (H * BT, 1), (i_t * BT + 48, 0), (16, 16), (1, 0)
+        A, (T, BT), (H * BT, 1), (t_off + 48, 0), (16, 16), (1, 0)
     )
     p_A_42 = tl.make_block_ptr(
-        A, (T, BT), (H * BT, 1), (i_t * BT + 48, 16), (16, 16), (1, 0)
+        A, (T, BT), (H * BT, 1), (t_off + 48, 16), (16, 16), (1, 0)
     )
     p_A_43 = tl.make_block_ptr(
-        A, (T, BT), (H * BT, 1), (i_t * BT + 48, 32), (16, 16), (1, 0)
+        A, (T, BT), (H * BT, 1), (t_off + 48, 32), (16, 16), (1, 0)
     )
     b_A_21 = tl.load(p_A_21, boundary_check=(0, 1)).to(tl.float32)
     b_A_31 = tl.load(p_A_31, boundary_check=(0, 1)).to(tl.float32)
@@ -181,34 +184,34 @@ def merge_16x16_to_64x64_inverse_kernel(
     )
 
     p_Ai_11 = tl.make_block_ptr(
-        Ai, (T, BT), (H * BT, 1), (i_t * BT, 0), (16, 16), (1, 0)
+        Ai, (T, BT), (H * BT, 1), (t_off, 0), (16, 16), (1, 0)
     )
     p_Ai_22 = tl.make_block_ptr(
-        Ai, (T, BT), (H * BT, 1), (i_t * BT + 16, 16), (16, 16), (1, 0)
+        Ai, (T, BT), (H * BT, 1), (t_off + 16, 16), (16, 16), (1, 0)
     )
     p_Ai_33 = tl.make_block_ptr(
-        Ai, (T, BT), (H * BT, 1), (i_t * BT + 32, 32), (16, 16), (1, 0)
+        Ai, (T, BT), (H * BT, 1), (t_off + 32, 32), (16, 16), (1, 0)
     )
     p_Ai_44 = tl.make_block_ptr(
-        Ai, (T, BT), (H * BT, 1), (i_t * BT + 48, 48), (16, 16), (1, 0)
+        Ai, (T, BT), (H * BT, 1), (t_off + 48, 48), (16, 16), (1, 0)
     )
     p_Ai_21 = tl.make_block_ptr(
-        Ai, (T, BT), (H * BT, 1), (i_t * BT + 16, 0), (16, 16), (1, 0)
+        Ai, (T, BT), (H * BT, 1), (t_off + 16, 0), (16, 16), (1, 0)
     )
     p_Ai_31 = tl.make_block_ptr(
-        Ai, (T, BT), (H * BT, 1), (i_t * BT + 32, 0), (16, 16), (1, 0)
+        Ai, (T, BT), (H * BT, 1), (t_off + 32, 0), (16, 16), (1, 0)
     )
     p_Ai_32 = tl.make_block_ptr(
-        Ai, (T, BT), (H * BT, 1), (i_t * BT + 32, 16), (16, 16), (1, 0)
+        Ai, (T, BT), (H * BT, 1), (t_off + 32, 16), (16, 16), (1, 0)
     )
     p_Ai_41 = tl.make_block_ptr(
-        Ai, (T, BT), (H * BT, 1), (i_t * BT + 48, 0), (16, 16), (1, 0)
+        Ai, (T, BT), (H * BT, 1), (t_off + 48, 0), (16, 16), (1, 0)
     )
     p_Ai_42 = tl.make_block_ptr(
-        Ai, (T, BT), (H * BT, 1), (i_t * BT + 48, 16), (16, 16), (1, 0)
+        Ai, (T, BT), (H * BT, 1), (t_off + 48, 16), (16, 16), (1, 0)
     )
     p_Ai_43 = tl.make_block_ptr(
-        Ai, (T, BT), (H * BT, 1), (i_t * BT + 48, 32), (16, 16), (1, 0)
+        Ai, (T, BT), (H * BT, 1), (t_off + 48, 32), (16, 16), (1, 0)
     )
     tl.store(
         p_Ai_11,
@@ -275,24 +278,27 @@ def _sm100_solve_tril_16_parallel_kernel(
 ):
     """4x-parallel single-warp 16x16 diagonal block unit-lower-triangular inverse."""
     i_blk = tl.program_id(0).to(tl.int64)
-    i_bh = tl.program_id(1).to(tl.int64)
-    i_c = i_blk // 4
+    i_h = tl.program_id(1).to(tl.int64)
+    i_tb = i_blk // 4
     sub = i_blk % 4
-    i_b, i_h = i_bh // H, i_bh % H
     if IS_VARLEN:
-        i_n = tl.load(chunk_indices + i_c * 2).to(tl.int32)
-        i_t = tl.load(chunk_indices + i_c * 2 + 1).to(tl.int32)
+        i_n = tl.load(chunk_indices + i_tb * 2).to(tl.int64)
+        i_t = tl.load(chunk_indices + i_tb * 2 + 1).to(tl.int32)
         bos = tl.load(cu_seqlens + i_n).to(tl.int64)
         eos = tl.load(cu_seqlens + i_n + 1).to(tl.int64)
         T = (eos - bos).to(tl.int32)
     else:
-        i_t = i_c.to(tl.int32)
-        bos = i_b * T
+        T_i64 = T + tl.zeros((), dtype=tl.int64)
+        nt_b = tl.cdiv(T_i64, BT)
+        i_b = i_tb // nt_b
+        i_t = (i_tb % nt_b).to(tl.int32)
+        bos = i_b * T_i64
 
     r0 = i_t * BT + sub.to(tl.int32) * 16
     if r0 >= T:
         return
 
+    r0_i64 = i_t.to(tl.int64) * BT + sub * 16
     c0 = sub.to(tl.int32) * 16
     o_i = tl.arange(0, 16)
     m_A = o_i[:, None] > o_i[None, :]
@@ -301,17 +307,17 @@ def _sm100_solve_tril_16_parallel_kernel(
     A = A_ptr + (bos * H + i_h) * BT
     Ai16 = Ai16_ptr + (bos * H + i_h) * 16
 
-    p_A = tl.make_block_ptr(A, (T, BT), (H * BT, 1), (r0, c0), (16, 16), (1, 0))
+    p_A = tl.make_block_ptr(A, (T, BT), (H * BT, 1), (r0_i64, c0), (16, 16), (1, 0))
     b_Ai = -tl.where(m_A, tl.load(p_A, boundary_check=(0, 1)).to(tl.float32), 0.0)
 
     n_valid = tl.minimum(16, T - r0)
     for i in range(2, n_valid):
-        b_a = -tl.load(A + (r0 + i).to(tl.int64) * H * BT + c0 + o_i)
+        b_a = -tl.load(A + (r0_i64 + i) * H * BT + c0 + o_i)
         b_a += tl.sum(b_a[:, None] * b_Ai, 0)
         b_Ai = tl.where((o_i == i)[:, None], b_a, b_Ai)
     b_Ai += m_I
 
-    p_Ai = tl.make_block_ptr(Ai16, (T, 16), (H * 16, 1), (r0, 0), (16, 16), (1, 0))
+    p_Ai = tl.make_block_ptr(Ai16, (T, 16), (H * 16, 1), (r0_i64, 0), (16, 16), (1, 0))
     tl.store(p_Ai, b_Ai, boundary_check=(0, 1))
 
 
@@ -329,18 +335,20 @@ def _sm100_merge_64_from_ai16_ieee_kernel(
     DOT_PRECISION: tl.constexpr,
 ):
     """High-occupancy 16x16 -> 64x64 Schur merge writing upper zero tiles directly."""
-    i_t_in = tl.program_id(0).to(tl.int64)
-    i_bh = tl.program_id(1).to(tl.int64)
-    i_b, i_h = i_bh // H, i_bh % H
+    i_tb = tl.program_id(0).to(tl.int64)
+    i_h = tl.program_id(1).to(tl.int64)
     if IS_VARLEN:
-        i_n = tl.load(chunk_indices + i_t_in * 2).to(tl.int32)
-        i_t = tl.load(chunk_indices + i_t_in * 2 + 1).to(tl.int32)
+        i_n = tl.load(chunk_indices + i_tb * 2).to(tl.int64)
+        i_t = tl.load(chunk_indices + i_tb * 2 + 1).to(tl.int64)
         bos = tl.load(cu_seqlens + i_n).to(tl.int64)
         eos = tl.load(cu_seqlens + i_n + 1).to(tl.int64)
         T = (eos - bos).to(tl.int32)
     else:
-        i_t = i_t_in.to(tl.int32)
-        bos = i_b * T
+        T_i64 = T + tl.zeros((), dtype=tl.int64)
+        nt_b = tl.cdiv(T_i64, BT)
+        i_b = i_tb // nt_b
+        i_t = i_tb % nt_b
+        bos = i_b * T_i64
 
     A = A_ptr + (bos * H + i_h) * BT
     Ai16 = Ai16_ptr + (bos * H + i_h) * 16
@@ -516,6 +524,10 @@ def solve_tril(
     output_dtype = A.dtype if output_dtype is None else output_dtype
 
     B, T, H, BT = A.shape
+    if cu_seqlens is not None and B != 1:
+        raise ValueError(
+            f"solve_tril requires batch size 1 when cu_seqlens is provided, got {B}"
+        )
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
     NT = len(chunk_indices) if cu_seqlens is not None else triton.cdiv(T, BT)
@@ -525,7 +537,7 @@ def solve_tril(
         if NT > 0:
             is_varlen = cu_seqlens is not None
             Ai16 = torch.empty((B, T, H, 16), dtype=torch.float32, device=A.device)
-            _sm100_solve_tril_16_parallel_kernel[(NT * 4, B * H)](
+            _sm100_solve_tril_16_parallel_kernel[(NT * B * 4, H)](
                 A_ptr=A,
                 Ai16_ptr=Ai16,
                 cu_seqlens=cu_seqlens,
@@ -537,7 +549,7 @@ def solve_tril(
                 num_warps=1,
                 num_stages=2,
             )
-            _sm100_merge_64_from_ai16_ieee_kernel[(NT, B * H)](
+            _sm100_merge_64_from_ai16_ieee_kernel[(NT * B, H)](
                 A_ptr=A,
                 Ai16_ptr=Ai16,
                 Ai_ptr=Ai,
@@ -555,7 +567,7 @@ def solve_tril(
         return Ai
 
     Ai = torch.zeros_like(A, dtype=output_dtype)
-    merge_16x16_to_64x64_inverse_kernel[NT, B * H](
+    merge_16x16_to_64x64_inverse_kernel[(NT * B, H)](
         A=A,
         Ai=Ai,
         cu_seqlens=cu_seqlens,

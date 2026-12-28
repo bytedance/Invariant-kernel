@@ -732,34 +732,61 @@ def test_rms_norm_cute_bwd_pdl_wait_before_global_loads_and_contiguity() -> None
 
 
 def test_score_centering_cpu_hotpath_and_rpc_strip_guards() -> None:
-    """Score Centering keeps _CompactTopKLogprobs, detokenize=False (when not stop), and RPC payload stripping."""
+    """Score Centering keeps _CompactTopKLogprobs, detokenize_sample_logprobs=False, topk_log_probs wiring, and RPC stripping."""
     _, _, tree = _parse_module("src/invariant_kernel/integrations/verl/score_centering.py")
 
     lp_patch = _find_function(tree, "_patch_vllm_logprobs_processor")
     assert any(_is_attr_call(n, "_CompactTopKLogprobs") for n in ast.walk(lp_patch))
     assert any(_is_attr_call(n, "append_from_logprobs_lists") for n in ast.walk(lp_patch))
-
-    srv_patch = _find_function(tree, "_patch_vllm_server_topk_capture")
-    detok_assigns = [
+    detok_lp_assigns = [
         node
-        for node in ast.walk(srv_patch)
+        for node in ast.walk(lp_patch)
         if isinstance(node, ast.Assign)
         and any(
-            isinstance(t, ast.Attribute) and t.attr == "detokenize" for t in node.targets
+            isinstance(t, ast.Attribute) and t.attr == "detokenize_sample_logprobs"
+            for t in node.targets
         )
         and isinstance(node.value, ast.Constant)
         and node.value.value is False
     ]
-    assert detok_assigns, "Expected sampling_params.detokenize = False in _patch_vllm_server_topk_capture"
-    # Confirm it is gated by a stop-string check so stop strings still detokenize cleanly.
-    stop_ifs = [
+    assert detok_lp_assigns, (
+        "Expected proc.detokenize_sample_logprobs = False for FlatLogprobs in _patch_vllm_logprobs_processor"
+    )
+
+    srv_patch = _find_function(tree, "_patch_vllm_server_topk_capture")
+    topk_subscripts = [
         node
         for node in ast.walk(srv_patch)
-        if isinstance(node, ast.If)
-        and any(isinstance(c, ast.Constant) and c.value == "stop" for c in ast.walk(node.test))
-        and any(n in detok_assigns for n in ast.walk(node))
+        if isinstance(node, ast.Assign)
+        and any(
+            isinstance(t, ast.Subscript)
+            and isinstance(t.slice, ast.Constant)
+            and t.slice.value == "topk_log_probs"
+            for t in node.targets
+        )
     ]
-    assert stop_ifs, "sampling_params.detokenize = False must be guarded by `not stop`"
+    assert topk_subscripts, "Expected sp['topk_log_probs'] = topk in _patch_vllm_server_topk_capture"
+    srv_pop_keys = {
+        n.args[0].value
+        for n in ast.walk(srv_patch)
+        if _is_attr_call(n, "pop") and n.args and isinstance(n.args[0], ast.Constant)
+    }
+    assert {"response_topk_ids", "response_topk_log_probs"}.issubset(srv_pop_keys), (
+        "_patch_vllm_server_topk_capture must pop response_topk_* to avoid AgentLoopOutput double-padding"
+    )
+
+    # Confirm upstream VeRL vLLMHttpServer.generate skips detokenize when no string stop/bad_words are set.
+    try:
+        import inspect
+        from verl.workers.rollout.vllm_rollout import vllm_async_server
+
+        gen_src = inspect.getsource(vllm_async_server.vLLMHttpServer.generate)
+    except Exception:
+        gen_src = ""
+    if gen_src:
+        assert '"detokenize", False' in gen_src or "'detokenize', False" in gen_src, (
+            "Upstream vLLMHttpServer.generate no longer defaults detokenize=False; re-guard in score_centering.py"
+        )
 
     rpc_patch = _find_function(tree, "_patch_agent_loop_compute_score")
     pop_keys = {

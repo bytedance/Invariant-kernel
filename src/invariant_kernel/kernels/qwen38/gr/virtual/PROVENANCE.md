@@ -16,7 +16,7 @@ The SM100 TMA/UMMA pipeline ancestry also references NVIDIA CUTLASS at revision
 whose BSD-3-Clause notice is retained as `LICENSE.nvidia`.
 
 At runtime, this subpackage executes against the repository's pinned toolchain
-(`CUTLASS DSL 4.7.1`, `QuACK 0.6.5` in `pyproject.toml` and
+(`CUTLASS DSL 4.8.0`, `QuACK 0.6.5` in `pyproject.toml` and
 `provenance/sources.toml`), compiling C-ABI kernels via the local-NVMe CuTe AOT
 cache (`load_or_compile_cute_aot`). No installed environment package is mutated
 on disk.

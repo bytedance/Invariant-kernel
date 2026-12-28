@@ -95,9 +95,8 @@ empty-slot writes, two launches: producer + merge), preserving `0-ULP` bitwise e
 across `Sm100Decode`, `decode.cu`, and `route="virtual"`.
 
 The CUDA binding compiles during planning using the declared nvcc toolchain.
-`CUDA_HOME` chooses the toolkit and `$XDG_CACHE_HOME/invariant_kernel/qwen35_fa4_phase`
-(or an explicit `build_dir` argument) chooses the local build cache. The diagnostic
-cache key includes source and flags; it is not a
+`CUDA_HOME` chooses the toolkit and `QWEN35_PHASE_BUILD_DIR` chooses a local
+build cache. The diagnostic cache key includes source and flags; it is not a
 package provenance verifier. Reuse only with the recorded toolkit and verify
 the binary hash before consuming evidence. No dependency installation is
 performed by this package. Upstream FA4 helper validation is inherited from

@@ -12,6 +12,7 @@ from dataclasses import dataclass
 
 import torch
 
+from ..common.arch import SUPPORTED_CUTE_DSL_VERSIONS
 from ..common.moe.sm100_swiglu import (
     _patch_quack_sm100,
     sm100_swiglu_moe_forward,
@@ -72,8 +73,11 @@ class Qwen35CuteRuntime:
 
 def qwen35_require_cute_api() -> None:
     import cutlass
-    if getattr(cutlass, "__version__", None) not in {"4.6.2", "4.7.1"}:
-        raise RuntimeError("Qwen3.5 canonical MoE requires CUTLASS DSL 4.6.2 or 4.7.1")
+    if getattr(cutlass, "__version__", None) not in SUPPORTED_CUTE_DSL_VERSIONS:
+        raise RuntimeError(
+            "Qwen3.5 canonical MoE requires CUTLASS DSL in "
+            f"{sorted(SUPPORTED_CUTE_DSL_VERSIONS)}"
+        )
 
 
 def qwen35_prepare_cute_runtime(device: torch.device, max_tokens: int) -> None:

@@ -40,14 +40,15 @@ def _gemma4_swa_paged_fused_canonical(
     table_width=-1,
     num_blocks=-1,
 ):
-    q_block = tl.program_id(0)
-    bkv = tl.program_id(1)
-    batch = (bkv // 8).to(tl.int64)
-    kv_head = (bkv % 8).to(tl.int64)
+    pid = tl.program_id(0).to(tl.int64)
+    kv_head = tl.program_id(1).to(tl.int64)
+    num_q_blocks = tl.maximum((max_query_len + BLOCK_Q - 1) // BLOCK_Q, 1).to(tl.int64)
+    batch = pid // num_q_blocks
+    q_block = (pid % num_q_blocks).to(tl.int32)
     eff_num_reqs = tl.where(
         num_reqs >= 0,
         num_reqs + tl.zeros((), dtype=tl.int64),
-        (tl.num_programs(1) // 8).to(tl.int64),
+        tl.num_programs(0).to(tl.int64) // num_q_blocks,
     )
     eff_table_width = tl.where(table_width >= 0, table_width, 0x7FFFFFFF)
     eff_num_blocks = tl.where(num_blocks >= 0, num_blocks, 0x7FFFFFFF)
@@ -224,7 +225,7 @@ def gemma4_swa_paged_fused_forward(
         slots = gemma4_swa_num_region_slots(max_query_len=max_query_len, max_seq_len=max_seq_len)
         resolved_num_blocks = int(key_cache.shape[0]) if num_blocks is None else int(num_blocks)
         with torch.cuda.device(query.device):
-            _gemma4_swa_paged_fused_canonical[(triton.cdiv(max_query_len, 16), num_requests * 8)](
+            _gemma4_swa_paged_fused_canonical[(num_requests * triton.cdiv(max_query_len, 16), 8)](
                 query, key_cache, value_cache, query_start_loc, seq_lens, block_table, output, lse,
                 *query.stride(), *key_cache.stride(), *value_cache.stride(), *block_table.stride(),
                 *output.stride(), *lse.stride(), max_query_len, NUM_REGION_SLOTS=slots,

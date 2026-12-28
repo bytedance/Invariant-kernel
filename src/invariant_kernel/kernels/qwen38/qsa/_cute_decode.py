@@ -225,7 +225,7 @@ class QsaDecodeSm100D256:
             sK_layout, sQ_layout, sV_layout, sP_layout,
             tx_k, tx_v,
         ).launch(
-            grid=(self.cluster_size, num_rows, self.num_kv_heads),
+            grid=(num_rows * Int32(self.cluster_size), self.num_kv_heads, 1),
             block=(288, 1, 1),
             cluster=(self.cluster_size, 1, 1) if self.use_cluster else (1, 1, 1),
             smem=SharedStorage.size_in_bytes(),
@@ -414,10 +414,19 @@ class QsaDecodeSm100D256:
         tx_k: cutlass.Constexpr[int],
         tx_v: cutlass.Constexpr[int],
     ):
-        bx, row, kv_head = cute.arch.block_idx()
+        bx, kv_head, _ = cute.arch.block_idx()
+        if cutlass.const_expr(self.cluster_size == 1):
+            row = bx
+            rank = Int32(0)
+        else:
+            row = bx // Int32(self.cluster_size)
+            rank = (
+                cute.arch.block_idx_in_cluster()
+                if cutlass.const_expr(self.use_cluster)
+                else (bx % Int32(self.cluster_size))
+            )
         row64 = Int64(row)
         head_base = kv_head * Int32(self.group_size)
-        rank = cute.arch.block_idx_in_cluster() if cutlass.const_expr(self.use_cluster) else bx
         tidx, _, _ = cute.arch.thread_idx()
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
 

@@ -218,27 +218,12 @@ def test_specific_module_sentinel_and_paged_table_contracts() -> None:
 def test_representative_guarded_kernels_compile_sm100_ptx_zero_spill_and_debug_assert() -> None:
     """Compile representative guarded kernels to SM100 PTX under debug=False and debug=True on CPU."""
     from invariant_kernel.kernels.common.logprob import sm100_selected
-    from invariant_kernel.kernels.common.moe import gather_combine
     from invariant_kernel.kernels.gemma4.head import selected as g4_sel
     from invariant_kernel.kernels.gemma4.swa import paged_fused
     from invariant_kernel.kernels.glm5 import indexer, router_rope
 
     target = GPUTarget("cuda", 100, 32)
     compile_cases = (
-        (
-            "gather_combine._gather_combine_k8_1d",
-            gather_combine._gather_combine_k8_1d,
-            {
-                "Sorted": "*bf16",
-                "Inverse": "*i32",
-                "Output": "*bf16",
-                "num_sorted_rows": "i32",
-            },
-            {
-                "H": 512,
-                "BLOCK_H": 512,
-            },
-        ),
         (
             "router_rope._glm5_noaux_tc_routing_bwd_kernel",
             router_rope._glm5_noaux_tc_routing_bwd_kernel,
@@ -344,7 +329,7 @@ def test_representative_guarded_kernels_compile_sm100_ptx_zero_spill_and_debug_a
                 "num_rows": "i32",
                 "vocab_size": "i32",
             },
-            {"BLOCK_R": 128, "NUM_TILES": 243},
+            {"BLOCK_R": 128, "NUM_TILES": 243, "SOFTCAP": 0.0},
         ),
         (
             "g4_sel._lsm_fold_and_write",
@@ -379,7 +364,7 @@ def _require_cuda() -> torch.device:
 @pytest.mark.gpu
 @pytest.mark.kernel
 def test_moe_combine_and_gather_bounds_0ulp_and_sentinels_gpu() -> None:
-    """0-ULP valid parity and safe masked sentinel handling (-1, -100, N) on MoE gather/combine kernels."""
+    """0-ULP valid parity and safe masked sentinel handling (-1, -100, N) on MoE gather kernels."""
     from invariant_kernel.kernels.common.arch import is_sm100
     from invariant_kernel.kernels.common.moe import (
         gather_combine,
@@ -390,7 +375,7 @@ def test_moe_combine_and_gather_bounds_0ulp_and_sentinels_gpu() -> None:
     dev = _require_cuda()
     gen = torch.Generator(device=dev).manual_seed(202612)
 
-    # gather_combine (K=1, K=4, K=8, K=10) + _gather_droute_kernel + _route_vjp_indexed_kernel + gemma4 _route_vjp_kernel.
+    # 1. gather_combine (K=1, K=4, K=8, K=10) + _gather_droute_kernel + _route_vjp_indexed_kernel + gemma4 _route_vjp_kernel.
     for k_test, h_test in ((1, 128), (4, 256), (8, 512), (10, 512)):
         r_test = 4 * k_test
         s_buf = torch.randn((r_test, h_test), device=dev, dtype=torch.bfloat16, generator=gen)
@@ -526,7 +511,7 @@ def test_router_swa_indexer_and_selected_logprob_bounds_gpu() -> None:
     bt_valid = torch.tensor([[0, 1], [2, 3]], device=dev, dtype=torch.int32)
     out_swa_ok = torch.empty_like(q)
     lse_swa_ok = torch.empty((total_q, 16), device=dev, dtype=torch.float32)
-    paged_fused._gemma4_swa_paged_fused_canonical[(1, num_reqs * 8)](
+    paged_fused._gemma4_swa_paged_fused_canonical[(num_reqs, 8)](
         q, k_cache, v_cache, qstart, seqlens, bt_valid, out_swa_ok, lse_swa_ok,
         *q.stride(), *k_cache.stride(), *v_cache.stride(), *bt_valid.stride(),
         *out_swa_ok.stride(), *lse_swa_ok.stride(), q_len, NUM_REGION_SLOTS=2,
@@ -536,7 +521,7 @@ def test_router_swa_indexer_and_selected_logprob_bounds_gpu() -> None:
     bt_oob = torch.tensor([[0, num_blocks], [2, 3]], device=dev, dtype=torch.int32)
     out_swa_oob = torch.empty_like(q)
     lse_swa_oob = torch.empty_like(lse_swa_ok)
-    paged_fused._gemma4_swa_paged_fused_canonical[(1, num_reqs * 8)](
+    paged_fused._gemma4_swa_paged_fused_canonical[(num_reqs, 8)](
         q, k_cache, v_cache, qstart, seqlens, bt_oob, out_swa_oob, lse_swa_oob,
         *q.stride(), *k_cache.stride(), *v_cache.stride(), *bt_oob.stride(),
         *out_swa_oob.stride(), *lse_swa_oob.stride(), q_len, NUM_REGION_SLOTS=2,

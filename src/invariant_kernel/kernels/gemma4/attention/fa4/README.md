@@ -58,10 +58,9 @@ removing the four scratch-fill launches for D. Virtual P/F uses 1 launch when
 `dual_v=True` (`capacity < 65536`) or 2 launches (one per PV256 slice); warp D
 uses 3 (or 1–2 with `Sm100Decode`). No query padding to 128 in D.
 
-The CUDA binding compiles at plan time with the declared CUDA_HOME toolkit and
-caches under `$XDG_CACHE_HOME/invariant_kernel/gemma4_fa4_phase` (or an explicit
-`build_dir` argument). Cache keys contain source/flags, so immutable
-compiler/runtime/binary receipts remain necessary for evidence.
+The CUDA binding compiles at plan time with the declared CUDA_HOME toolkit;
+GEMMA4_PHASE_BUILD_DIR may select a local cache. Cache keys contain source/flags,
+so immutable compiler/runtime/binary receipts remain necessary for evidence.
 No dependency installation or environment migration is performed.
 
 For Q capacity 1 on SM100/B200 when eligible, `runtime.Attention` dispatches to

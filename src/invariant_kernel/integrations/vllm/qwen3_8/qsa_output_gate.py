@@ -23,10 +23,19 @@ _EXPECTED_NATIVE_OWNER_SHA256 = (
 _V32_NATIVE_OWNER_SHA256 = (
     "1eee006d61000de48aa783037dc2474202413310f9368fcd41c2713e1a41d95c"
 )
+_V35_NATIVE_OWNER_SHA256 = (
+    "41c8d6688ca619283819605631f050bfb0b482e1d50c2fcf0fac04b07a996902"
+)
+_V32_PLUS_NATIVE_OWNER_SHA256S = frozenset(
+    {
+        _V32_NATIVE_OWNER_SHA256,
+        _V35_NATIVE_OWNER_SHA256,
+    }
+)
 _EXPECTED_NATIVE_OWNER_SHA256S = frozenset(
     {
         _EXPECTED_NATIVE_OWNER_SHA256,
-        _V32_NATIVE_OWNER_SHA256,
+        *_V32_PLUS_NATIVE_OWNER_SHA256S,
     }
 )
 _NATIVE: Any | None = None
@@ -101,9 +110,9 @@ def install_qwen38_qsa_output_gate() -> None:
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
     if digest not in _EXPECTED_NATIVE_OWNER_SHA256S:
         raise RuntimeError(f"unsupported native Qwen3.8 QSA owner: {path}")
-    if digest == _V32_NATIVE_OWNER_SHA256:
-        # vLLM 0.32 passes output_gate directly into ops.qsa.qsa_sparse_paged_attention,
-        # where our v0.32 wrapper applies qwen38_qsa_apply_sigmoid_gate (0-ULP).
+    if digest in _V32_PLUS_NATIVE_OWNER_SHA256S:
+        # vLLM 0.32+ passes output_gate directly into ops.qsa.qsa_sparse_paged_attention,
+        # where our wrapper applies qwen38_qsa_apply_sigmoid_gate (0-ULP).
         if _INSTALLED_V32:
             if _NATIVE is not native:
                 raise RuntimeError("Qwen3.8 QSA output-gate binding changed after install")

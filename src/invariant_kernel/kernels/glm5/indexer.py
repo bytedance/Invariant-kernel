@@ -43,6 +43,7 @@ Memory & CUDA Graph guarantees:
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Any
 
@@ -52,6 +53,7 @@ import triton.language as tl
 
 from ..common.arch import is_sm100, sm_count
 from ..common.cute_aot_cache import load_or_compile_cute_aot
+from ..common.degradation import record_degradation
 from ._common import make_compiled_cache, triton_upper_bound_cu_seqlens
 
 try:
@@ -67,13 +69,18 @@ try:
     from ..common import cute_ptx_math as _ptx_math
     from ..common import cute_ptx_mem as _ptx_mem
     from ..common.cute_ptx_math import (
+        _bitcast_f32_to_i32,
         _fma_rn,
         _max_f32,
         _mul_rn,
         _shfl_up_s32,
         f32_to_ordered_u32 as _f32_to_ordered_u32,
     )
-    from ..common.cute_ptx_mem import ld_global_v4_f32
+    from ..common.cute_ptx_mem import (
+        ld_global_v4_f32,
+        ld_shared_v4_u32,
+        st_global_v4_u32,
+    )
 
     _HAS_SM100_CUTE = True
     _AOT_SOURCES: tuple[Path, ...] = (
@@ -89,8 +96,15 @@ except Exception:  # pragma: no cover - CPU / non-CuTe environments
 GLM5_INDEXER_HEADS: int = 32
 GLM5_INDEXER_HEAD_DIM: int = 128
 GLM5_INDEXER_DEFAULT_TOPK: int = 2048
-# 80 MiB FP32 L2-resident slab cap (fits inside B200's 126 MiB L2 and fills >=148 SMs at 16K!)
-_SCORE_SLAB_MAX_ELEMS: int = 20 * 1024 * 1024
+# Lossless uint16 storage for in-doc top-k indices when max_doc_len < 65535:
+# valid in-doc indices occupy [0..65533] (< 65535) and -1 maps uniquely to 0xFFFF.
+# Sequences with max_doc_len >= 65535 stay in int32 with zero collision risk.
+GLM5_INDEXER_UINT16_SENTINEL: int = 0xFFFF
+GLM5_INDEXER_UINT16_MAX_SEQ_LEN: int = 65535
+# 208 MiB FP32 transient slab cap: fills a full 148-SM BQ=8 wave (1,184 rows, num_k_splits=1)
+# at 32K context while keeping 32K+1 peak memory delta < 470 MiB (< 512 MiB contract) and
+# cutting 65536-token packed launches by ~4x-5x.
+_SCORE_SLAB_MAX_ELEMS: int = 52 * 1024 * 1024
 _CUTE_COMPILE_OPTS: str = "--opt-level 3 --enable-tvm-ffi"
 
 _CACHE_LOCK, _COMPILED_CACHE = make_compiled_cache()
@@ -101,7 +115,7 @@ _CACHE_LOCK, _COMPILED_CACHE = make_compiled_cache()
 # ---------------------------------------------------------------------------
 
 
-@triton.jit(do_not_specialize=["total_tokens", "block_size"])
+@triton.jit(do_not_specialize=["total_tokens", "block_size", "num_blocks"])
 def _glm5_write_k_cache_kernel(
     k_ptr,
     k_cache_ptr,
@@ -327,6 +341,40 @@ def _fill_short_topk_kernel(
         in_k = cols < top_k
         vals = tl.where(cols < nv, cols, -1).to(tl.int32)
         tl.store(base_ptr + cols.to(tl.int64), vals, mask=in_k)
+
+
+@triton.jit(do_not_specialize=["numel"])
+def _pack_topk_int32_to_uint16_kernel(
+    src_ptr,
+    dst_ptr,
+    numel,
+    BLOCK: tl.constexpr,
+) -> None:
+    """Pack contiguous int32 in-doc top-k indices (-1 -> 0xFFFF) into uint16."""
+    pid = tl.program_id(0).to(tl.int64)
+    n_i64 = numel + tl.zeros((), dtype=tl.int64)
+    offs = pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+    mask = offs < n_i64
+    vals = tl.load(src_ptr + offs, mask=mask, other=-1)
+    packed = tl.where(vals < 0, 65535, vals).to(tl.uint16)
+    tl.store(dst_ptr + offs, packed, mask=mask)
+
+
+@triton.jit(do_not_specialize=["numel"])
+def _unpack_topk_uint16_to_int32_kernel(
+    src_ptr,
+    dst_ptr,
+    numel,
+    BLOCK: tl.constexpr,
+) -> None:
+    """Unpack contiguous uint16 in-doc top-k indices (0xFFFF -> -1) into int32."""
+    pid = tl.program_id(0).to(tl.int64)
+    n_i64 = numel + tl.zeros((), dtype=tl.int64)
+    offs = pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+    mask = offs < n_i64
+    vals = tl.load(src_ptr + offs, mask=mask, other=0).to(tl.int32)
+    unpacked = tl.where(vals == 65535, -1, vals).to(tl.int32)
+    tl.store(dst_ptr + offs, unpacked, mask=mask)
 
 
 # ---------------------------------------------------------------------------
@@ -622,6 +670,7 @@ if _HAS_SM100_CUTE:
             skip_short: Int32,
             sm_scale: Float32,
             grid_x: Int32,
+            num_k_splits: Int32,
             stream,
         ):
             tiled_mma = sm100_utils.make_trivial_tiled_mma(
@@ -684,6 +733,7 @@ if _HAS_SM100_CUTE:
                 skip_short,
                 sm_scale,
                 grid_x,
+                num_k_splits,
                 cv,
                 a_smem,
                 b_smem,
@@ -691,7 +741,7 @@ if _HAS_SM100_CUTE:
                 tx_q_bytes,
                 num_tmem_cols,
             ).launch(
-                grid=(grid_x, 1, 1),
+                grid=(grid_x, num_k_splits, 1),
                 block=(self.threads_per_cta, 1, 1),
                 stream=stream,
                 min_blocks_per_mp=1,
@@ -715,6 +765,7 @@ if _HAS_SM100_CUTE:
             skip_short: Int32,
             sm_scale: Float32,
             grid_x: Int32,
+            num_k_splits: Int32,
             cv,
             a_smem,
             b_smem,
@@ -722,7 +773,7 @@ if _HAS_SM100_CUTE:
             tx_q_bytes: cutlass.Constexpr[int],
             num_tmem_cols: cutlass.Constexpr[int],
         ):
-            bidx, _, _ = cute.arch.block_idx()
+            bidx, k_split, _ = cute.arch.block_idx()
             tidx, _, _ = cute.arch.thread_idx()
             warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
             if warp_idx == self.tma_warp_id:
@@ -870,34 +921,40 @@ if _HAS_SM100_CUTE:
                         if Int32(p) < num_passes:
                             dk = doc_starts[p]
                             max_nv = doc_max_nv[p]
-                            n_ktiles = (max_nv + Int32(self.tm - 1)) // Int32(self.tm)
-                            mK_shifted = cute.domain_offset((dk, Int32(0)), mK)
-                            gK = cute.local_tile(
-                                mK_shifted,
-                                cute.select(self.mma_tiler, [0, 2]),
-                                (None, Int32(0)),
-                            )
-                            copy_K = copy_utils.tma_get_block_copy_fn(
-                                tma_k,
-                                src_tensor=thr_mma.partition_A(gK),
-                                dst_tensor=sK,
-                            )
-                            peek_e = (
-                                k_pipe.producer_try_acquire(k_prod)
-                                if Int32(0) < n_ktiles
-                                else Boolean(True)
-                            )
-                            for kt in cutlass.range(n_ktiles, unroll=1):
-                                k_pipe.producer_acquire(k_prod, peek_e)
-                                k_mbar = k_pipe.producer_get_barrier(k_prod)
-                                copy_K(kt, k_prod.index, tma_bar_ptr=k_mbar)
-                                k_pipe.producer_commit(k_prod)
-                                k_prod.advance()
-                                peek_e = (
-                                    k_pipe.producer_try_acquire(k_prod)
-                                    if kt + Int32(1) < n_ktiles
-                                    else Boolean(True)
+                            total_ktiles = (max_nv + Int32(self.tm - 1)) // Int32(self.tm)
+                            tiles_per_split = (
+                                total_ktiles + num_k_splits - Int32(1)
+                            ) // num_k_splits
+                            kt_start = k_split * tiles_per_split
+                            kt_end = kt_start + tiles_per_split
+                            if kt_end > total_ktiles:
+                                kt_end = total_ktiles
+                            n_my = kt_end - kt_start if kt_start < kt_end else Int32(0)
+                            if n_my > Int32(0):
+                                mK_shifted = cute.domain_offset((dk, Int32(0)), mK)
+                                gK = cute.local_tile(
+                                    mK_shifted,
+                                    cute.select(self.mma_tiler, [0, 2]),
+                                    (None, Int32(0)),
                                 )
+                                copy_K = copy_utils.tma_get_block_copy_fn(
+                                    tma_k,
+                                    src_tensor=thr_mma.partition_A(gK),
+                                    dst_tensor=sK,
+                                )
+                                peek_e = k_pipe.producer_try_acquire(k_prod)
+                                for lt in cutlass.range(n_my, unroll=1):
+                                    kt = kt_start + lt
+                                    k_pipe.producer_acquire(k_prod, peek_e)
+                                    k_mbar = k_pipe.producer_get_barrier(k_prod)
+                                    copy_K(kt, k_prod.index, tma_bar_ptr=k_mbar)
+                                    k_pipe.producer_commit(k_prod)
+                                    k_prod.advance()
+                                    peek_e = (
+                                        k_pipe.producer_try_acquire(k_prod)
+                                        if lt + Int32(1) < n_my
+                                        else Boolean(True)
+                                    )
 
                 if warp_idx != self.tma_warp_id:
                     tmem.wait_for_alloc()
@@ -925,35 +982,40 @@ if _HAS_SM100_CUTE:
                     for p in cutlass.range_constexpr(self.block_q):
                         if Int32(p) < num_passes:
                             max_nv = doc_max_nv[p]
-                            n_ktiles = (max_nv + Int32(self.tm - 1)) // Int32(self.tm)
-                            peek_f = (
-                                k_pipe.consumer_try_wait(k_cons)
-                                if Int32(0) < n_ktiles
-                                else Boolean(True)
-                            )
-                            for kt in cutlass.range(n_ktiles, unroll=1):
-                                k_pipe.consumer_wait(k_cons, peek_f)
-                                acc_pipe.producer_acquire(acc_prod)
-                                k_st = k_cons.index
-                                acc_cur = tCtAcc_base[None, None, None, acc_prod.index]
-                                for kb in cutlass.range_constexpr(nkb):
-                                    tiled_mma.set(tcgen05.Field.ACCUMULATE, kb > 0)
-                                    cute.gemm(
-                                        tiled_mma,
-                                        acc_cur,
-                                        tCrK[None, None, kb, k_st],
-                                        tCrQ[None, None, kb, 0],
-                                        acc_cur,
+                            total_ktiles = (max_nv + Int32(self.tm - 1)) // Int32(self.tm)
+                            tiles_per_split = (
+                                total_ktiles + num_k_splits - Int32(1)
+                            ) // num_k_splits
+                            kt_start = k_split * tiles_per_split
+                            kt_end = kt_start + tiles_per_split
+                            if kt_end > total_ktiles:
+                                kt_end = total_ktiles
+                            n_my = kt_end - kt_start if kt_start < kt_end else Int32(0)
+                            if n_my > Int32(0):
+                                peek_f = k_pipe.consumer_try_wait(k_cons)
+                                for lt in cutlass.range(n_my, unroll=1):
+                                    k_pipe.consumer_wait(k_cons, peek_f)
+                                    acc_pipe.producer_acquire(acc_prod)
+                                    k_st = k_cons.index
+                                    acc_cur = tCtAcc_base[None, None, None, acc_prod.index]
+                                    for kb in cutlass.range_constexpr(nkb):
+                                        tiled_mma.set(tcgen05.Field.ACCUMULATE, kb > 0)
+                                        cute.gemm(
+                                            tiled_mma,
+                                            acc_cur,
+                                            tCrK[None, None, kb, k_st],
+                                            tCrQ[None, None, kb, 0],
+                                            acc_cur,
+                                        )
+                                    acc_pipe.producer_commit(acc_prod)
+                                    acc_prod.advance()
+                                    k_pipe.consumer_release(k_cons)
+                                    k_cons.advance()
+                                    peek_f = (
+                                        k_pipe.consumer_try_wait(k_cons)
+                                        if lt + Int32(1) < n_my
+                                        else Boolean(True)
                                     )
-                                acc_pipe.producer_commit(acc_prod)
-                                acc_prod.advance()
-                                k_pipe.consumer_release(k_cons)
-                                k_cons.advance()
-                                peek_f = (
-                                    k_pipe.consumer_try_wait(k_cons)
-                                    if kt + Int32(1) < n_ktiles
-                                    else Boolean(True)
-                                )
                     q_pipe.consumer_release(q_cons)
 
                 if warp_idx < self.epi_warps:
@@ -997,8 +1059,17 @@ if _HAS_SM100_CUTE:
                         if Int32(p) < num_passes:
                             dk = doc_starts[p]
                             max_nv = doc_max_nv[p]
-                            n_ktiles = (max_nv + Int32(self.tm - 1)) // Int32(self.tm)
-                            for kt in cutlass.range(n_ktiles, unroll=1):
+                            total_ktiles = (max_nv + Int32(self.tm - 1)) // Int32(self.tm)
+                            tiles_per_split = (
+                                total_ktiles + num_k_splits - Int32(1)
+                            ) // num_k_splits
+                            kt_start = k_split * tiles_per_split
+                            kt_end = kt_start + tiles_per_split
+                            if kt_end > total_ktiles:
+                                kt_end = total_ktiles
+                            n_my = kt_end - kt_start if kt_start < kt_end else Int32(0)
+                            for lt in cutlass.range(n_my, unroll=1):
+                                kt = kt_start + lt
                                 acc_pipe.consumer_wait(acc_cons)
                                 acc_st = acc_cons.index
                                 j = kt * Int32(self.tm) + ltid
@@ -1551,7 +1622,7 @@ if _HAS_SM100_CUTE:
             @cute.struct
             class SharedStorage:
                 hist: cute.struct.Align[cute.struct.MemRange[Int32, 2048], 128]
-                cand: cute.struct.Align[cute.struct.MemRange[Uint32, 2048], 128]
+                cand: cute.struct.Align[cute.struct.MemRange[Uint32, 4096], 128]
                 warp_sums: cute.struct.Align[cute.struct.MemRange[Int32, 64], 128]
                 state: cute.struct.Align[cute.struct.MemRange[Int32, 16], 128]
 
@@ -1582,7 +1653,8 @@ if _HAS_SM100_CUTE:
             smem = cutlass.utils.SmemAllocator()
             storage = smem.allocate(self.shared_storage)
             s_hist = storage.hist.get_tensor(cute.make_layout((2048,)))
-            s_cand = storage.cand.get_tensor(cute.make_layout((2048,)))
+            s_cand = storage.cand.get_tensor(cute.make_layout((4096,)))
+            s_cand_u32 = Uint32(storage.cand.data_ptr().toint())
             s_warp = storage.warp_sums.get_tensor(cute.make_layout((64,)))
             s_state = storage.state.get_tensor(cute.make_layout((16,)))
 
@@ -1704,11 +1776,11 @@ if _HAS_SM100_CUTE:
                     tie_needed = Int32(0)
                     done = Int32(1)
 
-                # ---- Pass 2: middle 11 bits + SMEM candidate capture if cnt1 <= 2048 ----
+                # ---- Pass 2: middle 11 bits + SMEM candidate capture if cnt1 <= 4096 ----
                 b2 = Int32(0)
                 rem2 = Int32(0)
                 cnt2 = Int32(0)
-                use_smem_cand = Int32(1) if cnt1 <= Int32(2048) else Int32(0)
+                use_smem_cand = Int32(1) if cnt1 <= Int32(4096) else Int32(0)
                 if done == Int32(0):
                     for k in cutlass.range_constexpr(self.hist_per_thr_2048):
                         s_hist[tidx + Int32(k * self.num_threads)] = Int32(0)
@@ -1909,6 +1981,13 @@ if _HAS_SM100_CUTE:
 
                 # ---- Pass 4: 1-Barrier v4-Vectorized Ping-Pong Ascending Stream Compaction ----
                 if tie_needed == Int32(0):
+                    # Bit-exact signed-int32 compare for non-negative FP32 thresholds (tau >= 0x80000000):
+                    # negative floats have raw bitcast_i32 < 0 <= tau_s32 (False); non-negative floats have
+                    # ordered_u32 == raw_i32 | 0x80000000 so raw_i32 > tau_s32 <=> ordered_u32 > tau for
+                    # all 2^32 IEEE-754 patterns (including -0.0, +0.0, subnormals, +-inf, NaNs).
+                    is_pos_tau = tau >= Uint32(0x80000000)
+                    tau_s32 = Int32(tau ^ Uint32(0x80000000))
+                    stage_smem = top_k <= Int32(4096)
                     out_seen = Int32(0)
                     vbase = Int32(0)
                     step_v4 = Int32(self.num_threads)
@@ -1922,10 +2001,16 @@ if _HAS_SM100_CUTE:
                         if vi < n_vec4:
                             addr = row_base_addr + Int64(vi) * Int64(16)
                             f0, f1, f2, f3 = ld_global_v4_f32(addr)
-                            gt0 = Int32(1) if _f32_to_ordered_u32(f0) > tau else Int32(0)
-                            gt1 = Int32(1) if _f32_to_ordered_u32(f1) > tau else Int32(0)
-                            gt2 = Int32(1) if _f32_to_ordered_u32(f2) > tau else Int32(0)
-                            gt3 = Int32(1) if _f32_to_ordered_u32(f3) > tau else Int32(0)
+                            if is_pos_tau:
+                                gt0 = Int32(1) if _bitcast_f32_to_i32(f0) > tau_s32 else Int32(0)
+                                gt1 = Int32(1) if _bitcast_f32_to_i32(f1) > tau_s32 else Int32(0)
+                                gt2 = Int32(1) if _bitcast_f32_to_i32(f2) > tau_s32 else Int32(0)
+                                gt3 = Int32(1) if _bitcast_f32_to_i32(f3) > tau_s32 else Int32(0)
+                            else:
+                                gt0 = Int32(1) if _f32_to_ordered_u32(f0) > tau else Int32(0)
+                                gt1 = Int32(1) if _f32_to_ordered_u32(f1) > tau else Int32(0)
+                                gt2 = Int32(1) if _f32_to_ordered_u32(f2) > tau else Int32(0)
+                                gt3 = Int32(1) if _f32_to_ordered_u32(f3) > tau else Int32(0)
                         my_gt = gt0 + gt1 + gt2 + gt3
                         w_scan = my_gt
                         for off in cutlass.range_constexpr(5):
@@ -1948,16 +2033,28 @@ if _HAS_SM100_CUTE:
                             pos = out_seen + warp_off + (w_scan - my_gt)
                             j0 = vi << Int32(2)
                             if gt0 != Int32(0):
-                                mOut[row_global, Int64(pos)] = j0
+                                if stage_smem:
+                                    s_cand[pos] = Uint32(j0)
+                                else:
+                                    mOut[row_global, Int64(pos)] = j0
                                 pos = pos + Int32(1)
                             if gt1 != Int32(0):
-                                mOut[row_global, Int64(pos)] = j0 + Int32(1)
+                                if stage_smem:
+                                    s_cand[pos] = Uint32(j0 + Int32(1))
+                                else:
+                                    mOut[row_global, Int64(pos)] = j0 + Int32(1)
                                 pos = pos + Int32(1)
                             if gt2 != Int32(0):
-                                mOut[row_global, Int64(pos)] = j0 + Int32(2)
+                                if stage_smem:
+                                    s_cand[pos] = Uint32(j0 + Int32(2))
+                                else:
+                                    mOut[row_global, Int64(pos)] = j0 + Int32(2)
                                 pos = pos + Int32(1)
                             if gt3 != Int32(0):
-                                mOut[row_global, Int64(pos)] = j0 + Int32(3)
+                                if stage_smem:
+                                    s_cand[pos] = Uint32(j0 + Int32(3))
+                                else:
+                                    mOut[row_global, Int64(pos)] = j0 + Int32(3)
                         out_seen = out_seen + block_tot
                         vbase = vbase + step_v4
                         pp = Int32(1) - pp
@@ -1990,10 +2087,34 @@ if _HAS_SM100_CUTE:
                                 warp_off = warp_off + wt
                             block_tot = block_tot + wt
                         if my_gt != Int32(0):
-                            mOut[row_global, Int64(out_seen + warp_off + (w_scan - my_gt))] = j
+                            pos = out_seen + warp_off + (w_scan - my_gt)
+                            if stage_smem:
+                                s_cand[pos] = Uint32(j)
+                            else:
+                                mOut[row_global, Int64(pos)] = j
                         out_seen = out_seen + block_tot
                         base = base + Int32(self.num_threads)
                         pp = Int32(1) - pp
+
+                    if stage_smem:
+                        cute.arch.sync_threads()
+                        out_row_addr = (mOut.iterator + row_global * Int64(top_k)).toint()
+                        if ((out_row_addr & Int64(15)) == Int64(0)) and ((top_k & Int32(3)) == Int32(0)):
+                            n_out_v4 = top_k >> Int32(2)
+                            oi = tidx
+                            while oi < n_out_v4:
+                                u0, u1, u2, u3 = ld_shared_v4_u32(
+                                    s_cand_u32 + Uint32(oi * Int32(16))
+                                )
+                                st_global_v4_u32(
+                                    out_row_addr + Int64(oi) * Int64(16), u0, u1, u2, u3
+                                )
+                                oi = oi + Int32(self.num_threads)
+                        else:
+                            oi = tidx
+                            while oi < top_k:
+                                mOut[row_global, Int64(oi)] = Int32(s_cand[oi])
+                                oi = oi + Int32(self.num_threads)
                 else:
                     # Exact identity: out_pos(j) = gt_before(j) + min(eq_before(j), tie_needed)
                     gt_seen = Int32(0)
@@ -2131,7 +2252,7 @@ if _HAS_SM100_CUTE:
 
 
 def _get_contig_score_sm100(block_q: int = 8) -> Any:
-    key = ("glm5_indexer_score_contig_sm100_v2", int(block_q))
+    key = ("glm5_indexer_score_contig_sm100_v3", int(block_q))
     cached = _COMPILED_CACHE.get(key)
     if cached is not None:
         return cached
@@ -2183,6 +2304,7 @@ def _get_contig_score_sm100(block_q: int = 8) -> Any:
                 Int32(0),
                 Float32(0.0),
                 Int32(0),
+                Int32(1),
                 stream,
                 options=_CUTE_COMPILE_OPTS,
             )
@@ -2290,7 +2412,7 @@ def _get_paged_score_sm100(mode: str) -> Any:
 
 
 def _get_radix_topk_sm100(num_threads: int = 256) -> Any:
-    key = ("glm5_indexer_radix_topk_sm100_v2", int(num_threads))
+    key = ("glm5_indexer_radix_topk_sm100_v4", int(num_threads))
     cached = _COMPILED_CACHE.get(key)
     if cached is not None:
         return cached
@@ -2361,15 +2483,14 @@ def _deterministic_topk_torch_fallback(
     cols = torch.arange(l_width, device=device, dtype=torch.int64)
     vis = cols[None, :] < nv_slab[:, None].to(torch.int64)
 
-    bits = scores_slab.view(torch.int32)
+    bits = scores_slab.contiguous().view(torch.int32)
     canon = torch.where((bits & 0x7FFFFFFF) == 0, torch.zeros_like(bits), bits)
-    is_neg = canon < 0
-    u32 = torch.where(is_neg, ~canon, canon ^ (-0x80000000))
-    # Map uint32 -> monotonic int64 in [0, 2^32 - 1]
-    u64 = u32.to(torch.int64) & 0xFFFFFFFF
+    s32_ordered = torch.where(canon < 0, (~canon) ^ (-0x80000000), canon)
     # Higher score -> larger key; tie-break smaller j -> larger key ((l_width - 1) - j)
-    key = (u64 << 32) | (int(l_width) - 1 - cols[None, :])
-    key = torch.where(vis, key, torch.full_like(key, -(1 << 62)))
+    key = (s32_ordered.to(torch.int64) << 32) | (
+        (int(l_width) - 1 - cols[None, :]) & 0xFFFFFFFF
+    )
+    key = torch.where(vis, key, torch.full_like(key, torch.iinfo(torch.int64).min))
 
     k_eff = min(top_k, l_width)
     _, idx = torch.topk(key, k_eff, dim=-1, largest=True, sorted=False)
@@ -2380,12 +2501,90 @@ def _deterministic_topk_torch_fallback(
     sorted_idx, _ = torch.sort(sort_key, dim=-1, descending=False)
     sorted_idx = torch.where(sorted_idx == 0x7FFFFFFF, torch.full_like(sorted_idx, -1), sorted_idx)
 
+    # Short rows (n_vis <= top_k) deterministically select [0..n_vis-1, -1..],
+    # immune to uninitialized scores_slab entries when skip_short=True (zero host sync).
+    k_iota = torch.arange(k_eff, device=device, dtype=torch.int32)[None, :]
+    short_rows = (nv_slab <= top_k)[:, None]
+    short_idx = torch.where(k_iota < nv_slab[:, None], k_iota, torch.full_like(k_iota, -1))
+    sorted_idx = torch.where(short_rows, short_idx, sorted_idx)
+
     out_slice = out[q_start : q_start + m_slab]
     if k_eff < top_k:
         out_slice[:, :k_eff].copy_(sorted_idx)
         out_slice[:, k_eff:].fill_(-1)
     else:
         out_slice.copy_(sorted_idx)
+
+
+def _plan_glm5_contig_slabs(
+    t_q: int,
+    max_doc_kv: int,
+    top_k: int,
+    *,
+    is_causal_prefix: bool,
+    use_sm100_align: bool,
+    n_sm: int,
+    max_slab_elems: int = _SCORE_SLAB_MAX_ELEMS,
+) -> tuple[int, list[tuple[int, int, int]], int]:
+    """Plan zero-sync contiguous/packed-varlen indexer slabs without doc-count cutoffs.
+
+    When ``is_causal_prefix`` is True (both single-doc causal and packed varlen with
+    ``cu_seqlens_q`` of *any* doc count when ``q_positions is None`` and ``cu_k == cu_q``),
+    every query ``q`` satisfies ``n_vis[q] <= min(max_doc_kv, q + 1)``:
+    - ``[0, min(t_q, top_k))`` is peeled in O(1) via ``_fill_short_topk_kernel``.
+    - ``[top_k, min(t_q, max_doc_kv))`` uses tight triangular strides ``align4(q + m)``.
+    - Remaining rows use ``align4(max_doc_kv)`` while per-CTA device kernels skip all
+      short rows (``n_vis <= top_k``) and bound K-tiles strictly to each CTA's ``doc_max_nv``.
+    """
+    short_peel_end = min(t_q, top_k) if is_causal_prefix else 0
+    active_slabs: list[tuple[int, int, int]] = []
+    max_buf_elems = 0
+    kv_cap = max(4, ((max_doc_kv + 3) // 4) * 4)
+    sm_wave = max(8, n_sm * 8)
+
+    q_cur = short_peel_end
+    while q_cur < t_q:
+        rem = t_q - q_cur
+        if is_causal_prefix and q_cur < max_doc_kv:
+            m_tri = int((-q_cur + math.isqrt(q_cur * q_cur + 4 * max_slab_elems)) // 2)
+            m_tri = max(1, min(rem, m_tri))
+            if q_cur + m_tri >= max_doc_kv:
+                m_max = max(1, min(rem, max_slab_elems // kv_cap))
+            else:
+                m_max = m_tri
+                while m_max > 1 and m_max * max(4, ((q_cur + m_max + 3) // 4) * 4) > max_slab_elems:
+                    m_max -= 1
+        else:
+            m_max = max(1, min(rem, max_slab_elems // kv_cap))
+
+        if m_max < rem:
+            if use_sm100_align and m_max >= sm_wave:
+                snapped = (m_max // sm_wave) * sm_wave
+                # Keep full SM-wave alignment when buffer utilization stays >= 85%; otherwise
+                # align to block_q=8 to avoid throwing away ~30% of slab capacity.
+                if snapped * 20 >= m_max * 17:
+                    m_cur = snapped
+                else:
+                    m_cur = (m_max // 8) * 8
+            else:
+                m_cur = (m_max // 8) * 8 if m_max >= 8 else m_max
+        else:
+            m_cur = rem
+
+        cur_max_kv = min(max_doc_kv, q_cur + m_cur) if is_causal_prefix else max_doc_kv
+        cur_kv_stride = max(4, ((cur_max_kv + 3) // 4) * 4)
+        while m_cur > 1 and m_cur * cur_kv_stride > max_slab_elems:
+            m_cur = max(1, max_slab_elems // cur_kv_stride)
+            cur_max_kv = min(max_doc_kv, q_cur + m_cur) if is_causal_prefix else max_doc_kv
+            cur_kv_stride = max(4, ((cur_max_kv + 3) // 4) * 4)
+
+        active_slabs.append((q_cur, m_cur, cur_kv_stride))
+        elems_cur = m_cur * cur_kv_stride
+        if elems_cur > max_buf_elems:
+            max_buf_elems = elems_cur
+        q_cur += m_cur
+
+    return short_peel_end, active_slabs, max_buf_elems
 
 
 def _run_radix_topk(
@@ -2585,10 +2784,17 @@ def _launch_contig_score_slab(
         and d_idx == GLM5_INDEXER_HEAD_DIM
     ):
         n_sm = max(1, sm_count(q_contig.device))
-        # Prefer BQ=8 once it fills at least 1 full SM wave; otherwise BQ=4 doubles CTA wave fill.
-        block_q = 8 if m_slab >= n_sm * 8 else 4
+        max_k_tiles = max(1, (int(scores_slab.shape[1]) + 127) // 128)
+        # Prefer BQ=8 (BN=256, 2 epilogue WGs, 2x K-reuse) whenever m_slab fills a wave
+        # directly OR via disjoint K-splits on long contexts (e.g., S=32K..131K slabs).
+        use_bq8 = m_slab >= n_sm * 8 or (m_slab >= 64 and max_k_tiles >= 16)
+        block_q = 8 if use_bq8 else 4
         fn = _get_contig_score_sm100(block_q=block_q)
         grid_x = (m_slab + block_q - 1) // block_q
+        if grid_x < n_sm and max_k_tiles >= 8:
+            num_k_splits = max(1, min(max_k_tiles // 4, n_sm // max(1, grid_x)))
+        else:
+            num_k_splits = 1
         fn(
             k_contig,
             q_contig.view(-1, GLM5_INDEXER_HEAD_DIM),
@@ -2602,6 +2808,7 @@ def _launch_contig_score_slab(
             1 if skip_short else 0,
             float(sm_scale),
             grid_x,
+            num_k_splits,
         )
     else:
         block_k = 128
@@ -2809,6 +3016,99 @@ def glm5_indexer_write_k_cache(
     return k_cache
 
 
+def glm5_can_pack_topk_uint16(max_doc_len: int | None) -> bool:
+    """Return True iff in-doc top-k indices fit losslessly in ``uint16`` (``0xFFFF == -1``).
+
+    In-doc key indices lie strictly in ``[0, max_doc_len - 1]`` with ``-1`` sentinels.
+    Restricting packing strictly to ``0 <= max_doc_len < 65535`` guarantees every
+    valid index is ``<= 65533`` and can never collide with the ``0xFFFF`` sentinel;
+    longer documents fall back to ``int32`` automatically.
+    """
+    if max_doc_len is None:
+        return False
+    return 0 <= int(max_doc_len) < GLM5_INDEXER_UINT16_MAX_SEQ_LEN
+
+
+def glm5_pack_topk_indices_uint16(
+    topk_indices: torch.Tensor,
+    *,
+    max_doc_len: int | None,
+) -> torch.Tensor:
+    """Pack in-doc ``int32`` top-k indices to lossless ``uint16`` when ``max_doc_len < 65535``.
+
+    Maps ``-1`` sentinels to ``0xFFFF`` (``65535``) and preserves every valid index
+    ``0 <= j < max_doc_len`` bit-for-bit. When ``max_doc_len is None`` or
+    ``max_doc_len >= 65535``, returns ``int32`` unchanged (zero silent truncation).
+    """
+    if topk_indices.dtype is torch.uint16:
+        return topk_indices
+    if topk_indices.dtype not in (torch.int32, torch.int64):
+        raise ValueError(
+            f"topk_indices must be int32, int64, or uint16, got {topk_indices.dtype}"
+        )
+    if not glm5_can_pack_topk_uint16(max_doc_len):
+        return (
+            topk_indices
+            if topk_indices.dtype is torch.int32
+            else topk_indices.to(torch.int32)
+        )
+    numel = int(topk_indices.numel())
+    if numel == 0:
+        return torch.empty(
+            topk_indices.shape, device=topk_indices.device, dtype=torch.uint16
+        )
+    src = (
+        topk_indices
+        if (topk_indices.dtype is torch.int32 and topk_indices.is_contiguous())
+        else topk_indices.to(torch.int32).contiguous()
+    )
+    if not src.is_cuda:
+        return torch.where(src < 0, GLM5_INDEXER_UINT16_SENTINEL, src).to(torch.uint16)
+    out = torch.empty(src.shape, device=src.device, dtype=torch.uint16)
+    block = 1024
+    with torch.cuda.device(src.device):
+        _pack_topk_int32_to_uint16_kernel[(triton.cdiv(numel, block),)](
+            src,
+            out,
+            numel,
+            BLOCK=block,
+            num_warps=4,
+        )
+    return out
+
+
+def glm5_unpack_topk_indices_int32(topk_indices: torch.Tensor) -> torch.Tensor:
+    """Unpack ``uint16`` top-k indices (``0xFFFF -> -1``) to ``int32`` (no-op for ``int32``)."""
+    if topk_indices.dtype is torch.int32:
+        return topk_indices
+    if topk_indices.dtype is torch.int64:
+        return topk_indices.to(torch.int32)
+    if topk_indices.dtype is not torch.uint16:
+        raise ValueError(
+            f"topk_indices must be int32, uint16, or int64, got {topk_indices.dtype}"
+        )
+    numel = int(topk_indices.numel())
+    if numel == 0:
+        return torch.empty(
+            topk_indices.shape, device=topk_indices.device, dtype=torch.int32
+        )
+    src = topk_indices if topk_indices.is_contiguous() else topk_indices.contiguous()
+    if not src.is_cuda:
+        vals = src.to(torch.int32)
+        return torch.where(vals == GLM5_INDEXER_UINT16_SENTINEL, -1, vals)
+    out = torch.empty(src.shape, device=src.device, dtype=torch.int32)
+    block = 1024
+    with torch.cuda.device(src.device):
+        _unpack_topk_uint16_to_int32_kernel[(triton.cdiv(numel, block),)](
+            src,
+            out,
+            numel,
+            BLOCK=block,
+            num_warps=4,
+        )
+    return out
+
+
 def glm5_indexer_scores_and_topk_contiguous(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -2821,6 +3121,7 @@ def glm5_indexer_scores_and_topk_contiguous(
     return_scores: bool = False,
     *,
     max_seqlen_k: int | None = None,
+    pack_uint16: bool = False,
 ) -> tuple[torch.Tensor | None, torch.Tensor]:
     """Compute 0-ULP GLM-5 indexer scores (optional) and canonical ascending Top-K indices.
 
@@ -2836,12 +3137,21 @@ def glm5_indexer_scores_and_topk_contiguous(
         q_positions: Optional 1D ``[T_q]`` in-doc query positions (0-based).
         return_scores: If ``True``, return ``(scores, topk_indices)`` where ``scores`` is
             FP32 ``[T_q, max_doc_kv_len]`` with ``-inf`` at invisible keys. If ``False``
-            (default), return ``(None, topk_indices)`` using ``<= 80 MiB`` slabbed workspace
-            and zero host synchronizations.
+            (default), return ``(None, topk_indices)`` using a bounded slabbed workspace;
+            achieves zero host synchronizations when ``max_seqlen_k`` is supplied, on
+            single-document inputs, or under CUDA Graph capture. When ``max_seqlen_k`` is
+            ``None`` with multiple packed documents outside CUDA Graph capture, falls back
+            to a blocking ``max().item()`` host sync (emitting ``glm5_max_seqlen_k_missing_sync``
+            degradation telemetry) to bound the slab width.
+        max_seqlen_k: Optional known maximum per-document KV length. Production packed
+            callers should supply this to guarantee zero host synchronizations.
+        pack_uint16: If ``True`` and ``max_doc_kv < 65535``, pack ``topk_indices`` to
+            lossless ``torch.uint16`` (``0xFFFF == -1``); otherwise keep ``torch.int32``.
 
     Returns:
         ``(scores_or_none, topk_indices)`` where ``topk_indices`` has shape ``[T_q, top_k]``
-        and dtype ``torch.int32`` (canonical ascending valid in-doc indices, ``-1`` padding).
+        and dtype ``torch.int32`` (or ``torch.uint16`` when ``pack_uint16=True`` and
+        ``max_doc_kv < 65535``).
     """
     t_q, h_idx, d_idx = _validate_common_inputs(q, weights_fp32, top_k)
     if k.ndim == 3 and int(k.shape[1]) == 1:
@@ -2859,15 +3169,30 @@ def glm5_indexer_scores_and_topk_contiguous(
     scale = float(d_idx**-0.5 if sm_scale is None else sm_scale)
     device = q.device
 
+    def _finalize_topk(tk: torch.Tensor, max_doc_kv_val: int) -> torch.Tensor:
+        if not pack_uint16:
+            return tk
+        return glm5_pack_topk_indices_uint16(tk, max_doc_len=max_doc_kv_val)
+
     if t_q == 0:
         scores_empty = (
             torch.empty((0, t_kv), device=device, dtype=torch.float32) if return_scores else None
         )
-        return scores_empty, torch.empty((0, top_k_i), device=device, dtype=torch.int32)
+        max_doc_empty = t_kv if max_seqlen_k is None else min(t_kv, max(0, int(max_seqlen_k)))
+        empty_dtype = (
+            torch.uint16
+            if (pack_uint16 and glm5_can_pack_topk_uint16(max_doc_empty))
+            else torch.int32
+        )
+        return scores_empty, torch.empty((0, top_k_i), device=device, dtype=empty_dtype)
     if t_kv == 0:
         scores_empty = (
             torch.empty((t_q, 0), device=device, dtype=torch.float32) if return_scores else None
         )
+        if pack_uint16:
+            return scores_empty, torch.full(
+                (t_q, top_k_i), GLM5_INDEXER_UINT16_SENTINEL, device=device, dtype=torch.uint16
+            )
         return scores_empty, torch.full((t_q, top_k_i), -1, device=device, dtype=torch.int32)
 
     topk_out = torch.empty((t_q, top_k_i), device=device, dtype=torch.int32)
@@ -2890,7 +3215,7 @@ def glm5_indexer_scores_and_topk_contiguous(
                 BLOCK_K=min(2048, max(32, _next_pow2(top_k_i))),
                 num_warps=4,
             )
-            return None, topk_out
+            return None, _finalize_topk(topk_out, t_kv)
 
         doc_k_start, n_vis = _prepare_contig_meta(
             t_q, t_kv, device, cu_seqlens_q, cu_seqlens_k, q_positions
@@ -2908,7 +3233,7 @@ def glm5_indexer_scores_and_topk_contiguous(
             if max_doc_kv <= 0:
                 return (
                     torch.empty((t_q, 0), device=device, dtype=torch.float32),
-                    topk_out.fill_(-1),
+                    _finalize_topk(topk_out.fill_(-1), 0),
                 )
             scores_full = torch.full(
                 (t_q, max_doc_kv), float("-inf"), device=device, dtype=torch.float32
@@ -2930,9 +3255,10 @@ def glm5_indexer_scores_and_topk_contiguous(
                 sm_scale=scale,
             )
             _run_radix_topk(scores_full, n_vis, topk_out, 0, t_q, top_k_i)
-            return scores_full, topk_out
+            return scores_full, _finalize_topk(topk_out, max_doc_kv)
 
-        # return_scores=False: O(L) <= 80 MiB slabbed workspace (zero host syncs under graph capture)
+        # return_scores=False: O(L) <= 208 MiB slabbed workspace (zero host syncs when
+        # max_seqlen_k is provided or under CUDA Graph capture; zero doc-count cutoff).
         if max_seqlen_k is not None:
             max_doc_kv = min(t_kv, max(0, int(max_seqlen_k)))
         elif (cu_seqlens_q is not None or cu_seqlens_k is not None) and (
@@ -2942,12 +3268,28 @@ def glm5_indexer_scores_and_topk_contiguous(
             if cu_k.numel() <= 2:
                 max_doc_kv = t_kv
             else:
-                max_doc_kv = min(t_kv, max(0, int((cu_k[1:] - cu_k[:-1]).max().item())))
+                num_docs_k = int(cu_k.numel()) - 1
+                record_degradation(
+                    "indexer",
+                    "glm5_max_seqlen_k_missing_sync",
+                    (
+                        f"GLM-5 contiguous indexer omitted max_seqlen_k with {num_docs_k} "
+                        f"packed docs; using blocking max().item() sync to bound slab width."
+                    ),
+                    bucket=f"tq{t_q}",
+                    severity="info",
+                    t_q=t_q,
+                    num_docs=num_docs_k,
+                )
+                max_doc_kv = min(
+                    t_kv,
+                    max(0, int((cu_k[1:] - cu_k[:-1]).max().item())),  # host-sync-ok: varlen slab bound when max_seqlen_k omitted outside CUDA Graph capture
+                )
         else:
             max_doc_kv = t_kv
 
         if max_doc_kv <= 0:
-            return None, topk_out.fill_(-1)
+            return None, _finalize_topk(topk_out.fill_(-1), 0)
         if max_doc_kv <= top_k_i:
             _fill_short_topk_kernel[(t_q,)](
                 n_vis,
@@ -2961,78 +3303,77 @@ def glm5_indexer_scores_and_topk_contiguous(
                 BLOCK_K=min(2048, max(32, _next_pow2(top_k_i))),
                 num_warps=4,
             )
-            return None, topk_out
+            return None, _finalize_topk(topk_out, max_doc_kv)
 
         q_contig = q.contiguous()
         k_contig = k.contiguous()
         w_contig = weights_fp32.contiguous()
 
-        q0 = 0
-        if is_std_causal:
-            # Peel short causal prefix [0, top_k) directly so active slabs align to full SM waves
-            _fill_short_topk_kernel[(top_k_i,)](
-                n_vis,
-                topk_out,
-                0,
-                top_k_i,
-                top_k_i,
-                t_kv,
-                topk_out.stride(0),
-                CAUSAL_DIRECT=True,
-                BLOCK_K=min(2048, max(32, _next_pow2(top_k_i))),
-                num_warps=4,
-            )
-            q0 = top_k_i
-
-        rem_q = t_q - q0
-        kv_stride = ((max_doc_kv + 3) // 4) * 4  # 16-byte row alignment for v4 Radix-Select loads
-        max_slab_q = max(1, _SCORE_SLAB_MAX_ELEMS // max(1, kv_stride))
-        if rem_q <= max_slab_q:
-            slab_q = rem_q
-        elif (
+        use_sm100_align = (
             _HAS_SM100_CUTE
             and is_sm100(device)
             and h_idx == GLM5_INDEXER_HEADS
             and d_idx == GLM5_INDEXER_HEAD_DIM
-        ):
-            wave_unit = max(1, sm_count(device)) * 8
-            if max_slab_q >= wave_unit:
-                slab_q = (max_slab_q // wave_unit) * wave_unit
-            elif max_slab_q >= 8:
-                slab_q = (max_slab_q // 8) * 8
-            else:
-                slab_q = max_slab_q
-        else:
-            slab_q = (max_slab_q // 8) * 8 if max_slab_q >= 8 else max_slab_q
+        )
+        n_sm = max(1, sm_count(device)) if use_sm100_align else 1
 
-        # Allocate one reusable <= 80 MiB slab buffer across all active query slabs
-        scores_buf = torch.empty((slab_q * kv_stride,), device=device, dtype=torch.float32)
-
-        while q0 < t_q:
-            q1 = min(t_q, q0 + slab_q)
-            m_cur = q1 - q0
-            cur_kv_stride = (((min(t_kv, q1) + 3) // 4) * 4) if is_std_causal else kv_stride
-            scores_slab = scores_buf[: m_cur * cur_kv_stride].view(m_cur, cur_kv_stride)
-            _launch_contig_score_slab(
-                q_contig,
-                k_contig,
-                w_contig,
-                doc_k_start,
+        # Zero-sync device-backed planning for both single-doc causal and arbitrary-doc-count
+        # packed varlen (no cu_seqlens.tolist() host sync, no >64 doc cutoff):
+        # _prepare_varlen_meta_kernel has already populated per-token (doc_k_start, n_vis) on GPU
+        # via binary search, and per-CTA score/RadixTopk kernels skip every short row (n_vis <= top_k)
+        # and bound K-tiles strictly to each CTA's doc_max_nv.
+        is_packed_causal = (
+            (not is_std_causal)
+            and q_positions is None
+            and t_q == t_kv
+            and cu_seqlens_q is not None
+            and (cu_seqlens_k is None or cu_seqlens_k is cu_seqlens_q)
+        )
+        short_peel_end, active_slabs, max_buf_elems = _plan_glm5_contig_slabs(
+            t_q,
+            max_doc_kv,
+            top_k_i,
+            is_causal_prefix=(is_std_causal or is_packed_causal),
+            use_sm100_align=use_sm100_align,
+            n_sm=n_sm,
+        )
+        if short_peel_end > 0:
+            _fill_short_topk_kernel[(short_peel_end,)](
                 n_vis,
-                scores_slab,
-                q_start=q0,
-                m_slab=m_cur,
-                t_kv=t_kv,
-                h_idx=h_idx,
-                d_idx=d_idx,
-                top_k=top_k_i,
-                skip_short=True,
-                sm_scale=scale,
+                topk_out,
+                0,
+                short_peel_end,
+                top_k_i,
+                max_doc_kv,
+                topk_out.stride(0),
+                CAUSAL_DIRECT=is_std_causal,
+                BLOCK_K=min(2048, max(32, _next_pow2(top_k_i))),
+                num_warps=4,
             )
-            _run_radix_topk(scores_slab, n_vis, topk_out, q0, m_cur, top_k_i)
-            q0 = q1
 
-    return None, topk_out
+        if max_buf_elems > 0:
+            scores_buf = torch.empty((max_buf_elems,), device=device, dtype=torch.float32)
+            for q_cur, m_cur, cur_kv_stride in active_slabs:
+                scores_slab = scores_buf[: m_cur * cur_kv_stride].view(m_cur, cur_kv_stride)
+                _launch_contig_score_slab(
+                    q_contig,
+                    k_contig,
+                    w_contig,
+                    doc_k_start,
+                    n_vis,
+                    scores_slab,
+                    q_start=q_cur,
+                    m_slab=m_cur,
+                    t_kv=t_kv,
+                    h_idx=h_idx,
+                    d_idx=d_idx,
+                    top_k=top_k_i,
+                    skip_short=True,
+                    sm_scale=scale,
+                )
+                _run_radix_topk(scores_slab, n_vis, topk_out, q_cur, m_cur, top_k_i)
+
+    return None, _finalize_topk(topk_out, max_doc_kv)
 
 
 def _validate_paged_inputs(
@@ -3329,8 +3670,13 @@ __all__ = [
     "GLM5_INDEXER_DEFAULT_TOPK",
     "GLM5_INDEXER_HEAD_DIM",
     "GLM5_INDEXER_HEADS",
+    "GLM5_INDEXER_UINT16_MAX_SEQ_LEN",
+    "GLM5_INDEXER_UINT16_SENTINEL",
+    "glm5_can_pack_topk_uint16",
     "glm5_indexer_scores_and_topk_contiguous",
     "glm5_indexer_scores_paged",
     "glm5_indexer_topk_paged",
     "glm5_indexer_write_k_cache",
+    "glm5_pack_topk_indices_uint16",
+    "glm5_unpack_topk_indices_int32",
 ]

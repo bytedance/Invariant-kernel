@@ -15,12 +15,29 @@ import torch
 
 from ..arch import is_sm100, sm_count as _arch_sm_count
 from ..cute_aot_cache import load_or_compile_cute_aot
+from .backward import (
+    fp8_quantize_col_128x1_packed,
+    fp8_quantize_col_128x1_transposed_packed,
+    fp8_quantize_row_and_col_t_packed,
+    fp8_quantize_weight_128x128_nn,
+    fp8_quantize_weight_128x128_transposed,
+    fp8_transpose_weight_128x128,
+    fp8_weight_scale_to_nn,
+    sm100_fp8_backward_cute_prepare,
+    sm100_fp8_dgrad,
+    sm100_fp8_dgrad_eligible,
+    sm100_fp8_linear_backward,
+    sm100_fp8_swiglu_mlp_backward,
+    sm100_fp8_wgrad,
+    sm100_fp8_wgrad_eligible,
+)
 from .quant import (
     FP8_BLOCK_SIZE,
     _fp8_quantize_act_1x128_packed_sm100_fast,
     _get_sm100_act_quant_packed_runner,
     _load_fp8_deep_gemm,
     alloc_fp8_stream_scratch,
+    extract_fp8_weight_for_deepgemm as _resolve_fwd_fp8_weight,
     fp8_quantize_weight_128x128,
     register_fp8_scratch_pool,
 )
@@ -930,7 +947,6 @@ def _quantize_act_for_linear(
     s_cols = (k + 511) >> 9
     if (
         x_contig.dtype is torch.bfloat16
-        and m <= 524_280
         and s_cols <= 65535
         and (x_contig.data_ptr() & 15) == 0
     ):
@@ -958,6 +974,8 @@ def _quantize_act_for_linear(
 
 def sm100_fp8_linear_cute_prepare(
     device: torch.device | int | None = None,
+    *,
+    forward_only: bool = False,
 ) -> dict[str, Any]:
     """Precompile and AOT-cache SM100 CuTe quantizers and Lean small-M FP8 GEMM runners."""
     if device is None:
@@ -974,10 +992,15 @@ def sm100_fp8_linear_cute_prepare(
         _get_sm100_act_quant_packed_runner()
         for spec_name in _LEAN_FP8_GEMM_SPECS:
             _get_sm100_lean_fp8_gemm_runner(spec_name)
+        bwd_kernels: tuple[str, ...] = ()
+        if not forward_only:
+            bwd_info = sm100_fp8_backward_cute_prepare(dev)
+            bwd_kernels = bwd_info["kernels"]
     return {
         "device": str(dev),
         "small_m_max_m": _SMALL_M_ACT_QUANT_MAX_M,
         "lean_fp8_gemm_specs": tuple(_LEAN_FP8_GEMM_SPECS.keys()),
+        "backward_kernels": bwd_kernels,
     }
 
 
@@ -1103,20 +1126,31 @@ class _Sm100Fp8LinearFn(torch.autograd.Function):
         x: torch.Tensor,
         weight: torch.Tensor,
         use_ue8m0: bool,
+        fp8_backward: bool = False,
     ) -> torch.Tensor:
-        w_fp8, w_scale = fp8_quantize_weight_128x128(
-            weight,
-            use_ue8m0=use_ue8m0,
-            round_bf16=True,
-            transform_for_deepgemm=True,
-        )
+        w_fp8, w_scale = _resolve_fwd_fp8_weight(weight, use_ue8m0=use_ue8m0)
         out = sm100_fp8_linear_forward(x, w_fp8, w_scale, use_ue8m0=use_ue8m0)
+        ctx.fp8_backward = bool(fp8_backward)
         ctx.save_for_backward(x, weight)
         return out
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
+        if grad_out.is_cuda:
+            torch.cuda.set_device(grad_out.device)
         x, weight = ctx.saved_tensors
+        need_x = bool(ctx.needs_input_grad[0])
+        need_w = bool(ctx.needs_input_grad[1])
+        if ctx.fp8_backward:
+            grad_x, grad_w = sm100_fp8_linear_backward(
+                grad_out,
+                x,
+                weight,
+                need_x=need_x,
+                need_w=need_w,
+            )
+            return grad_x, grad_w, None, None
+
         grad_bf16 = (
             grad_out
             if (grad_out.dtype is torch.bfloat16 and grad_out.is_contiguous())
@@ -1124,12 +1158,12 @@ class _Sm100Fp8LinearFn(torch.autograd.Function):
         )
         grad_x = None
         grad_w = None
-        if ctx.needs_input_grad[0]:
+        if need_x:
             w_bf16 = weight if weight.dtype is torch.bfloat16 else weight.to(torch.bfloat16)
             grad_x = torch.mm(grad_bf16, w_bf16)
             if x.dtype is not torch.bfloat16:
                 grad_x = grad_x.to(x.dtype)
-        if ctx.needs_input_grad[1]:
+        if need_w:
             x_bf16 = (
                 x
                 if (x.dtype is torch.bfloat16 and x.is_contiguous())
@@ -1138,7 +1172,7 @@ class _Sm100Fp8LinearFn(torch.autograd.Function):
             grad_w = torch.mm(grad_bf16.t(), x_bf16)
             if weight.dtype is not torch.bfloat16:
                 grad_w = grad_w.to(weight.dtype)
-        return grad_x, grad_w, None
+        return grad_x, grad_w, None, None
 
 
 def sm100_fp8_linear_autograd(
@@ -1146,8 +1180,9 @@ def sm100_fp8_linear_autograd(
     weight: torch.Tensor,
     *,
     use_ue8m0: bool = True,
+    fp8_backward: bool = False,
 ) -> torch.Tensor:
-    """Apply SM100 FP8 W8A8 forward with exact STE BF16 backward."""
+    """Apply SM100 FP8 W8A8 0-ULP forward with BF16 STE (default) or pure-FP8 backward."""
     shape = x.shape
     is_2d = len(shape) == 2
     x_2d = (
@@ -1156,22 +1191,31 @@ def sm100_fp8_linear_autograd(
         else x.reshape(-1, shape[-1]).contiguous()
     )
     if torch.is_grad_enabled() and (x_2d.requires_grad or weight.requires_grad):
-        out = _Sm100Fp8LinearFn.apply(x_2d, weight, use_ue8m0)
+        out = _Sm100Fp8LinearFn.apply(x_2d, weight, use_ue8m0, bool(fp8_backward))
     else:
-        w_fp8, w_scale = fp8_quantize_weight_128x128(
-            weight,
-            use_ue8m0=use_ue8m0,
-            round_bf16=True,
-            transform_for_deepgemm=True,
-        )
+        w_fp8, w_scale = _resolve_fwd_fp8_weight(weight, use_ue8m0=use_ue8m0)
         out = sm100_fp8_linear_forward(x_2d, w_fp8, w_scale, use_ue8m0=use_ue8m0)
     return out if is_2d else out.view(*shape[:-1], out.shape[-1])
 
 
 __all__ = [
+    "fp8_quantize_col_128x1_packed",
+    "fp8_quantize_col_128x1_transposed_packed",
+    "fp8_quantize_row_and_col_t_packed",
+    "fp8_quantize_weight_128x128_nn",
+    "fp8_quantize_weight_128x128_transposed",
+    "fp8_transpose_weight_128x128",
+    "fp8_weight_scale_to_nn",
+    "sm100_fp8_backward_cute_prepare",
+    "sm100_fp8_dgrad",
+    "sm100_fp8_dgrad_eligible",
     "sm100_fp8_linear_autograd",
+    "sm100_fp8_linear_backward",
     "sm100_fp8_linear_cute_prepare",
     "sm100_fp8_linear_eligible",
     "sm100_fp8_linear_forward",
     "sm100_fp8_linear_forward_prequant",
+    "sm100_fp8_swiglu_mlp_backward",
+    "sm100_fp8_wgrad",
+    "sm100_fp8_wgrad_eligible",
 ]

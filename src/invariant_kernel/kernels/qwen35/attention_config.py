@@ -6,7 +6,7 @@ from __future__ import annotations
 
 # Provider identity for diagnostics, not a selectable fallback.
 QWEN35_ATTENTION_BACKEND = "fa4"
-# Frozen P, D and HF/FSDP F region size (docs/implementation/knobs.md).
+# Frozen P, D and HF/FSDP F region size (Decision 0011).
 QWEN35_ATTENTION_REGION = 512
 _SUPPORTED_QWEN35_ATTENTION_REGIONS = (256, 512, 1024, 2048, 4096)
 

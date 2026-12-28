@@ -6,12 +6,12 @@ Runs strictly on CPU in < 2 seconds with zero skips under ``pytest --contract``:
 1. Shared SM100 core wiring on migrated families (RMS/AddNorm, Dense Linear + CuTe AOT,
    MoE + QuACK SM100 patch, Decode Attention SM100, GDN `@cute.jit` ref-cycle guard,
    QSA contiguous GQA-12 + 64-bit offsets).
-2. Optimal fast-path defaults on clean environments (with legacy environment knobs retired
-   per ``docs/implementation/knobs.md`` in favor of ``torch.cuda.get_device_capability()``).
+2. Optimal fast-path defaults on clean environments (both before and after Decision 0011
+   retires legacy environment knobs in favor of ``torch.cuda.get_device_capability()``).
 3. Benchmark harness symmetry, thread-count ordering, NVMe mmap caching, and per-GPU
    compiler-cache isolation.
-4. AST env-knob guardrail (``docs/implementation/knobs.md``): forbids any new non-filesystem-I/O
-   ``os.environ`` / ``os.getenv`` switch in ``src/invariant_kernel/kernels/`` or any new
+4. Decision 0011 AST env-knob guardrail: forbids any new non-filesystem-I/O ``os.environ``
+   / ``os.getenv`` switch in ``src/invariant_kernel/kernels/`` or any new
    ``BATCH_INVARIANT_*`` / ``INVARIANT_RL_*`` knob across ``src/invariant_kernel/``.
 5. Zero-regression ratchet across all catalogued Qwen3.5 / Qwen3.8 legacy traps
    (``REGISTERED_OPEN_DEFECT_IDS = frozenset()`` enforced in the default loop)
@@ -109,7 +109,7 @@ def _resolve_env_arg(node: ast.AST, str_consts: dict[str, str]) -> str:
 
 
 # ============================================================================
-# 1. Env-Var Classification & Ownership Registry (docs/implementation/knobs.md)
+# 1. Decision 0011 Env-Var Classification & Ownership Registry
 # ============================================================================
 
 # Pure filesystem I/O cache root (standard XDG base directory; zero repo-owned env vars).
@@ -167,9 +167,9 @@ _FIXED_WIDTH_N_TRITON_KERNELS: frozenset[tuple[str, str]] = frozenset(
         ("common/moe/sm100_swiglu.py", "_w13_swiglu_direct_kernel"),
         ("common/moe/sm100_swiglu.py", "_w2_direct_kernel"),
         ("common/linear/fixed_matmul.py", "_qwen35_fixed_matmul_kernel"),
-        ("glm5/router_rope.py", "_glm5_router_logits_splitk_kernel"),
-        ("glm5/router_rope.py", "_glm5_router_logits_fold_splits_kernel"),
-        ("glm5/router_rope.py", "_glm5_router_logits_serial_kernel"),
+        ("common/linear/fp32_splitk.py", "fp32_splitk_linear_kernel"),
+        ("common/linear/fp32_splitk.py", "fp32_splitk_fold_splits_kernel"),
+        ("common/linear/fp32_splitk.py", "fp32_serial_linear_kernel"),
     }
 )
 
@@ -480,7 +480,7 @@ class TestSharedSm100CoreWiring:
 
 
 # ============================================================================
-# 3. Hard Passing Invariants: Optimal Defaults (docs/implementation/knobs.md)
+# 3. Hard Passing Invariants: Optimal Defaults (Pre- & Post-Decision 0011)
 # ============================================================================
 
 
@@ -489,7 +489,7 @@ class TestOptimalFastPathDefaults:
         monkeypatch.delenv("BATCH_INVARIANT_QWEN35_ATTENTION_REGION", raising=False)
         monkeypatch.delenv("BATCH_INVARIANT_GEMMA4_FULL_ATTENTION_REGION_SIZE", raising=False)
 
-        from invariant_kernel.kernels.gemma4 import attention_config
+        from invariant_kernel import attention_config
         from invariant_kernel.kernels.qwen35 import attention_config as qwen35_attention_config
 
         assert qwen35_attention_config.QWEN35_ATTENTION_REGION == 512
@@ -548,11 +548,12 @@ class TestBenchmarkHarnessSymmetryAndCacheEnv:
         )
 
     def test_campaign_gpu_env_isolates_per_gpu_compiler_caches(self):
-        from tools.kernel_benchmark.campaign import Campaign
+        from tools.kernel_benchmark.campaign import Campaign, Host
 
         dummy = object.__new__(Campaign)
         dummy.cfg = {"campaign": {"repo_root": str(REPO_ROOT)}}
         dummy.camp = {"cache_dir": "/tmp/kbench_test_cache"}
+        dummy.host = Host(environ={})
         env = dummy.gpu_env(gpu=3, fam={"name": "qwen35_linear"})
 
         assert env["CUDA_VISIBLE_DEVICES"] == "3"
@@ -619,22 +620,22 @@ class TestBenchmarkHarnessSymmetryAndCacheEnv:
 
 
 # ============================================================================
-# 5. AST Env-Knob Guardrail & Ratchet (docs/implementation/knobs.md)
+# 5. Decision 0011 AST Env-Knob Guardrail & Ratchet
 # ============================================================================
 
 
-class TestEnvKnobGuardrail:
+class TestDecision0011EnvKnobGuardrail:
     def test_no_new_os_environ_switches_in_kernels_ast(self):
         """Forbid any non-filesystem-I/O os.environ/os.getenv access in src/invariant_kernel/kernels/."""
         hits = _collect_non_io_kernel_env_hits()
         assert not hits, (
-            "knobs.md violation: non-filesystem-I/O os.environ access inside "
+            "Decision 0011 violation: non-filesystem-I/O os.environ access inside "
             f"src/invariant_kernel/kernels/: {hits}. Use kernels.common.arch.sm_capability() "
             "or auto-sized Python/tensor shapes instead."
         )
 
     def test_no_unauthorized_os_environ_accesses_anywhere_in_src_ast(self):
-        """Enforce all-prefix docs/implementation/knobs.md AST env-var allowlist across all of src/invariant_kernel/."""
+        """Enforce all-prefix Decision 0011 AST env-var allowlist across all of src/invariant_kernel/."""
         allowed = (
             ALLOWED_PURE_FILESYSTEM_ENV_VARS
             | ALLOWED_KERNEL_SYSTEM_ENV_VARS
@@ -659,7 +660,7 @@ class TestEnvKnobGuardrail:
                     continue
                 violations.append((rel, lineno, kind, key))
         assert not violations, (
-            "knobs.md violation: unauthorized non-I/O os.environ/os.getenv access in src/: "
+            "Decision 0011 violation: unauthorized non-I/O os.environ/os.getenv access in src/: "
             f"{violations}"
         )
         stale_allowlist = {
@@ -677,7 +678,7 @@ class TestEnvKnobGuardrail:
         actual = set(_collect_all_project_env_identifiers())
         unexpected = sorted(actual - ALLOWED_PURE_FILESYSTEM_ENV_VARS)
         assert not unexpected, (
-            "knobs.md violation: unapproved non-filesystem-I/O env knob(s) introduced: "
+            "Decision 0011 violation: unapproved non-filesystem-I/O env knob(s) introduced: "
             f"{unexpected}. Retain only pure filesystem I/O env vars."
         )
 
@@ -933,10 +934,10 @@ def _detect_open_legacy_defects() -> list[LegacyDefectSpec]:
                 "D13",
                 "P2-KNOB/CACHE",
                 "kbench-mem-arch",
-                "tools/kernel_benchmark/campaign.py:682-707 & tools/kernel_benchmark/worker.py:74-79",
-                "campaign.py gpu_env() and worker.py cache_environment must set and record per-GPU XDG_CACHE_HOME "
-                "(preventing shared nvcc/CuTe AOT build races across GPUs).",
-                "tools/kernel_benchmark/campaign.py:695 (XDG_CACHE_HOME)",
+                "tools/kernel_benchmark/campaign.py:410-430 & tools/kernel_benchmark/worker.py:95-98",
+                "campaign.py gpu_env() sets GEMMA4_PHASE_BUILD_DIR per GPU but omits QWEN35_PHASE_BUILD_DIR "
+                "(shared /tmp nvcc build race on kernels/qwen35/fa4/decode.py) and INVARIANT_RL_CUTE_AOT_DIR.",
+                "tools/kernel_benchmark/campaign.py:425 (GEMMA4_PHASE_BUILD_DIR)",
             )
         )
 
@@ -1484,3 +1485,230 @@ def test_qwen_complete_moe_routed_state_omits_duplicate_input_and_expert_weights
         assert grads[2].shape == w13_b.shape and grads[2].dtype is torch.float32
         assert grads[3].shape == w2_b.shape and grads[3].dtype is torch.float32
         assert all(g.dtype is torch.float32 for g in grads[4:8])
+
+
+def _extract_base_class_name(node: ast.expr) -> str:
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    if isinstance(node, ast.Subscript):
+        return _extract_base_class_name(node.value)
+    return ast.unparse(node)
+
+
+def _find_decoder_layers_missing_gradient_checkpointing_base(
+    tree: ast.AST, rel_path: str
+) -> list[tuple[str, int, str, tuple[str, ...]]]:
+    """Return violations for ``class *DecoderLayer`` missing ``GradientCheckpointingLayer``."""
+    decoder_classes: dict[str, tuple[int, tuple[str, ...]]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef) and node.name.endswith("DecoderLayer"):
+            bases = tuple(_extract_base_class_name(b) for b in node.bases)
+            decoder_classes[node.name] = (node.lineno, bases)
+
+    def _inherits_gc(name: str, seen: set[str]) -> bool:
+        if name in seen:
+            return False
+        seen.add(name)
+        entry = decoder_classes.get(name)
+        if entry is None:
+            return False
+        _, bases = entry
+        for base in bases:
+            if base == "GradientCheckpointingLayer":
+                return True
+            if base in decoder_classes and _inherits_gc(base, seen):
+                return True
+            if base not in decoder_classes and base.endswith("DecoderLayer"):
+                return True
+        return False
+
+    violations: list[tuple[str, int, str, tuple[str, ...]]] = []
+    for cls_name, (lineno, bases) in sorted(decoder_classes.items(), key=lambda kv: kv[1][0]):
+        if not _inherits_gc(cls_name, set()):
+            violations.append((rel_path, lineno, cls_name, bases))
+    return violations
+
+
+def test_transformer_decoder_layers_inherit_gradient_checkpointing_layer() -> None:
+    """Every ``class *DecoderLayer`` under ``integrations/transformers/`` must inherit ``GradientCheckpointingLayer``.
+
+    Prevents silent ``gradient_checkpointing_enable()`` bypass (where HF/VeOmni checks
+    ``isinstance(module, GradientCheckpointingLayer)`` and skips bare ``nn.Module`` layers).
+    """
+    synthetic = (
+        "from torch import nn\n"
+        "from transformers.modeling_layers import GradientCheckpointingLayer\n"
+        "class GoodDecoderLayer(GradientCheckpointingLayer):\n"
+        "    pass\n"
+        "class SubGoodDecoderLayer(GoodDecoderLayer):\n"
+        "    pass\n"
+        "class BadDecoderLayer(nn.Module):\n"
+        "    pass\n"
+        "class BareDecoderLayer(Module):\n"
+        "    pass\n"
+        "class HelperBlock(nn.Module):\n"
+        "    pass\n"
+    )
+    synth_hits = _find_decoder_layers_missing_gradient_checkpointing_base(
+        ast.parse(synthetic), "synthetic.py"
+    )
+    assert [cls_name for _, _, cls_name, _ in synth_hits] == [
+        "BadDecoderLayer",
+        "BareDecoderLayer",
+    ], f"Unexpected synthetic DecoderLayer inheritance hits: {synth_hits}"
+
+    transformers_root = SRC_ROOT / "integrations" / "transformers"
+    violations: list[str] = []
+    for py_path in _rglob_py(transformers_root):
+        text = _read_path(py_path)
+        if "DecoderLayer" not in text:
+            continue
+        rel = py_path.relative_to(SRC_ROOT).as_posix()
+        for rel_file, lineno, cls_name, bases in _find_decoder_layers_missing_gradient_checkpointing_base(
+            _parse_ast(py_path), rel
+        ):
+            violations.append(f"{rel_file}:{lineno}:class {cls_name}({', '.join(bases)})")
+    assert not violations, (
+        "Transformer `*DecoderLayer` class(es) must inherit `GradientCheckpointingLayer` "
+        "so HF/VeOmni `gradient_checkpointing_enable()` activates cleanly instead of silently "
+        "skipping the layer:\n  " + "\n  ".join(violations)
+    )
+
+
+def test_precompile_deepseek_v41_shapes_and_aot_coverage() -> None:
+    """``tools/precompile_kernels.py`` DeepSeek-V4.1 suites cover exact geometry, backward, and SM100 AOT."""
+    import inspect
+
+    from invariant_kernel.kernels.common.fp8.backward import sm100_fp8_linear_backward
+    from invariant_kernel.kernels.common.fp8.moe_backward import sm100_fp8_swiglu_moe_backward
+    from invariant_kernel.kernels.common.fp8.shared_expert import (
+        _get_pack_shared_gate_up_sm100_runner,
+    )
+    from invariant_kernel.kernels.deepseek_v41.compressor import dsv41_compressor_forward
+    from invariant_kernel.kernels.deepseek_v41.ep_tree import (
+        dsv41_bf16_row_parallel_tree_forward,
+        dsv41_fp8_row_parallel_tree_forward,
+    )
+
+    precompile_path = REPO_ROOT / "tools" / "precompile_kernels.py"
+    tree = _parse_ast(precompile_path)
+    fns = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+
+    # 1. _precompile_deepseek_v41_linear: exact DeepSeek-V4.1 shapes, FP8 backward, TP={2,4,8} tree.
+    lin_src = ast.unparse(fns["_precompile_deepseek_v41_linear"])
+    for required in (
+        "sm100_fp8_linear_backward",
+        "force_fp8=True",
+        "(q_lora, h)",
+        "(64 * head_dim, q_lora)",
+        "(128, head_dim)",
+        "(engram_out, engram_in)",
+        "(spec.o_lora_rank, 4096)",
+        "for leaves in (2, 4, 8):",
+    ):
+        assert required in lin_src, f"_precompile_deepseek_v41_linear missing `{required}`"
+    for stale in ("(32768, h)", "(128, h)", "(1024, h)", "(576, h)"):
+        assert stale not in lin_src, f"_precompile_deepseek_v41_linear retains stale shape `{stale}`"
+
+    # 2. _precompile_deepseek_v41_moe: pack_shared_gate_up runner + authentic (local_e, 2*inter, h) bwd.
+    moe_src = ast.unparse(fns["_precompile_deepseek_v41_moe"])
+    assert "_get_pack_shared_gate_up_sm100_runner()" in moe_src
+    assert "(local_e, 2 * inter, h)" in moe_src and "(local_e, h, inter)" in moe_src
+    assert "(8, 2 * 512, 512)" not in moe_src
+
+    # 3. _precompile_deepseek_v41_norm_rope_router: t=8192 (> 6144) warms bn=128 CuTe AOT kernels.
+    router_src = ast.unparse(fns["_precompile_deepseek_v41_norm_rope_router"])
+    assert "8192" in router_src, "_precompile_deepseek_v41_norm_rope_router must probe t > 6144 (8192)"
+
+    # 4. _precompile_deepseek_v41_indexer: warms compressor backward for ratio=2 and ratio=1.
+    idx_src = ast.unparse(fns["_precompile_deepseek_v41_indexer"])
+    assert "y_c2 = dsv41_compressor_forward(" in idx_src and "y_c2.sum().backward()" in idx_src
+    assert "y_c1 = dsv41_compressor_forward(" in idx_src and "y_c1.sum().backward()" in idx_src
+
+    # 5. Live callable signature binding checks (CPU-only, zero GPU allocation).
+    assert callable(_get_pack_shared_gate_up_sm100_runner)
+    inspect.signature(sm100_fp8_linear_backward).bind(
+        None, None, None, need_x=True, need_w=True, force_fp8=True
+    )
+    inspect.signature(sm100_fp8_swiglu_moe_backward).bind(
+        None, None, None, None, None, None, swiglu_limit=10.0
+    )
+    inspect.signature(dsv41_fp8_row_parallel_tree_forward).bind(None, None, tp_tree_leaves=8)
+    inspect.signature(dsv41_bf16_row_parallel_tree_forward).bind(None, None, tp_tree_leaves=8)
+    inspect.signature(dsv41_compressor_forward).bind(None, None, None, None, ratio=2)
+
+
+def test_deepseek_v41_triton_do_not_specialize_excludes_inner_dims_and_strides() -> None:
+    """DeepSeek-V4.1 Triton ``do_not_specialize`` must never list inner feature dims or strides (LDG.128)."""
+    dsv41_kernels_dir = REPO_ROOT / "src" / "invariant_kernel" / "kernels" / "deepseek_v41"
+    assert dsv41_kernels_dir.is_dir()
+
+    forbidden_inner = frozenset(
+        {
+            "D",
+            "K",
+            "INTER",
+            "INTERMEDIATE",
+            "NUM_CHUNKS",
+            "HC_DIM",
+            "d_dim",
+            "n_cols",
+            "k_cols",
+            "bt_cols",
+            "all_token_ids_cols",
+            "heads",
+            "head_dim",
+        }
+    )
+    outer_m_chunk_kernels = frozenset({"_mhc_norm_linear_bwd_dw_partial_kernel"})
+    sinkhorn_outer_n_kernels = frozenset(
+        {
+            "_mhc_split_sinkhorn_fwd_kernel",
+            "_mhc_sinkhorn_replay_states_kernel",
+            "_mhc_split_sinkhorn_bwd_kernel",
+            "_mhc_split_sinkhorn_bwd_fused_kernel",
+        }
+    )
+
+    violations: list[str] = []
+    for py_path in sorted(dsv41_kernels_dir.glob("*.py")):
+        rel = py_path.relative_to(REPO_ROOT).as_posix()
+        tree = _parse_ast(py_path)
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.FunctionDef):
+                continue
+            for dec in node.decorator_list:
+                if not (
+                    isinstance(dec, ast.Call)
+                    and isinstance(dec.func, ast.Attribute)
+                    and dec.func.attr == "jit"
+                ):
+                    continue
+                for kw in dec.keywords:
+                    if kw.arg != "do_not_specialize":
+                        continue
+                    dns = set(ast.literal_eval(kw.value))
+                    bad: set[str] = set(dns & forbidden_inner)
+                    bad.update(
+                        arg
+                        for arg in dns
+                        if "stride" in arg.lower() or arg.startswith("s_")
+                    )
+                    if node.name not in outer_m_chunk_kernels and "M_CHUNK" in dns:
+                        bad.add("M_CHUNK")
+                    if node.name not in sinkhorn_outer_n_kernels and "N" in dns:
+                        bad.add("N")
+                    if bad:
+                        violations.append(
+                            f"{rel}:{kw.lineno} ({node.name}): forbidden inner/stride args in "
+                            f"do_not_specialize: {sorted(bad)}"
+                        )
+
+    assert not violations, (
+        "Triton do_not_specialize must restrict to outer dynamic row/token counts "
+        "(removing inner dims & strides preserves LDG.128/STG.128 vectorization):\n  "
+        + "\n  ".join(violations)
+    )
+

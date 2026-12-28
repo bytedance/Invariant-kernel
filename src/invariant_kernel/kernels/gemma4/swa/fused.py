@@ -33,10 +33,12 @@ def _gemma4_swa_fused_canonical(
     BLOCK_M: tl.constexpr = 32,
     BLOCK_Q: tl.constexpr = 16,
 ):
-    q_block = tl.program_id(0)
-    bkv = tl.program_id(1)
-    batch = (bkv // 8).to(tl.int64)
-    kv_head = (bkv % 8).to(tl.int64)
+    pid = tl.program_id(0).to(tl.int64)
+    q_blocks = tl.cdiv(q_len, BLOCK_Q).to(tl.int64)
+    q_block = (pid % q_blocks).to(tl.int32)
+    bkv = pid // q_blocks
+    batch = bkv // 8
+    kv_head = bkv % 8
     row = tl.arange(0, BLOCK_M)
     dims = tl.arange(0, 256).to(tl.int64)
     key_offsets = tl.arange(0, 32)
@@ -170,8 +172,9 @@ def gemma4_swa_contiguous_fused_forward(
             _swa_fa4.gemma4_swa_fa4_contiguous_forward(q, k, v, output=output, lse=lse)
     else:
         slots = gemma4_swa_num_region_slots(max_query_len=q_len, max_seq_len=kv_len)
+        q_blocks = triton.cdiv(q_len, 16)
         with torch.cuda.device(q.device):
-            _gemma4_swa_fused_canonical[(triton.cdiv(q_len, 16), batch * 8)](
+            _gemma4_swa_fused_canonical[(batch * 8 * q_blocks,)](
                 q, k, v, output, lse, *q.stride(), *k.stride(), *v.stride(), *output.stride(), *lse.stride(),
                 query_start, q_len, kv_len, NUM_REGION_SLOTS=slots,
                 num_warps=4, num_stages=3,

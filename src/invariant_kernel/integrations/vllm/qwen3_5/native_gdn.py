@@ -4,7 +4,7 @@
 """Qwen3.5 GDN state on native Mamba pages, with runner-owned open tails.
 
 The engine owns page allocation, hashing, COW and eviction: 2-payload
-``(conv, entry)`` pages on SM100 Causal-WY (docs/implementation/gdn.md) and 3-payload
+``(conv, entry)`` pages on SM100 Causal-WY (Decision 0016) and 3-payload
 ``(conv, running, entry)`` pages on non-SM100 CPR fallback. Only the unfinished
 C64 inputs are request-local. No prefix snapshot store, canonical-group alias,
 private recurrent pool or custom cache manager is used.
@@ -532,7 +532,7 @@ class NativePagedGDN(ChunkSyncedGDN):
         self._resync_copy_generation = getattr(self, "_resync_copy_generation", 0) + 1
         self.A_log, self.dt_bias = layer.A_log, layer.dt_bias
         self.conv_weight = layer.conv1d.weight.view(layer.conv1d.weight.size(0), -1)
-        self.conv_bias = layer.conv1d.bias
+        self.conv_bias = getattr(layer.conv1d, "bias", None)
 
     def decode_state_rows(self, slots, rows32):
         if getattr(self, "_shared_decode_indices", None) is not None:
@@ -834,6 +834,33 @@ class NativePagedGDN(ChunkSyncedGDN):
         return None
 
 
+def _is_native_gdn_page_layer(layer: object) -> bool:
+    """Return True iff ``layer`` participates in native Mamba-paged GDN state ownership."""
+    return bool(
+        getattr(layer, "_qwen35_native_pages", False)
+        or getattr(layer, "_qwen38_native_pages", False)
+    )
+
+
+def _mamba_group_spec_and_mode(group, mamba_spec_cls=None):
+    spec = getattr(group, "kv_cache_spec", None)
+    if spec is None:
+        specs = getattr(group, "kv_cache_specs", None)
+        spec = next(iter(specs.values()), None) if specs else None
+    if spec is not None and hasattr(spec, "first_spec"):
+        spec = spec.first_spec
+    if spec is None or (mamba_spec_cls is not None and not isinstance(spec, mamba_spec_cls)):
+        return None, None, None
+    manager_params = getattr(getattr(group, "manager_config", None), "params", None)
+    if hasattr(spec, "mamba_cache_mode"):
+        cache_mode = spec.mamba_cache_mode
+    elif manager_params is not None and hasattr(manager_params, "enable_prefix_caching"):
+        cache_mode = "align" if manager_params.enable_prefix_caching else "none"
+    else:
+        cache_mode = "align"
+    return spec, cache_mode, manager_params
+
+
 class NativeGDNWorkspace:
     """One workspace per GPUModelRunner; allocations precede Graph capture."""
 
@@ -851,7 +878,7 @@ class NativeGDNWorkspace:
         self.modules = {
             name: layer
             for name, layer in runner.compilation_config.static_forward_context.items()
-            if getattr(layer, "_qwen35_native_pages", False)
+            if _is_native_gdn_page_layer(layer)
         }
         self.tails = {}
         self.cwy_tails = {}
@@ -957,14 +984,34 @@ class NativeGDNWorkspace:
 
         self.unbind()
         for gid, group in enumerate(runner.kv_cache_config.kv_cache_groups):
-            if not isinstance(group.kv_cache_spec, MambaSpec):
+            spec, cache_mode, manager_params = _mamba_group_spec_and_mode(group, MambaSpec)
+            if spec is None:
                 continue
-            spec = group.kv_cache_spec
-            if spec.mamba_cache_mode not in ("none", "align") or spec.num_speculative_blocks:
+            # Hybrid models such as Qwen4Exp carry non-GDN Mamba groups (e.g. PLE
+            # SHORT_CONV) alongside GDN groups. Skip groups with no GDN layers and
+            # fail closed if a group mixes GDN with non-GDN layers.
+            if not any(name in self.modules for name in group.layer_names):
+                continue
+            missing = [name for name in group.layer_names if name not in self.modules]
+            if missing:
+                raise ValueError(
+                    f"Native GDN Mamba group mixes GDN and non-GDN layers: {missing!r}"
+                )
+            num_spec_blocks = getattr(
+                spec,
+                "num_speculative_blocks",
+                getattr(manager_params, "num_speculative_blocks", 0),
+            )
+            num_ckpt_blocks = getattr(
+                spec,
+                "num_prefill_checkpoint_blocks",
+                getattr(manager_params, "num_prefill_checkpoint_blocks", 0),
+            )
+            if cache_mode not in ("none", "align") or num_spec_blocks:
                 raise ValueError("Native CPR GDN supports non-speculative Mamba none/align")
-            if getattr(spec, "num_prefill_checkpoint_blocks", 0):
+            if num_ckpt_blocks:
                 raise ValueError("Native CPR GDN writes scheduler endpoints, not internal prefill checkpoints")
-            if spec.mamba_cache_mode == "align" and spec.block_size % CHUNK:
+            if cache_mode == "align" and spec.block_size % CHUNK:
                 raise ValueError("Mamba cache block must be a multiple of CPR C64")
             for name in group.layer_names:
                 layer = self.modules[name]
@@ -979,7 +1026,7 @@ class NativeGDNWorkspace:
                     ssm_state=running, entry_state=entry,
                     group=self.groups[gid], tails=self.tails[name],
                     conv_weight=layer.conv1d.weight.view(layer.conv1d.weight.size(0), -1),
-                    conv_bias=layer.conv1d.bias, A_log=layer.A_log, dt_bias=layer.dt_bias,
+                    conv_bias=getattr(layer.conv1d, "bias", None), A_log=layer.A_log, dt_bias=layer.dt_bias,
                     num_k_heads=layer.num_k_heads // layer.tp_size,
                     num_v_heads=layer.num_v_heads // layer.tp_size,
                     head_k_dim=layer.head_k_dim, head_v_dim=layer.head_v_dim,
@@ -988,6 +1035,11 @@ class NativeGDNWorkspace:
                 )
                 self.states[name] = state
                 layer._qwen35_native_state = state
+        unbound = [name for name in self.modules if name not in self.states]
+        if unbound:
+            raise RuntimeError(
+                f"Native GDN workspace failed to bind {len(unbound)} GDN layers: {unbound[:4]!r}"
+            )
         self._bind_v2_block_tables(runner)
         self.reset()
 
@@ -1036,10 +1088,16 @@ class NativeGDNWorkspace:
             state._entry_pos.clear()
         self._resync_copy_plan = None
         if self.states and not all(getattr(s, "_causal_wy_mode", False) for s in self.states.values()):
-            if any(layer.tp_size != 1 for layer in self.modules.values()):
+            is_qwen38 = any(
+                getattr(layer, "_qwen38_native_pages", False)
+                for layer in self.modules.values()
+            )
+            if not is_qwen38 and any(layer.tp_size != 1 for layer in self.modules.values()):
                 raise ValueError("Batched native resync copy candidate requires Qwen3.5 TP1")
-            from invariant_kernel.kernels.gdn.resync_copy import NativeResyncCopies
-            self._resync_copy_plan = NativeResyncCopies(list(self.states.values()))
+            if all(layer.tp_size == 1 for layer in self.modules.values()):
+                from invariant_kernel.kernels.gdn.resync_copy import NativeResyncCopies
+
+                self._resync_copy_plan = NativeResyncCopies(list(self.states.values()))
 
     def abort_step(self):
         self.step.clear()
@@ -1121,13 +1179,14 @@ class NativeGDNWorkspace:
 
         step_shared = {}
         for gid, mapping in self.groups.items():
-            spec = runner.kv_cache_config.kv_cache_groups[gid].kv_cache_spec
+            group = runner.kv_cache_config.kv_cache_groups[gid]
+            spec, cache_mode, _ = _mamba_group_spec_and_mode(group)
             pages = {row: page for row, page in mapping.pages.items() if row in live_rows}
             table = self._mamba_host_tables[gid]
             for i, rid in enumerate(req_ids):
                 row, position, count = self.step[rid]
                 req_idx = int(idx_mapping_np[i])
-                col = gdn_mamba_block_col(position + count, spec.block_size) if spec.mamba_cache_mode == "align" else 0
+                col = gdn_mamba_block_col(position + count, spec.block_size) if cache_mode == "align" else 0
                 pages[row] = int(table[req_idx, col])
             mapping.update(pages)
             mapping.prefill_host = ([pages[row] for row in prefill_rows], qsl, has)
@@ -1374,7 +1433,7 @@ def build_qwen35_invariant_model_state_cls() -> type:
 
 def _ensure_native_gdn_workspace(runner):
     if not any(
-        getattr(layer, "_qwen35_native_pages", False)
+        _is_native_gdn_page_layer(layer)
         for layer in runner.compilation_config.static_forward_context.values()
     ):
         return None
@@ -1523,6 +1582,28 @@ def _install_v2_runner_hooks(runner_cls) -> None:
 
     runner_cls.shutdown = shutdown_v2
     runner_cls._qwen35_native_v2_hooked = True
+
+
+def ensure_native_gdn_v2_hooks(*, owner: str = "Native GDN") -> None:
+    """Install V2 Model Runner native-paged GDN hooks idempotently without locking sampler policy.
+
+    Shared by Qwen3.8 / Qwen4-35B so native-paged GDN coexists cleanly with Qwen3.5's
+    ``install_native_gdn_runtime(install_sampler=...)`` policy freeze in multi-plugin processes.
+    """
+    assert_v2_model_runner(owner=owner)
+    try:
+        from vllm.v1.worker.gpu.model_runner import GPUModelRunner as GPUModelRunnerV2
+    except ImportError as exc:
+        raise RuntimeError(
+            f"{owner} requires vLLM Model Runner V2 "
+            "(vllm.v1.worker.gpu.model_runner.GPUModelRunner is unavailable); "
+            "legacy Model Runner V1 is retired."
+        ) from exc
+
+    pin_gdn_v2_kernels()
+    lift_gdn_batch_invariance_veto()
+    _install_v2_runner_hooks(GPUModelRunnerV2)
+    register_v2_gdn_wake_reset()
 
 
 def install_native_gdn_runtime(*, install_sampler: bool = True):

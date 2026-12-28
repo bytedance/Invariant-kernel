@@ -361,6 +361,98 @@ def _use_sm100_causal_wy() -> bool:
     return is_causal_wy_compact_mamba_state()
 
 
+def _use_native_paged_gdn(vllm_config: object) -> bool:
+    """Use vLLM's native Mamba KV pages (``NativePagedGDN``) unless non-chunked materialized prefill is requested.
+
+    Reusing vLLM-owned ``(conv, [running,] entry)`` pages eliminates the duplicate private
+    ``conv_state`` + ``entry_state`` pool (~30.76 GiB on Qwen4-35B TP=1 at ``max_num_seqs=512``)
+    and allocates the remaining open-tail workspace during ``profile_run()`` before
+    ``determine_available_memory()`` sizes the KV cache.
+    """
+    cache_cfg = getattr(vllm_config, "cache_config", None)
+    scheduler_cfg = getattr(vllm_config, "scheduler_config", None)
+    enable_pc = bool(getattr(cache_cfg, "enable_prefix_caching", False))
+    enable_cp = bool(getattr(scheduler_cfg, "enable_chunked_prefill", True))
+    cache_mode = getattr(
+        cache_cfg,
+        "mamba_cache_mode",
+        "align" if enable_pc else "none",
+    )
+    materialized = bool(enable_pc and cache_mode == "align" and not enable_cp)
+    return not materialized
+
+
+def estimate_qwen38_gdn_private_workspace_bytes(
+    config: object,
+    *,
+    rollout_tp: int | None = None,
+    max_num_seqs: int = 512,
+    causal_wy: bool = True,
+    native_paged: bool = True,
+) -> int:
+    """Compute exact per-rank private GDN workspace bytes across all GDN layers.
+
+    With ``native_paged=True`` (the production default via ``NativeGDNWorkspace``),
+    ``conv_state`` and ``entry_state`` (and non-SM100 ``ssm_state``) live on vLLM's
+    native Mamba KV pages and contribute 0 private bytes; only request-local open-chunk
+    tails (``CausalWyDecodeState`` on SM100, or raw CPR tails off-SM100) are allocated
+    before ``determine_available_memory()``.
+    """
+    import math
+
+    from invariant_kernel.kernels.gdn.causal_wy_decode import CausalWyDecodeState
+    from invariant_kernel.kernels.gdn.chunk_synced_state import cs_arena_specs
+    from invariant_kernel.kernels.gdn.fla.utils import FLA_CHUNK_SIZE
+
+    contract = validate_qwen38_gdn_config(config, rollout_tp=rollout_tp)
+    rows = int(max_num_seqs) + 1
+    hk = contract.rollout_num_k_heads
+    hv = contract.rollout_num_v_heads
+    kd = contract.head_k_dim
+    vd = contract.head_v_dim
+    conv_dim = 2 * hk * kd + hv * vd
+    conv_shape = (rows, conv_dim, contract.conv_kernel_size - 1)
+
+    if native_paged:
+        if causal_wy:
+            specs = [
+                *CausalWyDecodeState.arena_specs(rows=rows, Hk=hk, Hv=hv),
+                ("g_buf", (rows, FLA_CHUNK_SIZE, hv), torch.bfloat16),
+                ("b_buf", (rows, FLA_CHUNK_SIZE, hv), torch.bfloat16),
+                ("pos", (rows,), torch.int64),
+            ]
+        else:
+            specs = [
+                ("k_buf", (rows, FLA_CHUNK_SIZE, hk, kd), torch.bfloat16),
+                ("v_buf", (rows, FLA_CHUNK_SIZE, hv, vd), torch.bfloat16),
+                ("g_buf", (rows, FLA_CHUNK_SIZE, hv), torch.bfloat16),
+                ("b_buf", (rows, FLA_CHUNK_SIZE, hv), torch.bfloat16),
+                ("pos", (rows,), torch.int64),
+            ]
+    else:
+        specs = [
+            *cs_arena_specs(
+                rows=rows,
+                C=FLA_CHUNK_SIZE,
+                HV=hv,
+                K=kd,
+                V=vd,
+                Hk=hk,
+                dt=torch.bfloat16,
+                gdt=torch.bfloat16,
+                conv_shape=conv_shape,
+                include_causal_wy=causal_wy,
+            ),
+            ("pos", (rows,), torch.int64),
+        ]
+
+    per_layer = sum(
+        math.prod(shape) * torch.empty(0, dtype=dtype).element_size()
+        for _, shape, dtype in specs
+    )
+    return int(per_layer * contract.num_gdn_layers)
+
+
 def _assert_vllm_feature_envelope(module: object, vllm_config: object) -> None:
     assert_v2_model_runner(vllm_config, owner="Qwen3.8 GDN")
     scheduler_config = getattr(vllm_config, "scheduler_config", None)
@@ -429,18 +521,33 @@ def _install_qwen38_instance_guard() -> bool:
         self,
         config,
         vllm_config,
-        prefix="",
-        gqa_interleaved_layout=False,
-        reduce_results=True,
+        *args,
+        **kwargs,
     ):
+        # Preserve Qwen3.5's own _InvariantGDN subclass when both plugins load together.
+        if getattr(self, "_qwen35_native_pages", False):
+            return original_init(
+                self,
+                config,
+                vllm_config,
+                *args,
+                **kwargs,
+            )
+        # vllm>=0.35 Qwen4ExpDecoderLayer passes overlap_ba_proj=True (aux CUDA stream),
+        # which breaks Inductor artifact serialization under VLLM_COMPILE mode=3.
+        if "overlap_ba_proj" in kwargs:
+            kwargs["overlap_ba_proj"] = False
+        if len(args) >= 4:
+            args = (*args[:3], False, *args[4:])
         original_init(
             self,
             config,
             vllm_config,
-            prefix,
-            gqa_interleaved_layout,
-            reduce_results,
+            *args,
+            **kwargs,
         )
+        if getattr(self, "_ba_stream", None) is not None:
+            self._ba_stream = None
         from .prefix_cache import bind_gdn_instance
         bind_gdn_instance(self)
         tp_size = getattr(self, "tp_size", None)
@@ -454,8 +561,29 @@ def _install_qwen38_instance_guard() -> bool:
             self, rollout_tp=None if tp_size is None else int(tp_size)
         )
         _assert_vllm_feature_envelope(self, vllm_config)
+        if _use_native_paged_gdn(vllm_config):
+            from ..qwen3_5.native_gdn import ensure_native_gdn_v2_hooks
+
+            self._qwen38_native_pages = True
+            # Invariant native-paged GDN writes scheduler-endpoint pages, never
+            # internal prefill checkpoints (matches Qwen3.5 _InvariantGDN).
+            self._checkpoint_alignment = None
+            ensure_native_gdn_v2_hooks(owner="Qwen3.8 GDN")
+        else:
+            self._qwen38_native_pages = False
 
     QwenGatedDeltaNetAttention.__init__ = _init
+    if hasattr(QwenGatedDeltaNetAttention, "get_cache_checkpoint_alignment"):
+        orig_ckpt_align = QwenGatedDeltaNetAttention.get_cache_checkpoint_alignment
+
+        def _get_cache_checkpoint_alignment(self):
+            if getattr(self, "_qwen38_native_pages", False):
+                return None
+            return orig_ckpt_align(self)
+
+        QwenGatedDeltaNetAttention.get_cache_checkpoint_alignment = (
+            _get_cache_checkpoint_alignment
+        )
     _INSTANCE_GUARD_INSTALLED = True
     return True
 
@@ -501,7 +629,7 @@ def _get_qwen38_layer_state(layer: Any):
 
 @torch.no_grad()
 def _qwen38_forward_core(self: Any, mixed_qkv, b, a, core_attn_out):
-    """Qwen3.8 GDN core entrypoint supporting 2-payload SM100 Causal-WY and chunked prefill."""
+    """Qwen3.8 GDN core entrypoint supporting native Mamba pages (default) and materialized fallback."""
     from types import SimpleNamespace
     from vllm.forward_context import get_forward_context
     from invariant_kernel.integrations.vllm.qwen3_5.gdn_runtime import (
@@ -514,9 +642,43 @@ def _qwen38_forward_core(self: Any, mixed_qkv, b, a, core_attn_out):
 
     raw_md = get_forward_context().attn_metadata
     if raw_md is None or (isinstance(raw_md, dict) and self.prefix not in raw_md):
+        if getattr(self, "_qwen38_native_pages", False):
+            native_state = getattr(self, "_qwen35_native_state", None)
+            native_group = getattr(native_state, "group", None)
+            if bool(getattr(native_group, "in_real_step", False)):
+                native_group.in_real_step = False
+                raise RuntimeError(
+                    f"Qwen3.8 NativePagedGDN layer {self.prefix!r} missing attention "
+                    "metadata during a real step"
+                )
+            if isinstance(raw_md, dict) and raw_md:
+                try:
+                    from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+                except Exception:
+                    GDNAttentionMetadata = None  # type: ignore[assignment]
+                if GDNAttentionMetadata is not None and any(
+                    isinstance(val, GDNAttentionMetadata) for val in raw_md.values()
+                ):
+                    raise RuntimeError(
+                        f"Qwen3.8 NativePagedGDN layer {self.prefix!r} missing from partial "
+                        "GDN attention metadata"
+                    )
+        core_attn_out.zero_()
         return
+    if getattr(self, "_qwen38_native_pages", False):
+        if getattr(self, "_qwen35_native_state", None) is None:
+            raise RuntimeError(
+                "Qwen3.8 native-paged GDN executed before NativeGDNWorkspace.bind(); "
+                "refusing fallback to duplicate private ChunkSyncedGDN pool"
+            )
+        from invariant_kernel.integrations.vllm.qwen3_5.native_gdn import (
+            native_forward_core,
+        )
+
+        return native_forward_core(self, mixed_qkv, b, a, core_attn_out)
     md = gdn_metadata(self.prefix)
     if md is None:
+        core_attn_out.zero_()
         return
     state = _get_qwen38_layer_state(self)
     if is_dummy_capture_step():
@@ -642,6 +804,7 @@ __all__ = [
     "QWEN4_35B_GDN_CHECKPOINT_SUFFIX_SHAPES",
     "Qwen38GDNContract",
     "assert_qwen38_gdn_instance",
+    "estimate_qwen38_gdn_private_workspace_bytes",
     "gdn_checkpoint_suffix_shapes",
     "install_qwen38_gdn_parent",
     "register",

@@ -15,6 +15,9 @@ from invariant_kernel.integrations.transformers.qwen3_5.modeling import _ZeroCen
 from invariant_kernel.kernels.common.rms_norm import (
     SM100_RMS_NORM_WIDTHS,
     can_use_int32_offsets,
+    is_sm100_cute_fused_add_rms_norm_4608_eligible,
+    is_sm100_cute_rms_norm_4608_eligible,
+    precompile_sm100_rms_norm_4608,
     resolve_rms_norm_layout,
     sm100_fused_add_rms_norm_forward,
     sm100_rms_norm_backward,
@@ -169,7 +172,7 @@ def test_validation_contracts_cpu() -> None:
         gemma4_26b_a4b_rms_norm_forward(x_cpu, w_cpu, 1e-6)
     with pytest.raises(ValueError):
         gemma4_rms_norm_backward(x_cpu, x_cpu, w_cpu, 1e-6, needs_input_grad=True, needs_weight_grad=True)
-    assert SM100_RMS_NORM_WIDTHS == (256, 512, 2048, 2560, 2816, 6144)
+    assert {128, 256, 512, 1280, 2048, 2560, 2816, 4608, 5120, 6144} <= set(SM100_RMS_NORM_WIDTHS)
 
     import inspect
 
@@ -1282,3 +1285,273 @@ def test_sm100_cute_rms_norm_bwd_narrow_262k_int64_and_cudagraph_zero_sync() -> 
     assert dw512_wl is None
     assert _diff_bits(dx512_wl[-16:], dx512_wl_tail) == 0
     del x512, g512, dx512, dw512, dx512_wl
+
+
+def test_sm100_cute_rms_norm_4608_eligibility_and_hygiene_cpu() -> None:
+    """Verify H=4608 CuTe forward/fused-add eligibility gates, zero-copy views, and hygiene contracts."""
+    import ast
+    from pathlib import Path
+
+    from invariant_kernel.kernels.common import rms_norm as common_rms
+
+    x = torch.zeros((4, 4608), dtype=torch.bfloat16)
+    r = torch.zeros((4, 4608), dtype=torch.bfloat16)
+    e = torch.zeros((4, 4608), dtype=torch.bfloat16)
+    out = torch.zeros((4, 4608), dtype=torch.bfloat16)
+    added = torch.zeros((4, 4608), dtype=torch.bfloat16)
+    w_bf16 = torch.zeros((4608,), dtype=torch.bfloat16)
+    w_f32 = torch.zeros((4608,), dtype=torch.float32)
+
+    # Contiguous, BF16/FP32 weights, weightless, uniform-strided, and 3D aligned views are eligible.
+    for w_arg in (w_bf16, w_f32, None):
+        assert is_sm100_cute_rms_norm_4608_eligible(
+            4608, x, w_arg, out, use_rsqrt=True, use_gemma_sum=True, heads=0, row_stride=4608, token_stride=0
+        )
+    assert is_sm100_cute_rms_norm_4608_eligible(
+        4608, x, w_bf16, out, use_rsqrt=True, use_gemma_sum=True, heads=0, row_stride=4616, token_stride=0
+    )
+    assert is_sm100_cute_rms_norm_4608_eligible(
+        4608, x, w_bf16, out, use_rsqrt=True, use_gemma_sum=True, heads=2, row_stride=5120, token_stride=12288
+    )
+
+    # Non-4608 widths, non-rsqrt, non-gemma-sum, unsupported dtypes, odd strides, and unaligned pointers fall back.
+    for other_width in (128, 256, 512, 2048, 2560, 2816, 6144):
+        assert not is_sm100_cute_rms_norm_4608_eligible(
+            other_width, x, w_bf16, out, use_rsqrt=True, use_gemma_sum=True, heads=0, row_stride=other_width, token_stride=0
+        )
+    assert not is_sm100_cute_rms_norm_4608_eligible(
+        4608, x, w_bf16, out, use_rsqrt=False, use_gemma_sum=True, heads=0, row_stride=4608, token_stride=0
+    )
+    assert not is_sm100_cute_rms_norm_4608_eligible(
+        4608, x, w_bf16, out, use_rsqrt=True, use_gemma_sum=False, heads=0, row_stride=4608, token_stride=0
+    )
+    assert not is_sm100_cute_rms_norm_4608_eligible(
+        4608, x.float(), w_bf16, out, use_rsqrt=True, use_gemma_sum=True, heads=0, row_stride=4608, token_stride=0
+    )
+    assert not is_sm100_cute_rms_norm_4608_eligible(
+        4608, x, w_bf16, out[:, ::2], use_rsqrt=True, use_gemma_sum=True, heads=0, row_stride=4608, token_stride=0
+    )
+    backing = torch.zeros((4, 5120), dtype=torch.bfloat16)
+    assert not is_sm100_cute_rms_norm_4608_eligible(
+        4608, backing[:, 1:4609], w_bf16, out, use_rsqrt=True, use_gemma_sum=True, heads=0, row_stride=5120, token_stride=0
+    )
+    assert not is_sm100_cute_rms_norm_4608_eligible(
+        4608, x, w_bf16, out, use_rsqrt=True, use_gemma_sum=True, heads=0, row_stride=4609, token_stride=0
+    )
+    assert not is_sm100_cute_rms_norm_4608_eligible(
+        4608, x, w_bf16, out, use_rsqrt=True, use_gemma_sum=True, heads=0, row_stride=-4608, token_stride=0
+    )
+    assert not is_sm100_cute_rms_norm_4608_eligible(
+        4608, x, w_bf16, out, use_rsqrt=True, use_gemma_sum=True, heads=2, row_stride=4608, token_stride=9217
+    )
+    assert not is_sm100_cute_rms_norm_4608_eligible(
+        4608, x, torch.zeros((4608 * 2,), dtype=torch.bfloat16)[::2], out,
+        use_rsqrt=True, use_gemma_sum=True, heads=0, row_stride=4608, token_stride=0,
+    )
+    assert not is_sm100_cute_rms_norm_4608_eligible(
+        4608, x, torch.zeros((4608,), dtype=torch.float16), out,
+        use_rsqrt=True, use_gemma_sum=True, heads=0, row_stride=4608, token_stride=0,
+    )
+
+    # Fused-add eligibility gates (with and without extra).
+    for extra_arg in (None, e):
+        assert is_sm100_cute_fused_add_rms_norm_4608_eligible(
+            4608, x, r, w_bf16, extra_arg, out, added,
+            use_rsqrt=True, use_gemma_sum=True, x_rs=4608, r_rs=4608, e_rs=4608,
+        )
+    assert not is_sm100_cute_fused_add_rms_norm_4608_eligible(
+        4608, x, r.float(), w_bf16, None, out, added,
+        use_rsqrt=True, use_gemma_sum=True, x_rs=4608, r_rs=4608, e_rs=4608,
+    )
+    assert not is_sm100_cute_fused_add_rms_norm_4608_eligible(
+        4608, x, backing[:, 1:4609], w_bf16, None, out, added,
+        use_rsqrt=True, use_gemma_sum=True, x_rs=4608, r_rs=5120, e_rs=4608,
+    )
+    assert not is_sm100_cute_fused_add_rms_norm_4608_eligible(
+        4608, x, r, w_bf16, backing[:, 1:4609], out, added,
+        use_rsqrt=True, use_gemma_sum=True, x_rs=4608, r_rs=4608, e_rs=5120,
+    )
+    assert not is_sm100_cute_fused_add_rms_norm_4608_eligible(
+        4608, x, r, w_bf16, None, out, added[:, ::2],
+        use_rsqrt=True, use_gemma_sum=True, x_rs=4608, r_rs=4608, e_rs=4608,
+    )
+    assert not is_sm100_cute_fused_add_rms_norm_4608_eligible(
+        4608, x, r, w_bf16, e, out, added,
+        use_rsqrt=True, use_gemma_sum=True, x_rs=4608, r_rs=4608, e_rs=-4608,
+    )
+
+    # Zero-copy base-pointer anchoring view across 1D, 2D strided, and 3D strided layouts.
+    v1d = common_rms._as_base_2d_view_4608(torch.zeros((4608,), dtype=torch.bfloat16))
+    assert v1d.shape == (1, 4608) and v1d.stride() == (4608, 1)
+    x_slice = backing[:, 8:4616]
+    v2d = common_rms._as_base_2d_view_4608(x_slice)
+    assert v2d.shape == (1, 4608) and v2d.data_ptr() == x_slice.data_ptr()
+    b3d = torch.zeros((4, 12288), dtype=torch.bfloat16)
+    x3d = b3d.as_strided((4, 2, 4608), (12288, 5120, 1), 64)
+    v3d = common_rms._as_base_2d_view_4608(x3d)
+    assert v3d.shape == (1, 4608) and v3d.data_ptr() == x3d.data_ptr()
+
+    # AST/hygiene contract: zero inline PTX in rms_norm.py, zero env knobs, lazy cutlass import, exported precompile.
+    src_path = Path(common_rms.__file__)
+    src_text = src_path.read_text(encoding="utf-8")
+    assert "inline_asm" not in src_text
+    assert "os.environ" not in src_text and "os.getenv" not in src_text
+    tree = ast.parse(src_text)
+    top_imports = [
+        n for n in tree.body if isinstance(n, (ast.Import, ast.ImportFrom))
+    ]
+    for node in top_imports:
+        if isinstance(node, ast.Import):
+            assert all(not a.name.startswith("cutlass") for a in node.names)
+        else:
+            assert not (node.module or "").startswith("cutlass")
+    assert "precompile_sm100_rms_norm_4608" in common_rms.__all__
+    assert callable(precompile_sm100_rms_norm_4608)
+
+
+@_REQUIRE_SM100
+def test_sm100_cute_rms_norm_4608_route_zero_ulp_and_cudagraph(monkeypatch) -> None:
+    """Verify H=4608 CuTe forward & fused-add route natively, match 0-ULP P-D-F, 320K int64, and CUDA Graph."""
+    from invariant_kernel.kernels.common import rms_norm as common_rms
+
+    orig_triton_fwd = common_rms._sm100_rms_norm_resident_fast
+    orig_triton_fa = common_rms._sm100_fused_add_rms_norm_resident_fast
+
+    def _forbid_triton_fwd(*args, **kwargs):
+        raise AssertionError("Unexpected fallback to Triton _sm100_rms_norm_resident_fast on aligned H=4608")
+
+    def _forbid_triton_fa(*args, **kwargs):
+        raise AssertionError(
+            "Unexpected fallback to Triton _sm100_fused_add_rms_norm_resident_fast on aligned H=4608"
+        )
+
+    monkeypatch.setattr(common_rms, "_sm100_rms_norm_resident_fast", _forbid_triton_fwd)
+    monkeypatch.setattr(common_rms, "_sm100_fused_add_rms_norm_resident_fast", _forbid_triton_fa)
+
+    torch.manual_seed(913)
+    eps = 1e-6
+    width = 4608
+    x_full = torch.randn((4096, width), device="cuda", dtype=torch.bfloat16)
+
+    # 1. Exact 0-ULP P-D-F self-invariance & FP32 fidelity across BF16 W, FP32 W, weightless, and zero_centered.
+    for w_dtype in (torch.bfloat16, torch.float32, None):
+        w = None if w_dtype is None else (torch.randn((width,), device="cuda", dtype=w_dtype) * 0.25 + 1.0)
+        for zc in ((False,) if w is None else (False, True)):
+            y_full = sm100_rms_norm_forward(x_full, w, eps, zero_centered=zc)
+            for m in (1, 7, 17, 65, 129, 256, 257, 1025):
+                y_sub = sm100_rms_norm_forward(x_full[:m], w, eps, zero_centered=zc)
+                assert _diff_bits(y_sub, y_full[:m]) == 0, (w_dtype, zc, m)
+                if m in (1, 17, 257):
+                    y_mid = sm100_rms_norm_forward(x_full[513 : 513 + m], w, eps, zero_centered=zc)
+                    assert _diff_bits(y_mid, y_full[513 : 513 + m]) == 0, (w_dtype, zc, m, "mid")
+            xf = x_full[:128].float()
+            y_ref = xf * torch.rsqrt(xf.square().mean(dim=-1, keepdim=True) + eps)
+            if w is not None:
+                wf = (1.0 + w.float()) if zc else w.float()
+                y_ref = y_ref * wf
+            mae, _, cos = _metrics(y_full[:128], y_ref)
+            assert mae <= 3e-3 and cos >= 0.99999, (w_dtype, zc, mae, cos)
+
+    # 2. Zero-copy uniform-strided & 3D [T, HEADS, 4608] views (zero .contiguous() copies, 0-ULP vs contiguous).
+    w_bf16 = torch.randn((width,), device="cuda", dtype=torch.bfloat16) * 0.2 + 1.0
+    contig_calls: list[int] = []
+    orig_contiguous = torch.Tensor.contiguous
+
+    def _spy_contiguous(self, *args, **kwargs):
+        if self.numel() > width:
+            contig_calls.append(self.numel())
+        return orig_contiguous(self, *args, **kwargs)
+
+    b_2d = torch.randn((65, 5120), device="cuda", dtype=torch.bfloat16)
+    x_2d_s = b_2d[:, 16 : 16 + width]
+    b_3d = torch.randn((33, 12288), device="cuda", dtype=torch.bfloat16)
+    x_3d_s = b_3d.as_strided((33, 2, width), (12288, 5120, 1), 64)
+    torch.Tensor.contiguous = _spy_contiguous
+    try:
+        y_2d_s = sm100_rms_norm_forward(x_2d_s, w_bf16, eps)
+        y_3d_s = sm100_rms_norm_forward(x_3d_s, w_bf16, eps)
+    finally:
+        torch.Tensor.contiguous = orig_contiguous
+    assert contig_calls == [], f"unexpected .contiguous() copy on aligned strided H=4608: {contig_calls}"
+    assert _diff_bits(y_2d_s, sm100_rms_norm_forward(x_2d_s.contiguous(), w_bf16, eps)) == 0
+    assert _diff_bits(y_3d_s, sm100_rms_norm_forward(x_3d_s.contiguous(), w_bf16, eps)) == 0
+
+    # 3. Fused-add H=4608 exact 0-ULP parity with standalone H=4608 across extra=None / extra=tensor.
+    r_full = torch.randn((1025, width), device="cuda", dtype=torch.bfloat16)
+    e_full = torch.randn((1025, width), device="cuda", dtype=torch.bfloat16)
+    w_f32 = torch.randn((width,), device="cuda", dtype=torch.float32) * 0.2 + 1.0
+    for w_arg in (w_bf16, w_f32, None):
+        for zc in ((False,) if w_arg is None else (False, True)):
+            for m in (1, 17, 257, 1025):
+                for use_extra in (False, True):
+                    ex = e_full[:m] if use_extra else None
+                    y_fa, add_fa = sm100_fused_add_rms_norm_forward(
+                        x_full[:m], r_full[:m], w_arg, eps, extra=ex, zero_centered=zc
+                    )
+                    add_ref = (
+                        ((x_full[:m] + ex).bfloat16() + r_full[:m]).bfloat16()
+                        if ex is not None
+                        else (x_full[:m] + r_full[:m]).bfloat16()
+                    )
+                    y_ref = sm100_rms_norm_forward(add_ref, w_arg, eps, zero_centered=zc)
+                    assert _diff_bits(add_fa, add_ref) == 0, (w_arg is not None, zc, m, use_extra)
+                    assert _diff_bits(y_fa, y_ref) == 0, (w_arg is not None, zc, m, use_extra)
+
+    # 4. Zero-host-sync + changed-input CUDA Graph 0-ULP replay (fwd BF16/FP32/weightless/3D & fused-add).
+    xa = torch.randn((257, width), device="cuda", dtype=torch.bfloat16)
+    xb = torch.randn((257, width), device="cuda", dtype=torch.bfloat16)
+    ra = torch.randn((257, width), device="cuda", dtype=torch.bfloat16)
+    rb = torch.randn((257, width), device="cuda", dtype=torch.bfloat16)
+    ea = torch.randn((257, width), device="cuda", dtype=torch.bfloat16)
+    eb = torch.randn((257, width), device="cuda", dtype=torch.bfloat16)
+    wa_b = torch.randn((width,), device="cuda", dtype=torch.bfloat16)
+    wb_b = torch.randn((width,), device="cuda", dtype=torch.bfloat16)
+
+    assert_zero_host_sync(lambda x, w: sm100_rms_norm_forward(x, w, eps), xa, wa_b)
+    assert_cuda_graph_changed_input_0ulp(
+        lambda x, w: sm100_rms_norm_forward(x, w, eps),
+        (xa, wa_b),
+        (xb, wb_b),
+        label="sm100_cute_rms_norm_4608_fwd_bf16",
+    )
+    assert_zero_host_sync(lambda x, r, e, w: sm100_fused_add_rms_norm_forward(x, r, w, eps, extra=e), xa, ra, ea, wa_b)
+    assert_cuda_graph_changed_input_0ulp(
+        lambda x, r, e, w: sm100_fused_add_rms_norm_forward(x, r, w, eps, extra=e),
+        (xa, ra, ea, wa_b),
+        (xb, rb, eb, wb_b),
+        label="sm100_cute_fused_add_rms_norm_4608_extra",
+    )
+
+    # 5. M=327,680 (320K -> 2.81 GiB > 2^31 bytes) Int64 addressing & tail 0-ULP parity.
+    t_320k = 327680
+    x_320k = torch.randn((t_320k, width), device="cuda", dtype=torch.bfloat16)
+    y_320k = sm100_rms_norm_forward(x_320k, w_bf16, eps)
+    assert _diff_bits(sm100_rms_norm_forward(x_320k[:16].contiguous(), w_bf16, eps), y_320k[:16]) == 0
+    assert _diff_bits(sm100_rms_norm_forward(x_320k[-16:].contiguous(), w_bf16, eps), y_320k[-16:]) == 0
+    del x_320k, y_320k
+
+    # 6. Restore Triton fallback: verify unaligned offset fallback + direct parity vs Triton 3.8+.
+    monkeypatch.setattr(common_rms, "_sm100_rms_norm_resident_fast", orig_triton_fwd)
+    monkeypatch.setattr(common_rms, "_sm100_fused_add_rms_norm_resident_fast", orig_triton_fa)
+    x_unaligned = b_2d[:, 1 : 1 + width]
+    y_u = sm100_rms_norm_forward(x_unaligned, w_bf16, eps)
+    xf_u = x_unaligned.float()
+    y_u_ref = xf_u * torch.rsqrt(xf_u.square().mean(dim=-1, keepdim=True) + eps) * w_bf16.float()
+    assert _metrics(y_u, y_u_ref)[2] >= 0.99999
+
+    x_cmp = x_full[:64].contiguous()
+    y_cute = sm100_rms_norm_forward(x_cmp, w_bf16, eps)
+    y_triton = torch.empty_like(x_cmp)
+    orig_triton_fwd[(64,)](
+        x_cmp, w_bf16, y_triton, float(eps), width, 0,
+        H=width, HAS_WEIGHT=True, B=8192, ZERO_CENTERED=False,
+        USE_RSQRT=True, USE_GEMMA_SUM=True, IS_CONTIG=True,
+        HEADS=0, USE_INT32=True, EVICT_W=False, num_warps=8,
+    )
+    triton_ver = tuple(int(p) for p in triton.__version__.split(".")[:2])
+    if triton_ver >= (3, 8):
+        assert _diff_bits(y_cute, y_triton) == 0, "H=4608 CuTe must match Triton 3.8+ 5-slice tree at 0-ULP"
+    else:
+        assert _metrics(y_cute, y_triton)[2] >= 0.999999
+        max_ulp = int((y_cute.view(torch.int16).int() - y_triton.view(torch.int16).int()).abs().max().item())
+        assert max_ulp <= 1, f"H=4608 CuTe vs Triton 3.7 max_ulp={max_ulp}"

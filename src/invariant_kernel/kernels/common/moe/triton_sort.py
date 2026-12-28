@@ -48,7 +48,7 @@ def _fwd_keyed_add(x, y):
     ky = y & key_mask
     return tl.where(kx == ky, x + y - kx, y)
 
-@triton.jit
+@triton.jit(do_not_specialize=["n_tiles"])
 def gemma4_fwd_sort_scan_experts_kernel(
     partial_sum_ptr, counts_ptr, n_tiles, BLOCK_M: tl.constexpr,
 ):
@@ -173,7 +173,7 @@ def _w2_even_tile(
         mask=token_mask[:, None],
     )
 
-@triton.jit
+@triton.jit(do_not_specialize=["EM", "num_valid_tokens"])
 def fused_moe_w2_fast_kernel(
     a_ptr,
     b_ptr,
@@ -235,7 +235,7 @@ def fused_moe_w2_fast_kernel(
             GROUP_SIZE_M, compute_type, MUL_ROUTED_WEIGHT, NUM_EXPERTS,
         )
 
-@triton.jit
+@triton.jit(do_not_specialize=["n_tiles"])
 def gemma4_sort_v2_scan_cu_kernel(
     tile_counts_ptr,
     cu_ptr,
@@ -283,7 +283,7 @@ def gemma4_cast_two_f32_to_bf16_kernel(
         tl.store(Dst1 + offs, vals.to(Dst1.dtype.element_ty), mask=mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_route_slots", "n_tiles"])
 def sm100_fwd_sort_hist_kernel(
     topk_ids_ptr,
     partial_sum_ptr,
@@ -315,7 +315,7 @@ def sm100_fwd_sort_hist_kernel(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_route_slots", "n_tiles"])
 def sm100_fwd_sort_scatter_and_pad_kernel(
     topk_ids_ptr,
     partial_sum_ptr,
@@ -371,7 +371,7 @@ def sm100_fwd_sort_scatter_and_pad_kernel(
             tl.store(expert_ids_ptr + first_block + b_offs, e.to(tl.int32), mask=b_offs < num_blocks)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["T"])
 def sm100_sort_v2_hist_kernel(
     ids_ptr,
     tile_counts_ptr,
@@ -397,7 +397,7 @@ def sm100_sort_v2_hist_kernel(
     tl.store(tile_counts_ptr + pid * E + e_offs, hist, mask=e_offs < E)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["T"])
 def sm100_sort_v2_scatter_kernel(
     ids_ptr,
     weights_ptr,
@@ -465,7 +465,7 @@ def sm100_sort_v2_scatter_kernel(
         tl.store(sorted_scores_ptr + dst64, w_val, mask=mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["n_tiles"])
 def _sort_v2_scan_cols_kernel(
     tile_counts_ptr,
     counts_ptr,

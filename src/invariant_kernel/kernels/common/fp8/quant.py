@@ -16,11 +16,13 @@ import triton.language as tl
 
 from ..arch import is_sm100
 from ..cute_aot_cache import load_or_compile_cute_aot
+from ..degradation import record_degradation
 from ..linear.deep_gemm_loader import make_deep_gemm_loader
 
 FP8_BLOCK_SIZE: int = 128
 FP8_MAX: float = 448.0
 _SCALE_FLOOR: float = 1e-4
+FP8_BWD_SCALE_FLOOR: float = 1e-12
 
 _load_fp8_deep_gemm = make_deep_gemm_loader(
     required_version="2.6.1",
@@ -31,17 +33,68 @@ _load_fp8_deep_gemm = make_deep_gemm_loader(
 )
 
 _CUTE_COMPILE_LOCK = threading.Lock()
-_ACT_QUANT_RUNNERS: dict[tuple[int, bool, bool], Any] = {}
+_ACT_QUANT_RUNNERS: dict[tuple[Any, ...], Any] = {}
 _WEIGHT_QUANT_F32_RUNNER: Any = None
 _WEIGHT_QUANT_BF16_RUNNER: Any = None
 _WEIGHT_QUANT_BF16_256_RUNNER: Any = None
 _CUTE_QUANT_CLASSES: tuple[type, type] | None = None
 
-_FP8_SCRATCH_MAX_BYTES: int = 134_217_728  # 128 MiB per-stream scratch cap (non-capturing only)
+_FP8_SCRATCH_MIN_BYTES: int = 128 << 20   # 128 MiB floor for CPU / small GPUs
+_FP8_SCRATCH_MAX_CAP_BYTES: int = 2 << 30  # 2.0 GiB cap (~1.1% B200 HBM; covers 327,680 * 6144 = 1.875 GiB & 262,144 * 8192 = 2.0 GiB)
+_FP8_SCRATCH_HBM_DIVISOR: int = 80         # 1.25% of device HBM (rank-invariant)
+_FP8_SCRATCH_LIMIT_BY_DEV: dict[int, tuple[Any, int]] = {}
 _REGISTERED_FP8_SCRATCH_POOLS: list[dict[Any, Any]] = []
 _GET_RAW_STREAM = torch._C._cuda_getCurrentRawStream
 _IS_CAPTURING = torch.cuda.is_current_stream_capturing
 _AS_STRIDED = torch.as_strided
+
+
+def effective_fp8_scratch_max_bytes(
+    device: torch.device | int | None = None,
+    *,
+    total_memory_bytes: int | None = None,
+) -> int:
+    """Derive per-stream FP8 scratch byte ceiling from device HBM via ``arch`` (rank-invariant).
+
+    Scales at ``total_hbm // 80`` (1.25% of HBM), clamped to ``[128 MiB, 2.0 GiB]``:
+    - SM100 B200 (~178–180 GiB): ``2.0 GiB`` (covers ``327,680 * 6144 = 1.875 GiB`` and
+      ``262,144 * 8192 = 2.0 GiB`` without per-step allocation churn).
+    - H200 (141 GiB): ``~1.76 GiB``.
+    - H100 (80 GiB): ``1.0 GiB``.
+    - CPU / unavailable CUDA: ``128 MiB`` floor (or ``2.0 GiB`` when ``arch.is_sm100(device)``
+      is True without readable device properties).
+    """
+    hbm = total_memory_bytes
+    dev_idx: int | None = None
+    props_fn = torch.cuda.get_device_properties
+    if hbm is None:
+        if isinstance(device, int):
+            dev_idx = device
+        elif isinstance(device, torch.device):
+            if device.type != "cuda":
+                return _FP8_SCRATCH_MIN_BYTES
+            dev_idx = device.index
+        if not torch.cuda.is_available():
+            return _FP8_SCRATCH_MAX_CAP_BYTES if is_sm100(device) else _FP8_SCRATCH_MIN_BYTES
+        if dev_idx is None:
+            dev_idx = int(torch.cuda.current_device())
+        cached = _FP8_SCRATCH_LIMIT_BY_DEV.get(dev_idx)
+        if cached is not None and cached[0] is props_fn:
+            return cached[1]
+        try:
+            hbm = int(props_fn(dev_idx).total_memory)
+        except Exception:
+            hbm = 0
+    if int(hbm) <= 0:
+        limit = _FP8_SCRATCH_MAX_CAP_BYTES if is_sm100(device) else _FP8_SCRATCH_MIN_BYTES
+    else:
+        limit = min(
+            _FP8_SCRATCH_MAX_CAP_BYTES,
+            max(_FP8_SCRATCH_MIN_BYTES, int(hbm) // _FP8_SCRATCH_HBM_DIVISOR),
+        )
+    if total_memory_bytes is None and dev_idx is not None and torch.cuda.is_available():
+        _FP8_SCRATCH_LIMIT_BY_DEV[dev_idx] = (props_fn, limit)
+    return limit
 
 
 def _align_up(value: int, align: int) -> int:
@@ -63,7 +116,10 @@ def ceil_to_ue8m0_tensor(scale: torch.Tensor) -> torch.Tensor:
     return exp.view(torch.float32)
 
 
-@triton.jit
+# ``stride_sk`` is the outer row-dim MN-major scale stride ``aligned_m = ((M + 3) // 4) * 4``,
+# multiplied only by scalar ``pid_k``; inner ``K`` / ``stride_xm`` / ``stride_qm`` / ``stride_sm``
+# stay specialized to preserve LDG.128/STG.128 vectorization.
+@triton.jit(do_not_specialize=["M", "stride_sk"])
 def _fp8_quant_act_1x128_kernel(
     X_ptr,
     Q_ptr,
@@ -76,6 +132,7 @@ def _fp8_quant_act_1x128_kernel(
     stride_sk,
     BLOCK_K: tl.constexpr,
     USE_UE8M0: tl.constexpr,
+    AMAX_FLOOR: tl.constexpr = 1e-4,
 ):
     """Row- and block-independent 1x128 FP8 E4M3 quantization with MN-major TMA scale output."""
     pid_m = tl.program_id(0).to(tl.int64)
@@ -88,7 +145,7 @@ def _fp8_quant_act_1x128_kernel(
     vals = tl.load(X_ptr + pid_m * stride_xm + k_offs, mask=mask, other=0.0).to(tl.float32)
 
     amax = tl.max(tl.abs(vals), axis=0)
-    amax = tl.maximum(amax, 1e-4)
+    amax = tl.maximum(amax, AMAX_FLOOR)
     scale = amax / 448.0
     if USE_UE8M0:
         scale = _ceil_ue8m0_triton(scale)
@@ -98,7 +155,10 @@ def _fp8_quant_act_1x128_kernel(
     tl.store(S_ptr + pid_m * stride_sm + pid_k * stride_sk, scale)
 
 
-@triton.jit
+# ``stride_sk`` is the outer row-dim MN-major scale stride ``aligned_m = ((M + 3) // 4) * 4``,
+# multiplied only by scalar ``pid_k4``; inner ``K`` / ``stride_xm`` / ``stride_qm`` / ``stride_sm``
+# stay specialized to preserve LDG.128/STG.128 vectorization.
+@triton.jit(do_not_specialize=["M", "stride_sk"])
 def _fp8_quant_act_1x128_packed_ue8m0_kernel(
     X_ptr,
     Q_ptr,
@@ -111,6 +171,7 @@ def _fp8_quant_act_1x128_packed_ue8m0_kernel(
     stride_sk,
     BLOCK_M: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    AMAX_FLOOR: tl.constexpr = 1e-4,
 ):
     """Coalesced multi-row, row-independent 1x128 FP8 quant emitting packed INT32 UE8M0 scales."""
     pid_m = tl.program_id(0).to(tl.int64)
@@ -126,7 +187,7 @@ def _fp8_quant_act_1x128_packed_ue8m0_kernel(
             mask = row_mask[:, None] & (k_offs[None, :] < K)
             ptrs_x = X_ptr + row_offs[:, None] * stride_xm + k_offs[None, :]
             vals = tl.load(ptrs_x, mask=mask, other=0.0).to(tl.float32)
-            amax = tl.maximum(tl.max(tl.abs(vals), axis=1), 1e-4)
+            amax = tl.maximum(tl.max(tl.abs(vals), axis=1), AMAX_FLOOR)
             scale = _ceil_ue8m0_triton(amax / 448.0)
             q_vals = tl.clamp(vals / scale[:, None], -448.0, 448.0).to(
                 Q_ptr.dtype.element_ty
@@ -159,6 +220,7 @@ def _fp8_quant_weight_128x128_kernel(
     USE_UE8M0: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    AMAX_FLOOR: tl.constexpr = 1e-4,
 ):
     """Quantize [B, N, K] weights in 128x128 blocks to FP8 E4M3."""
     pid_nk = tl.program_id(0).to(tl.int64)
@@ -179,7 +241,7 @@ def _fp8_quant_weight_128x128_kernel(
     vals_f32 = vals.to(tl.float32)
 
     amax = tl.max(tl.abs(vals_f32))
-    amax = tl.maximum(amax, 1e-4)
+    amax = tl.maximum(amax, AMAX_FLOOR)
     scale = amax / 448.0
     if USE_UE8M0:
         scale = _ceil_ue8m0_triton(scale)
@@ -235,10 +297,12 @@ def _build_sm100_cute_quant_classes() -> tuple[type, type]:
             warps_per_cta: int = 8,
             cs_store: bool = True,
             early_pdl: bool = False,
+            amax_floor: float = _SCALE_FLOOR,
         ):
             self.warps_per_cta = warps_per_cta
             self.cs_store = cs_store
             self.early_pdl = early_pdl
+            self.amax_floor = float(amax_floor)
             self.threads = warps_per_cta * 32
 
         @cute.jit
@@ -249,7 +313,7 @@ def _build_sm100_cute_quant_classes() -> tuple[type, type]:
             s_stride_k = mS.stride[1]
             grid_m = cute.ceil_div(m, self.warps_per_cta)
             self.kernel(mX, mQ, mS, m, k, s_stride_k).launch(
-                grid=(s_cols, grid_m, 1),
+                grid=(grid_m, s_cols, 1),
                 block=(self.threads, 1, 1),
                 stream=stream,
                 use_pdl=True,
@@ -258,7 +322,7 @@ def _build_sm100_cute_quant_classes() -> tuple[type, type]:
         @cute.kernel
         def kernel(self, mX, mQ, mS, m, k, s_stride_k):
             tidx, _, _ = cute.arch.thread_idx()
-            pid_k4, pid_m, _ = cute.arch.block_idx()
+            pid_m, pid_k4, _ = cute.arch.block_idx()
             warp_id = tidx >> 5
             lane_id = tidx & 31
             qw = lane_id >> 3  # 0..3 -> 4 x 1x128 blocks in parallel within 1 warp
@@ -294,7 +358,7 @@ def _build_sm100_cute_quant_classes() -> tuple[type, type]:
                     u4, u5, u6, u7 = _ld_global_v4_u32(x_addr + cutlass.Int64(16))
 
                 q0, q1, q2, q3, e_raw = _fp8_quant16_bf16_qwarp_ue8m0(
-                    u0, u1, u2, u3, u4, u5, u6, u7
+                    u0, u1, u2, u3, u4, u5, u6, u7, amax_floor=self.amax_floor
                 )
                 e_valid = cutlass.Uint32(0)
                 if k_blk < k_blocks:
@@ -564,10 +628,16 @@ def alloc_fp8_stream_scratch(
     dev: torch.device,
     dev_idx: int,
     *,
-    max_bytes: int = _FP8_SCRATCH_MAX_BYTES,
+    max_bytes: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Allocate or reuse flat per-stream scratch for FP8 data + scale tensors (non-capturing)."""
-    if q_elems <= max_bytes and not _IS_CAPTURING():
+    limit = (
+        effective_fp8_scratch_max_bytes(dev)
+        if max_bytes is None
+        else int(max_bytes)
+    )
+    is_capturing = _IS_CAPTURING()
+    if q_elems <= limit and not is_capturing:
         stream_ptr = _GET_RAW_STREAM(dev_idx)
         key = (dev_idx, stream_ptr)
         entry = pool.get(key)
@@ -591,6 +661,19 @@ def alloc_fp8_stream_scratch(
         s_view = _AS_STRIDED(s_flat, s_shape, s_stride)
         pool[key] = (q_flat, s_flat, rows, k, q_view, s_view)
         return q_view, s_view
+    if q_elems > limit and not is_capturing:
+        record_degradation(
+            "fp8_quant",
+            "stream_scratch_exceeds_budget",
+            f"FP8 stream scratch bypassed: requested {q_elems} bytes > HBM budget {limit} bytes "
+            f"(rows={rows}, k={k}).",
+            bucket=f"k{k}",
+            severity="warning",
+            rows=rows,
+            k=k,
+            q_bytes=q_elems,
+            budget_bytes=limit,
+        )
     return (
         torch.empty((rows, k), dtype=torch.float8_e4m3fn, device=dev),
         torch.empty_strided(s_shape, s_stride, dtype=torch.int32, device=dev),
@@ -652,8 +735,16 @@ def _get_sm100_act_quant_packed_runner(
     warps_per_cta: int = 8,
     cs_store: bool = True,
     early_pdl: bool = False,
+    *,
+    amax_floor: float = _SCALE_FLOOR,
 ) -> Any:
-    key = (int(warps_per_cta), bool(cs_store), bool(early_pdl))
+    floor_f = float(amax_floor)
+    is_default_floor = floor_f == _SCALE_FLOOR
+    key: tuple[Any, ...] = (
+        (int(warps_per_cta), bool(cs_store), bool(early_pdl))
+        if is_default_floor
+        else (int(warps_per_cta), bool(cs_store), bool(early_pdl), floor_f)
+    )
     runner = _ACT_QUANT_RUNNERS.get(key)
     if runner is not None:
         return runner
@@ -662,15 +753,26 @@ def _get_sm100_act_quant_packed_runner(
         if runner is not None:
             return runner
         common_dir = Path(__file__).resolve().parents[1]
-        key_parts = (
-            ("sm100_fp8_act_quant_1x128_packed_small_m_v4", key[0], key[1], key[2])
-            if key[2]
-            else ("sm100_fp8_act_quant_1x128_packed_ue8m0_v3", key[0], key[1])
-        )
+        if is_default_floor:
+            key_parts: tuple[Any, ...] = (
+                ("sm100_fp8_act_quant_1x128_packed_small_m_v4", key[0], key[1], key[2])
+                if key[2]
+                else ("sm100_fp8_act_quant_1x128_packed_ue8m0_v3", key[0], key[1])
+            )
+        else:
+            key_parts = (
+                "sm100_fp8_act_quant_1x128_packed_ue8m0_v4",
+                key[0],
+                key[1],
+                key[2],
+                f"{floor_f:.6e}",
+            )
         runner = compile_sm100_act_quant_aot_runner(
             key_parts=key_parts,
             source_files=(Path(__file__), common_dir / "cute_ptx_mem.py", common_dir / "cute_ptx_math.py"),
-            build_op_fn=lambda: _get_cute_quant_classes()[0](key[0], cs_store=key[1], early_pdl=key[2]),
+            build_op_fn=lambda: _get_cute_quant_classes()[0](
+                key[0], cs_store=key[1], early_pdl=key[2], amax_floor=floor_f
+            ),
         )
         _ACT_QUANT_RUNNERS[key] = runner
         return runner
@@ -777,6 +879,8 @@ def _alloc_tma_mn_major_scale(
 
 def _fp8_quantize_act_1x128_packed_sm100_fast(
     x: torch.Tensor,
+    *,
+    amax_floor: float = _SCALE_FLOOR,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Hot-path SM100 1x128 packed-UE8M0 activation quantizer (caller verified device & m > 0)."""
     x_contig = x if x.is_contiguous() else x.contiguous()
@@ -784,18 +888,19 @@ def _fp8_quantize_act_1x128_packed_sm100_fast(
     s_cols = (k + 511) >> 9
     aligned_m = (m + 3) & ~3
     dev = x_contig.device
+    floor_f = float(amax_floor)
     q = torch.empty((m, k), dtype=torch.float8_e4m3fn, device=dev)
     s = torch.empty_strided((m, s_cols), (1, aligned_m), dtype=torch.int32, device=dev)
     if (
         x_contig.dtype is torch.bfloat16
         and (k & 127) == 0
-        and m <= 524_280
         and s_cols <= 65535
         and (x_contig.data_ptr() & 15) == 0
     ):
-        runner = _ACT_QUANT_RUNNERS.get((8, True, False))
+        runner_key: tuple[Any, ...] = (8, True, False) if floor_f == _SCALE_FLOOR else (8, True, False, floor_f)
+        runner = _ACT_QUANT_RUNNERS.get(runner_key)
         if runner is None:
-            runner = _get_sm100_act_quant_packed_runner()
+            runner = _get_sm100_act_quant_packed_runner(amax_floor=floor_f)
         runner(x_contig, q, s)
         return q, s
 
@@ -812,6 +917,7 @@ def _fp8_quantize_act_1x128_packed_sm100_fast(
         s.stride(1),
         BLOCK_M=block_m,
         BLOCK_K=FP8_BLOCK_SIZE,
+        AMAX_FLOOR=floor_f,
         num_warps=4,
         num_stages=2,
     )
@@ -823,6 +929,7 @@ def fp8_quantize_act_1x128(
     *,
     use_ue8m0: bool = True,
     pack_ue8m0: bool = False,
+    amax_floor: float = _SCALE_FLOOR,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize ``[M, K]`` activations per ``1x128`` block with MN-major TMA scales.
 
@@ -838,6 +945,7 @@ def fp8_quantize_act_1x128(
     s_cols = (k_blocks + 3) >> 2 if pack_ue8m0 else k_blocks
     s_dtype = torch.int32 if pack_ue8m0 else torch.float32
     dev = x.device
+    floor_f = float(amax_floor)
     if m == 0:
         return (
             torch.empty((0, k), dtype=torch.float8_e4m3fn, device=dev),
@@ -850,8 +958,8 @@ def fp8_quantize_act_1x128(
         if pack_ue8m0 and k > 0 and (k & 127) == 0 and x.dtype is torch.bfloat16 and is_sm100(dev):
             if need_dev_ctx:
                 with torch.cuda.device(dev):
-                    return _fp8_quantize_act_1x128_packed_sm100_fast(x)
-            return _fp8_quantize_act_1x128_packed_sm100_fast(x)
+                    return _fp8_quantize_act_1x128_packed_sm100_fast(x, amax_floor=floor_f)
+            return _fp8_quantize_act_1x128_packed_sm100_fast(x, amax_floor=floor_f)
 
         x_contig = x if x.is_contiguous() else x.contiguous()
         q = torch.empty((m, k), dtype=torch.float8_e4m3fn, device=dev)
@@ -873,6 +981,7 @@ def fp8_quantize_act_1x128(
                     s.stride(1),
                     BLOCK_M=block_m,
                     BLOCK_K=FP8_BLOCK_SIZE,
+                    AMAX_FLOOR=floor_f,
                     num_warps=4,
                     num_stages=2,
                 )
@@ -889,6 +998,7 @@ def fp8_quantize_act_1x128(
                     s.stride(1),
                     BLOCK_K=FP8_BLOCK_SIZE,
                     USE_UE8M0=use_ue8m0,
+                    AMAX_FLOOR=floor_f,
                     num_warps=4,
                 )
 
@@ -906,7 +1016,7 @@ def fp8_quantize_act_1x128(
     if padded_k != k:
         x_f32 = torch.nn.functional.pad(x_f32, (0, padded_k - k))
     blocks = x_f32.view(m, k_blocks, FP8_BLOCK_SIZE)
-    amax = blocks.abs().amax(dim=-1).clamp(min=_SCALE_FLOOR)
+    amax = blocks.abs().amax(dim=-1).clamp(min=floor_f)
     scale = amax / FP8_MAX
     if use_ue8m0:
         scale = ceil_to_ue8m0_tensor(scale)
@@ -966,6 +1076,7 @@ def fp8_quantize_weight_128x128(
     use_ue8m0: bool = True,
     round_bf16: bool = True,
     transform_for_deepgemm: bool = True,
+    amax_floor: float = _SCALE_FLOOR,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize a 2D ``[N, K]`` or 3D ``[E, N, K]`` weight into 128x128 FP8 E4M3."""
     if weight.ndim not in (2, 3):
@@ -975,6 +1086,7 @@ def fp8_quantize_weight_128x128(
     b, n, k = w_3d.shape
     n_tiles = math.ceil(n / FP8_BLOCK_SIZE)
     k_tiles = math.ceil(k / FP8_BLOCK_SIZE)
+    floor_f = float(amax_floor)
 
     if w_3d.dtype == torch.float8_e4m3fn:
         raise TypeError("fp8_quantize_weight_128x128 expects unquantized FP32/BF16/FP16 weights")
@@ -987,7 +1099,8 @@ def fp8_quantize_weight_128x128(
 
         # Fused SM100 CuTe AOT path: quantize + emit DeepGEMM packed INT32 UE8M0 in one kernel.
         if (
-            use_ue8m0
+            floor_f == _SCALE_FLOOR
+            and use_ue8m0
             and transform_for_deepgemm
             and b > 0
             and n > 0
@@ -1051,6 +1164,7 @@ def fp8_quantize_weight_128x128(
                 USE_UE8M0=use_ue8m0,
                 BLOCK_N=FP8_BLOCK_SIZE,
                 BLOCK_K=FP8_BLOCK_SIZE,
+                AMAX_FLOOR=floor_f,
                 num_warps=4,
             )
 
@@ -1067,7 +1181,7 @@ def fp8_quantize_weight_128x128(
         if pad_n or pad_k:
             w_f32 = torch.nn.functional.pad(w_f32, (0, pad_k, 0, pad_n))
         tiled = w_f32.view(b, n_tiles, FP8_BLOCK_SIZE, k_tiles, FP8_BLOCK_SIZE)
-        amax = tiled.abs().amax(dim=(2, 4)).clamp(min=_SCALE_FLOOR)
+        amax = tiled.abs().amax(dim=(2, 4)).clamp(min=floor_f)
         s = amax / FP8_MAX
         if use_ue8m0:
             s = ceil_to_ue8m0_tensor(s)
@@ -1147,14 +1261,85 @@ def dequant_fp8_weight_blocks(
     return result.squeeze(0) if is_2d else result
 
 
+def is_fp8_weight_carrier(weight: Any) -> bool:
+    """Return True for FP8 weight wrappers (``FP8ExpertWeight`` / ``Glm5Fp8Weight``)."""
+    return hasattr(weight, "qdata") and (
+        hasattr(weight, "scale_packed")
+        or hasattr(weight, "scale_req")
+        or hasattr(weight, "scale")
+        or hasattr(weight, "scale_fp32")
+    )
+
+
+def extract_fp8_weight_for_deepgemm(
+    weight: Any,
+    *,
+    use_ue8m0: bool = True,
+    allow_tuple: bool = False,
+    weight_label: str = "FP8",
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return DeepGEMM-ready ``(qdata, scale_packed)`` from a wrapper, optional tuple, or BF16/FP32 weight."""
+    if hasattr(weight, "to_local") and not is_fp8_weight_carrier(weight):
+        weight = weight.to_local()
+    if is_fp8_weight_carrier(weight):
+        qdata = weight.qdata
+        if qdata.dtype is torch.uint8:
+            qdata = qdata.view(torch.float8_e4m3fn)
+        if not qdata.is_contiguous():
+            qdata = qdata.contiguous()
+        scale_packed = getattr(weight, "scale_packed", None)
+        if scale_packed is None:
+            scale_packed = getattr(weight, "scale_req", None)
+        if scale_packed is not None and scale_packed.dtype is torch.int32:
+            if not use_ue8m0:
+                raise ValueError(
+                    f"Packed INT32 UE8M0 scale on {type(weight).__name__} requires use_ue8m0=True"
+                )
+            return qdata, scale_packed
+        scale_t = getattr(weight, "scale", None)
+        if scale_t is None:
+            scale_t = getattr(weight, "scale_fp32", None)
+        if scale_t is None:
+            raise ValueError(f"FP8 weight carrier {type(weight)!r} missing usable scale tensor")
+        if scale_t.dtype is torch.int32:
+            if not use_ue8m0:
+                raise ValueError(
+                    f"Packed INT32 UE8M0 scale on {type(weight).__name__} requires use_ue8m0=True"
+                )
+            return qdata, scale_t
+        return prepare_fp8_weight_for_deepgemm(qdata, scale_t, use_ue8m0=use_ue8m0)
+    if allow_tuple and isinstance(weight, tuple) and len(weight) == 2:
+        q_in, s_in = weight
+        if q_in.dtype is torch.uint8:
+            q_in = q_in.view(torch.float8_e4m3fn)
+        qdata = q_in if q_in.is_contiguous() else q_in.contiguous()
+        if s_in.dtype is torch.int32:
+            if not use_ue8m0:
+                raise ValueError("Packed INT32 UE8M0 scale tuple requires use_ue8m0=True")
+            return qdata, s_in
+        return prepare_fp8_weight_for_deepgemm(qdata, s_in, use_ue8m0=use_ue8m0)
+    if isinstance(weight, torch.Tensor):
+        return fp8_quantize_weight_128x128(
+            weight,
+            use_ue8m0=use_ue8m0,
+            round_bf16=True,
+            transform_for_deepgemm=True,
+        )
+    raise TypeError(f"Unsupported {weight_label} weight type {type(weight)!r}")
+
+
 __all__ = [
     "FP8_BLOCK_SIZE",
+    "FP8_BWD_SCALE_FLOOR",
     "FP8_MAX",
     "ceil_to_ue8m0_tensor",
+    "clear_fp8_stream_scratch",
     "dequant_fp8_weight_blocks",
+    "effective_fp8_scratch_max_bytes",
+    "extract_fp8_weight_for_deepgemm",
     "fp8_quantize_act_1x128",
     "fp8_quantize_weight_128x128",
+    "is_fp8_weight_carrier",
     "prepare_fp8_weight_for_deepgemm",
-    "clear_fp8_stream_scratch",
     "unpack_fp8_weight_ue8m0_scales",
 ]

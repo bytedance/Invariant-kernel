@@ -406,6 +406,41 @@ class TestOuterWrapper320KCapacity:
         else:
             assert len(chunks) >= 2
 
+    @pytest.mark.parametrize("tokens", TARGET_TOKEN_COUNTS)
+    def test_inkling2_wrappers_and_workspaces_cover_320k(self, tokens: int):
+        from invariant_kernel.kernels.inkling2.attention import (
+            inkling2_decode_workspace_shapes,
+            select_inkling2_decode_splits,
+        )
+        from invariant_kernel.kernels.inkling2.moe import (
+            INKLING2_LOCAL_SM100_MOE,
+            INKLING2_SM100_MOE,
+        )
+
+        # Inkling-2 MoE geometries impose no static token cap through 524,800 tokens.
+        for geom in (INKLING2_SM100_MOE, INKLING2_LOCAL_SM100_MOE):
+            assert geom.hidden == 4608
+            assert geom.intermediate == 2304
+            assert geom.top_k == 8
+            assert tokens * geom.top_k >= tokens * 8
+
+        # SWA workspace slots stay bounded at 320K/524.8K; global scales cleanly with R_GLOBAL=512.
+        po_swa, pl_swa = inkling2_decode_workspace_shapes(
+            total_q=64, num_heads=6, max_kv_len=tokens, is_local=True, max_seqlen_q=1
+        )
+        assert po_swa == (64, 6, 5, 128) and pl_swa == (64, 6, 5)
+
+        po_glob, pl_glob = inkling2_decode_workspace_shapes(
+            total_q=1, num_heads=6, max_kv_len=tokens, is_local=False, max_seqlen_q=1
+        )
+        expected_slots = (tokens + 511) // 512
+        assert po_glob == (1, 6, expected_slots, 128) and pl_glob == (1, 6, expected_slots)
+        assert select_inkling2_decode_splits(1, 1, expected_slots, device=torch.device("cpu"), sm_count=148) >= 1
+
+        # Anti-regression (P0-2): AttnRes forward must never put dynamic num_tokens on gridDim.y (max 65535).
+        attn_res_src = _read_text(KERNELS_ROOT / "inkling2" / "attn_res.py")
+        assert "[(num_q, num_tokens)]" not in attn_res_src
+
 
 # ============================================================================
 # 2. Static AST/Source Guard: Zero Stale <512K Structural Caps in Wrappers
@@ -418,8 +453,6 @@ class TestNoStaleWrapperTokenCapsAst:
         violations: list[str] = []
         for py_path in _iter_src_py(SRC_ROOT):
             rel = py_path.relative_to(SRC_ROOT).as_posix()
-            if rel.startswith("kernels/gdn/fla/"):
-                continue
             tree = _parse_ast(py_path)
             consts: dict[str, int] = {}
             for node in tree.body:
@@ -443,19 +476,37 @@ class TestNoStaleWrapperTokenCapsAst:
             "kernels/common/moe/sm100_swiglu.py",
             "kernels/common/moe/sm100_swiglu_backward.py",
             "kernels/gemma4/moe/moe.py",
+            "kernels/inkling2/attention.py",
+            "kernels/inkling2/attn_res.py",
+            "kernels/inkling2/moe.py",
+            "kernels/inkling2/prologue.py",
+            "kernels/inkling2/router.py",
+            "kernels/inkling2/sconv.py",
+            "kernels/inkling2/vision.py",
             "integrations/vllm/qwen3_5/modeling.py",
             "integrations/vllm/qwen3_8/moe_complete.py",
+            "integrations/vllm/symm_p2p.py",
             "integrations/vllm/glm5/attention.py",
-            "integrations/vllm/glm5/comm.py",
             "integrations/vllm/glm5/config.py",
             "integrations/vllm/glm5/modeling.py",
             "integrations/vllm/glm5/moe.py",
             "integrations/vllm/glm5/operators.py",
+            "integrations/vllm/inkling2/attention.py",
+            "integrations/vllm/inkling2/config.py",
+            "integrations/vllm/inkling2/modeling.py",
+            "integrations/vllm/inkling2/moe.py",
+            "integrations/vllm/inkling2/vision.py",
             "integrations/transformers/qwen3_5/modeling.py",
             "integrations/transformers/qwen3_8/modeling.py",
             "integrations/transformers/glm5/modeling.py",
+            "integrations/transformers/inkling2/attention.py",
+            "integrations/transformers/inkling2/chunked_output.py",
+            "integrations/transformers/inkling2/invariant_logprob.py",
+            "integrations/transformers/inkling2/modeling.py",
             "integrations/veomni/qwen3_5.py",
             "integrations/veomni/glm5.py",
+            "integrations/veomni/inkling2.py",
+            "integrations/veomni/inkling2_modeling.py",
             "integrations/verl/qwen3_8/rl_contract.py",
         )
         stale_patterns = (
@@ -519,13 +570,9 @@ _BOUNDED_1D_OR_NON_ROW_STRIDE_KERNELS: frozenset[tuple[str, str]] = frozenset(
         ("kernels/gdn/native_prefill_glue.py", "_handoff_boundary_one_kernel"),
         ("kernels/gdn/native_prefill_glue.py", "_zero_rows_kernel"),
         ("kernels/gdn/prefix_copy.py", "_publish_prefix"),
-        ("kernels/gemma4/attention/bwd_sm100.py", "_bwd_preprocess_d512_kernel"),
-        ("kernels/gemma4/attention/training_attention.py", "_flash_attn_gqa_bwd_dq_kernel"),
-        ("kernels/gemma4/attention/training_attention.py", "_flash_attn_gqa_bwd_dkv_packed_kernel"),
         ("kernels/gemma4/moe/triton.py", "fused_moe_kernel"),
         ("kernels/gemma4/moe/triton.py", "fused_moe_w13_geglu_kernel"),
         ("kernels/gemma4/swa/fused.py", "_gemma4_swa_fused_canonical"),
-        ("kernels/gemma4/swa/paged_fused.py", "_gemma4_swa_paged_fused_canonical"),
         ("kernels/gemma4/swa/triton.py", "_gemma4_swa_producer"),
         ("kernels/gemma4/swa/triton.py", "_gemma4_swa_row_reducer"),
         ("kernels/gemma4/swa/triton.py", "_dec_px_clean"),
@@ -826,8 +873,6 @@ class TestTritonInt64ProgramIdContracts:
         violations: list[str] = []
         for py_path in _iter_src_py(SRC_ROOT):
             rel = py_path.relative_to(SRC_ROOT).as_posix()
-            if rel.startswith("kernels/gdn/fla/"):
-                continue
             text = _read_text(py_path)
             if "program_id" not in text:
                 continue
@@ -875,6 +920,14 @@ class TestTritonInt64ProgramIdContracts:
             ("kernels/qwen35/fa4/runtime.py", "_OUTPUT_GATE_MAX_CHUNK_ELEMS = 1 << 30"),
             ("kernels/qwen38/qsa/backward/_qsa_d256.py", "stride=(self.head_dim_v, 1, (Int64(q_row_stride), 0))"),
             ("kernels/qwen38/qsa/backward/_qsa_d256.py", "stride=(1, self.head_dim, (Int64(q_row_stride), 0))"),
+            ("kernels/gdn/fla/chunk_delta_h.py", "i_nh = tl.program_id(0).to(tl.int64)"),
+            ("kernels/gdn/fla/wy_fast.py", "i_tb = tl.program_id(0).to(tl.int64)"),
+            ("kernels/gdn/fla/l2norm.py", "xoffset = tl.program_id(0).to(tl.int64) * MBLOCK"),
+            ("kernels/gdn/fla/solve_tril.py", "b_a_11 = -tl.load(A + (t_off + i) * H * BT + o_i)"),
+            ("kernels/gdn/fla/fused_recurrent.py", "i_nh = tl.program_id(0).to(tl.int64)"),
+            ("kernels/gdn/fla/fused_sigmoid_gating.py", "i_nh = tl.program_id(0).to(tl.int64)"),
+            ("kernels/gdn/fla/chunk_scaled_dot_kkt.py", "i_tb = tl.program_id(0).to(tl.int64)"),
+            ("kernels/gdn/fla/cumsum.py", "i_tb = tl.program_id(0).to(tl.int64)"),
         )
         for rel, snippet in checks:
             assert snippet in _read_text(SRC_ROOT / rel), f"{rel} missing expected 64-bit cast: {snippet!r}"
@@ -884,8 +937,6 @@ class TestTritonInt64ProgramIdContracts:
         violations: list[str] = []
         for py_path in _iter_src_py(KERNELS_ROOT):
             rel = py_path.relative_to(SRC_ROOT).as_posix()
-            if rel.startswith("kernels/gdn/fla/"):
-                continue
             text = _read_text(py_path)
             if "arange" not in text or "stride" not in text.lower():
                 continue
@@ -954,3 +1005,698 @@ def good_large_dual_path(a_ptr, stride_ak, BLOCK_K: tl.constexpr, A_LARGE: tl.co
         assert by_name["good_hoisted_int64"] == []
         assert by_name["good_contiguous_no_stride"] == []
         assert by_name["good_large_dual_path"] == []
+
+
+# ============================================================================
+# 4. Static AST & Unit Contracts: CUDA gridDim.y/z <= 65,535 & FP8 P1-2/P1-3
+# ============================================================================
+
+# Dynamic batch / sequence-count / row-tile identifiers that must not sit on
+# CUDA gridDim.y (axis 1) or gridDim.z (axis 2), both capped at 65,535.
+_DYNAMIC_GRID_YZ_NAMES: frozenset[str] = frozenset(
+    {
+        "b",
+        "B",
+        "batch",
+        "N",
+        "num_requests",
+        "num_reqs",
+        "query_start_loc",
+        "grid_m",
+        "rows",
+        "n_rows",
+        "m_rows",
+        "num_rows",
+        "num_tokens",
+        "tokens",
+        "total_q",
+        "total_k",
+        "m_blocks",
+        "sf_cap",
+        "NT",
+        "M",
+    }
+)
+_DYNAMIC_ROW_DIV_ARGS: frozenset[str] = frozenset(
+    {
+        "m",
+        "M",
+        "m_pad",
+        "rows",
+        "n_rows",
+        "m_rows",
+        "num_rows",
+        "tokens",
+        "num_tokens",
+        "total_q",
+        "total_k",
+        "sf_cap",
+        "T",
+    }
+)
+
+# Verified bounded non-batch / weight-expert (E <= 512) / bounded-chunk / decode-only
+# legacy launch sites outside the P0-2 / P0-6 / P1-2 / P0-C1 / P1-C3 audit scope. Every
+# entry must resolve to a live function so new regressions cannot hide behind stale names.
+_BOUNDED_GRID_YZ_ALLOWLIST: frozenset[tuple[str, str]] = frozenset(
+    {
+        # Persistent TileScheduler.get_grid_shape -> (min(sm_count, total), 1, 1); non-persistent bounded ViT only
+        ("kernels/common/fa4/producer.py", "FixedRegionForwardSm100Base.__call__"),
+        # Weight expert count b = E <= 512 (bounded static model parameter, guarded <= 65535)
+        ("kernels/common/fp8/quant.py", "_build_sm100_cute_quant_classes._Sm100Fp8WeightQuant128x128PackedUe8m0.__call__"),
+        ("kernels/common/fp8/quant.py", "fp8_quantize_weight_128x128._launch_w_triton"),
+        ("kernels/common/fp8/backward.py", "_build_sm100_cute_bwd_classes._Sm100Fp8WeightQuant128x128NN.__call__"),
+        ("kernels/common/fp8/backward.py", "_build_sm100_cute_bwd_classes._Sm100Fp8WeightQuant128x128Transposed.__call__"),
+        ("kernels/common/fp8/backward.py", "_build_sm100_cute_bwd_classes._Sm100Fp8WeightTranspose128x128.__call__"),
+        ("kernels/common/fp8/backward.py", "fp8_weight_scale_to_nn"),
+        ("kernels/common/fp8/backward.py", "fp8_quantize_weight_128x128_transposed"),
+        ("kernels/common/fp8/backward.py", "fp8_transpose_weight_128x128"),
+        # Chunked by _FP8_TP_TREE_CUTE_MAX_CHUNK_ROWS <= 8192 (grid_m <= 1024)
+        ("kernels/common/fp8/tp_tree_cute.py", "_build_blocked_sf_quant_classes._Sm100Fp8ActQuant1x128BlockedSf.__call__"),
+        # Bounded vLLM decode-only (B <= max_num_seqs <= 512) or bounded ViT/legacy fallback
+        ("kernels/common/fa4/decode_sm100_base.py", "DecodeSm100Base._launch_decode"),
+        ("kernels/common/logprob/vocab_ops.py", "apply_sparse_vocab_mask"),
+        ("kernels/common/training_vision.py", "bmm_batch_invariant"),
+        ("kernels/gdn/causal_wy_decode.py", "CausalWyDecodeV35Sm100.__call__"),
+        ("kernels/gemma4/attention/fa4/decode_sm100.py", "DecodeSm100Q128.__call__"),
+        ("kernels/gemma4/swa/decode_sm100.py", "_DecodeSwaSm100Base.__call__"),
+        ("kernels/gemma4/swa/fused.py", "gemma4_swa_contiguous_fused_forward"),
+        ("kernels/gemma4/swa/triton.py", "_launch_gemma4_swa"),
+    }
+)
+
+
+def _is_static_tile_divisor(
+    node: ast.AST,
+    local_defs: dict[str, list[ast.AST]],
+    seen: frozenset[str] = frozenset(),
+) -> bool:
+    if isinstance(node, ast.Constant) and isinstance(node.value, int):
+        return True
+    if isinstance(node, ast.Call) and len(node.args) == 1 and not node.keywords:
+        return _is_static_tile_divisor(node.args[0], local_defs, seen)
+    if isinstance(node, ast.Attribute):
+        return True
+    if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Attribute):
+        return True
+    if isinstance(node, ast.Name):
+        if node.id.isupper():
+            return True
+        if node.id in local_defs and node.id not in seen:
+            return any(
+                _is_static_tile_divisor(v, local_defs, seen | {node.id})
+                for v in local_defs[node.id]
+            )
+        return False
+    if isinstance(node, ast.BinOp):
+        return (
+            _is_static_tile_divisor(node.left, local_defs, seen)
+            and _is_static_tile_divisor(node.right, local_defs, seen)
+        )
+    return False
+
+
+def _node_is_dynamic_row_div(node: ast.AST, local_defs: dict[str, list[ast.AST]]) -> bool:
+    if isinstance(node, ast.Call):
+        fn = node.func
+        fn_name = fn.attr if isinstance(fn, ast.Attribute) else (fn.id if isinstance(fn, ast.Name) else "")
+        if fn_name in ("cdiv", "ceil_div") and node.args:
+            return any(
+                isinstance(arg_sub, ast.Name) and arg_sub.id in _DYNAMIC_ROW_DIV_ARGS
+                for arg_sub in ast.walk(node.args[0])
+            )
+    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.RShift, ast.FloorDiv)):
+        left_is_row = any(
+            isinstance(arg_sub, ast.Name) and arg_sub.id in _DYNAMIC_ROW_DIV_ARGS
+            for arg_sub in ast.walk(node.left)
+        )
+        if left_is_row and _is_static_tile_divisor(node.right, local_defs):
+            return True
+    return False
+
+
+def _expr_has_dynamic_grid_yz(
+    expr: ast.AST,
+    local_defs: dict[str, list[ast.AST]],
+    seen: frozenset[str] = frozenset(),
+) -> bool:
+    """Return True if ``expr`` evaluates to an unbounded dynamic batch/row/tile count."""
+    if isinstance(expr, ast.IfExp):
+        return (
+            _expr_has_dynamic_grid_yz(expr.body, local_defs, seen)
+            or _expr_has_dynamic_grid_yz(expr.orelse, local_defs, seen)
+        )
+    if isinstance(expr, ast.Call):
+        fn = expr.func
+        fn_name = fn.attr if isinstance(fn, ast.Attribute) else (fn.id if isinstance(fn, ast.Name) else "")
+        if fn_name in ("min", "dsl_min"):
+            return False
+        if _node_is_dynamic_row_div(expr, local_defs):
+            return True
+        return any(_expr_has_dynamic_grid_yz(arg, local_defs, seen) for arg in expr.args)
+    if isinstance(expr, ast.BinOp):
+        if _node_is_dynamic_row_div(expr, local_defs):
+            return True
+        # Dividing by a dynamic chunk size (e.g. `(T + chunk_t - 1) // chunk_t`) is wave-bounded,
+        # not an unbounded constant-tile grid axis.
+        if isinstance(expr.op, (ast.RShift, ast.FloorDiv)) and not _is_static_tile_divisor(
+            expr.right, local_defs
+        ):
+            return False
+        return (
+            _expr_has_dynamic_grid_yz(expr.left, local_defs, seen)
+            or _expr_has_dynamic_grid_yz(expr.right, local_defs, seen)
+        )
+    if isinstance(expr, ast.UnaryOp):
+        return _expr_has_dynamic_grid_yz(expr.operand, local_defs, seen)
+    if isinstance(expr, ast.Name):
+        if expr.id in _DYNAMIC_GRID_YZ_NAMES:
+            return True
+        if expr.id in local_defs and expr.id not in seen and "grid" not in expr.id.lower():
+            for bound in local_defs[expr.id]:
+                if isinstance(bound, ast.Tuple) or isinstance(bound, ast.List):
+                    continue
+                if _expr_has_dynamic_grid_yz(bound, local_defs, seen | {expr.id}):
+                    return True
+        elif expr.id in local_defs and expr.id == "grid_m":
+            return True
+        return False
+    return False
+
+
+def _resolve_grid_candidates(
+    expr: ast.AST,
+    local_defs: dict[str, list[ast.AST]],
+    seen: frozenset[str] = frozenset(),
+) -> list[ast.AST]:
+    if isinstance(expr, ast.Name) and expr.id in local_defs and expr.id not in seen:
+        out: list[ast.AST] = []
+        for bound in local_defs[expr.id]:
+            out.extend(_resolve_grid_candidates(bound, local_defs, seen | {expr.id}))
+        return out
+    if isinstance(expr, ast.IfExp):
+        return (
+            _resolve_grid_candidates(expr.body, local_defs, seen)
+            + _resolve_grid_candidates(expr.orelse, local_defs, seen)
+        )
+    if isinstance(expr, ast.Call):
+        fn = expr.func
+        fn_name = fn.attr if isinstance(fn, ast.Attribute) else (fn.id if isinstance(fn, ast.Name) else "")
+        if fn_name == "round_up" and expr.args:
+            return _resolve_grid_candidates(expr.args[0], local_defs, seen)
+    return [expr]
+
+
+def _find_unsafe_grid_yz_launches(tree: ast.AST) -> list[tuple[str, int, int, str]]:
+    """Return ``(qualname, lineno, axis_idx, grid_expr)`` for unsafe dynamic gridDim.y/z launches."""
+    findings: list[tuple[str, int, int, str]] = []
+
+    def _visit_scope(
+        node: ast.AST,
+        scope_stack: list[str],
+        inherited_defs: dict[str, list[ast.AST]],
+    ) -> None:
+        if isinstance(node, ast.ClassDef):
+            scope_stack.append(node.name)
+            for child in node.body:
+                _visit_scope(child, scope_stack, inherited_defs)
+            scope_stack.pop()
+            return
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for child in ast.iter_child_nodes(node):
+                _visit_scope(child, scope_stack, inherited_defs)
+            return
+
+        scope_stack.append(node.name)
+        qual = ".".join(scope_stack)
+        local_defs: dict[str, list[ast.AST]] = {k: list(v) for k, v in inherited_defs.items()}
+
+        def _bind(name: str, value: ast.AST) -> None:
+            local_defs.setdefault(name, []).append(value)
+
+        # Collect local bindings directly inside this function body (plus `def grid(meta): return (...)`,
+        # tuple-unpacked helper returns `_, grid = compute_grid(...)`, and all `if`/`else` branches).
+        def _collect_local_defs(cur: ast.AST) -> None:
+            for child in ast.iter_child_nodes(cur):
+                if isinstance(child, ast.ClassDef):
+                    continue
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    if "grid" in child.name.lower():
+                        for sub in ast.walk(child):
+                            if isinstance(sub, ast.Return) and sub.value is not None:
+                                _bind(child.name, sub.value)
+                    continue
+                if isinstance(child, ast.Assign):
+                    for target in child.targets:
+                        if isinstance(target, ast.Name):
+                            _bind(target.id, child.value)
+                        elif isinstance(target, (ast.Tuple, ast.List)):
+                            for idx, elt in enumerate(target.elts):
+                                if isinstance(elt, ast.Name):
+                                    if isinstance(child.value, (ast.Tuple, ast.List)) and idx < len(child.value.elts):
+                                        _bind(elt.id, child.value.elts[idx])
+                                    elif isinstance(child.value, ast.Call) and "grid" in elt.id.lower():
+                                        _bind(elt.id, child.value)
+                elif isinstance(child, ast.AnnAssign) and isinstance(child.target, ast.Name) and child.value is not None:
+                    _bind(child.target.id, child.value)
+                _collect_local_defs(child)
+
+        _collect_local_defs(node)
+
+        def _scan_body(cur: ast.AST) -> None:
+            for child in ast.iter_child_nodes(cur):
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    _visit_scope(child, scope_stack, local_defs)
+                    continue
+                grid_val: ast.AST | None = None
+                is_cute_launch = False
+                if (
+                    isinstance(child, ast.Call)
+                    and isinstance(child.func, ast.Attribute)
+                    and child.func.attr == "launch"
+                ):
+                    for kw in child.keywords:
+                        if kw.arg == "grid":
+                            grid_val = kw.value
+                            is_cute_launch = True
+                            break
+                elif isinstance(child, ast.Call) and isinstance(child.func, ast.Subscript):
+                    grid_val = child.func.slice
+
+                if grid_val is not None:
+                    for resolved in _resolve_grid_candidates(grid_val, local_defs):
+                        if isinstance(resolved, (ast.Tuple, ast.List)) and len(resolved.elts) >= 2:
+                            for axis_idx, elt in enumerate(resolved.elts[1:], start=1):
+                                if _expr_has_dynamic_grid_yz(elt, local_defs):
+                                    findings.append((qual, child.lineno, axis_idx, ast.unparse(resolved)))
+                        elif is_cute_launch and not isinstance(resolved, (ast.Tuple, ast.List)):
+                            findings.append((qual, child.lineno, -1, f"opaque grid <- {ast.unparse(resolved)}"))
+                _scan_body(child)
+
+        _scan_body(node)
+        scope_stack.pop()
+
+    _visit_scope(tree, [], {})
+    return findings
+
+
+def _collect_live_qualnames(tree: ast.AST) -> set[str]:
+    names: set[str] = set()
+
+    def _walk(node: ast.AST, stack: list[str]) -> None:
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            stack.append(node.name)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                names.add(".".join(stack))
+            for child in ast.iter_child_nodes(node):
+                _walk(child, stack)
+            stack.pop()
+            return
+        for child in ast.iter_child_nodes(node):
+            _walk(child, stack)
+
+    _walk(tree, [])
+    return names
+
+
+class TestCudaGridDimYZCapacityContracts:
+    def test_bounded_grid_yz_allowlist_entries_resolve_to_live_functions(self):
+        """Every (rel_path, qualname) in _BOUNDED_GRID_YZ_ALLOWLIST must resolve to a live function."""
+        stale: list[str] = []
+        by_file: dict[str, list[str]] = {}
+        for rel, qual in sorted(_BOUNDED_GRID_YZ_ALLOWLIST):
+            by_file.setdefault(rel, []).append(qual)
+        for rel, quals in by_file.items():
+            path = SRC_ROOT / rel
+            if not path.is_file():
+                for qual in quals:
+                    stale.append(f"{rel}::{qual} (missing file)")
+                continue
+            live = _collect_live_qualnames(_parse_ast(path))
+            for qual in quals:
+                if qual not in live:
+                    stale.append(f"{rel}::{qual} (no matching function/method)")
+        assert not stale, (
+            "Stale entry in _BOUNDED_GRID_YZ_ALLOWLIST:\n" + "\n".join(stale)
+        )
+
+    def test_no_dynamic_batch_or_row_dim_on_cuda_grid_y_or_z(self):
+        """Ban unbounded dynamic B, N*HV, B*H, num_requests, or ceil(m/8) on gridDim.y/z (<= 65,535)."""
+        violations: list[str] = []
+        for py_path in _iter_src_py(SRC_ROOT):
+            rel = py_path.relative_to(SRC_ROOT).as_posix()
+            text = _read_text(py_path)
+            if ".launch(" not in text and "[" not in text:
+                continue
+            tree = _parse_ast(py_path)
+            for qual, lineno, axis_idx, grid_expr in _find_unsafe_grid_yz_launches(tree):
+                if (rel, qual) in _BOUNDED_GRID_YZ_ALLOWLIST:
+                    continue
+                axis_label = "opaque" if axis_idx < 0 else f"gridDim.{('x', 'y', 'z')[axis_idx]}"
+                violations.append(
+                    f"{rel}:{lineno} ({qual}) {axis_label} <- {grid_expr}"
+                )
+        assert not violations, (
+            "CUDA kernel launch(es) placing dynamic batch/request/row dim on gridDim.y/z (max 65,535):\n"
+            + "\n".join(violations)
+        )
+
+    def test_cuda_grid_yz_ast_guard_self_test(self):
+        """Negative-control self-test proving the CUDA gridDim.y/z AST contract catches P0-2/P0-6/P1-2."""
+        src = """
+def bad_gdn_bh(NT, B, H):
+    kernel[(NT, B * H)](1)
+
+def bad_gdn_nhv(NK, NV, N, HV):
+    grid = (NK, NV, N * HV)
+    kernel[grid](1)
+
+def bad_gemma4_swa(max_query_len, num_requests):
+    kernel[(triton.cdiv(max_query_len, 16), num_requests * 8)](1)
+
+def bad_inkling2_triton(mq, batch, hq):
+    kernel[(triton.cdiv(mq, 64), batch, hq)](1)
+
+class BadCute:
+    def bad_fp8_quant(self, m, s_cols, stream):
+        grid_m = cute.ceil_div(m, 8)
+        self.kernel(m).launch(grid=(s_cols, grid_m, 1), stream=stream)
+
+    def bad_fp8_inline_ceil(self, m, s_cols, stream):
+        self.kernel(m).launch(grid=(s_cols, cute.ceil_div(m, 8), 1), stream=stream)
+
+    def bad_inkling2_cute(self, HKV, B, grid_z, stream):
+        self.kernel(B).launch(grid=(HKV, B, grid_z), stream=stream)
+
+    def bad_gemma4_dkdv(self, num_k_clusters, h_k, b, stream):
+        grid = (num_k_clusters * h_k * 2, 1, b)
+        self.dkdv_kernel().launch(grid=grid, stream=stream)
+
+    def bad_fp8_bwd_rshift(self, m_pad, c_blocks, stream):
+        m_blocks = m_pad >> 7
+        self.kernel().launch(grid=(c_blocks, m_blocks, 1), stream=stream)
+
+    def bad_fp8_bwd_rshift_int32(self, m_pad, c_blocks, stream):
+        y_tiles = m_pad >> Int32(7)
+        self.kernel().launch(grid=(c_blocks, y_tiles, 1), stream=stream)
+
+    def bad_fp8_bwd_floordiv(self, m_pad, c_blocks, stream):
+        y_tiles = m_pad // 128
+        self.kernel().launch(grid=(c_blocks, y_tiles, 1), stream=stream)
+
+    def bad_moe_sf_cap(self, n_chunks, sf_cap, stream):
+        self.kernel().launch(grid=(n_chunks, sf_cap, 1), stream=stream)
+
+    def bad_qsa_num_rows(self, num_rows, stream):
+        self.kernel().launch(grid=(self.cluster_size, num_rows, self.num_kv_heads), stream=stream)
+
+    def bad_tuple_unpacked_helper_grid(self, shape, tiler, stream):
+        self.tile_sched_params, grid = compute_grid(shape, tiler, False)
+        grid = cute.round_up(grid, self.cluster_shape_mnk)
+        self.kernel().launch(grid=grid, stream=stream)
+
+    def bad_branch_masked_grid(self, cond, m_blocks, c_blocks, stream):
+        if cond:
+            grid = (c_blocks, m_blocks, 1)
+        else:
+            grid = (m_blocks, c_blocks, 1)
+        self.kernel().launch(grid=grid, stream=stream)
+
+def bad_triton_nt_and_m(H, NT, K, M):
+    kernel[(H, NT)](1)
+    kernel[(K, M)](1)
+
+def good_launches(NT, B, H, N, HV, NK, NV, m, m_pad, s_cols, HKV, hkv_grid, grid_z, hidden, sf_cap, n_chunks, num_rows, T, num_sms, num_d, stream):
+    kernel[(NT * B, H)](1)
+    kernel[(N * HV, NV, NK)](1)
+    kernel[(m, triton.cdiv(hidden, 256))](1)
+    grid_m = cute.ceil_div(m, 8)
+    m_blocks = m_pad >> 7
+    c_blocks = hidden >> 7
+    nt = min(max(1, (T + 63) // 64), num_sms)
+    chunk_t = (T + nt - 1) // nt
+    nt_eff = (T + chunk_t - 1) // chunk_t
+    kernel[(num_d, nt_eff)](1)
+    op.launch(grid=(grid_m, s_cols, 1), stream=stream)
+    op.launch(grid=(m_blocks, c_blocks, 1), stream=stream)
+    op.launch(grid=(sf_cap, n_chunks, 1), stream=stream)
+    op.launch(grid=(num_rows * 4, HKV, 1), stream=stream)
+    op.launch(grid=(B, HKV, grid_z), stream=stream)
+    op.launch(grid=(B * NT * 6, hkv_grid, 1), stream=stream)
+"""
+        findings = _find_unsafe_grid_yz_launches(ast.parse(src))
+        by_fn: dict[str, list[tuple[int, int, str]]] = {}
+        for qual, lineno, ax, expr in findings:
+            by_fn.setdefault(qual, []).append((lineno, ax, expr))
+        for bad_name in (
+            "bad_gdn_bh",
+            "bad_gdn_nhv",
+            "bad_gemma4_swa",
+            "bad_inkling2_triton",
+            "bad_triton_nt_and_m",
+            "BadCute.bad_fp8_quant",
+            "BadCute.bad_fp8_inline_ceil",
+            "BadCute.bad_inkling2_cute",
+            "BadCute.bad_gemma4_dkdv",
+            "BadCute.bad_fp8_bwd_rshift",
+            "BadCute.bad_fp8_bwd_rshift_int32",
+            "BadCute.bad_fp8_bwd_floordiv",
+            "BadCute.bad_moe_sf_cap",
+            "BadCute.bad_qsa_num_rows",
+            "BadCute.bad_tuple_unpacked_helper_grid",
+            "BadCute.bad_branch_masked_grid",
+        ):
+            assert bad_name in by_fn, f"AST guard missed unsafe launch {bad_name}"
+        assert "good_launches" not in by_fn, f"AST guard falsely flagged good_launches: {by_fn['good_launches']}"
+
+    def test_gemma4_d512_bwd_dq_grid_folds_b_onto_x_with_2cta_parity(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """P0-C1: Sm100D512BackwardDQKernel folds (num_m_blocks_even, b) onto gridDim.x with b=70,000 <= 65,535 on y/z."""
+        import math
+        import types
+        from invariant_kernel.kernels.common.fa4 import sm100_bwd_helpers
+
+        def _py_size(obj, **_kw):
+            if isinstance(obj, (tuple, list)):
+                return math.prod(_py_size(x) for x in obj)
+            return int(obj)
+
+        def _py_ceil_div(a, b):
+            if isinstance(a, tuple):
+                b_t = b if isinstance(b, tuple) else (b,) * len(a)
+                return tuple(_py_ceil_div(x, y) for x, y in zip(a, b_t))
+            return (int(a) + int(b) - 1) // int(b)
+
+        def _py_round_up(a, b):
+            if isinstance(a, tuple):
+                b_t = b if isinstance(b, tuple) else (b,) * len(a)
+                return tuple(_py_round_up(x, y) for x, y in zip(a, b_t))
+            return ((int(a) + int(b) - 1) // int(b)) * int(b)
+
+        py_cute = types.SimpleNamespace(
+            size=_py_size,
+            ceil_div=_py_ceil_div,
+            round_up=_py_round_up,
+            make_layout=lambda shape, **_kw: shape,
+        )
+        monkeypatch.setattr(sm100_bwd_helpers, "cute", py_cute)
+
+        cta_tiler = (64, 128, 512)
+        num_heads = 16
+        b_large = 70_000
+        for s_q, expected_m_even in ((1, 2), (64, 2), (128, 2), (192, 4), (256, 4), (300, 6)):
+            o_shape = (s_q, 512, (num_heads, b_large))
+            params, grid = sm100_bwd_helpers.compute_sm100_fmha_grid(
+                o_shape, cta_tiler, is_persistent=False, cluster_shape_m=2
+            )
+            assert params.problem_shape_mbh == (expected_m_even, num_heads, b_large)
+            assert expected_m_even % 2 == 0
+            assert grid == (expected_m_even * b_large, num_heads, 1)
+            assert grid[0] % 2 == 0
+            assert 1 <= grid[1] <= 65535
+            assert 1 <= grid[2] <= 65535
+
+            # Verify 2-CTA cluster parity & exact (m_block, head, bidb) decoding across clusters.
+            for bidb in (0, 1, 65_535, b_large - 1):
+                for m_cluster in range(expected_m_even // 2):
+                    bx0 = bidb * expected_m_even + 2 * m_cluster
+                    bx1 = bx0 + 1
+                    sched0 = sm100_bwd_helpers.Sm100FmhaStaticTileScheduler(
+                        params, bx0, (bx0, 7, 0), grid
+                    )
+                    sched1 = sm100_bwd_helpers.Sm100FmhaStaticTileScheduler(
+                        params, bx1, (bx1, 7, 0), grid
+                    )
+                    w0 = sched0.initial_work_tile_info()
+                    w1 = sched1.initial_work_tile_info()
+                    assert w0.is_valid_tile and w1.is_valid_tile
+                    assert w0.tile_idx == (2 * m_cluster, 0, (7, bidb))
+                    assert w1.tile_idx == (2 * m_cluster + 1, 0, (7, bidb))
+                    assert w0.tile_idx[0] // 2 == w1.tile_idx[0] // 2
+                    assert w0.tile_idx[2] == w1.tile_idx[2]
+
+            # CLC helper also folds b onto gridDim.x (never gridDim.z).
+            clc_params, clc_grid = sm100_bwd_helpers.compute_sm100_fmha_grid_clc(
+                o_shape, cta_tiler, (2, 1, 1)
+            )
+            assert clc_params.problem_shape_mbh == (expected_m_even, num_heads, b_large)
+            assert clc_grid == (expected_m_even * b_large, 1, num_heads)
+            assert clc_grid[0] % 2 == 0
+            assert 1 <= clc_grid[1] <= 65535
+            assert 1 <= clc_grid[2] <= 65535
+
+        # Verify bwd_sm100.py bumped AOT cache keys for both contiguous and varlen dQ kernels.
+        bwd_src = _read_text(KERNELS_ROOT / "gemma4" / "attention" / "bwd_sm100.py")
+        assert '"gemma4_d512_bwd_dq_sm100_b39_v2"' in bwd_src
+        assert 'f"gemma4_d512_bwd_dq_varlen_sm100_v4_{suffix}"' in bwd_src
+        assert "cluster_shape_m=self.cluster_shape_mn[0]" in bwd_src
+
+    def test_fp8_bwd_and_qsa_decode_grid_x_migration_and_no_m_blocks_cliff(self):
+        """P1-C3: FP8 backward quantizers, MoE dSwiGLU, and QSA decode keep dynamic rows on gridDim.x with zero m_blocks<=65535 cliffs."""
+        bwd_src = _read_text(KERNELS_ROOT / "common" / "fp8" / "backward.py")
+        moe_bwd_src = _read_text(KERNELS_ROOT / "common" / "fp8" / "moe_backward.py")
+        qsa_dec_src = _read_text(KERNELS_ROOT / "qwen38" / "qsa" / "_cute_decode.py")
+
+        assert "grid=(c_blocks, m_blocks, 1)" not in bwd_src
+        assert bwd_src.count("grid=(m_blocks, c_blocks, 1)") == 4
+        assert bwd_src.count("pid_m, pid_c, _ = cute.arch.block_idx()") == 4
+        assert "m_blocks <= 65535" not in bwd_src
+
+        assert "grid=(n_chunks, sf_cap, 1)" not in moe_bwd_src
+        assert "grid=(sf_cap, n_chunks, 1)" in moe_bwd_src
+        assert "p_idx, c_blk, _ = cute.arch.block_idx()" in moe_bwd_src
+
+        assert "grid=(self.cluster_size, num_rows, self.num_kv_heads)" not in qsa_dec_src
+        assert "grid=(num_rows * Int32(self.cluster_size), self.num_kv_heads, 1)" in qsa_dec_src
+        assert "bx, kv_head, _ = cute.arch.block_idx()" in qsa_dec_src
+
+    def test_fp8_act_quant_no_524280_cutoff_and_grid_m_on_x(self):
+        """P1-2: SM100 CuTe FP8 activation quant places grid_m on gridDim.x with zero m<=524,280 cutoff."""
+        quant_src = _read_text(KERNELS_ROOT / "common" / "fp8" / "quant.py")
+        linear_src = _read_text(KERNELS_ROOT / "common" / "fp8" / "linear.py")
+
+        assert "524_280" not in quant_src and "524280" not in quant_src
+        assert "524_280" not in linear_src and "524280" not in linear_src
+        assert "grid=(grid_m, s_cols, 1)" in quant_src
+        assert "grid=(s_cols, grid_m, 1)" not in quant_src
+        assert "pid_m, pid_k4, _ = cute.arch.block_idx()" in quant_src
+        assert "_FP8_SCRATCH_MAX_BYTES" not in quant_src
+
+    def test_fp8_stream_scratch_hbm_budget_and_telemetry(self, monkeypatch: pytest.MonkeyPatch):
+        """P1-3: FP8 stream scratch derives a rank-invariant HBM budget covering 320K*6144 and emits telemetry on bypass."""
+        from invariant_kernel.kernels.common import degradation
+        from invariant_kernel.kernels.common.fp8 import quant
+
+        gib = 1 << 30
+        b200_hbm = int(178.35 * gib)
+        b200_180_hbm = 180 * gib
+        h200_hbm = 141 * gib
+        h100_hbm = 80 * gib
+
+        b200_limit = quant.effective_fp8_scratch_max_bytes(total_memory_bytes=b200_hbm)
+        b200_180_limit = quant.effective_fp8_scratch_max_bytes(total_memory_bytes=b200_180_hbm)
+        h200_limit = quant.effective_fp8_scratch_max_bytes(total_memory_bytes=h200_hbm)
+        h100_limit = quant.effective_fp8_scratch_max_bytes(total_memory_bytes=h100_hbm)
+        small_limit = quant.effective_fp8_scratch_max_bytes(total_memory_bytes=8 * gib)
+        cpu_limit = quant.effective_fp8_scratch_max_bytes(torch.device("cpu"))
+
+        # B200 must sit in [1.5 GiB, 2.0 GiB] and cover GLM-5.3 320K (327,680 * 6144 = 1.875 GiB)
+        # and DeepSeek-V4.1 256K (262,144 * 8192 = 2.0 GiB).
+        assert int(1.5 * gib) <= b200_limit <= 2 * gib
+        assert b200_limit >= 327_680 * 6144
+        assert b200_limit >= 262_144 * 8192
+        assert b200_180_limit == b200_limit
+        assert h100_limit < h200_limit <= b200_limit
+        assert h100_limit == 1 * gib
+        assert small_limit == 128 << 20
+        assert cpu_limit == 128 << 20
+
+        # When CUDA is unavailable on CPU but arch.is_sm100 is mocked True, fallback uses 2.0 GiB SM100 cap.
+        monkeypatch.setattr(quant, "is_sm100", lambda _dev=None: True)
+        assert quant.effective_fp8_scratch_max_bytes(torch.device("cuda", 0)) == 2 * gib
+        monkeypatch.undo()
+
+        # Verify alloc_fp8_stream_scratch reuses buffers under budget and emits one-shot degradation over budget.
+        degradation.reset_degradations()
+        pool: dict = {}
+        monkeypatch.setattr(quant, "_IS_CAPTURING", lambda: False)
+        monkeypatch.setattr(quant, "_GET_RAW_STREAM", lambda _idx: 777)
+
+        q1, s1 = quant.alloc_fp8_stream_scratch(
+            pool, 16, 128, 16 * 128, 16, (16, 1), (1, 16), torch.device("cpu"), 0, max_bytes=4096
+        )
+        q2, s2 = quant.alloc_fp8_stream_scratch(
+            pool, 16, 128, 16 * 128, 16, (16, 1), (1, 16), torch.device("cpu"), 0, max_bytes=4096
+        )
+        assert q1.data_ptr() == q2.data_ptr() and s1.data_ptr() == s2.data_ptr()
+        assert degradation.snapshot_degradations() == []
+
+        # Exceeding budget bypasses scratch reuse and records one-shot telemetry (outside capture).
+        q3, _ = quant.alloc_fp8_stream_scratch(
+            pool, 64, 128, 64 * 128, 64, (64, 1), (1, 64), torch.device("cpu"), 0, max_bytes=4096
+        )
+        assert q3.shape == (64, 128)
+        recs = degradation.snapshot_degradations()
+        assert len(recs) == 1
+        assert recs[0]["category"] == "fp8_quant"
+        assert recs[0]["code"] == "stream_scratch_exceeds_budget"
+        assert recs[0]["count"] == 1
+
+        # During CUDA-Graph capture, bypassing the pool must not emit degradation telemetry.
+        degradation.reset_degradations()
+        monkeypatch.setattr(quant, "_IS_CAPTURING", lambda: True)
+        q4, _ = quant.alloc_fp8_stream_scratch(
+            pool, 64, 128, 64 * 128, 64, (64, 1), (1, 64), torch.device("cpu"), 0, max_bytes=4096
+        )
+        assert q4.shape == (64, 128)
+        assert degradation.snapshot_degradations() == []
+
+    def test_fla_backward_kkt_solve_chunks_large_batch_within_grid_y_limit(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """P0-2: fla_backward._launch_fla_kkt_solve keeps gridDim.y <= 65,535 for arbitrary batch * value_heads."""
+        from invariant_kernel.kernels.gdn import fla_backward
+
+        launches: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
+
+        class _FakeKktSolve:
+            def __getitem__(self, grid):
+                def _call(**kwargs):
+                    launches.append((tuple(grid), tuple(kwargs["k"].shape)))
+                return _call
+
+        monkeypatch.setattr(fla_backward, "_fla_kkt_solve", _FakeKktSolve())
+
+        # Large batch=2500 x value_heads=64 -> 160,000 > 65,535 -> must split into <= 65,535 slices.
+        batch, tokens, heads, value_heads, width = 2500, 128, 16, 64, 128
+        k = torch.empty((batch, tokens, heads, width), dtype=torch.bfloat16, device="meta")
+        gc = torch.empty((batch, tokens, value_heads), dtype=torch.float32, device="meta")
+        beta = torch.empty((batch, tokens, value_heads), dtype=torch.float32, device="meta")
+        A = torch.empty((batch, tokens, value_heads, 64), dtype=torch.bfloat16, device="meta")
+
+        fla_backward._launch_fla_kkt_solve(
+            k, gc, beta, A,
+            cu=None, indices=None, batch=batch, tokens=tokens,
+            heads=heads, value_heads=value_heads, width=width,
+        )
+        assert len(launches) == 3  # ceil(2500 / 1023) = 3 chunks
+        assert sum(shape[0] for _, shape in launches) == batch
+        for grid, _ in launches:
+            assert grid[0] == 2
+            assert 0 < grid[1] <= 65535
+
+        # Varlen path (batch=1) uses grid=(len(indices), value_heads) directly.
+        launches.clear()
+        cu = torch.tensor([0, 64, 128], dtype=torch.int32)
+        indices = torch.tensor([[0, 0], [1, 0]], dtype=torch.int32)
+        k1 = torch.empty((1, tokens, heads, width), dtype=torch.bfloat16, device="meta")
+        gc1 = torch.empty((1, tokens, value_heads), dtype=torch.float32, device="meta")
+        beta1 = torch.empty((1, tokens, value_heads), dtype=torch.float32, device="meta")
+        A1 = torch.empty((1, tokens, value_heads, 64), dtype=torch.bfloat16, device="meta")
+        fla_backward._launch_fla_kkt_solve(
+            k1, gc1, beta1, A1,
+            cu=cu, indices=indices, batch=1, tokens=tokens,
+            heads=heads, value_heads=value_heads, width=width,
+        )
+        assert launches == [((2, 64), (1, 128, 16, 128))]

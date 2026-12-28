@@ -36,7 +36,15 @@ from .op import exp, log
         "IS_SPEC_DECODING": lambda args: args["num_accepted_tokens"] is not None,
     }
 )
-@triton.jit(do_not_specialize=["N", "T"])
+@triton.jit(
+    do_not_specialize=[
+        "N",
+        "T",
+        "num_init_states",
+        "num_final_states",
+        "num_indices_cols",
+    ]
+)
 def fused_recurrent_gated_delta_rule_fwd_kernel(
     q,
     k,
@@ -52,6 +60,9 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
     scale,
     N: tl.int64,  # num of sequences
     T: tl.int64,  # num of tokens
+    num_init_states: tl.int64,
+    num_final_states: tl.int64,
+    num_indices_cols: tl.int64,
     B: tl.constexpr,
     H: tl.constexpr,
     HV: tl.constexpr,
@@ -72,7 +83,9 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
     IS_SPEC_DECODING: tl.constexpr,
     IS_KDA: tl.constexpr,
 ):
-    i_k, i_v, i_nh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    i_nh = tl.program_id(0).to(tl.int64)
+    i_v = tl.program_id(1).to(tl.int64)
+    i_k = tl.program_id(2).to(tl.int64)
     i_n, i_hv = i_nh // HV, i_nh % HV
     i_h = i_hv // (HV // H)
     if IS_VARLEN:
@@ -90,8 +103,8 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
         # no tokens to process for this sequence
         return
 
-    o_k = i_k * BK + tl.arange(0, BK)
-    o_v = i_v * BV + tl.arange(0, BV)
+    o_k = i_k * BK + tl.arange(0, BK).to(tl.int64)
+    o_v = i_v * BV + tl.arange(0, BV).to(tl.int64)
 
     p_q = q + (bos * H + i_h) * K + o_k
     p_k = k + (bos * H + i_h) * K + o_k
@@ -116,16 +129,24 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
     if USE_INITIAL_STATE:
         if IS_CONTINUOUS_BATCHING:
             if IS_SPEC_DECODING:
-                i_t = tl.load(num_accepted_tokens + i_n).to(tl.int64) - 1
+                n_acc = tl.load(num_accepted_tokens + i_n).to(tl.int64)
+                tl.device_assert(n_acc >= 1, "num_accepted_tokens must be >= 1")
+                i_t = n_acc - 1
             else:
-                i_t = 0
+                i_t = tl.zeros((), dtype=tl.int64)
+            if stride_indices_tok != 0:
+                tl.device_assert(
+                    i_t < num_indices_cols,
+                    "ssm_state_indices col out of bounds",
+                )
             # Load state index and check for invalid entries
-            state_idx = tl.load(ssm_state_indices + i_n * stride_indices_seq + i_t).to(
-                tl.int64
-            )
+            state_idx = tl.load(
+                ssm_state_indices + i_n * stride_indices_seq + i_t * stride_indices_tok
+            ).to(tl.int64)
             # Skip if state index is invalid (NULL_BLOCK_ID=0)
             if state_idx <= 0:
                 return
+            tl.device_assert(state_idx < num_init_states, "state_idx out of bounds")
             p_h0 = h0 + state_idx * stride_init_state_token
         else:
             p_h0 = h0 + bos * HV * V * K
@@ -163,12 +184,21 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
 
         # keep the states for multi-query tokens
         if INPLACE_FINAL_STATE:
+            if stride_indices_tok != 0:
+                tl.device_assert(
+                    i_t < num_indices_cols,
+                    "ssm_state_indices final col out of bounds",
+                )
             # Load state index and check for invalid entries
             final_state_idx = tl.load(
-                ssm_state_indices + i_n * stride_indices_seq + i_t
+                ssm_state_indices + i_n * stride_indices_seq + i_t * stride_indices_tok
             ).to(tl.int64)
             # Only store if state index is valid (not NULL_BLOCK_ID=0)
             if final_state_idx > 0:
+                tl.device_assert(
+                    final_state_idx < num_final_states,
+                    "final_state_idx out of bounds",
+                )
                 p_ht = ht + final_state_idx * stride_final_state_token
                 p_ht = p_ht + i_hv * V * K + o_v[:, None] * K + o_k[None, :]
                 tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h)
@@ -219,15 +249,42 @@ def fused_recurrent_gated_delta_rule_fwd(
 
     stride_init_state_token = initial_state.stride(0)
     stride_final_state_token = final_state.stride(0)
+    num_init_states = int(initial_state.shape[0])
+    num_final_states = int(final_state.shape[0])
 
     if ssm_state_indices is None:
         stride_indices_seq, stride_indices_tok = 1, 1
+        num_indices_cols = 1
     elif ssm_state_indices.ndim == 1:
-        stride_indices_seq, stride_indices_tok = ssm_state_indices.stride(0), 1
-    else:
+        if ssm_state_indices.shape[0] < N:
+            raise ValueError(
+                f"ssm_state_indices length ({ssm_state_indices.shape[0]}) < N ({N})"
+            )
+        stride_indices_seq, stride_indices_tok = ssm_state_indices.stride(0), 0
+        num_indices_cols = 1
+    elif ssm_state_indices.ndim == 2:
+        if ssm_state_indices.shape[0] < N:
+            raise ValueError(
+                f"ssm_state_indices dim-0 ({ssm_state_indices.shape[0]}) < N ({N})"
+            )
+        if ssm_state_indices.shape[1] <= 0 or (
+            cu_seqlens is None and ssm_state_indices.shape[1] < T
+        ):
+            raise ValueError(
+                f"ssm_state_indices dim-1 ({ssm_state_indices.shape[1]}) < T ({T})"
+            )
         stride_indices_seq, stride_indices_tok = ssm_state_indices.stride()
+        num_indices_cols = int(ssm_state_indices.shape[1])
+    else:
+        raise ValueError(
+            f"ssm_state_indices must be 1D or 2D, got shape {tuple(ssm_state_indices.shape)}"
+        )
+    if num_accepted_tokens is not None and num_accepted_tokens.shape[0] < N:
+        raise ValueError(
+            f"num_accepted_tokens length ({num_accepted_tokens.shape[0]}) < N ({N})"
+        )
 
-    grid = (NK, NV, N * HV)
+    grid = (N * HV, NV, NK)
     fused_recurrent_gated_delta_rule_fwd_kernel[grid](
         q=q,
         k=k,
@@ -243,6 +300,9 @@ def fused_recurrent_gated_delta_rule_fwd(
         scale=scale,
         N=N,
         T=T,
+        num_init_states=num_init_states,
+        num_final_states=num_final_states,
+        num_indices_cols=num_indices_cols,
         B=B,
         H=H,
         HV=HV,

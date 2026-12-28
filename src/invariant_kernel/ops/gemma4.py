@@ -9,7 +9,7 @@ from typing import Any
 
 import torch
 
-from invariant_kernel.kernels.gemma4.attention_config import (
+from invariant_kernel.attention_config import (
     get_gemma4_full_attention_region_size,
 )
 from invariant_kernel.kernels.gemma4.moe.backward import gemma4_moe_route_vjp

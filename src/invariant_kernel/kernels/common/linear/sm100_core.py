@@ -41,6 +41,7 @@ EVICT_POLICY_HINTS = _EVICT_POLICY_HINTS
 _QUACK_COMPILE_LOCK = threading.Lock()
 _LEAN_COMPILE_LOCK = threading.Lock()
 _RUNNER_COMPILE_LOCK = threading.Lock()
+_F32_RUNNER_CACHE: dict[tuple[Any, ...], Callable[[torch.Tensor, torch.Tensor, torch.Tensor], None]] = {}
 
 
 def _validate_2cta_tile_n(cluster_m: int, tile_n: int, *, context: str) -> None:
@@ -1949,3 +1950,384 @@ class Sm100LinearDispatcher:
             spec=key,
             load_deep_gemm_fn=load_deep_gemm_fn,
         )
+
+
+def _compile_lean_f32_runner(
+    spec: LeanSpec,
+    *,
+    aot_key_parts: tuple[Any, ...],
+    extra_source_files: tuple[Path, ...] = (),
+) -> Callable[[torch.Tensor, torch.Tensor, torch.Tensor], None]:
+    """Compile and AOT-cache a Lean UMMA BF16->FP32 GEMM runner (single UMMA_K=16 chain)."""
+    src_files = tuple(dict.fromkeys((Path(__file__).resolve(), *extra_source_files)))
+
+    def _build_lean() -> Any:
+        import cutlass
+        import cutlass.cute as cute
+        from quack.compile_utils import make_fake_stream, make_fake_tensor
+
+        m_sym, n_sym, k_sym = cute.sym_int(), cute.sym_int(), cute.sym_int()
+        if spec.swap_ab:
+            mA = make_fake_tensor(cutlass.BFloat16, (n_sym, k_sym), divisibility=8, leading_dim=1)
+            mB = make_fake_tensor(cutlass.BFloat16, (m_sym, k_sym), divisibility=8, leading_dim=1)
+        else:
+            mA = make_fake_tensor(cutlass.BFloat16, (m_sym, k_sym), divisibility=8, leading_dim=1)
+            mB = make_fake_tensor(cutlass.BFloat16, (n_sym, k_sym), divisibility=8, leading_dim=1)
+        mD = make_fake_tensor(cutlass.Float32, (m_sym, n_sym), divisibility=4, leading_dim=1)
+        cls = _build_lean_tma_kernel_class() if spec.tma_store else _build_lean_kernel_class()
+        return cute.compile(
+            cls(spec),
+            mA,
+            mB,
+            mD,
+            make_fake_stream(),
+            options="--enable-tvm-ffi",
+        )
+
+    compiled = load_or_compile_cute_aot(
+        key_parts=aot_key_parts,
+        source_files=src_files,
+        compile_options="--enable-tvm-ffi",
+        cuda_arch="sm_100a",
+        enable_tvm_ffi=True,
+        build_fn=_build_lean,
+    )
+    if spec.swap_ab:
+
+        def _run_lean_swap(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor) -> None:
+            compiled(w, x, out)
+
+        return _run_lean_swap
+
+    def _run_lean_direct(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor) -> None:
+        compiled(x, w, out)
+
+    return _run_lean_direct
+
+
+def _compile_quack_f32_runner(
+    spec: QuackSpec,
+    *,
+    aot_key_parts: tuple[Any, ...],
+    extra_source_files: tuple[Path, ...] = (),
+) -> Callable[[torch.Tensor, torch.Tensor, torch.Tensor], None]:
+    """Compile and AOT-cache a QuACK SM100 BF16->FP32 GEMM runner (single UMMA_K=16 chain)."""
+    import cutlass
+    from quack.cute_dsl_utils import get_max_active_clusters
+    from quack.gemm_default_epi import GemmDefaultEpiMixin
+    from quack.tile_scheduler import RasterOrderOption, TileSchedulerOptions
+
+    src_files = tuple(dict.fromkeys((Path(__file__).resolve(), *extra_source_files)))
+    raster_map = {
+        "Heuristic": RasterOrderOption.Heuristic,
+        "AlongM": RasterOrderOption.AlongM,
+        "AlongN": RasterOrderOption.AlongN,
+    }
+    epi_static = GemmDefaultEpiMixin.EpilogueArguments(
+        alpha=None,
+        beta=None,
+        mRowVecBroadcast=None,
+        mColVecBroadcast=None,
+        add_to_output=None,
+        rounding_mode=None,
+        sr_seed=None,
+    )
+    with torch.cuda.device(torch.cuda.current_device()):
+        max_active_clusters = (
+            get_max_active_clusters(spec.cluster_m * spec.cluster_n) if spec.persistent else 0
+        )
+    sched_compile = TileSchedulerOptions(
+        max_active_clusters=cutlass.Int32(max_active_clusters),
+        raster_order=raster_map[spec.raster],
+        max_swizzle_size=cutlass.Int32(spec.swizzle),
+    )
+    sched_runtime = sched_compile._replace(raster_order=None)
+
+    def _build_quack() -> Any:
+        import cutlass.cute as cute
+        import quack.copy_utils as copy_utils
+        from quack.compile_utils import make_fake_stream, make_fake_tensor
+        from quack.gemm_default_epi import GemmDefaultSm100
+
+        policy_a = _EVICT_POLICY_HINTS[spec.evict_a] if spec.evict_a is not None else None
+        policy_b = _EVICT_POLICY_HINTS[spec.evict_b] if spec.evict_b is not None else None
+        m_sym, n_sym, k_sym = cute.sym_int(), cute.sym_int(), cute.sym_int()
+        if spec.swap_ab:
+            mA = make_fake_tensor(cutlass.BFloat16, (n_sym, k_sym), divisibility=8, leading_dim=1)
+            mB = make_fake_tensor(cutlass.BFloat16, (m_sym, k_sym), divisibility=8, leading_dim=1)
+        else:
+            mA = make_fake_tensor(cutlass.BFloat16, (m_sym, k_sym), divisibility=8, leading_dim=1)
+            mB = make_fake_tensor(cutlass.BFloat16, (n_sym, k_sym), divisibility=8, leading_dim=1)
+        mD = make_fake_tensor(cutlass.Float32, (m_sym, n_sym), divisibility=4, leading_dim=1)
+
+        gemm_cls: type[Any] = GemmDefaultSm100
+        if spec.ab_stage is not None or spec.epi_stage is not None or spec.acc_stage is not None:
+
+            class _CustomF32StageGemmSm100(GemmDefaultSm100):
+                @classmethod
+                def _compute_stages(cls, *args: Any, **kwargs: Any):
+                    num_acc, ab_s, epi_s, epi_c = super()._compute_stages(*args, **kwargs)
+                    if spec.acc_stage is not None:
+                        num_acc = min(num_acc, spec.acc_stage)
+                    if spec.ab_stage is not None:
+                        ab_s = min(ab_s, spec.ab_stage)
+                    if spec.epi_stage is not None:
+                        epi_s = min(epi_s, spec.epi_stage)
+                    return num_acc, ab_s, epi_s, epi_c
+
+            gemm_cls = _CustomF32StageGemmSm100
+
+        gemm_obj = gemm_cls(
+            cutlass.Float32,
+            cutlass.Float32,
+            (spec.tile_m, spec.tile_n, spec.tile_k),
+            (spec.cluster_m, spec.cluster_n, 1),
+            use_clc_persistence=spec.dynamic,
+            use_pdl=spec.use_pdl,
+        )
+        gemm_obj.is_persistent = spec.persistent
+        gemm_obj.occupancy = spec.occupancy
+        if spec.swap_ab:
+            gemm_obj.cd_transposed = True
+
+        return _compile_quack_module(
+            cute,
+            cutlass,
+            copy_utils,
+            policy_a,
+            policy_b,
+            gemm_obj,
+            mA,
+            mB,
+            mD,
+            None,
+            epi_static,
+            sched_compile,
+            None,
+            make_fake_stream(),
+            None,
+            None,
+            aot_key_parts=None,
+            options="--enable-tvm-ffi",
+        )
+
+    compiled = load_or_compile_cute_aot(
+        key_parts=aot_key_parts,
+        source_files=src_files,
+        compile_options="--enable-tvm-ffi",
+        cuda_arch="sm_100a",
+        enable_tvm_ffi=True,
+        build_fn=_build_quack,
+    )
+    if spec.swap_ab:
+
+        def _run_quack_swap(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor) -> None:
+            compiled(w, x, out, None, epi_static, sched_runtime, None, None, None)
+
+        return _run_quack_swap
+
+    def _run_quack_direct(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor) -> None:
+        compiled(x, w, out, None, epi_static, sched_runtime, None, None, None)
+
+    return _run_quack_direct
+
+
+def get_sm100_f32_runner(
+    spec: LeanSpec | QuackSpec,
+    *,
+    aot_key_parts: tuple[Any, ...],
+    extra_source_files: tuple[Path, ...] = (),
+    device: torch.device | int | None = None,
+) -> Callable[[torch.Tensor, torch.Tensor, torch.Tensor], None]:
+    """Return a cached compiled BF16->FP32 SM100 runner for ``spec``."""
+    if device is not None:
+        torch.cuda.set_device(device)
+    cached = _F32_RUNNER_CACHE.get(aot_key_parts)
+    if cached is not None:
+        return cached
+    with _RUNNER_COMPILE_LOCK:
+        cached = _F32_RUNNER_CACHE.get(aot_key_parts)
+        if cached is not None:
+            return cached
+        if isinstance(spec, LeanSpec):
+            runner = _compile_lean_f32_runner(
+                spec,
+                aot_key_parts=aot_key_parts,
+                extra_source_files=extra_source_files,
+            )
+        elif isinstance(spec, QuackSpec):
+            runner = _compile_quack_f32_runner(
+                spec,
+                aot_key_parts=aot_key_parts,
+                extra_source_files=extra_source_files,
+            )
+        else:
+            raise TypeError(f"Expected LeanSpec or QuackSpec, got {type(spec).__name__}")
+        _F32_RUNNER_CACHE[aot_key_parts] = runner
+        return runner
+
+
+def run_sm100_f32_into(
+    hidden_states: torch.Tensor,
+    weight: torch.Tensor,
+    output: torch.Tensor,
+    *,
+    spec: LeanSpec | QuackSpec,
+    aot_key_parts: tuple[Any, ...],
+    extra_source_files: tuple[Path, ...] = (),
+) -> None:
+    """Execute a 0-ULP single-K-chain SM100 BF16->FP32 GEMM ``spec`` into ``output``."""
+    if int(hidden_states.shape[0]) == 0 or int(weight.shape[0]) == 0:
+        return
+    if hidden_states.is_cuda:
+        torch.cuda.set_device(hidden_states.device)
+    runner = get_sm100_f32_runner(
+        spec,
+        aot_key_parts=aot_key_parts,
+        extra_source_files=extra_source_files,
+        device=hidden_states.device if hidden_states.is_cuda else None,
+    )
+    runner(hidden_states, weight, output)
+
+
+def resolve_padded_n_linear_dim(
+    n: int,
+    k: int,
+    *,
+    n_align: int = 64,
+    k_align: int = 64,
+) -> int | None:
+    """Return ``n_align``-padded ``N`` when ``(n, k)`` satisfies SM100 alignment, else ``None``."""
+    if n <= 0 or k < k_align or (k % k_align) != 0:
+        return None
+    return ((int(n) + n_align - 1) // n_align) * n_align
+
+
+def run_sm100_bf16_padded_n_linear(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    out: torch.Tensor | None = None,
+    n_align: int = 64,
+    k_align: int = 64,
+    spec: str | Callable[[int, int], str] = DEFAULT_SPEC,
+    load_deep_gemm_fn: Callable[[], Any],
+    compiled_dims: str = "nk",
+    caller_name: str = "run_sm100_bf16_padded_n_linear",
+) -> torch.Tensor:
+    """Compute 0-ULP single-K-chain BF16 linear ``x @ weight.T`` with optional N-padding on SM100.
+
+    Pads ``N`` up to a multiple of ``n_align`` when ``K >= k_align`` and ``K % k_align == 0``
+    on SM100, dispatching either ``deep_gemm.bf16_gemm_nt`` (when ``spec`` resolves to
+    ``"deep_gemm"`` / ``"dg_nk"``) or :func:`run_sm100_spec_into` (for Lean/QuACK specs).
+    Falls back cleanly to :func:`fixed_matmul._fixed_matmul` off-SM100 or for unaligned ``K``,
+    and to FP32-accumulated BF16 matmul on CPU.
+    """
+    if x.ndim < 2 or weight.ndim != 2:
+        raise ValueError(
+            f"{caller_name} requires x.ndim >= 2 and 2D weight, got "
+            f"x={tuple(x.shape)} weight={tuple(weight.shape)}"
+        )
+    orig_shape = x.shape
+    k = int(orig_shape[-1])
+    n, w_k = int(weight.shape[0]), int(weight.shape[1])
+    if k != w_k:
+        raise ValueError(f"{caller_name} K mismatch: x has {k}, weight has {w_k}")
+    if x.device != weight.device:
+        raise ValueError("x and weight must share one device")
+    out_shape = (*orig_shape[:-1], n)
+    if out is not None:
+        if tuple(out.shape) != out_shape:
+            raise ValueError(f"out shape {tuple(out.shape)} != expected {out_shape}")
+        if out.device != x.device:
+            raise ValueError("out must be on the same device as x")
+
+    x_2d = x.reshape(-1, k)
+    m = int(x_2d.shape[0])
+
+    if not x.is_cuda:
+        if m == 0 or n == 0:
+            return out if out is not None else torch.empty(out_shape, dtype=torch.bfloat16, device=x.device)
+        if k == 0:
+            if out is not None:
+                out.zero_()
+                return out
+            return torch.zeros(out_shape, dtype=torch.bfloat16, device=x.device)
+        x_f = x_2d.to(torch.bfloat16).to(torch.float32)
+        w_f = weight.to(torch.bfloat16).to(torch.float32)
+        res = torch.matmul(x_f, w_f.transpose(0, 1)).to(torch.bfloat16).reshape(out_shape)
+        if out is not None:
+            out.copy_(res)
+            return out
+        return res
+
+    dev = x.device
+    with torch.cuda.device(dev):
+        if m == 0 or n == 0:
+            return out if out is not None else torch.empty(out_shape, dtype=torch.bfloat16, device=dev)
+        if k == 0:
+            if out is not None:
+                out.zero_()
+                return out
+            return torch.zeros(out_shape, dtype=torch.bfloat16, device=dev)
+
+        x_c = (
+            x_2d
+            if (x_2d.dtype is torch.bfloat16 and x_2d.is_contiguous())
+            else x_2d.to(torch.bfloat16).contiguous()
+        )
+        w_c = (
+            weight
+            if (weight.dtype is torch.bfloat16 and weight.is_contiguous())
+            else weight.to(torch.bfloat16).contiguous()
+        )
+        n_pad = resolve_padded_n_linear_dim(n, k, n_align=n_align, k_align=k_align)
+        if is_sm100(dev) and n_pad is not None:
+            resolved_spec = spec(m, k) if callable(spec) else spec
+
+            def _exec(w_exec: torch.Tensor, out_exec: torch.Tensor) -> None:
+                if resolved_spec in DEEPGEMM_NK_KEYS:
+                    run_deepgemm_nt_into(
+                        x_c,
+                        w_exec,
+                        out_exec,
+                        load_deep_gemm_fn=load_deep_gemm_fn,
+                        compiled_dims=compiled_dims,
+                    )
+                else:
+                    run_sm100_spec_into(
+                        x_c,
+                        w_exec,
+                        out_exec,
+                        spec=resolved_spec,
+                        load_deep_gemm_fn=load_deep_gemm_fn,
+                    )
+
+            if n_pad != n:
+                w_run = torch.zeros((n_pad, k), dtype=torch.bfloat16, device=dev)
+                w_run[:n].copy_(w_c)
+                out_run = torch.empty((m, n_pad), dtype=torch.bfloat16, device=dev)
+                _exec(w_run, out_run)
+                res_2d = out_run[:, :n]
+                if out is not None:
+                    out.reshape(m, n).copy_(res_2d)
+                    return out
+                return res_2d.contiguous().reshape(out_shape)
+
+            if out is not None and out.dtype is torch.bfloat16 and out.is_contiguous():
+                _exec(w_c, out.reshape(m, n))
+                return out
+            out_run = torch.empty((m, n), dtype=torch.bfloat16, device=dev)
+            _exec(w_c, out_run)
+            if out is not None:
+                out.reshape(m, n).copy_(out_run)
+                return out
+            return out_run.reshape(out_shape)
+
+        from .fixed_matmul import _fixed_matmul
+
+        res_fb = _fixed_matmul(x_c, w_c, output_dtype=torch.bfloat16)
+        if out is not None:
+            out.reshape(m, n).copy_(res_fb)
+            return out
+        return res_fb.reshape(out_shape)

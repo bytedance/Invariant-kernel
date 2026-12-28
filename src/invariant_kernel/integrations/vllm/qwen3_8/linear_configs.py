@@ -47,14 +47,18 @@ _BUILTIN_VLLM_BLACKWELL_SHAPES: frozenset[tuple[int, int]] = frozenset(
 
 
 # Pinned vLLM releases with verified native batch-invariant config tables.
-_SUPPORTED_VLLM_VERSIONS = {"0.32.0"}
+_SUPPORTED_VLLM_VERSIONS = {"0.28.1rc1.dev132+ge126687a9", "0.29.0", "0.32.0", "0.35.0rc1", "0.35.0"}
 _EXPECTED_CONFIG_SOURCE_SHA256 = (
     "c950070fdb91ffe7f1e3e01420d64dcbda666edc3c2d692a21f96bd18f218802"
+)
+_V35_CONFIG_SOURCE_SHA256 = (
+    "c76c3f24aaab067a72b869c73e5c767c08418e162508290a41ee79217abc4bb3"
 )
 _EXPECTED_CONFIG_SOURCE_SHA256S = frozenset(
     {
         "67f8e2a98d55511fe28c43e0ebce6d0101942e905857f87383e8b9ac0080a4e5",
         _EXPECTED_CONFIG_SOURCE_SHA256,
+        _V35_CONFIG_SOURCE_SHA256,
     }
 )
 _INSTALLED = False

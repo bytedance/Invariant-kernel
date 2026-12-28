@@ -498,6 +498,54 @@ def wait_acquire_sys_global_u32(addr_i64, target, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def wait_acquire_sys_global_u32_backoff(addr_i64, target, *, loc=None, ip=None):
+    # Hybrid acquire wait: zero-penalty acquire fast path -> 16 tight relaxed polls
+    # (zero nanosleep jitter on active chunk-to-chunk NVLink5 streaming) -> progressive
+    # nanosleep.u32 backoff (64 -> 128 -> 256 -> 512 ns cap) so multi-ms straggler waits
+    # yield SM warp schedulers and cut L2/NVLink coherency polling for concurrent DeepGEMM.
+    llvm.inline_asm(
+        None,
+        [Int64(addr_i64).ir_value(loc=loc, ip=ip), Int32(target).ir_value(loc=loc, ip=ip)],
+        """{
+            .reg .u32 v, ns, spins;
+            .reg .s32 diff;
+            .reg .pred p;
+            ld.acquire.sys.global.u32 v, [$0];
+            sub.s32 diff, v, $1;
+            setp.ge.s32 p, diff, 0;
+            @p bra WAIT_DONE;
+            mov.u32 spins, 16;
+        WAIT_FAST:
+            ld.relaxed.sys.global.u32 v, [$0];
+            sub.s32 diff, v, $1;
+            setp.ge.s32 p, diff, 0;
+            @p bra WAIT_ACQ;
+            sub.u32 spins, spins, 1;
+            setp.ne.u32 p, spins, 0;
+            @p bra WAIT_FAST;
+            mov.u32 ns, 64;
+        WAIT_LOOP:
+            nanosleep.u32 ns;
+            ld.relaxed.sys.global.u32 v, [$0];
+            sub.s32 diff, v, $1;
+            setp.lt.s32 p, diff, 0;
+            @!p bra WAIT_ACQ;
+            shl.b32 ns, ns, 1;
+            min.u32 ns, ns, 512;
+            bra WAIT_LOOP;
+        WAIT_ACQ:
+            ld.acquire.sys.global.u32 v, [$0];
+        WAIT_DONE:
+        }""",
+        "l,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
 def mapa_shared_cluster_u32(smem_u32, peer_rank, *, loc=None, ip=None) -> Uint32:
     """Map CTA-local SMEM offset into peer CTA's cluster DSMEM address space."""
     return Uint32(
@@ -620,6 +668,76 @@ def st_shared_bf16_from_f32(smem_u32, val_f32, *, loc=None, ip=None):
     )
 
 
+@dsl_user_op
+def ld_global_nc_v4_u32(addr_i64, *, loc=None, ip=None):
+    """Load 4x u32 (16B) from read-only global memory via ``ld.global.nc.v4.u32``."""
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([Uint32.mlir_type] * 4),
+        [Int64(addr_i64).ir_value(loc=loc, ip=ip)],
+        "ld.global.nc.v4.u32 {$0, $1, $2, $3}, [$4];",
+        "=r,=r,=r,=r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(
+        Uint32(llvm.extractvalue(Uint32.mlir_type, res, [i], loc=loc, ip=ip))
+        for i in range(4)
+    )
+
+
+@dsl_user_op
+def ld_global_nc_v4_f32(addr_i64, *, loc=None, ip=None):
+    """Load 4x f32 (16B) from read-only global memory via ``ld.global.nc.v4.f32``."""
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([Float32.mlir_type] * 4),
+        [Int64(addr_i64).ir_value(loc=loc, ip=ip)],
+        "ld.global.nc.v4.f32 {$0, $1, $2, $3}, [$4];",
+        "=f,=f,=f,=f,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(
+        Float32(llvm.extractvalue(Float32.mlir_type, res, [i], loc=loc, ip=ip))
+        for i in range(4)
+    )
+
+
+@dsl_user_op
+def st_shared_i64(smem_u32, val_i64, *, loc=None, ip=None):
+    """Store 8 bytes (i64/u64) to SMEM via ``st.shared.u64``."""
+    llvm.inline_asm(
+        None,
+        [Uint32(smem_u32).ir_value(loc=loc, ip=ip), Int64(val_i64).ir_value(loc=loc, ip=ip)],
+        "st.shared.u64 [$0], $1;",
+        "r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def ld_shared_i64(smem_u32, *, loc=None, ip=None) -> Int64:
+    """Load 8 bytes (i64/u64) from SMEM via ``ld.shared.u64``."""
+    return Int64(
+        llvm.inline_asm(
+            Int64.mlir_type,
+            [Uint32(smem_u32).ir_value(loc=loc, ip=ip)],
+            "ld.shared.u64 $0, [$1];",
+            "=l,r",
+            has_side_effects=True,
+            is_align_stack=False,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
 __all__ = [
     "cp_async_ca_16",
     "cp_async_cg_256",
@@ -637,6 +755,8 @@ __all__ = [
     "ld_global_cs_v4_u32",
     "ld_global_f32",
     "ld_global_nc_u64",
+    "ld_global_nc_v4_f32",
+    "ld_global_nc_v4_u32",
     "ld_global_s32",
     "ld_global_u16",
     "ld_global_u32",
@@ -646,6 +766,7 @@ __all__ = [
     "ld_global_v4_u64",
     "ld_global_v4_u64_u32x8",
     "ld_shared_f32",
+    "ld_shared_i64",
     "ld_shared_s32",
     "ld_shared_u32",
     "ld_shared_v4_f32",
@@ -672,9 +793,11 @@ __all__ = [
     "st_release_sys_global_u32",
     "st_shared_bf16_from_f32",
     "st_shared_f32",
+    "st_shared_i64",
     "st_shared_s32",
     "st_shared_u32",
     "st_shared_v4_f32",
     "st_shared_v4_u32",
     "wait_acquire_sys_global_u32",
+    "wait_acquire_sys_global_u32_backoff",
 ]

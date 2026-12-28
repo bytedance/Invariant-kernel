@@ -5,7 +5,7 @@
   "base_upstream_wheel_sha256": "bc3856e018fa32e2b833726566641e51d02d45f2d444849937276a46c01653a2",
   "gemma_fa4_files": {
     "src/invariant_kernel/kernels/gemma4/attention/fa4/LICENSE.flash-attention": "8c9ccb96c065e706135b6cbad279b721da6156e51f3a5f27c6b3329af9416d73",
-    "src/invariant_kernel/kernels/gemma4/attention/fa4/README.md": "76350dd70cbddf7bbc4c8f24f4d67a7ad0f4fbff08682a91b9c06407e66e55c4",
+    "src/invariant_kernel/kernels/gemma4/attention/fa4/README.md": "b3ace4929cef7244447acfae5061db74217c0fdceb06cd5c2673bd9eeedbd60f",
     "src/invariant_kernel/kernels/gemma4/attention/fa4/__init__.py": "72bb8d47a252dbf012b3f488bb3a4edbd086da2969a391a41226ff008d25e7c2",
     "src/invariant_kernel/kernels/gemma4/attention/fa4/decode.cu": "25393f5d892411991327f6b6993d2a8067a112a85bfdfb464317427a60fe7266",
     "src/invariant_kernel/kernels/gemma4/attention/fa4/decode.py": "c23e83822ac39e8c73b77da5889123d660cc20ab55bc7cc3cdb16dedafeeb59c",
@@ -48,7 +48,7 @@
       "src/invariant_kernel/kernels/common/fa4/decode_sm100_base.py": "3f81a57d7f210ef9802312d11a64519f7a5093b1e33154bae24d9817f00a1699",
       "src/invariant_kernel/kernels/common/fa4/fa4-helper-sha256.json": "62c111e7f518af98ad17cef729012a0e5f7bfd6336b3f364bac92a29300c2d49",
       "src/invariant_kernel/kernels/common/fa4/merge.py": "54926e7ce3ecc7e9908a755ba50296cd03fd509f5daaeb45e234d0fbc27021e2",
-      "src/invariant_kernel/kernels/common/fa4/phase_host.py": "005ff440dfd531c9c3f1dfbf5924627e8fbe492a9ab906d8816a2010a8cf986d",
+      "src/invariant_kernel/kernels/common/fa4/phase_host.py": "078c94895357e03d02ca9b14da8fa6911239c300ccb07bcec5f478f708095377",
       "src/invariant_kernel/kernels/common/fa4/producer.py": "a357e0b674b0a1790899d26220b8e93203f22c5d3320815b7e1319cd72f3458e",
       "src/invariant_kernel/kernels/common/fa4/role_barrier.py": "7c6d319af74ee1d5f2d007d5a50b9b459364202778533b030a59b6c23b0f9df8",
       "src/invariant_kernel/kernels/common/fa4/schedulers.py": "2b2445aaaf0d228626ada294ec571756beae759f2a92de6bd14d9cec41497661",
