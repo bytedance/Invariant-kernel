@@ -196,7 +196,7 @@ All **12 / 12** canaries **PASSED (`87 / 87` pairs, `0` failures; worst overall 
 
 All 28 files (`53` `ok`, `10` `oom` points; structured in [`summary.json`](summary.json)) ran with `grad_ckpt=True`, `reshard=all`, `opt_step=False`, `fsdp_offload=False` **except** `sft_glm5_32gpu_fp8.json` (`opt_step=True`, `fsdp_offload=True`, real DAPO-Math-17k parquet). `ple_offload=True` on all `qwen38` & `qwen4_35b` runs.
 
-> **Methodological note (`dataset_path` / `opt_step`):** The 27 single-node SFT JSONs (`gemma4`, `qwen35`, `qwen38`, `qwen4_35b`, and `glm5` Tier-B) executed prior to in pre-release history with `dataset_path=None` (synthetic token IDs) and `include_optimizer_step=False`, whereas `sft_glm5_32gpu_fp8.json` (`32×B200` Full 744B) executed on real DAPO-Math-17k parquet (`17,398` docs, `loss_mean=0.5819`) with `include_optimizer_step=True` (`fsdp_cpu_offload=True`).
+> **Methodological note (`dataset_path` / `opt_step`):** The 27 single-node SFT JSONs (`gemma4`, `qwen35`, `qwen38`, `qwen4_35b`, and `glm5` Tier-B) executed in earlier pre-release runs with `dataset_path=None` (synthetic token IDs) and `include_optimizer_step=False`, whereas `sft_glm5_32gpu_fp8.json` (`32×B200` Full 744B) executed on real DAPO-Math-17k parquet (`17,398` docs, `loss_mean=0.5819`) with `include_optimizer_step=True` (`fsdp_cpu_offload=True`).
 
 | Model | File | Arm (`FSDP/EP`, flags) | `seq_len` | `tok/GPU` | `fwd_ms` | `bwd_ms` | `step_ms` | `tok/s/GPU` | `total_tok/s` | `6N MFU` (`@2250 / @1800`) | `8N HFU` (`@2250 / @1800`) | Peak `Alloc / Resv` (GiB) | Status |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |

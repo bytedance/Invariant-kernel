@@ -5,7 +5,9 @@
 
 `python -m tools.kernel_benchmark` benchmarks invariant kernels against open-source
 baselines across **Gemma 4**, **Qwen3.5-35B-A3B**, **Qwen3.8**, **Qwen4-35B-A3B**, and **GLM-5.3** (`35` registered
-`(family, model)` pairs where `set(registry.ENTRIES) == set(registry.GENERATES)`). The harness reuses
+`(family, model)` pairs where `set(registry.ENTRIES) == set(registry.GENERATES)`;
+the four former Gemma pilot stubs were retired in
+Decision 0013). The harness reuses
 the repository kernel APIs and the bounded metrics in
 `tools/kernel_benchmark/_metrics.py`. Device arithmetic and the golden
 environment are unchanged. These are synthetic kernel diagnostics, not complete
@@ -153,7 +155,8 @@ python -m tools.kernel_benchmark matrix --family sliding_attention --model gemma
 ```
 
 `matrix` takes `--model` (each family in `registry.ENTRIES` declares its own default model, and
-all `35` registered `(family, model)` pairs are live runnable adapters),
+all `35` registered `(family, model)` pairs are live runnable adapters after Wave 1A retired the
+four dead Gemma pilot stubs in Decision 0013),
 `--mode`, and `--phase prefill|decode|all`. Defaults preserve the confirmed ten prefill lengths, B=1, and decode concurrency
 1–128. `--lengths` and `--concurrencies` allow a later plan revision (including
 4K) without changing code. SWA decode uses plan v3 buckets: confirmed KV lengths below the window, the
@@ -178,7 +181,7 @@ CPU regression tests: `python -m pytest -q -p no:cacheprovider tests/kernels/tes
 Three axes decide how many cells a family has, and they are owned in two different places.
 
 - **Lengths and concurrencies are protocol.** `contract.PREFILL_LENGTHS` (fifteen buckets 1K..512K, including 4K, 320K, 384K, 448K, 512K) and
-  `contract.CONCURRENCIES` (the vLLM CUDA-graph capture sizes 1..256). A family may restrict them
+  `contract.CONCURRENCIES` (the 16 vLLM CUDA-graph capture sizes 1..512). A family may restrict them
   structurally and declares that itself: `contract.MOE_PREFILL_LENGTHS` stops at 98304 because the
   single-call benchmark cap is 131071 tokens, and the eight excluded lengths (`131K..512K`) stay in the plan as `not_applicable`.
 - **The KV axis belongs to the model.** `registry.AXES_INHERITED` is what a model gets when it declares
@@ -188,15 +191,16 @@ Three axes decide how many cells a family has, and they are owned in two differe
   inherited tuple, not "the" KV axis, and an unregistered model is an error rather than an inherited default.
 - **`--tier` picks how much of those axes to run.** `full` is the whole axis (strict per-cell isolated subprocesses,
   multi-round 95% CI, peak memory gate) and the only tier a result may be cited at. `fast` is the lightweight
-  single-process-per-family L0 development sweep (`fast-probe`): each axis's minimum, maximum, geometric middle,
-  plus the canonical interior milestones (`4K, 8K, 16K, 32K, 64K, 131K, 262K, 320K, 384K`) present in that axis — pinned in `contract`
-  as `FAST_PREFILL_LENGTHS`, `FAST_CONCURRENCIES`, `FAST_KV_LENGTHS` and `FAST_MOE_PREFILL_LENGTHS`, and asserted
+  single-process-per-family L0 development sweep (`fast-probe`): each length/KV axis's minimum, maximum, geometric middle,
+  plus the canonical interior milestones (`4K, 8K, 16K, 32K, 64K, 131K, 262K, 320K, 384K`) present in that axis, paired
+  with the full 16-point decode concurrency ladder (`1..512`, since decode kernel cells run in microseconds) — pinned in `contract`
+  as `FAST_PREFILL_LENGTHS`, `FAST_CONCURRENCIES`, `FAST_KV_LENGTHS` and `FAST_MOE_PREFILL_LENGTHS`, with the length/KV tuples asserted
   against `contract.fast_subset` of their full axes so a changed axis cannot leave a stale representative set behind.
 
 | Axis | `full` | `fast` |
 | --- | --- | --- |
 | prefill lengths | 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 163840, 196608, 262144, 327680, 393216, 458752, 524288 | **1024, 4096, 8192, 16384, 32768, 65536, 131072, 262144, 327680, 393216, 524288** |
-| concurrencies | 1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256 | **1, 8, 128, 256** |
+| concurrencies | 1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 320, 384, 512 | **1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 320, 384, 512** |
 | decode KV lengths (inherited) | 512, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144 | **512, 4096, 8192, 16384, 32768, 65536, 131072, 262144** |
 | MoE prefill lengths | 1024, 2048, 4096, 8192, 16384, 32768, 65536, 98304 | **1024, 4096, 8192, 16384, 32768, 65536, 98304** |
 

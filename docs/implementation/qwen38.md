@@ -41,7 +41,7 @@ of the parent run.
 The indexer still scans history; the full QSA prefill is not strictly O(N).
 Contiguous indexer scoring (`_qwen38_qsa_contiguous_score_kernel`) packs up to 16
 same-request query rows into TensorCore N while retaining `num_warps=2` and
-emitting unscaled raw FP32 sums (matching vLLM 0.32's `qsa_indexer.py` with no
+emitting unscaled raw FP32 sums (matching vLLM `0.35.0`'s `qsa_indexer.py` with no
 `/ sqrt(128)` division, which otherwise collapses ~17% of adjacent FP32 pairs
 into false cutoff ties once `visible_blocks > 512`) for `0-ULP` score identity.
 Contiguous sparse attention (`qwen38_qsa_fixed_sparse_contiguous_attention`)
@@ -50,10 +50,10 @@ bounds verification), routing `rows <= 128` through an 8-split + sequential-merg
 realization while large-M folds inline. Paged small-M falls back to a local split-8
 partial kernel + sequential merge when the external vLLM native op is absent.
 The selected implementation reuses native packed QKV, norm/RoPE/indexer/cache
-plumbing. On SM100, vLLM 0.32 paged rollout routes directly onto `QsaDecodeSm100D256`
+plumbing. On SM100, vLLM `0.35.0` paged rollout routes directly onto `QsaDecodeSm100D256`
 (Cluster-8/4/2 DSMEM, Split-8+PDL, and single-CTA online tiers for `rows <= sm_count`)
 and zero-TMEM 3-CTA/SM `QsaDecodeWarpMmaSm100D256` (`rows > sm_count`), consuming
-vLLM 0.32's interleaved `BLNHC` KV cache (`block_size=1600, stride=512`), packed
+vLLM's interleaved `BLNHC` KV cache (`block_size=1600, stride=512`), packed
 2052-column `valid_count` routes, non-blocking `cp_async_mbarrier_arrive_noinc`
 pipelining, and fused `0-ULP` BF16 sigmoid `output_gate`. HF uses the
 contiguous QSA forward (`QsaClassifyBlocksSm100` zero-host-sync block classifier
@@ -132,7 +132,7 @@ It is required for real multimodal P-D-F checks.
 
 ## Native runtime ownership
 
-Default vLLM rollout TP/EP communication uses PyTorch 2.13 native
+Default vLLM rollout TP/EP communication uses PyTorch 2.14.0 native
 `torch.distributed._symmetric_memory` NVLink P2P via the shared vLLM P2P backend
 (`integrations/vllm/symm_p2p.py`, `kernels/common/dist_p2p.py`,
 `kernels/common/linear/tp_tree.py`, and `kernels/common/moe/ep_all2all.py`),
@@ -153,7 +153,7 @@ native/copy-communicator route; the legacy `tbik_nvshmem` backend has been
 retired.
 
 Prefix caching and chunked prefill (`enable_chunked_prefill=True`) are both enabled by
-default on SM100 Causal-WY,
+default on SM100 Causal-WY (Decision 0016),
 with SM100 2-payload `(conv, entry)` `MambaSpec` compaction (`-49.5%` page size, `block_size=832`)
 and dirty-tracked steady-state decode host dispatch (`WholePrefillAsyncScheduler` and 3-payload
 CPR remain only as non-SM100 fallback). Native-default comparisons keep automatic Inductor,
@@ -162,7 +162,7 @@ custom ops, capture buckets and chunking. No Graph disable workaround is part of
 Shared P2P core: [dist_p2p.py](../../src/invariant_kernel/kernels/common/dist_p2p.py),
 [symm_p2p.py](../../src/invariant_kernel/integrations/vllm/symm_p2p.py),
 [linear_configs.py](../../src/invariant_kernel/integrations/vllm/qwen3_8/linear_configs.py).
-Dependency identity: unified Python 3.12 / vLLM `0.32.0` environment in [docs/environment.md](../environment.md).
+Dependency identity: unified Python 3.12 / vLLM `0.35.0` environment in [docs/environment.md](../environment.md).
 The old IPC bridge, legacy `tbik_nvshmem` pool, legacy C++ custom-allreduce vLLM source patch, and expert-only MoE implementations are retired and not selectable routes.
 
 ## Opt-in FP8 W8A8 mode
@@ -202,10 +202,12 @@ GR, PLE, router, KV cache, and STE backward in BF16:
 
 ## Qwen4-35B-A3B in-place parameterization & zero-upgrade bridge
 
+Per Decision 0019,
 `Qwen/Qwen4-35B-A3B` (`model_type="qwen4_moe"`, `Qwen4MoeForConditionalGeneration`, slug
 `qwen4_35b`) shares the `kernels/qwen38/` and `integrations/*/qwen3_8/` implementation via
-in-place parameterization rather than vertical code cloning, while remaining on the pinned
-stack (`transformers==5.19.0`, `vllm==0.32.0+batchinvariant1`, `veomni==0.1.12`, `verl==0.9.1`).
+in-place parameterization rather than vertical code cloning, running on the unified pinned
+stack (`transformers==5.27.1`, `vllm==0.35.0+batchinvariant1`, `veomni==0.1.15`, `verl==0.10.0`;
+originally bridged on `vllm==0.32.0`).
 
 - **Frozen geometry (`src/invariant_kernel/kernels/qwen38/spec.py` — `QWEN4_35B_A3B_SPEC`):**
   40 decoder layers (`30` GDN `16K/32V D=128` + `10` QSA `16Q/2KV D=256`, `group_size=8`,
@@ -219,7 +221,7 @@ stack (`transformers==5.19.0`, `vllm==0.32.0+batchinvariant1`, `veomni==0.1.12`,
   - HF Transformers (`src/invariant_kernel/integrations/transformers/qwen3_8/qwen4_moe_bridge.py`,
     `install_hf_qwen4_moe_bridge`): normalizes `qwen4_moe{,_text,_vision} -> qwen4_exp{,_text,_vision}`
     and registers AutoConfig / AutoModel / tokenizer / processor / weight-conversion mappings.
-  - vLLM `0.32.0` (`src/invariant_kernel/integrations/vllm/qwen3_8/qwen4_moe_bridge.py`,
+  - vLLM `0.35.0` (`src/invariant_kernel/integrations/vllm/qwen3_8/qwen4_moe_bridge.py`,
     `install_vllm_qwen4_moe_bridge`): registers `Qwen4MoeForConditionalGeneration` /
     `Qwen4MoeForCausalLM` in `ModelRegistry`, `MODELS_CONFIG_MAP`, `vllm.config.engram`
     (`_NGRAM_LAYER_FIELDS` / `_ENGRAM_LAYER_ID_FIELDS` -> `ple_layer_ids`), and hybrid/engram
@@ -245,5 +247,5 @@ stack (`transformers==5.19.0`, `vllm==0.32.0+batchinvariant1`, `veomni==0.1.12`,
     `VLLM_COMPILE mode=3` + `FULL_AND_PIECEWISE`, opt-in FP8 W8A8 via
     `additional_config.qwen4_fp8_w8a8=true`). `TP=1` ViT reuses
     `src/invariant_kernel/integrations/transformers/qwen3_5/invariant_vision.py`. `TP=2/4`
-    `K=8` EP-tree rollout is out of scope for the current release.
+    `K=8` EP-tree rollout is deferred to Wave 2 (Decision 0019).
   - Measured 4-stage scorecards live in [`docs/benchmarks/qwen4_35b/`](../benchmarks/README.md).

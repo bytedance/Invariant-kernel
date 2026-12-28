@@ -52,7 +52,9 @@ flowchart LR
   - **Gemma-4-26B (8×B200):** `23.1%–25.0%` MFU vs. `5.5%` native (`4.17×`, `-109 GiB` HBM)
   - **Qwen4-35B (8×B200):** `17.5%` MFU (native OOMs)
   - **Qwen3.8-Flash-Next 180B (8×B200):** `13.6%` MFU (native OOMs)
-  - **GLM-5.3 744B (32×B200):** `17.9%` MFU @ 32K
+  - **GLM-5.3 744B (32–64×B200 Pure-FP8):** `25.2%` MFU (32×B200) / `29.1%` MFU (64×B200, `115.5%` weak scaling) @ 32K
+  - **Inkling-2-Small 594B (32×B200 Wave-2 OTF):** `23.3%` MFU @ 32K (`-12 GiB` peak HBM)
+  - **DeepSeek-V4.1-Flash 749B (32×B200 Pure-FP8):** `20.9%` 6N MFU (`26.1%` incl. Engram/ViT) @ 16K–32K (`degradations=[]`)
 - **Standalone vLLM Serving (`CUDA Graphs` + `torch.compile` ON):** Matches or beats stock BF16 (`-5% to -7%` latency on Qwen4-35B, `-2%` on Qwen3.8 @ 4K); opt-in **FP8 W8A8** cuts latency by **`15%–28%`** vs. stock BF16 (`-22.8%` @ 4K / `-15.5%` @ 32K on Qwen3.5; `-27.7%` on Qwen4-35B).
 
 ### Real-World RL Impact
@@ -60,10 +62,12 @@ flowchart LR
 ![On-Policy RL Stability Across 3 Benchmarks (Qwen3.5-35B-A3B, 100 Steps)](docs/assets/rl_stability.png)
 
 - **Eliminates mismatch-driven collapse:** Across 100-step Qwen3.5 [Geo3K](experiments/2026-11-21_qwen35_35b_geo3k_100step/report.md), [DAPO-32K](experiments/2026-11-23_qwen35_35b_dapo32k_100step/report.md), and [MM-R1](experiments/2026-11-24_qwen35_35b_mmr1_rl_100step/report.md), native RL diverges (`peak KL = 49.7`) and mitigation heuristics (`TIS` / `Score Centering`) still trail Invariant Kernel (`0.939` vs. `0.874` on Geo3K; `0.941` vs. `0.752` on DAPO-32K; `0.748` vs. `0.588` on MM-R1).
-- **Fast, bitwise-consistent RL up to 744B:**
+- **Fast, bitwise-consistent RL up to 749B:**
   - **Qwen3.5-35B (8 GPUs):** `19.1%–20.7%` Actor MFU vs. `12.4%` native; opt-in FP8 W8A8 cuts step time by `17%–22%` (`2.28×` faster on Qwen4-35B) with exact bit-for-bit parity.
   - **Qwen3.8-Flash-Next 180B:** Fits on **8 GPUs** (native OOMs).
-  - **GLM-5.3 744B (32 GPUs, 32K context):** `13.9%` Actor MFU with bitwise-consistent log-probs across every step ([Closeout Report](experiments/2026-12-08_five_model_release_closeout/report.md)).
+  - **GLM-5.3 744B (32–64 GPUs, 32K context):** `13.9%` Actor MFU (`1.42×` faster Pure-FP8 actor) with bitwise-consistent log-probs across every step ([Closeout Report](experiments/2026-12-08_five_model_release_closeout/report.md)).
+  - **Inkling-2-Small 594B (32 GPUs, multimodal Geo3K):** `10/10` exact `0-ULP` steps (`624,006/624,006` tokens, `acc@1 = 85.36%`, [Inkling-2 Report](experiments/2026-12-08_inkling2_small_wave2_otf_sft_and_geo3k_rl/report.md)).
+  - **DeepSeek-V4.1-Flash 749B (32 GPUs, DAPO & Geo3K multimodal):** Exact `0-ULP` across both DAPO (`1,265,275/1,265,275` tokens) and Geo3K multimodal (`479,697/479,697` tokens, [DeepSeek-V4.1 Report](experiments/2026-12-23_deepseek_v41_onboarding/report.md)).
 - **Direct rollout log-prob reuse:** Because rollout and training log-probs match bit-for-bit (`max diff == 0`), the trainer can reuse rollout log-probs directly instead of recomputing `old_log_prob`, saving **`7.5s–36.9s/step`**.
 
 > [!NOTE]
@@ -77,10 +81,10 @@ Invariant Kernel delivers its rewritten training and inference kernels through a
 
 | Open-Source Framework | Pinned Version | How It Integrates | What It Enables |
 | --- | --- | --- | --- |
-| **vLLM** | `vLLM (0.32.0)` | Standard `vllm.general_plugins` plugin + 1 small compatibility patch (`patches/vllm/`) | Consistent rollout prefill & decode with CUDA Graphs and `torch.compile` enabled |
-| **Hugging Face Transformers** | `Transformers (5.19.0)` | Lightweight runtime module adapters (`integrations/transformers/`) | Training forward matches vLLM rollout exactly, paired with fast custom backward |
-| **VeOmni** | `VeOmni (0.1.12)` | FSDP2 + Expert Parallelism trainer adapters (`integrations/veomni/`) | Sequence-packed training, multi-GPU MoE parallelism, and opt-in FP8 W8A8 |
-| **VeRL** | `VeRL (0.9.1)` | Composable RL recipes & runtime hooks (`configs/rl/`, `entry/rl/`, `integrations/verl/`) | Automatic step-by-step exactness check, rollout log-prob reuse, and 3-arm A/B suites |
+| **vLLM** | `vLLM (0.35.0)` | Standard `vllm.general_plugins` plugin + 1 small compatibility patch (`patches/vllm/`) | Consistent rollout prefill & decode with CUDA Graphs and `torch.compile` enabled |
+| **Hugging Face Transformers** | `Transformers (5.27.1)` | Lightweight runtime module adapters (`integrations/transformers/`) | Training forward matches vLLM rollout exactly, paired with fast custom backward |
+| **VeOmni** | `VeOmni (0.1.15)` | FSDP2 + Expert Parallelism trainer adapters (`integrations/veomni/`) | Sequence-packed training, multi-GPU MoE parallelism, and opt-in FP8 / Pure-FP8 W8A8 |
+| **VeRL** | `VeRL (0.10.0)` | Composable RL recipes & runtime hooks (`configs/rl/`, `entry/rl/`, `integrations/verl/`) | Automatic step-by-step exactness check, rollout log-prob reuse, and 3-arm A/B suites |
 
 ### Supported Models
 
@@ -90,9 +94,11 @@ Invariant Kernel delivers its rewritten training and inference kernels through a
 | `Qwen/Qwen3.5-35B-A3B` | BF16 + opt-in FP8 W8A8 | Rollout `TP=1`; VeOmni `FSDP × EP` (`EP=1..8`) | [Kernel](docs/benchmarks/qwen35/kernel.md) · [Serving](docs/benchmarks/qwen35/inference.md) · [SFT](docs/benchmarks/qwen35/sft.md) · [RL](docs/benchmarks/qwen35/rl.md) · [GDN Design](docs/implementation/gdn.md) |
 | `Qwen/Qwen3.8-Flash-Next` | BF16 + opt-in FP8 W8A8 | Rollout `TP=1..8`; VeOmni `FSDP × EP` (8–32 GPUs) | [Kernel](docs/benchmarks/qwen38/kernel.md) · [Serving](docs/benchmarks/qwen38/inference.md) · [SFT](docs/benchmarks/qwen38/sft.md) · [RL](docs/benchmarks/qwen38/rl.md) · [Qwen3.8 Guide](docs/implementation/qwen38.md) |
 | `Qwen/Qwen4-35B-A3B` | BF16 + opt-in FP8 W8A8 | Rollout `TP=1`; VeOmni FSDP2 (8 GPUs) | [Kernel](docs/benchmarks/qwen4_35b/kernel.md) · [Serving](docs/benchmarks/qwen4_35b/inference.md) · [SFT](docs/benchmarks/qwen4_35b/sft.md) · [RL](docs/benchmarks/qwen4_35b/rl.md) · [Qwen4 Bridge](docs/implementation/qwen38.md#qwen4-35b-a3b-in-place-parameterization--zero-upgrade-bridge) |
-| `zai-org/GLM-5.3-BF16` (`744B`) | BF16 + opt-in FP8 W8A8 | Rollout `TP=8`; VeOmni `FSDP × EP` (32 GPUs) | [Kernel](docs/benchmarks/glm5/kernel.md) · [Serving](docs/benchmarks/glm5/inference.md) · [SFT](docs/benchmarks/glm5/sft.md) · [RL](docs/benchmarks/glm5/rl.md) · [GLM-5.3 Guide](docs/implementation/glm5.md) |
+| `zai-org/GLM-5.3-BF16` (`744B`) | BF16 + Pure-FP8 W8A8 | Rollout `TP=8 + EP=8`; VeOmni `FSDP × EP` (32–64 GPUs) | [Kernel](docs/benchmarks/glm5/kernel.md) · [Serving](docs/benchmarks/glm5/inference.md) · [SFT](docs/benchmarks/glm5/sft.md) · [RL](docs/benchmarks/glm5/rl.md) · [GLM-5.3 Guide](docs/implementation/glm5.md) |
+| `thinkingmachines/Inkling-2-Small-MXFP8` (`594B`) | BF16 + MXFP8/FP8 W8A8 | Rollout `TP=8 + EP=8`; VeOmni `FSDP × EP` (32 GPUs) | [Kernel](docs/benchmarks/inkling2/kernel.md) · [Serving](docs/benchmarks/inkling2/inference.md) · [SFT](docs/benchmarks/inkling2/sft.md) · [RL](docs/benchmarks/inkling2/rl.md) · [Inkling-2 Guide](docs/implementation/inkling2.md) |
+| `deepseek-ai/DeepSeek-V4.1-Flash-1214` (`749B`) | BF16 + Pure-FP8 W8A8 | Rollout `TP=8 + EP=8`; VeOmni `FSDP × EP` (32 GPUs) | [Kernel](docs/benchmarks/deepseek_v41/kernel.md) · [Serving](docs/benchmarks/deepseek_v41/inference.md) · [SFT](docs/benchmarks/deepseek_v41/sft.md) · [RL](docs/benchmarks/deepseek_v41/rl.md) · [DeepSeek-V4.1 Guide](docs/implementation/deepseek_v41.md) |
 
-All five models share a single Python `3.12` environment locked by [`uv.lock`](uv.lock) and [`provenance/sources.toml`](provenance/sources.toml) (`vLLM (0.32.0)`, `VeRL (0.9.1)`, `VeOmni (0.1.12)`, `FlashAttention-4 (4.0.0b39)`, `CUTLASS DSL (4.7.1)`, and `DeepGEMM (559d79fb)`), with no separate C++ vLLM source build needed.
+All seven models share a single Python `3.12` environment locked by [`uv.lock`](uv.lock) and [`provenance/sources.toml`](provenance/sources.toml) (`vLLM (0.35.0)`, `VeRL (0.10.0)`, `VeOmni (0.1.15)`, `Transformers (5.27.1)`, `PyTorch (2.14.0)`, `FlashAttention-4 (4.0.0b39)`, `CUTLASS DSL (4.8.0)`, and `DeepGEMM (559d79fb)`), with no separate C++ custom-allreduce build needed.
 
 ---
 
@@ -100,18 +106,18 @@ All five models share a single Python `3.12` environment locked by [`uv.lock`](u
 
 ### Option A — Existing B200 Environment (No Python / vLLM Reinstall, `< 2s`)
 
-If you are already inside an SM100 (`B200`) container with Python `3.12`, `torch==2.13.0`, `nvidia-cutlass-dsl==4.7.1`, `flash-attn-4==4.0.0b39`, and `deep-gemm==2.6.1`, install `invariant_kernel` directly as a pure-Python + JIT package without touching your existing environment:
+If you are already inside an SM100 (`B200`) container with Python `3.12`, `torch==2.14.0`, `nvidia-cutlass-dsl==4.8.0`, `flash-attn-4==4.0.0b39`, and `deep-gemm==2.6.1`, install `invariant_kernel` directly as a pure-Python + JIT package without touching your existing environment:
 
 ```bash
 git clone https://github.com/bytedance/Invariant-kernel.git && cd Invariant-kernel
 pip install --no-deps -e .
 ```
 
-- **Works immediately with zero patches:** Standalone `invariant_kernel.ops` / `invariant_kernel.nn` kernels, `AutoInvariantModelForCausalLM` (`Transformers`), and `apply_invariant_kernel_to_veomni` (`VeOmni`), plus Qwen3.5 / Qwen3.8 / Qwen4-35B / GLM-5.3 on stock `vllm==0.32.0` (with `VLLM_DISABLE_COMPILE_CACHE=1`).
+- **Works immediately with zero patches:** Standalone `invariant_kernel.ops` / `invariant_kernel.nn` kernels, `AutoInvariantModelForCausalLM` (`Transformers`), and `apply_invariant_kernel_to_veomni` (`VeOmni`), plus Qwen3.5 / Qwen3.8 / Qwen4-35B / GLM-5.3 / Inkling-2-Small / DeepSeek-V4.1-Flash on stock `vllm==0.35.0` (with `VLLM_DISABLE_COMPILE_CACHE=1`).
 
 ### Option B — Bare-Metal One-Command Pinned Setup
 
-Starting from a bare B200 host — or running full reproducible qualification with the patched `DeepGEMM (559d79fb)` C++20 wheel, the Gemma 4 / compile-cache `vLLM (0.32.0)` seam wheel, and precompiled CuTe AOT caches — use `tools/init_rl_node.sh`:
+Starting from a bare B200 host — or running full reproducible qualification with the patched `DeepGEMM (559d79fb)` C++20 wheel, the Gemma 4 / compile-cache `vLLM (0.35.0)` seam wheel, and precompiled CuTe AOT caches — use `tools/init_rl_node.sh`:
 
 ```bash
 git clone https://github.com/bytedance/Invariant-kernel.git && cd Invariant-kernel
@@ -147,7 +153,7 @@ Browse the complete zero-download (`--tiny-random`) and full-checkpoint walkthro
 
 ```bash
 # Launch deterministic OpenAI-compatible vLLM server (add --fp8 for SM100 FP8 W8A8):
-# Option A users on stock vllm==0.32.0 (without +batchinvariant1): prefix VLLM_DISABLE_COMPILE_CACHE=1
+# Option A users on stock vllm==0.35.0 (without +batchinvariant1): prefix VLLM_DISABLE_COMPILE_CACHE=1
 invariant-vllm serve Qwen/Qwen3.5-35B-A3B
 invariant-vllm serve Qwen/Qwen4-35B-A3B --fp8 --port 8000
 
@@ -160,7 +166,7 @@ Or in Python (configures plugins and runtime bridges automatically before import
 ```python
 from invariant_kernel import create_vllm_llm
 
-# Option A users on stock vllm==0.32.0 (without +batchinvariant1): export VLLM_DISABLE_COMPILE_CACHE=1
+# Option A users on stock vllm==0.35.0 (without +batchinvariant1): export VLLM_DISABLE_COMPILE_CACHE=1
 llm = create_vllm_llm("Qwen/Qwen3.5-35B-A3B", fp8_w8a8=False)
 ```
 
@@ -292,7 +298,7 @@ Because every forward layer matches identically, MoE expert routing also matches
 ## Limitations
 
 - **Pinned environment:** Exact consistency is qualified against the pinned versions in [`uv.lock`](uv.lock) and [`provenance/sources.toml`](provenance/sources.toml); upgrading vLLM, PyTorch, or kernel libraries requires re-verification.
-- **Sequence packing (`use_remove_padding`):** Enabled in VeOmni RL for Qwen3.5, Qwen3.8, Qwen4-35B-A3B, and GLM-5.3 (and in SFT across all models); Gemma 4 HF/FSDP2 RL uses right-padded batches (`use_remove_padding: false`). Speculative decoding and Ulysses sequence parallelism are rejected at startup.
+- **Sequence packing (`use_remove_padding`):** Enabled in VeOmni RL for Qwen3.5, Qwen3.8, Qwen4-35B-A3B, GLM-5.3, Inkling-2-Small, and DeepSeek-V4.1-Flash (and in SFT across all seven models); Gemma 4 HF/FSDP2 RL uses right-padded batches (`use_remove_padding: false`). Speculative decoding and Ulysses sequence parallelism are rejected at startup.
 - **Rollout sampling:** Plain temperature sampling (`top_p = 1`, `top_k = -1`, `temperature > 0`, `logprobs_mode="processed_logprobs"`) is required so training scores the exact rollout distribution.
 - **Forward-only exactness:** The exact-match guarantee covers forward log-probabilities; backward gradients are mathematically faithful rather than batch-invariant bit for bit.
 
@@ -306,7 +312,7 @@ See [docs/limitations.md](docs/limitations.md) for the full tested configuration
 | --- | --- |
 | System architecture & module map | [ARCHITECTURE.md](ARCHITECTURE.md) |
 | Runnable kernel & integration examples (`--tiny-random` + full models) | [Examples Guide](examples/README.md) |
-| Per-model benchmarks (Kernel / Serving / SFT / RL) | [Benchmarks Overview](docs/benchmarks/README.md) ([Gemma 4](docs/benchmarks/gemma4/kernel.md) · [Qwen3.5](docs/benchmarks/qwen35/kernel.md) · [Qwen3.8](docs/benchmarks/qwen38/kernel.md) · [Qwen4-35B](docs/benchmarks/qwen4_35b/kernel.md) · [GLM-5.3](docs/benchmarks/glm5/kernel.md)) |
+| Per-model benchmarks (Kernel / Serving / SFT / RL) | [Benchmarks Overview](docs/benchmarks/README.md) ([Gemma 4](docs/benchmarks/gemma4/kernel.md) · [Qwen3.5](docs/benchmarks/qwen35/kernel.md) · [Qwen3.8](docs/benchmarks/qwen38/kernel.md) · [Qwen4-35B](docs/benchmarks/qwen4_35b/kernel.md) · [GLM-5.3](docs/benchmarks/glm5/kernel.md) · [Inkling-2-Small](docs/benchmarks/inkling2/kernel.md) · [DeepSeek-V4.1-Flash](docs/benchmarks/deepseek_v41/kernel.md)) |
 | Operator & integration contracts | [Docs Index](docs/README.md) |
 | Environment setup & version pins | [Environment](docs/environment.md) · [Patches](patches/README.md) |
 | Tested configurations & unsupported settings | [Limitations](docs/limitations.md) |

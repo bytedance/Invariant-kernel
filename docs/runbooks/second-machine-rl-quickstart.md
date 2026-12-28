@@ -3,21 +3,19 @@
 
 # Second-Machine Pure-VeOmni 3-Arm RL Quickstart Runbook
 
-Copy-pasteable setup and launch guide for running the **pure-VeOmni multi-arm** RL comparison on a second SM100/B200 host (`1x8 B200` for Qwen3.5-35B-A3B, Qwen4-35B-A3B `TP=1`, or single-node Qwen3.8-Flash-Next Geo3K `qwen38_geo3k_8gpu.yaml`; `4x8 B200` Ray cluster for Qwen3.8-Flash-Next DAPO `qwen38_dapo.yaml` or 32-GPU GLM-5.3; or `8x8 B200` Ray cluster for 64-GPU GLM-5.3).
+Copy-pasteable setup and launch guide for running the **pure-VeOmni 3-arm** RL comparison on a second SM100/B200 host (`1x8 B200` for Qwen3.5-35B-A3B or Qwen4-35B-A3B `TP=1`, `4x8 B200` Ray cluster for Qwen3.8-Flash-Next, 32-GPU GLM-5.3, or Inkling-2-Small `594B`, or `8x8 B200` Ray cluster for 64-GPU GLM-5.3).
 
-- **Default arms (4 active arms, strictly single-variable on VeOmni 0.1.12 + VeRL 0.9.1 V1; customize via `--arms`):**
-  1. `native_veomni` — stock vLLM 0.32.0 + VeOmni 0.1.12 native kernels
-  2. `invariant_veomni` — batch-invariant SM100 vLLM 0.32.0 + invariant VeOmni kernels (`0-ULP`)
+- **Included arms (strictly single-variable on VeOmni 0.1.15 + VeRL 0.10.0 V1):**
+  1. `native_veomni` — stock vLLM 0.35.0 + VeOmni 0.1.15 native kernels
+  2. `invariant_veomni` — batch-invariant SM100 vLLM 0.35.0 + invariant VeOmni kernels (`0-ULP`)
   3. `native_veomni_tis` — `native_veomni` + VeRL Token-level Truncated Importance Sampling (`rollout_is=token`, `rollout_is_threshold=2.0`)
-  4. `native_veomni_sc` — `native_veomni` + Score Centering (`Top-K=128`)
-  *(Opt-in FP8 W8A8 `0-ULP` arm: pass `--arms invariant_veomni_fp8` or append `invariant_veomni_fp8` to `--arms`.)*
 - **Excluded by design:** No HF-backend baseline arm, and no Gemma 4 VeRL pure-VeOmni RL arm (`gemma4` uses the HF-backend RL recipes in [`configs/rl/README.md`](../../configs/rl/README.md); standalone 8×B200 FSDP2/VeOmni SFT benchmarking for `gemma4` lives separately in [`standalone-sft-and-inference-benchmarks.md`](standalone-sft-and-inference-benchmarks.md)).
 
 ---
 
 ## 1. Sync Repository & Verify Clean Checkout
 
-Run on the second machine inside your repo checkout (keep virtualenvs, checkpoints, datasets, and compiler caches on local NVMe, not on NAS):
+Run on the second machine inside your repo checkout (keep virtualenvs, checkpoints, datasets, and compiler caches on fast local NVMe, not on NAS):
 
 ```bash
 git fetch origin
@@ -25,23 +23,24 @@ git pull --ff-only
 git status -sb
 ```
 
-Make sure your local NVMe storage has enough free space before downloading checkpoints and precompiling caches:
+Make sure your local NVMe mount has enough free space before downloading checkpoints and precompiling caches:
 
 ```bash
 df -h .
 ```
 
-Recommended free local NVMe space:
+Recommended free space on local NVMe:
 - **Qwen3.5-35B-A3B (1x8 B200):** >= 250 GB free (72 GB weights + venv + NVMe caches + logs)
 - **Qwen4-35B-A3B (1x8 B200):** >= 250 GB free (BF16/PLE weights + venv + NVMe caches + logs)
-- **Qwen3.8-Flash-Next (`1x8 B200` Geo3K or `4x8 B200` DAPO):** >= 550 GB free per node storing weights/caches (360 GB weights + venv + NVMe caches + logs)
+- **Qwen3.8-Flash-Next (4x8 B200):** >= 550 GB free per node storing weights/caches (360 GB weights + venv + NVMe caches + logs)
 - **GLM-5.3 (8x8 B200):** >= 1.8 TB free per node to pre-copy the `1506.7 GB` BF16 checkpoint from NAS onto local NVMe (`./models/GLM-5.3-BF16`) for fast multi-node loading (or >= 200 GB free when falling back to `--model-symlink`)
+- **Inkling-2-Small (4x8 B200):** >= 800 GB free per node for MXFP8 weights + NVMe caches + logs (or >= 200 GB free when using `--model-symlink`)
 
 ---
 
 ## 2. Export W&B Key (Optional for Online Logging)
 
-`tools/run_3arm_rl_suite.sh` defaults `trainer.logger` to `["console","file"]` (writing per-run outputs/checkpoints under `./outputs/` and suite logs + `summary.md` / `summary.tsv` under `experiments/`). To enable online Weights & Biases logging (`["console","file","wandb"]`), export your API key and pass `--wandb`:
+Before launching, export your Weights & Biases API key (or rely on the local `console` + `file` logs written to `experiments/`):
 
 ```bash
 export WANDB_API_KEY="<your-wandb-api-key>"
@@ -58,10 +57,10 @@ export WANDB_MODE=offline
 ## 3. One-Command Node Bootstrap (`tools/init_rl_node.sh`)
 
 [`tools/init_rl_node.sh`](../../tools/init_rl_node.sh) idempotently sets up:
-1. `env`: frozen Python 3.12 virtualenv (`.venv`), patched DeepGEMM + vLLM 0.32.0 + `invariant-kernel` wheels, and pinned `flash-linear-attention` (`fla.modules`)
+1. `env`: frozen Python 3.12 virtualenv (`VENV_DIR`, override via `--venv`; unified `PyTorch 2.14.0 / Triton 3.8.0 / Transformers 5.27.1 / CUTLASS 4.8.0`), patched DeepGEMM `2.6.1+local` + vLLM `0.35.0+batchinvariant1` + `invariant-kernel` wheels, and pinned `flash-linear-attention` (`fla.modules`)
 2. `assets`: official model checkpoint (`./models/`) + VeRL parquet dataset (`./data/`) + SHA verification
-3. `precompile`: node-local NVMe cache layout (`~/.cache/invariant_kernel/rl_cache/`) + dual-arm kernel precompilation (`XDG_CACHE_HOME` CuTe AOT / FA4 phase caches, Triton, Inductor, QuACK, DeepGEMM, FA4, vLLM)
-4. `verify`: CPU VeRL 0.9.1 schema + arm-isolation checks + ABI smoke
+3. `precompile`: node-local NVMe cache layout (`~/.cache/invariant_kernel/rl_cache/`) + dual-arm kernel precompilation (`$XDG_CACHE_HOME/invariant_kernel/cute_aot`, Triton, Inductor, QuACK, DeepGEMM, FA4, vLLM)
+4. `verify`: CPU VeRL `0.10.0` schema + arm-isolation checks + ABI smoke
 
 ### Qwen3.5-35B-A3B (1x8 B200) Bootstrap
 
@@ -83,15 +82,15 @@ bash tools/init_rl_node.sh --model qwen4_35b --dataset geo3k
 bash tools/init_rl_node.sh --model qwen4_35b --dataset dapo17k
 ```
 
-### Qwen3.8-Flash-Next (`1x8 B200` Geo3K or `4x8 B200` DAPO) Bootstrap
+### Qwen3.8-Flash-Next (4x8 B200) Bootstrap
 
-For single-node `1x8 B200` Geo3K (`qwen38_geo3k_8gpu.yaml`), run on that 8-GPU host; for 4-node `4x8 B200` DAPO-17k (`qwen38_dapo.yaml`), run `env` + `precompile` on **every** node in the 4-node cluster (and `assets` onto each node's local NVMe or shared fast mount):
+Run step `env` + `precompile` on **every** node in the 4-node cluster (and `assets` onto each node's local NVMe or shared fast mount):
 
 ```bash
-# Geo3K (single-node 1x8 B200 recipe: qwen38_geo3k_8gpu.yaml)
+# Geo3K
 bash tools/init_rl_node.sh --model qwen38 --dataset geo3k
 
-# DAPO-17k (4-node 4x8 B200 recipe: qwen38_dapo.yaml)
+# DAPO-17k
 bash tools/init_rl_node.sh --model qwen38 --dataset dapo17k
 ```
 
@@ -113,6 +112,15 @@ bash tools/init_rl_node.sh \
   --model-symlink
 ```
 
+### Inkling-2-Small (4x8 B200) Bootstrap
+
+Run `env` + `assets` + `precompile` on **every** node in the 4-node cluster:
+
+```bash
+# Geo3K (use --model-local-source <SHARED_DIR> --offline for pre-staged MXFP8 checkpoints)
+bash tools/init_rl_node.sh --model inkling2 --dataset geo3k
+```
+
 Check readiness without mutating anything:
 
 ```bash
@@ -123,7 +131,7 @@ bash tools/init_rl_node.sh --model qwen35 --dataset geo3k --check
 
 ## 4. Launch the Pure-VeOmni 3-Arm RL Suite (`tools/run_3arm_rl_suite.sh`)
 
-[`tools/run_3arm_rl_suite.sh`](../../tools/run_3arm_rl_suite.sh) verifies GPU idleness before and between arms, runs the 4 default arms (`native_veomni` -> `invariant_veomni` -> `native_veomni_tis` -> `native_veomni_sc`; override via `--arms`) sequentially with `trainer.save_freq=-1` and `trainer.logger='json:["console","file"]'` (add `--wandb` for `json:["console","file","wandb"]`), writes per-run artifacts under `./outputs/` (`--output-root`), and saves per-arm logs plus `summary.md` / `summary.tsv` under `experiments/` (`--suite-dir`).
+[`tools/run_3arm_rl_suite.sh`](../../tools/run_3arm_rl_suite.sh) verifies GPU idleness before and between arms, runs `native_veomni` -> `invariant_veomni` -> `native_veomni_tis` sequentially with `trainer.save_freq=-1` and `trainer.logger='json:["console","file","wandb"]'`, and saves per-arm logs plus `summary.md` / `summary.tsv` under `experiments/`.
 
 ### 4A. Qwen3.5-35B-A3B on 1x8 B200
 
@@ -131,55 +139,46 @@ bash tools/init_rl_node.sh --model qwen35 --dataset geo3k --check
 # Preview the exact commands first (CPU-only, writes nothing)
 bash tools/run_3arm_rl_suite.sh --model qwen35 --dataset geo3k --steps 100 --dry-run
 
-# Run full 100-step 4-arm Geo3K suite (includes init_rl_node.sh check/bootstrap)
+# Run full 100-step 3-arm Geo3K suite (includes init_rl_node.sh check/bootstrap)
 bash tools/run_3arm_rl_suite.sh --model qwen35 --dataset geo3k --steps 100
 
-# Run full 100-step 4-arm DAPO-17k suite (skip init if already bootstrapped)
+# Run full 100-step 3-arm DAPO-17k suite (skip init if already bootstrapped)
 bash tools/run_3arm_rl_suite.sh --model qwen35 --dataset dapo --steps 100 --skip-init
 ```
 
-### 4B. Qwen3.8-Flash-Next (`1x8 B200` Geo3K & `4x8 B200` DAPO Ray Cluster)
+### 4B. Qwen3.8-Flash-Next on 4x8 B200 (Ray Cluster)
 
-`tools/run_3arm_rl_suite.sh` maps `--model qwen38 --dataset geo3k` to single-node **`1x8 B200`** [`configs/rl/recipes/qwen38_geo3k_8gpu.yaml`](../../configs/rl/recipes/qwen38_geo3k_8gpu.yaml) (`nnodes: 1, fsdp_size: 8, expert_parallel_size: 8` with `SwapAdamW` CPU state offload and `mmap` PLE), and maps `--model qwen38 --dataset dapo` to 4-node **`4x8 B200`** [`configs/rl/recipes/qwen38_dapo.yaml`](../../configs/rl/recipes/qwen38_dapo.yaml) (`nnodes: 4`, `32` GPUs).
-
-For **single-node `1x8 B200` Geo3K** (no multi-node Ray cluster required; for single-node 8-GPU DAPO use `tools/launch_rl_job.sh --recipe configs/rl/recipes/qwen38_dapo_8gpu.yaml`):
-
-```bash
-# Preview single-node 1x8 B200 Geo3K suite (qwen38_geo3k_8gpu.yaml)
-bash tools/run_3arm_rl_suite.sh --model qwen38 --dataset geo3k --steps 100 --skip-init --dry-run
-
-# Geo3K (1x8 B200, 100 steps x 4 default arms)
-bash tools/run_3arm_rl_suite.sh --model qwen38 --dataset geo3k --steps 100 --skip-init
-```
-
-For **4-node `4x8 B200` DAPO-17k** (`qwen38_dapo.yaml`), first start the 4-node Ray cluster on port `6379` using the bootstrapped virtualenv and node-local `RAY_TMPDIR`:
+First start the 4-node Ray cluster using your bootstrapped unified virtualenv (`export VENV_DIR=/path/to/venv`) and node-local `RAY_TMPDIR`:
 
 ```bash
 # On Head Node (Node 0)
-RAY_TMPDIR="${CACHE_ROOT:-$HOME/.cache/invariant_kernel/rl_cache}/ray_tmp" \
-  .venv/bin/ray start --head --port=6379 --num-gpus=8
+RAY_TMPDIR=~/.cache/invariant_kernel/rl_cache/ray_tmp \
+  "${VENV_DIR}/bin/ray" start --head --port=6379 --num-gpus=8
 
 # On Worker Nodes (Nodes 1, 2, 3)
-RAY_TMPDIR="${CACHE_ROOT:-$HOME/.cache/invariant_kernel/rl_cache}/ray_tmp" \
-  .venv/bin/ray start --address="<HEAD_IP>:6379" --num-gpus=8
+RAY_TMPDIR=~/.cache/invariant_kernel/rl_cache/ray_tmp \
+  "${VENV_DIR}/bin/ray" start --address="<HEAD_IP>:6379" --num-gpus=8
 
 # Verify 32 GPUs are visible from the Head Node
-.venv/bin/ray status
+"${VENV_DIR}/bin/ray" status
 ```
 
-Then launch the 4-node DAPO-17k suite from the Head Node:
+Then launch the 3-arm suite from the Head Node:
 
 ```bash
-# Preview 4x8 B200 DAPO-17k suite first (qwen38_dapo.yaml)
-bash tools/run_3arm_rl_suite.sh --model qwen38 --dataset dapo --steps 100 --skip-init --dry-run
+# Preview first
+bash tools/run_3arm_rl_suite.sh --model qwen38 --dataset geo3k --steps 100 --skip-init --dry-run
 
-# DAPO-17k (4x8 B200, 100 steps x 4 default arms)
+# Geo3K (4x8 B200, 100 steps x 3 arms)
+RAY_ADDRESS="auto" bash tools/run_3arm_rl_suite.sh --model qwen38 --dataset geo3k --steps 100 --skip-init
+
+# DAPO-17k (4x8 B200, 100 steps x 3 arms)
 RAY_ADDRESS="auto" bash tools/run_3arm_rl_suite.sh --model qwen38 --dataset dapo --steps 100 --skip-init
 ```
 
 ### 4C. GLM-5.3 on 4x8 or 8x8 B200 (Ray Cluster)
 
-Start a 4-node (`32` GPUs, using `glm5_dapo_32gpu.yaml` / `glm5_dapo_fp8_32gpu.yaml`) or 8-node (`64` GPUs, using `glm5_dapo.yaml` / `glm5_dapo_fp8.yaml`) Ray cluster using `.venv/bin/ray`, verify `ray status` reports `32.0 GPU` or `64.0 GPU`, and launch from the Head Node.
+Start a 4-node (`32` GPUs, using `glm5_dapo_32gpu.yaml` / `glm5_dapo_fp8_32gpu.yaml`) or 8-node (`64` GPUs, using `glm5_dapo.yaml` / `glm5_dapo_fp8.yaml`) Ray cluster using `"${VENV_DIR}/bin/ray"`, verify `ray status` reports `32.0 GPU` or `64.0 GPU`, and launch from the Head Node.
 
 For a **single-job** speed or `0-ULP` verification run (without the multi-arm 3-arm suite scaffolding), use [`tools/launch_rl_job.sh`](../../tools/launch_rl_job.sh):
 
@@ -188,25 +187,25 @@ For a **single-job** speed or `0-ULP` verification run (without the multi-arm 3-
 bash tools/launch_rl_job.sh \
   --recipe configs/rl/recipes/glm5_dapo_fp8_32gpu.yaml \
   --steps 5 --console-only --gate1-artifact \
-  --ray-address "<HEAD_IP>:6379" --dry-run
+  --ray-address "<HEAD_IP>:26379" --dry-run
 
 # Launch 5-step speed + Step-0 0-ULP verification on 4x8 B200 (32 GPUs; use glm5_dapo_32gpu.yaml for BF16)
 bash tools/launch_rl_job.sh \
   --recipe configs/rl/recipes/glm5_dapo_fp8_32gpu.yaml \
   --steps 5 --console-only --gate1-artifact \
-  --ray-address "<HEAD_IP>:6379"
+  --ray-address "<HEAD_IP>:26379"
 
 # Launch 5-step speed + Step-0 0-ULP verification on 8x8 B200 (64 GPUs)
 bash tools/launch_rl_job.sh \
   --recipe configs/rl/recipes/glm5_dapo_fp8.yaml \
   --steps 5 --console-only --gate1-artifact \
-  --ray-address "<HEAD_IP>:6379"
+  --ray-address "<HEAD_IP>:26379"
 
 # Launch full 100-step run on 8x8 B200 (uses recipe's W&B + console logger; add --console-only to disable W&B)
 bash tools/launch_rl_job.sh \
   --recipe configs/rl/recipes/glm5_dapo_fp8.yaml \
   --steps 100 --gate1-artifact \
-  --ray-address "<HEAD_IP>:6379"
+  --ray-address "<HEAD_IP>:26379"
 ```
 
 Or run through the multi-arm suite runner:
@@ -245,29 +244,29 @@ bash tools/run_3arm_rl_suite.sh --model qwen4_35b --dataset geo3k --steps 100 --
 ## 5. Troubleshooting
 
 ### Disk Space (`Errno 122` / Full Local NVMe)
-- Never point `RAY_TMPDIR`, `TRITON_CACHE_DIR`, `TORCHINDUCTOR_CACHE_DIR`, `XDG_CACHE_HOME`, or `WANDB_DIR` at a quota-limited NAS home directory. Keep all caches under `${CACHE_ROOT:-~/.cache/invariant_kernel/rl_cache}`.
+- Never point `RAY_TMPDIR`, `XDG_CACHE_HOME`, `TRITON_CACHE_DIR`, `TORCHINDUCTOR_CACHE_DIR`, or `WANDB_DIR` at a quota-limited NAS home directory. Keep all caches under `~/.cache/invariant_kernel/rl_cache`.
 - Check and prune stale checkpoints or failed output directories before a 100-step suite:
   ```bash
-  du -sh ./outputs/* "${CACHE_ROOT:-$HOME/.cache/invariant_kernel/rl_cache}"/* 2>/dev/null
+  du -sh ./outputs/* ~/.cache/invariant_kernel/rl_cache/* 2>/dev/null
   rm -rf ./outputs/old_smoke_run
   ```
 
 ### W&B Authentication & Offline Runs
-- If `--wandb` fails with an auth error, export `WANDB_API_KEY` or run `.venv/bin/wandb login` before starting `run_3arm_rl_suite.sh --wandb`.
-- To log locally without W&B cloud access (default `["console","file"]` needs no W&B account; add `--wandb` with `WANDB_MODE=offline` for offline `.wandb` files):
+- If `wandb` fails with an auth error, export `WANDB_API_KEY` or run `"${VENV_DIR}/bin/wandb" login` before starting `run_3arm_rl_suite.sh`.
+- To log locally without W&B cloud access:
   ```bash
-  WANDB_MODE=offline bash tools/run_3arm_rl_suite.sh --model qwen35 --dataset geo3k --steps 100 --skip-init --wandb
+  WANDB_MODE=offline bash tools/run_3arm_rl_suite.sh --model qwen35 --dataset geo3k --steps 100 --skip-init
   ```
 
 ### Stale Ray / GPU Processes (`GPUs are NOT idle`)
 - `tools/run_3arm_rl_suite.sh` refuses to start an arm if `nvidia-smi` reports active compute PIDs or `memory.used > 1024 MiB`.
-- **PGID-safe teardown (required on shared multi-node Ray clusters):** **Never** run global `ray stop` or broad `pkill` sweeps on a shared outer Ray control plane — they tear down the outer cluster and sibling jobs. Signal only your detached arm's process group (`setsid` PGID) and remove only its inner session directory:
+- **PGID-safe teardown (required on shared multi-node Ray clusters):** **Never** run global `ray stop` or broad `pkill` sweeps on a shared outer Ray control plane — they tear down the outer cluster and sibling jobs. Follow the PGID-only teardown protocol in `docs/README.md` (or `multinode_3arm_rl.py abort` for dispatched runs) to signal only your detached arm's process group and remove only its inner session directory:
   ```bash
   # Signal ONLY your detached arm's recorded PGID (never global ray stop or wildcard pkill):
   kill -TERM -- -"<ARM_PGID>"
   sleep 5
   kill -KILL -- -"<ARM_PGID>" 2>/dev/null || true
-  rm -rf "${CACHE_ROOT:-$HOME/.cache/invariant_kernel/rl_cache}/ray_tmp/ray/session_"* "${CACHE_ROOT:-$HOME/.cache/invariant_kernel/rl_cache}/ray_tmp/session_"*
+  rm -rf ~/.cache/invariant_kernel/rl_cache/ray_tmp/ray/session_* ~/.cache/invariant_kernel/rl_cache/ray_tmp/session_*
   nvidia-smi
   ```
-- For single-node `qwen35`, keep `NCCL_NET=Socket` and `NCCL_IB_DISABLE=1` (handled automatically by `tools/run_3arm_rl_suite.sh`) so PyTorch 2.13 uses intra-node NVLink cleanly without host `gIB` tuner conflicts.
+- For single-node `qwen35`, keep `NCCL_NET=Socket` and `NCCL_IB_DISABLE=1` (handled automatically by `tools/run_3arm_rl_suite.sh`) so PyTorch 2.14.0 uses intra-node NVLink cleanly without host `gIB` tuner conflicts.

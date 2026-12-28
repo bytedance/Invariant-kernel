@@ -17,7 +17,8 @@ reproduction commands on `8x NVIDIA B200` (SM100) for:
 
 Stage 2 & 3A/3B standalone benchmarks sit between Stage 1 kernel qualification
 ([`kernel-benchmark-campaign.md`](kernel-benchmark-campaign.md)) and Stage 4
-multi-arm RL runs (see [Five-Stage Performance & Realism Pipeline](../testing.md#five-stage-performance--realism-pipeline-kernel---inference---sft-3a---sft-3b---rl)).
+multi-arm RL runs (see [Five-Stage Performance & Realism Pipeline](../testing.md#five-stage-performance--realism-pipeline-kernel---inference---sft-3a---sft-3b---rl)
+and Decision 0018).
 **All per-model numerical tables live in a single canonical location under [`docs/benchmarks/`](../benchmarks/README.md)** (never duplicated here):
 
 | Model | Stage 2: Standalone vLLM Inference | Stage 3A & 3B: Standalone SFT | Stage 1 & Stage 4 Links |
@@ -27,6 +28,7 @@ multi-arm RL runs (see [Five-Stage Performance & Realism Pipeline](../testing.md
 | **Qwen4-35B-A3B (`TP=1`)** | [docs/benchmarks/qwen4_35b/inference.md](../benchmarks/qwen4_35b/inference.md) | [docs/benchmarks/qwen4_35b/sft.md](../benchmarks/qwen4_35b/sft.md) | [kernel](../benchmarks/qwen4_35b/kernel.md), [rl](../benchmarks/qwen4_35b/rl.md) |
 | **GLM-5.3 (`744B`)** | [docs/benchmarks/glm5/inference.md](../benchmarks/glm5/inference.md) | [docs/benchmarks/glm5/sft.md](../benchmarks/glm5/sft.md) | [kernel](../benchmarks/glm5/kernel.md), [rl](../benchmarks/glm5/rl.md) |
 | **Gemma 4 26B-A4B-it** | [docs/benchmarks/gemma4/inference.md](../benchmarks/gemma4/inference.md) | [docs/benchmarks/gemma4/sft.md](../benchmarks/gemma4/sft.md) | [kernel](../benchmarks/gemma4/kernel.md), [rl](../benchmarks/gemma4/rl.md) |
+| **Inkling-2-Small (`594B`)** | [docs/benchmarks/inkling2/inference.md](../benchmarks/inkling2/inference.md) | [docs/benchmarks/inkling2/sft.md](../benchmarks/inkling2/sft.md) | [kernel](../benchmarks/inkling2/kernel.md), [rl](../benchmarks/inkling2/rl.md) |
 
 ---
 
@@ -44,7 +46,7 @@ multi-arm RL runs (see [Five-Stage Performance & Realism Pipeline](../testing.md
   true SFT cross-entropy loss (`loss_mean`). Never use `--dataset-path synthetic` for
   reported Stage 3A/3B MFU or bottleneck audits (`synthetic` is retained strictly as an
   explicit opt-out for isolated CPU/debug probes).
-- **Persistent NVMe compile cache:** `${CACHE_ROOT:-~/.cache/invariant_kernel/rl_cache}` (auto-wired via `--cache-root`
+- **Persistent NVMe compile cache:** `~/.cache/invariant_kernel/rl_cache` (auto-wired via `--cache-root`
   and populated ahead of time via [`tools/precompile_kernels.py`](../../tools/precompile_kernels.py)).
 - **Precision & offload hygiene:** Runs directly under VeOmni FSDP2
   `MixedPrecisionConfig(enable=True)` without an outer `torch.autocast` wrapper, and defaults
@@ -53,11 +55,13 @@ multi-arm RL runs (see [Five-Stage Performance & Realism Pipeline](../testing.md
 - **Allocator hygiene near HBM ceiling:** Do **not** set
   `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` on high-memory 8×B200 SFT runs near
   `175+ GiB` reserved (e.g., Qwen3.8 `32K EP=8`), where `20 MiB` virtual-segment OOM-retries
-  can introduce `+11s` host stalls while pure GPU kernel time stays unchanged.
+  can introduce `+11s` host stalls while pure GPU kernel time stays unchanged (see
+  operational notes).
 
 ### 1.1 Mandatory CPU Roofline Pre-Flight, Two-Phase SFT MFU Gates & Bottleneck Audit
 
-**Never launch blind multi-GPU sweeps or jump directly into multi-node RL**:
+Per Decision 0018
+and 5-stage onboarding pipeline, **never launch blind multi-GPU sweeps or jump directly into multi-node RL**:
 
 1. **CPU Roofline Pre-Flight (`tools/proofline/fsdp_offload_roofline.py`):**
    Hard-filters only illegal divisibility and blatant physical OOM (`> 1.15×` HBM / Host RAM);
@@ -65,15 +69,16 @@ multi-arm RL runs (see [Five-Stage Performance & Realism Pipeline](../testing.md
    candidates by FSDP/PCIe communication-hiding knees, EP intra-NVLink vs cross-node-IB regime,
    and optimizer amortization ratio:
    ```bash
+   # Set VENV_DIR to your bootstrapped unified Python 3.12 (vLLM 0.35.0 / VeRL 0.10.0) virtualenv.
    # Training parallelism & micro-batch knee screening (with optional Stage 3A calibration):
    CUDA_VISIBLE_DEVICES="" PYTHONDONTWRITEBYTECODE=1 \
-     .venv/bin/python tools/proofline/fsdp_offload_roofline.py \
+     "${VENV_DIR}/bin/python" tools/proofline/fsdp_offload_roofline.py \
      --config-json /path/to/model/config.json --n-gpus 32 --t-gpu 131072 --m-mini 1 --seq-len 8192 \
      --plan --plan-fsdp-sizes 32,16 --plan-ep-sizes 1,2,4,8,16 --plan-t-mb-caps 16384,32768,65536
 
    # Inference TP weight/KV headroom & SymmP2P decode pre-flight:
    CUDA_VISIBLE_DEVICES="" PYTHONDONTWRITEBYTECODE=1 \
-     .venv/bin/python tools/proofline/fsdp_offload_roofline.py \
+     "${VENV_DIR}/bin/python" tools/proofline/fsdp_offload_roofline.py \
      --config-json /path/to/model/config.json --seq-len 4096 \
      --plan-inference --infer-weight-bytes 1 --infer-kv-bytes 2 --infer-batch-size 64
    ```
@@ -83,12 +88,13 @@ multi-arm RL runs (see [Five-Stage Performance & Realism Pipeline](../testing.md
      its output JSON into `--calibrate-from-sft-json` for Stage 3B. *(Models fitting full-depth
      on 8 GPUs merge 3A/3B.)*
    - **Stage 3B (Full-model multi-node SFT, e.g. `32×B200` with `--fsdp-cpu-offload` where needed):**
-     **hard exit gate `6N MFU >= 13%`** on official checkpoint weights and real DAPO-Math-17k
+     **hard exit gate `6N MFU >= 18.0%`** (`@2,250 TFLOPS`; explicit allowlist floors:
+     `qwen38 >= 10.0%`, `qwen4_35b >= 14.5%`) on official checkpoint weights and real DAPO-Math-17k
      (`--dataset-path ./data/dapo17k`) required before launching multi-node RL.
 3. **Mandatory Fine-Grained Bottleneck Audit:** Every Inference/SFT/RL run must record
    wall-time decomposition (`fwd / bwd / grad_acc / clip / opt / host bubble` + GPU duty cycle),
    pure-GPU kernel category shares (`--profile-breakdown`), and top-3 hotspot Roofline attribution
-   naming the `#1` next optimization target.
+   naming the `#1` next optimization target (template in 5-stage onboarding pipeline).
 
 ---
 
@@ -107,41 +113,42 @@ multi-`(seq_len, tokens_per_gpu)` workload matrices per model profile:
 | `qwen4_35b` | `1` | `(4096, 65536)`, `(32768, 65536)` | `(4096, 65536)`, `(32768, 65536)`, `(65536, 131072)`, `(131072, 262144)` | `ple_cpu_offload=True` default (`38.15 GiB` PLE at `ple_layer_ids=[2]`); `FSDP=8, EP=1` optimal on `1x8xB200` (`invariant_veomni` & `invariant_veomni_fp8`) |
 | `glm5` | `8` | `(4096, 16384)`, `(4096, 32768)` | `(4096, 16384)`, `(4096, 32768)`, `(4096, 65536)`, `(32768, 65536)` | `Stage 3A` shallow/Tier-B runs on `8xB200`; full 744B `Stage 3B` (`32–64xB200`) requires `--fsdp-cpu-offload` (FSDP2 `CPUOffloadPolicy` + fast EP stream load + CPU `AdamW` timing, mutually exclusive with `--async-activation-offload`) |
 | `gemma4` | `1` | `(4096, 32768)`, `(4096, 65536)` | `(4096, 65536)`, `(32768, 65536)`, `(65536, 131072)` | Native SM100 varlen sequence packing (`use_remove_padding=True` via `cu_seq_lens_q/k`); dense fallback when `use_remove_padding=False` |
+| `inkling2` | `8` | `(4096, 16384)`, `(4096, 32768)` | `(4096, 16384)`, `(4096, 32768)`, `(4096, 65536)`, `(8192, 65536)`, `(16384, 65536)` | `Stage 3A` Tier-B 6L runs on `8xB200`; full 48L `594B` `Stage 3B` (`32xB200`) runs `FSDP=32 × EP=8` with `--fsdp-cpu-offload` (`invariant_veomni_fp8`) |
 
-- **Additional SFT CLI options:** Pass `--fsdp-cpu-offload` (mutually exclusive with `--async-activation-offload`) to enable FSDP2 `CPUOffloadPolicy` + fast EP stream loading + CPU `AdamW` timing for 744B-class runs. `--dataset-path` defaults to `./data/dapo17k` (DAPO-Math-17k, `.parquet`/`.jsonl`/`.json`/`.txt`) so all SFT runs benchmark real tokenized text with SFT loss reporting instead of synthetic random tokens.
+- **Additional SFT CLI options:** Pass `--fsdp-cpu-offload` (mutually exclusive with `--async-activation-offload`) to enable FSDP2 `CPUOffloadPolicy` + fast EP stream loading + CPU `AdamW` timing for 594B/744B-class runs. `--dataset-path` defaults to `./data/dapo17k` (DAPO-Math-17k, `.parquet`/`.jsonl`/`.json`/`.txt`) so all SFT runs benchmark real tokenized text with SFT loss reporting instead of synthetic random tokens.
 
 ```bash
-# CPU-only validation & per-point FLOPs dry-run (all 5 models):
-for prof in qwen35 qwen38 qwen4_35b glm5 gemma4; do
+# CPU-only validation & per-point FLOPs dry-run (all 6 models):
+for prof in qwen35 qwen38 qwen4_35b glm5 gemma4 inkling2; do
   CUDA_VISIBLE_DEVICES="" PYTHONDONTWRITEBYTECODE=1 \
-    .venv/bin/python tools/bench_veomni_train_standalone.py \
+    "${VENV_DIR}/bin/python" tools/bench_veomni_train_standalone.py \
     --model-profile "$prof" --suite long --gpus 0,1,2,3,4,5,6,7 --dry-run
 done
 
 # Qwen3.5 8xB200 SFT (both arms side-by-side, quick or long, with pure-GPU breakdown):
-.venv/bin/python tools/bench_veomni_train_standalone.py \
+"${VENV_DIR}/bin/python" tools/bench_veomni_train_standalone.py \
   --model-profile qwen35 --arm both --suite quick --gpus 0,1,2,3,4,5,6,7 \
   --warmup-iters 1 --bench-iters 3 --profile-breakdown \
   --json /tmp/q35_sft_quick.json --markdown /tmp/q35_sft_quick.md
 
-.venv/bin/python tools/bench_veomni_train_standalone.py \
+"${VENV_DIR}/bin/python" tools/bench_veomni_train_standalone.py \
   --model-profile qwen35 --arm invariant_veomni --suite long --gpus 0,1,2,3,4,5,6,7 \
   --warmup-iters 2 --bench-iters 3 --profile-breakdown \
   --json /tmp/q35_sft_long.json --markdown /tmp/q35_sft_long.md
 
 # Qwen3.8 8xB200 SFT (quick fits without offload; long requires --async-activation-offload at 64K):
-.venv/bin/python tools/bench_veomni_train_standalone.py \
+"${VENV_DIR}/bin/python" tools/bench_veomni_train_standalone.py \
   --model-profile qwen38 --arm invariant_veomni --suite quick --gpus 0,1,2,3,4,5,6,7 \
   --warmup-iters 2 --bench-iters 3 --profile-breakdown \
   --json /tmp/q38_sft_quick.json --markdown /tmp/q38_sft_quick.md
 
-.venv/bin/python tools/bench_veomni_train_standalone.py \
+"${VENV_DIR}/bin/python" tools/bench_veomni_train_standalone.py \
   --model-profile qwen38 --arm invariant_veomni --suite long --async-activation-offload \
   --gpus 0,1,2,3,4,5,6,7 --warmup-iters 2 --bench-iters 3 --profile-breakdown \
   --json /tmp/q38_sft_long.json --markdown /tmp/q38_sft_long.md
 
 # Gemma 4 8xB200 SFT:
-.venv/bin/python tools/bench_veomni_train_standalone.py \
+"${VENV_DIR}/bin/python" tools/bench_veomni_train_standalone.py \
   --model-profile gemma4 --arm both --suite quick --gpus 0,1,2,3,4,5,6,7 \
   --warmup-iters 1 --bench-iters 3 --profile-breakdown \
   --json /tmp/g4_sft_quick.json --markdown /tmp/g4_sft_quick.md
@@ -156,7 +163,7 @@ ranks are evenly distributed across `>= 2` physical nodes on SM100):
 1. **Plan & verify world breakdown on CPU (`--nnodes 4 --dry-run`):**
    ```bash
    CUDA_VISIBLE_DEVICES="" PYTHONDONTWRITEBYTECODE=1 \
-     .venv/bin/python tools/bench_veomni_train_standalone.py \
+     "${VENV_DIR}/bin/python" tools/bench_veomni_train_standalone.py \
      --model-profile qwen38 --arm invariant_veomni --nnodes 4 --gpus 0,1,2,3,4,5,6,7 \
      --fsdp-sizes 32,16 --ep-sizes 1,2,4,8,16,32 --seq-len 8192 \
      --tokens-per-gpu 8192,16384,32768,49152,65536,81920 --dry-run
@@ -166,7 +173,7 @@ ranks are evenly distributed across `>= 2` physical nodes on SM100):
    # Execute symmetrically on each node (NODE_RANK=0..3, MASTER_ADDR=<node0_ip>, MASTER_PORT=29500).
    # Export your cluster's RoCEv2/IB NCCL transport variables (e.g., NCCL_NET, NCCL_IB_HCA) before launch;
    # place any wrapper script and --json output path on shared cluster storage (never node-local /tmp).
-   .venv/bin/torchrun \
+   "${VENV_DIR}/bin/torchrun" \
      --nnodes=4 --nproc_per_node=8 --node_rank="${NODE_RANK}" \
      --master_addr="${MASTER_ADDR}" --master_port="${MASTER_PORT:-29500}" \
      tools/bench_veomni_train_standalone.py --_worker \
@@ -183,24 +190,29 @@ ranks are evenly distributed across `>= 2` physical nodes on SM100):
 
 `--suite single` (default) runs explicit `--batch-size / --prompt-len / --gen-len`.
 `--suite quick` runs `bs96_p256_g256` + `bs64_p512_g4096`; `--suite long32k` adds
-`bs32_p512_g16384` + `bs16_p512_g32768`. All models run under `VLLM_COMPILE` (`mode=3`) +
+`bs32_p512_g16384` + `bs16_p512_g32768`; `--suite concurrency` sweeps
+`B = (1, 2, 16, 32, 64, 96, 128, 256, 512)` at `P=512, G=128` inside **one** booted `LLM`
+instance per arm (automatically enforcing `max_num_seqs >= 512` and `cudagraph_capture_sizes`
+covering `512`). Every run records exact `engine_init_s`, per-iteration
+`steady_iter_latencies_s`, and `steady_jitter_ratio = max(iters) / median(iters)` (hard
+`JITTER_FAIL` redline `<= 1.25x`). All models run under `VLLM_COMPILE` (`mode=3`) +
 `FULL_AND_PIECEWISE` CUDA Graphs (`--arm both` executes `stock` and `invariant` in parallel
-when `len(--gpus) >= 2 * TP`; all models including Qwen3.8 `TP=4` share the unified vLLM
-`0.32.0` environment in [`docs/environment.md`](../environment.md)):
+when `len(--gpus) >= 2 * TP`; all six models share the unified vLLM
+`0.35.0` environment in [`docs/environment.md`](../environment.md)):
 
 ```bash
 # Qwen3.5 (TP=1, parallel stock || invariant on 2 GPUs, long32k + 0-ULP parity):
-.venv/bin/python tools/bench_vllm_standalone.py \
+"${VENV_DIR}/bin/python" tools/bench_vllm_standalone.py \
   --model-profile qwen35 --arm both --suite long32k --gpus 6,7 \
   --check-zero-ulp --json /tmp/bench_qwen35_long32k.json
 
 # Gemma 4 (TP=1, parallel stock || invariant on 2 GPUs, long32k + 0-ULP parity):
-.venv/bin/python tools/bench_vllm_standalone.py \
+"${VENV_DIR}/bin/python" tools/bench_vllm_standalone.py \
   --model-profile gemma4 --arm both --suite long32k --gpus 4,5 \
   --check-zero-ulp --json /tmp/bench_gemma4_long32k.json
 
 # Qwen3.8 (TP=4 / EP=4, sequential stock then invariant on 4 GPUs, quick + 0-ULP parity):
-.venv/bin/python tools/bench_vllm_standalone.py \
+"${VENV_DIR}/bin/python" tools/bench_vllm_standalone.py \
   --model-profile qwen38 --arm both --suite quick --tensor-parallel-size 4 --gpus 0,1,2,3 \
   --check-zero-ulp --json /tmp/bench_qwen38_quick.json
 ```

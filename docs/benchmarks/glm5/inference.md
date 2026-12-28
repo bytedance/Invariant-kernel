@@ -6,11 +6,11 @@
 Per-stage navigation: [Overview](../README.md) | [Kernel](kernel.md) | **Inference** | [SFT](sft.md) | [RL](rl.md).
 Unified runtime pins live in [`docs/environment.md`](../../environment.md);
 CLI reproduction commands live in [`docs/runbooks/standalone-sft-and-inference-benchmarks.md`](../../runbooks/standalone-sft-and-inference-benchmarks.md);
-archived closeout metrics live in [`experiments/2026-12-08_five_model_release_closeout/summary.json`](../../../experiments/2026-12-08_five_model_release_closeout/summary.json).
+archived raw metrics live in `experiments/2026-12-02_glm53_onboarding_and_rl/metrics.json`.
 
 ---
 
-## 1. Latest Standalone vLLM FP8 W8A8: Tier-B `TP=8` & Full 744B `TP=8+EP=8` (`release baseline v0.1.0a0-rc`, `2026-12-07`)
+## 1. Latest Standalone vLLM FP8 W8A8: Tier-B `TP=8` & Full 744B `TP=8+EP=8` (`v0.1.0a0-rc`, `2026-12-07`)
 
 Executed on `8x NVIDIA B200` (`rl_v32`, `vLLM 0.32.0`, `VLLM_COMPILE mode=3` + `FULL_AND_PIECEWISE`, `--check-zero-ulp`; archived in [`experiments/2026-12-08_five_model_release_closeout/report.md`](../../../experiments/2026-12-08_five_model_release_closeout/report.md) and [`summary.json`](../../../experiments/2026-12-08_five_model_release_closeout/summary.json); wall ratio `= T_invariant / T_stock`, `< 1.0` faster):
 

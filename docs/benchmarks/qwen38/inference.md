@@ -9,7 +9,7 @@ CLI reproduction commands live in [`docs/runbooks/standalone-sft-and-inference-b
 
 ---
 
-## 1. Latest Standalone vLLM `quick` + `long32k` (BF16 & FP8 W8A8, `TP=4`, `release baseline v0.1.0a0-rc`, `2026-12-07/08`)
+## 1. Latest Standalone vLLM `quick` + `long32k` (BF16 & FP8 W8A8, `TP=4`, `v0.1.0a0-rc`, `2026-12-07/08`)
 
 Measured on `4x NVIDIA B200` (`rl_v32`, untouched `vLLM 0.32.0`, `TP=4 / EP=4`, `VLLM_COMPILE mode=3` + `FULL_AND_PIECEWISE`, `ignore_eos=True`, `--check-zero-ulp`; archived in [`experiments/2026-12-08_five_model_release_closeout/report.md`](../../../experiments/2026-12-08_five_model_release_closeout/report.md) and [`summary.json`](../../../experiments/2026-12-08_five_model_release_closeout/summary.json); wall ratio `= T_invariant / T_stock`, `< 1.0` faster):
 
@@ -68,8 +68,8 @@ Measured in pre-release history (3-protocol PDL `SymmetricMemory` P2P AllReduce 
 
 | Case (`B / P / G`) | Stock wall (s) | Inv wall (s) | Stock gen tok/s | Inv gen tok/s | Overhead % | Ragged Inv gen tok/s | `B=1 == B=N` `0-ULP` | Artifact |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
-| `bs96_p256_g256` | `3.722` | `4.424` | `6,602.2` | `5,554.7` | `+18.86%` | `4,320.2` | **PASS** (`0 / 1,024`) | `/tmp/bench_qwen38_e2e_stacked_61c4b77.json` |
-| `bs64_p512_g4096` | `50.118` | `50.813` | `5,230.5` | `5,159.0` | **`+1.39%`** | `3,848.8` | **PASS** (`0 / 16,384`) | `/tmp/bench_qwen38_e2e_stacked_61c4b77.json` |
+| `bs96_p256_g256` | `3.722` | `4.424` | `6,602.2` | `5,554.7` | `+18.86%` | `4,320.2` | **PASS** (`0 / 1,024`) | `/tmp/bench_qwen38_e2e_stacked_pre-release.json` |
+| `bs64_p512_g4096` | `50.118` | `50.813` | `5,230.5` | `5,159.0` | **`+1.39%`** | `3,848.8` | **PASS** (`0 / 16,384`) | `/tmp/bench_qwen38_e2e_stacked_pre-release.json` |
 
 ### Key Takeaways
 

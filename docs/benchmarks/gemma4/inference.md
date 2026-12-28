@@ -9,7 +9,7 @@ Exact CLI commands and `--suite` definitions live in
 
 ---
 
-## 1. Latest Standalone vLLM `quick` + `long32k` (`TP=1`, `release baseline v0.1.0a0-rc`, `2026-12-07`)
+## 1. Latest Standalone vLLM `quick` + `long32k` (`TP=1`, `v0.1.0a0-rc`, `2026-12-07`)
 
 Measured on `1x NVIDIA B200` (`rl_v32`, `vLLM 0.32.0`, `VLLM_COMPILE mode=3` + `FULL_AND_PIECEWISE` CUDA Graphs, `ignore_eos=True`, `--check-zero-ulp`; archived in [`experiments/2026-12-08_five_model_release_closeout/report.md`](../../../experiments/2026-12-08_five_model_release_closeout/report.md) and [`summary.json`](../../../experiments/2026-12-08_five_model_release_closeout/summary.json); wall ratio `= T_invariant / T_stock`, `< 1.0` faster):
 
@@ -31,7 +31,7 @@ Measured on `1x NVIDIA B200` (`rl_v32`, `vLLM 0.32.0`, `VLLM_COMPILE mode=3` + `
 Measured on `1x NVIDIA B200` (`rl_v32`, patched `vLLM 0.32.0`, `VLLM_COMPILE` `mode=3` +
 `FULL_AND_PIECEWISE` CUDA Graphs, `ignore_eos=True`, `--suite quick --check-zero-ulp`,
 `invariant` at `pre-release 2026-11-27` `/tmp/vllm_20261127_g4_inv.json` and `pre-release 2026-11-26` `/tmp/vllm_20261126_final_g4_inv.json` vs `native` at `pre-release 2026-11-25` `/tmp/vllm_20261125_g4_native.json`).
-Commit `pre-release` resolved the `pre-release 2026-11-25` `EngineCore` startup crash (PyTorch 2.13 `FxGraphCache` stale bundled-libdevice `is_saveable_2_10` serialization bug + `transformers 5.19` `pooler_output` tuple ABI), unblocking Gemma 4 `invariant` inference with full `0-ULP` parity (re-verified post-Waves-1–7 compression at `pre-release 2026-11-27`):
+pre-release history resolved the `pre-release 2026-11-25` `EngineCore` startup crash (PyTorch 2.13 `FxGraphCache` stale bundled-libdevice `is_saveable_2_10` serialization bug + `transformers 5.19` `pooler_output` tuple ABI), unblocking Gemma 4 `invariant` inference with full `0-ULP` parity (re-verified post-Waves-1–7 compression at `pre-release 2026-11-27`):
 
 | Case (`B / P / G`) | Native wall (s) | Inv `pre-release 2026-11-26` wall (s) | Inv `pre-release 2026-11-27` wall (s) | Native gen tok/s | Inv `pre-release 2026-11-27` gen tok/s | Overhead % | Ragged Inv `pre-release 2026-11-27` wall / tok/s | `B=1 == B=N` `0-ULP` | Artifacts |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- | --- |

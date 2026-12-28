@@ -13,7 +13,7 @@ per arm with single-variable arm isolation (`configs/rl/`).
 
 ---
 
-## 1. Latest `release baseline v0.1.0a0-rc` 3-Arm Geo3K RL (`50`-Step + `10`-Step, `8×B200`, `2026-12-07/08`)
+## 1. Latest `v0.1.0a0-rc` 3-Arm Geo3K RL (`50`-Step + `10`-Step, `8×B200`, `2026-12-07/08`)
 
 Executed on `8x NVIDIA B200` per arm (`bs=256, n=8, mb=128`, Causal-WY `C=64`, `VLLM_COMPILE mode=3` + `FULL_AND_PIECEWISE`; 4 completed Step-0 Gate 1 binary SHA-256 receipts archived in [`experiments/2026-12-08_five_model_release_closeout/report.md`](../../../experiments/2026-12-08_five_model_release_closeout/report.md) and [`summary.json`](../../../experiments/2026-12-08_five_model_release_closeout/summary.json)):
 
@@ -37,7 +37,7 @@ Executed on `8x NVIDIA B200` per arm (`bs=256, n=8, mb=128`, Causal-WY `C=64`, `
 | **[Geo3K (100-step, 3-arm)](../../../experiments/2026-11-21_qwen35_35b_geo3k_100step/report.md)** | `1x 8xB200`, multimodal geometry (`bs=256, n=8`) | `native_veomni` | 100 | `0/100` (`~1.0`) | `4.03` (peak `49.7`) | **`0.341`** (collapsed) / — / `0.746` | `103.7s` | — |
 | | | `native_veomni_tis` | 100 | `0/100` (`1.0`) | `1.986` (`ppl 2.4e8`) | `0.874` / — / `0.920` (s75) | `102.7s` | — |
 | | | **`invariant_veomni`** | 100 | **`100/100` (`0.0`)** | **`0.0` / `0.0`** | **`0.939`** / — / `0.944` (s75) | `105.6s` *(CPR)* | — |
-| **Geo3K Causal-WY (100-step)** | `1x 8xB200`, Causal-WY `C=64` + FA4 PDL (`2026-11-30`) | **`invariant_veomni`** | 100 | **`100/100` (`0.0`)** | **`0.0` / `0.0`** | `0.926` / **`0.9347`** / **`0.9609`** (s95) | **`94.8s`** (`-8.6%` vs nat) | `105.82 GiB` |
+| **Geo3K Causal-WY (100-step)** | `1x 8xB200`, Causal-WY `C=64` + FA4 PDL | **`invariant_veomni`** | 100 | **`100/100` (`0.0`)** | **`0.0` / `0.0`** | `0.926` / **`0.9347`** / **`0.9609`** (s95) | **`94.8s`** (`-8.6%` vs nat) | `105.82 GiB` |
 | **Geo3K FP8 (100-step)** | `1x 8xB200`, opt-in FP8 W8A8 (`EP=1`) | **`invariant_veomni_fp8`** | 99 *(s100 ckpt OOD)* | **`99/99` (`0.0`)** | **`0.0` / `0.0`** | `0.953` (s99) / **`0.9355`** / **`0.9647`** (s95) | **`94.03s`** (`-10.4%` vs BF16) | `108.52 GiB` |
 | **[DAPO-Math-17k 32K (100-step, 3-arm)](../../../experiments/2026-11-23_qwen35_35b_dapo32k_100step/report.md)** | `3x 8xB200`, `32K` thinking (`bs=64, max_len=36864`) | `native_veomni` | 100 | `0/100` (`~1.0`) | `0.0030` / `0.0039` (`ent 3.580`) | `0.699` / `0.5612` / `0.9609` (s14) | `376.9s` (`10.47h`) | `122.80 GiB` |
 | | | `native_veomni_tis` | 100 | `0/100` (`~1.0`) | `0.0031` / `0.0031` (`ent 0.097`) | `0.909` / `0.7524` / `0.9660` (s14) | `415.8s` (`11.55h`) | `122.91 GiB` |
@@ -53,7 +53,7 @@ Executed on `8x NVIDIA B200` per arm (`bs=256, n=8, mb=128`, Causal-WY `C=64`, `
 
 ## 3. Fresh 6-Step DAPO-Math Side-by-Side Speed & `0-ULP` Comparison (`2026-11-27`)
 
-Executed as a 6-step side-by-side comparison (`native_veomni` vs `invariant_veomni`, recipe [`configs/rl/recipes/qwen35_dapo.yaml`](../../../configs/rl/recipes/qwen35_dapo.yaml), `8xB200`, `val_before_train=false`, `test_freq=-1`, `save_freq=-1`, raw artifacts `/tmp/rl_dapo_20261127_q35.{json,md}`):
+Executed via the historical Stage-3 6-step DAPO comparison CLI (`bench_rl_dapo_comparison.py`, superseded by [`tools/run_3arm_rl_suite.sh`](../../../tools/run_3arm_rl_suite.sh); `--model qwen35 --arms native_veomni,invariant_veomni --steps 6`, recipe [`configs/rl/recipes/qwen35_dapo.yaml`](../../../configs/rl/recipes/qwen35_dapo.yaml), `8xB200`, `val_before_train=false`, `test_freq=-1`, `save_freq=-1`, raw artifacts `/tmp/rl_dapo_20261127_q35.{json,md}`, logs `/tmp/bench_rl_dapo_20261127/qwen35/{native_veomni,invariant_veomni}.log`):
 
 | Metric (Steady-State Steps `2..6`, excl. Step-1 Warmup) | Unit | `native_veomni` | `invariant_veomni` | Delta | Overhead % |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -68,8 +68,8 @@ Executed as a 6-step side-by-side comparison (`native_veomni` vs `invariant_veom
 | Total 6-step Wall (`1..6`) | `s` | `3,953.1` | **`3,752.7`** | **`-200.4`** | **`-5.07%`** |
 
 - **`invariant_veomni` is simultaneously faster, leaner, and bit-exact:** After Waves 1–7 compression and SM100 SFT/FA4/conv1d/glue optimizations, `invariant_veomni` runs **`-6.21%` faster per steady-state step** (`-28.54%` faster `update_actor`, `-17.50%` faster `update_weights`, `+4.12%` higher throughput), saves **`12.47 GiB` peak allocated HBM (`-10.16%`)**, and achieves **`6/6` exact `0-ULP` parity** (`steady critic/score/mean` `0.7175` vs `0.7131`).
-- **Causal-WY (`C=64`) + FA4 PDL refresh (`2026-11-30`):** Steady-state DAPO-Math 32K advantage widens to **`-10.22%` step time** (`507.58s` vs `565.36s`), beating `native_veomni` in **every sub-stage** (`gen` `-1.09%`, `old_log_prob` `-5.74%`, `update_actor` `-33.79%`, `update_weights` `-14.82%`, `+11.32%` `tok/s/GPU`, `-12.13 GiB` HBM, `6/6` `0-ULP PASS`, Step 6 reward `0.8723` vs `0.8699`).
-- **Opt-in FP8 W8A8 6-step DAPO-Math (`2026-11-30`; full 100-step FP8 summary in Section 2 above):** `invariant_veomni_fp8` passed **`6/6` `0-ULP`** (`diff=0, kl=0`), running steady `step = 510.41s` (**`-9.78%`** vs `native_veomni` `565.72s`: `gen 366.66s` `-2.22%`, `old_log_prob 32.99s` `-3.37%`, `update_actor 82.04s` `-28.85%`, `update_weights 5.42s` `-12.31%`), **`2,800.7 tok/s/GPU`** (**`+17.69%`** vs native, `+6.9%` vs BF16), and `112.21 GiB` peak actor HBM (`-8.66%`).
+- **Causal-WY (`C=64`) + FA4 PDL refresh (`pre-release 2026-11-30`, `report.md`):** Steady-state DAPO-Math 32K advantage widens to **`-10.22%` step time** (`507.58s` vs `565.36s`), beating `native_veomni` in **every sub-stage** (`gen` `-1.09%`, `old_log_prob` `-5.74%`, `update_actor` `-33.79%`, `update_weights` `-14.82%`, `+11.32%` `tok/s/GPU`, `-12.13 GiB` HBM, `6/6` `0-ULP PASS`, Step 6 reward `0.8723` vs `0.8699`).
+- **Opt-in FP8 W8A8 6-step DAPO-Math (`pre-release 2026-11-30`, `README.md`):** `invariant_veomni_fp8` passed **`6/6` `0-ULP`** (`diff=0, kl=0`), running steady `step = 510.41s` (**`-9.78%`** vs `native_veomni` `565.72s`: `gen 366.66s` `-2.22%`, `old_log_prob 32.99s` `-3.37%`, `update_actor 82.04s` `-28.85%`, `update_weights 5.42s` `-12.31%`), **`2,800.7 tok/s/GPU`** (**`+17.69%`** vs native, `+6.9%` vs BF16), and `112.21 GiB` peak actor HBM (`-8.66%`).
 
 ---
 

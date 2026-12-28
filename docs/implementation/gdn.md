@@ -1,6 +1,7 @@
 # GDN arithmetic and state ownership
 
-On SM100 (B200), Q35, Q38, and Qwen4-35B-A3B default to **Causal-WY (`C=64`)** (3-stage `tcgen05` WY prefill in
+On SM100 (B200), Q35, Q38, and Qwen4-35B-A3B default to **Causal-WY (`C=64`)** per
+Decision 0016 (3-stage `tcgen05` WY prefill in
 `kernels/gdn/causal_wy_prefill.py` + bit-identical Zero-TMEM `mma.sync.m16n8k16.bf16` paged decode
 in `kernels/gdn/causal_wy_decode.py`, with inline `j==63` commit eliminating outside-graph
 `layer_batched_resync`). Legacy CPR (`state_mode="pool"` / `kernels/gdn/cute_prefill.py` +
@@ -59,18 +60,21 @@ algorithm and is outside this contract.
 
 ### Shared Q35/Q38 training-forward & SM100 native backward dispatch
 
-The historical environment switches `BATCH_INVARIANT_QWEN35_GDN_PREFILL_STATE`,
+Per Decision 0011,
+the historical environment switches `BATCH_INVARIANT_QWEN35_GDN_PREFILL_STATE`,
 `BATCH_INVARIANT_QWEN35_GDN_PC_CLUSTER_SIZE`, and `BATCH_INVARIANT_QWEN35_GDN_PC_MIN_BLOCKS`
 are retired; dispatch is selected deterministically by device capability (`kernels/common/arch.py`)
 and explicit Python/config state parameters. On SM100 (B200), both Q35 and Q38 training forward
 (`F`, zero-copy packed post-conv `gdn_native_chunk_synced_mixed`, with `gdn_native_chunk_synced`
 retained for explicit split `(q, k, v)` callers) and rollout prefill (`P`) default to
-**Causal-WY (`C=64`)** (`kernels/gdn/causal_wy_prefill.py`), while rollout decode (`D`)
+**Causal-WY (`C=64`)** (`kernels/gdn/causal_wy_prefill.py`) per
+Decision 0016, while rollout decode (`D`)
 defaults to Zero-TMEM warp-MMA `kernels/gdn/causal_wy_decode.py` with inline `j==63`
 `entry_state` commit (no outside-graph `layer_batched_resync`). Non-SM100 GPUs and explicit
 `state_mode="pool"` calls fall back to the legacy CPR path (`kernels/gdn/cute_prefill.py`,
 `cute_decode_fused.py`, `cute_recurrent.py`; the experimental `gdn_cute_pc/` variant and
-`gdn_cute_prefill_bf16_state.py` shim were retired before the public release).
+`gdn_cute_prefill_bf16_state.py` shim were retired at pre-refactor pre-release history per
+Decision 0013).
 
 For training backward (`B` / `F+B`), packed mixed-`y` forwards dispatch eligible SM100 BF16
 workloads via `kernels/gdn/sm100_backward.py:sm100_gdn_native_mixed_vjp` (writing `dmixed` in
@@ -78,7 +82,8 @@ place via outer-strided `_mark_3d_strided` views in `cute_bwd/`), while explicit
 `gdn_native_chunk_synced` callers route through `kernels/gdn/fla_backward.py` ->
 `kernels/gdn/sm100_backward.py:sm100_gdn_native_core_vjp`. Both paths execute the hottest stages
 (`kkt_solve`, `prepare_h`, `fused_bwd`) on native SM100 CuTe DSL (`tcgen05` + TMEM + TMA) kernels
-in `kernels/gdn/cute_bwd/` (zero `tilelang` dependency), combined with
+in `kernels/gdn/cute_bwd/` (zero `tilelang` dependency, per
+Decision 0015), combined with
 wave-aligned `auto_cp` and deterministic Triton prep/epilogue kernels (the superseded SM100
 Triton core backward fallback was pruned in pre-release history); non-SM100 GPUs and unsupported
 chunk shapes bypass `sm100_backward.py` in `kernels/gdn/fla_backward.py` and route straight to
@@ -150,7 +155,8 @@ unchanged.
 
 ## SM100 Causal-WY (`C=64`) physical schedule (default) and legacy CPR fallback
 
-On SM100 (B200), Causal-WY (`C=64`) supersedes the legacy CPR FP32-SIMT visible-recurrence floor:
+On SM100 (B200), Decision 0016 supersedes the
+CPR FP32-SIMT visible-recurrence floor (Decision 0012):
 - **Prefill & training forward (`kernels/gdn/causal_wy_prefill.py`, `causal_wy_common.py`)**:
   3-stage SM100 `tcgen05` TensorCore WY chunk program (`C=64`, `H_0 = BF16(E_0)`, BF16 `D_tilde`,
   strictly causal intra-chunk output) with hardware-dispatched Stage 2 V-split (`_select_stage2_bv`:
@@ -182,11 +188,12 @@ stride-20 lane-group layout (`LDS.128`/`STS.128`), `v` stages through SMEM via
 128-bit coalesced vector loads/stores, and the inner recurrence issues packed
 `F32x2` (`FFMA2`) instructions while keeping the exact 16-lane logical operation
 tree. All P/F entries fix `BV=128 / threads=256` directly in Python (retired env
-knobs).
+knobs per Decision 0011).
 In internal measurements old and new prefill were compared across full 64-token
 chunks and ragged lengths (up to 262K): outputs and chunk exit states are
 bytewise identical (`0-ULP`). Further CPR-only tuning against non-invariant chunked baselines was stopped at the CPR FP32-SIMT
-floor and superseded on SM100 by Causal-WY (`C=64`).
+floor per Decision 0012 and superseded on
+SM100 by Causal-WY (`C=64`) per Decision 0016.
 
 ### T=1 decode
 
@@ -201,7 +208,7 @@ floor and superseded on SM100 by Causal-WY (`C=64`).
 Decode arithmetic reads no SMEM. `BV=32/64/128` give bit-identical output and
 state, which shows that different CTA counts only partition independent V rows.
 `BV=64` is the Q35 Pareto point and `BV=32` is pinned for Q38 directly in Python
-dispatch (no runtime env override). When eligible on SM100,
+dispatch (no runtime env override per Decision 0011). When eligible on SM100,
 `kernels/gdn/chunk_synced_state.py` dispatches decode through
 `kernels/gdn/cute_decode_fused.py:maybe_cute_decode_fused` to eliminate the separate
 split/append launch while preserving exact `0-ULP` parity.
@@ -243,9 +250,19 @@ SIMT kernels (SM100 TensorCore `tcgen05` / TMEM / warp-MMA execution lives in
   Prefill convolution reuses a host plan built from the prefill-only offsets;
   mixed decode/prefill metadata must not supply its full non-speculative plan
   to a convolution that consumes only the prefill slice.
-- Q38 owns its 36 GDN states in `vllm/qwen3_8/model_state.py` and its separate prefix
-  bridge. Its materialized-prefill path still consumes `vllm/qwen3_5/prefix_cache.py`;
-  that shared file is required even though Q35 now uses native managers.
+- Q38 and Qwen4-35B-A3B share Q35's `NativePagedGDN` + `NativeGDNWorkspace`
+  route by default (all non-materialized configs, including default chunked
+  prefill and `enable_prefix_caching=False`), binding all `36` / `30` GDN layers
+  onto vLLM's native 2-payload `(conv, entry)` Mamba pages (`-30.76 GiB` on
+  Qwen4-35B-A3B `TP=1, B=512`, `-13.84 GiB/GPU` on Q38 `TP=4, B=512`) while
+  skipping Qwen4Exp's separate PLE `SHORT_CONV` Mamba group and allocating
+  `CausalWyDecodeState` open tails inside `profile_run()` before
+  `determine_available_memory()` sizes the KV cache. `Qwen38InvariantModelState`
+  in `vllm/qwen3_8/model_state.py` delegates native-paged steps to
+  `NativeGDNWorkspace` (leaving physical Mamba page IDs intact and keeping
+  `get_cache_checkpoint_alignment() -> None`) and retains the private
+  `ChunkSyncedGDN` + `vllm/qwen3_5/prefix_cache.py` bridge only for non-chunked
+  materialized prefix caching (`enable_prefix_caching=True, enable_chunked_prefill=False`).
 - `kernels/gdn/cute_recurrent.py` retains the vectorizable native-state stride/alignment
   facts. `kernels/gdn/cute_prefill.py` retains the virtual16 reduction tree described
   above. Dispatch must not accidentally replace either with a research kernel.
@@ -255,7 +272,8 @@ SIMT kernels (SM100 TensorCore `tcgen05` / TMEM / warp-MMA execution lives in
   recurrent outputs are distinct operations.
   Q35 limits each independent state-pass batch to 32 pending request rows by
   default (configured in Python at workspace construction; the legacy
-  `BATCH_INVARIANT_QWEN35_NATIVE_RESYNC_ROWS` env knob is retired).
+  `BATCH_INVARIANT_QWEN35_NATIVE_RESYNC_ROWS` env knob is retired per
+  Decision 0011).
   Every setting still respects the unchanged state kernel's CUDA grid-y limit
   of 65535 lanes across layers, requests and value heads. This batching changes
   temporary workspace size, not the C64 cadence or per-request arithmetic.
@@ -286,8 +304,9 @@ Each retained change has a CPU contract (one-off historical GPU probes were reti
 | SM100 fused decode (`kernels/gdn/cute_decode_fused.py`) | `tests/kernels/test_gdn_decode_output.py`, `tests/vllm/test_qwen35_native_gdn.py` | `tools/kernel_benchmark/gdn.py` |
 | SM100 native `auto_cp`, CuTe `tcgen05` backward & mixed fused-`y` VJP (`kernels/gdn/sm100_backward.py`, `kernels/gdn/cute_bwd/`, `ops.py:gdn_native_chunk_synced_mixed`) | `tests/kernels/test_gdn_sm100_backward.py`, `tests/kernels/test_gdn_cute_sm100_backward.py` | `tools/kernel_benchmark/gdn.py` |
 | SM100 CuTe DSL `0-ULP` `causal_conv1d` forward & fused backward (`kernels/gdn/causal_conv1d_sm100.py`) | `tests/kernels/test_gdn_causal_conv1d_sm100.py` | [Q35 kernel](../benchmarks/qwen35/kernel.md), [Q38 kernel](../benchmarks/qwen38/kernel.md) |
-| SM100 Causal-WY (`C=64`) `tcgen05` prefill (Stage 2 V-split `BV=32/64/128`, packed varlen slabbing) & Zero-TMEM warp-MMA decode (`kernels/gdn/causal_wy_{common,prefill,decode}.py`) | `tests/kernels/test_gdn_causal_wy.py`, `tests/contracts/test_plus1_eligibility_contracts.py` | `tools/kernel_benchmark/gdn.py` |
+| SM100 Causal-WY (`C=64`) `tcgen05` prefill (Stage 2 V-split `BV=32/64/128`, packed varlen slabbing) & Zero-TMEM warp-MMA decode (`kernels/gdn/causal_wy_{common,prefill,decode}.py`, Decision 0016) | `tests/kernels/test_gdn_causal_wy.py`, `tests/contracts/test_plus1_eligibility_contracts.py` | `tools/kernel_benchmark/gdn.py` |
 | V2-only runner gate, shared `integrations/vllm/gdn_v2_common.py` wake/spec helpers & cross-layer `step_shared` prefill metadata caching (0 GPU syncs) | `tests/vllm/test_qwen35_v2_runner.py`, `tests/vllm/test_qwen38_gdn_contract.py`, `tests/vllm/test_qwen35_native_gdn.py` | — |
+| Q38 / Qwen4-35B-A3B native-paged GDN ownership (`NativePagedGDN` + `NativeGDNWorkspace`, skipping PLE `SHORT_CONV`, pre-`determine_available_memory` tail allocation) | `tests/vllm/test_qwen4_native_paged_gdn_contract.py`, `tests/vllm/test_qwen38_gdn_contract.py` | — |
 
 The Q35 and Q38 model results, which cover the actual engine/FSDP consumers,
 are internal measurements. Do not restart arithmetic investigation because a

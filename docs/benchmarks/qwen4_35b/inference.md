@@ -9,7 +9,7 @@ CLI reproduction commands live in [`docs/runbooks/standalone-sft-and-inference-b
 
 ---
 
-## 1. Latest Standalone vLLM `1×B200` (`TP=1`, `release baseline v0.1.0a0-rc`, `2026-12-06`)
+## 1. Latest Standalone vLLM `1×B200` (`TP=1`, `v0.1.0a0-rc`, `2026-12-06`)
 
 Executed on `1× NVIDIA B200` (`rl_v32`, `vLLM 0.32.0`, `TP=1`, `VLLM_COMPILE mode=3` + `FULL_AND_PIECEWISE`, `cpu_offload_gb=48`, `--suite quick --check-zero-ulp`; archived in [`experiments/2026-12-08_five_model_release_closeout/report.md`](../../../experiments/2026-12-08_five_model_release_closeout/report.md) and [`summary.json`](../../../experiments/2026-12-08_five_model_release_closeout/summary.json); wall ratio `= T_invariant / T_stock`, `< 1.0` faster):
 
@@ -24,7 +24,7 @@ Executed on `1× NVIDIA B200` (`rl_v32`, `vLLM 0.32.0`, `TP=1`, `VLLM_COMPILE mo
 
 ## 2. Historical Standalone vLLM (`TP=1`)
 
-Executed on `1× NVIDIA B200` (`rl_v32`, pinned `vllm==0.32.0+batchinvariant1` via zero-upgrade `qwen4_moe` bridge, `TP=1`, `VLLM_COMPILE mode=3` + `FULL_AND_PIECEWISE` CUDA Graphs, `cpu_offload_gb=48` for the `38.15 GiB` frozen BF16 PLE table):
+Executed on `1× NVIDIA B200` (`rl_v32`, pinned `vllm==0.32.0+batchinvariant1` via zero-upgrade `qwen4_moe` bridge per Decision 0019, `TP=1`, `VLLM_COMPILE mode=3` + `FULL_AND_PIECEWISE` CUDA Graphs, `cpu_offload_gb=48` for the `38.15 GiB` frozen BF16 PLE table):
 
 | Case (`B / P / G`) | Stock Native BF16 (gen tok/s / wall) | Invariant BF16 (gen tok/s / wall / delta) | Invariant FP8 W8A8 (gen tok/s / wall / delta) | `0-ULP` Parity (`BF16` / `FP8`) |
 | --- | ---: | ---: | ---: | --- |

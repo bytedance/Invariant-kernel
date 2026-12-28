@@ -4,7 +4,8 @@
 # Qwen4-35B-A3B — Stage 1: Kernel vs OSS & SM100 Qualification
 
 Per-stage navigation: [Overview](../README.md) | **Kernel** | [Inference](inference.md) | [SFT](sft.md) | [RL](rl.md).
-Implementation contract lives in [`docs/implementation/qwen38.md`](../../implementation/qwen38.md#qwen4-35b-a3b-in-place-parameterization--zero-upgrade-bridge);
+Implementation contract lives in [`docs/implementation/qwen38.md`](../../implementation/qwen38.md#qwen4-35b-a3b-in-place-parameterization--zero-upgrade-bridge)
+and Decision 0019;
 campaign methodology lives in [`docs/runbooks/kernel-benchmark-campaign.md`](../../runbooks/kernel-benchmark-campaign.md)
 and [`docs/runbooks/sm100-roofline-stopping-criteria.md`](../../runbooks/sm100-roofline-stopping-criteria.md).
 
@@ -24,7 +25,7 @@ is parameterized in place under `src/invariant_kernel/kernels/qwen38/` via `QWEN
 
 ---
 
-## 2. Latest `--tier fast` + `--canary-plus1` 6-Family Campaign (`release baseline v0.1.0a0-rc`, `2026-12-06..08`)
+## 2. Latest `--tier fast` + `--canary-plus1` 6-Family Campaign (`v0.1.0a0-rc`, `2026-12-06..08`)
 
 Executed across all **`6/6`** enabled families in [`tools/kernel_benchmark/campaigns/qwen4_35b.toml`](../../../tools/kernel_benchmark/campaigns/qwen4_35b.toml) (archived in [`experiments/2026-12-08_five_model_release_closeout/report.md`](../../../experiments/2026-12-08_five_model_release_closeout/report.md) and [`summary.json`](../../../experiments/2026-12-08_five_model_release_closeout/summary.json); `ratio = T_invariant / T_baseline` `< 1.0` faster; 1-round L0 `--tier fast` diagnostics, not `--tier full` release certification):
 **`863/863`** runnable cells `diagnostic_complete` (`0` failed, `0` missing, `83` declared NA -> `946` required):
@@ -64,5 +65,5 @@ Configured in [`tools/kernel_benchmark/campaigns/qwen4_35b.toml`](../../../tools
 
 ### Key Takeaways
 
-- **QSA `16Q/2KV D=256` (`group_size=8`):** Parameterizing `QsaForwardSm100D256` with `r_q=14` in `split_mode` (`sEpiPart=116.5 KiB <= 128 KiB` `sK+sV` SMEM alias) achieves `65/68 (95.59%)` latency non-inferiority across prefill, training, and decode with `0` `+1` cliffs (`max_ratio=1.040x`), beating `flex_attention` `6–9×` on backward (`0.77x` peak memory) and FlashInfer `0.7.0` on `21/24` decode cells at `B=1/8/128`.
+- **QSA `16Q/2KV D=256` (`group_size=8`):** Parameterizing `QsaForwardSm100D256` with `r_q=14` in `split_mode` (`sEpiPart=116.5 KiB <= 128 KiB` `sK+sV` SMEM alias; see operational notes) achieves `65/68 (95.59%)` latency non-inferiority across prefill, training, and decode with `0` `+1` cliffs (`max_ratio=1.040x`), beating `flex_attention` `6–9×` on backward (`0.77x` peak memory) and FlashInfer `0.7.0` on `21/24` decode cells at `B=1/8/128`.
 - **MoE Inference (`E=256, K=8, H=2048, I=512`):** Completes `22/22` cells (`0` failed, `cos=1.000000`, `100%` peak memory pass, `3/3` `+1` canary pass), beating FlashInfer `0.7.0` TRTLLM BF16 MoE by `0.70x–0.92x` across both uniform and skewed prefill (`M=8K..98K`) and holding `0.97x–1.025x` across decode (`M=1..256`).

@@ -1,0 +1,104 @@
+{
+  "rl_32gpu_geo3k_10step": {
+    "arm": "invariant_veomni_fp8",
+    "assets": {
+      "default_local_dir": "<NAS_ROOT>/artifacts/inkling2_small/rl_32gpu_geo3k_wave2_otf_10step_20261208/checkpoints",
+      "model_path": "<NAS_ROOT>/models/Inkling-2-Small",
+      "reward_name": "compute_boxed_score",
+      "reward_path": "entry/rl/datasets/geo3k.py",
+      "train_files": "<DATA_ROOT>/geo3k/train.parquet",
+      "val_files": "<DATA_ROOT>/geo3k/test.parquet"
+    },
+    "created_at_utc": "2026-12-08T13:17:33.084428+00:00",
+    "dry_run": false,
+    "git": {
+      "dirty": false,
+      "revision": "facbdd2628d1cddf3d0de492b8eb06f583cf7b2d"
+    },
+    "launch_id": "20261208T131733Z-082b36d81d",
+    "layers": [
+      {
+        "name": "base",
+        "path": "configs/rl/base.yaml",
+        "sha256": "620d3e60de3048c358035324f2d8bde050c39c7b6b6e73f3ef1fb267941bdf53"
+      },
+      {
+        "name": "models/inkling2",
+        "path": "configs/rl/models/inkling2.yaml",
+        "sha256": "72f8c60db0c92613051cb39f2d300012db1966a14105d7635713fc4a7f8fcdfc"
+      },
+      {
+        "name": "datasets/geo3k",
+        "path": "configs/rl/datasets/geo3k.yaml",
+        "sha256": "5672d8a2863e3dee9e0c8ef3e8d1c50a3e779d3baf68e0892f182d6228947e32"
+      },
+      {
+        "name": "arms/invariant_veomni",
+        "path": "configs/rl/arms/invariant_veomni.yaml",
+        "sha256": "0ed7488e1965a6a276e3f4241f734b6855c218d78644cd229438e31405fb8471"
+      },
+      {
+        "name": "arms/invariant_veomni_fp8",
+        "path": "configs/rl/arms/invariant_veomni_fp8.yaml",
+        "sha256": "9eaa82dc8aeb71b19a5abc173134cdf3af8e41cbfc23fd16733eb798e145cab4"
+      }
+    ],
+    "mode": "launch",
+    "model_engine": "veomni",
+    "overrides": {
+      "arm": null,
+      "cache_root": "<CACHE_ROOT>",
+      "data_dir": "<DATA_ROOT>/geo3k",
+      "experiment_name": "inkling2_small_geo3k_wave2_otf_32gpu_10step",
+      "model_path": "<NAS_ROOT>/models/Inkling-2-Small",
+      "output_dir": "<NAS_ROOT>/artifacts/inkling2_small/rl_32gpu_geo3k_wave2_otf_10step_20261208",
+      "set": {
+        "actor_rollout_ref.actor.veomni.fsdp_size": 32,
+        "actor_rollout_ref.ref.veomni.fsdp_size": 32,
+        "ray_kwargs.ray_init.runtime_env.env_vars.BATCH_INVARIANT_RL_GATE1_ARTIFACT": "<NAS_ROOT>/artifacts/inkling2_small/rl_32gpu_geo3k_wave2_otf_10step_20261208/gate1_step0.json",
+        "ray_kwargs.ray_init.runtime_env.env_vars.GLOO_SOCKET_IFNAME": "eth0",
+        "ray_kwargs.ray_init.runtime_env.env_vars.NCCL_IB_ADAPTIVE_ROUTING": "1",
+        "ray_kwargs.ray_init.runtime_env.env_vars.NCCL_IB_DISABLE": "0",
+        "ray_kwargs.ray_init.runtime_env.env_vars.NCCL_IB_FIFO_TC": "84",
+        "ray_kwargs.ray_init.runtime_env.env_vars.NCCL_IB_GID_INDEX": "3",
+        "ray_kwargs.ray_init.runtime_env.env_vars.NCCL_IB_HCA": "mlx5",
+        "ray_kwargs.ray_init.runtime_env.env_vars.NCCL_IB_QPS_PER_CONNECTION": "4",
+        "ray_kwargs.ray_init.runtime_env.env_vars.NCCL_IB_TC": "52",
+        "ray_kwargs.ray_init.runtime_env.env_vars.NCCL_NET": "IB",
+        "ray_kwargs.ray_init.runtime_env.env_vars.NCCL_NET_GDR_LEVEL": "PIX",
+        "ray_kwargs.ray_init.runtime_env.env_vars.NCCL_SOCKET_IFNAME": "eth0",
+        "trainer.logger": [
+          "console",
+          "file"
+        ],
+        "trainer.n_gpus_per_node": 8,
+        "trainer.nnodes": 4,
+        "trainer.save_freq": -1,
+        "trainer.test_freq": 10,
+        "trainer.total_training_steps": 10,
+        "trainer.val_before_train": false
+      }
+    },
+    "recipe": {
+      "path": "configs/rl/recipes/inkling2_small_geo3k_fp8_32gpu.yaml",
+      "sha256": "a36883ad237d564e87053a2495e1499cf1c927fc9bbd024d43b2e341d6efa63c"
+    },
+    "resolved_sha256": "0612f0b36820a931a4b6dacb1ee5b72a769c4cedd63e69c42756148b7b8db9c8",
+    "runtime_packages": {
+      "omegaconf": "2.3.1",
+      "pyyaml": "6.0.4",
+      "ray": "2.55.1",
+      "torch": "2.14.0",
+      "transformers": "5.25.1",
+      "veomni": "0.1.12",
+      "verl": "0.9.1",
+      "vllm": "0.35.0rc1+batchinvariant1.cu131"
+    },
+    "schema_version": 1,
+    "validation": {
+      "checked_paths": true,
+      "checked_verl_schema": true,
+      "ok": true
+    }
+  }
+}

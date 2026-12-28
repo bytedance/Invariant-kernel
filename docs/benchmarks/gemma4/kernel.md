@@ -10,7 +10,7 @@ and [`docs/runbooks/sm100-roofline-stopping-criteria.md`](../../runbooks/sm100-r
 
 ---
 
-## 1. Latest `--tier fast` + `--canary-plus1` 11-Family Campaign (`release baseline v0.1.0a0-rc`, `2026-12-07/08`)
+## 1. Latest `--tier fast` + `--canary-plus1` 11-Family Campaign (`v0.1.0a0-rc`, `2026-12-07/08`)
 
 Executed across all **`11/11`** enabled Gemma 4 families (archived in [`experiments/2026-12-08_five_model_release_closeout/report.md`](../../../experiments/2026-12-08_five_model_release_closeout/report.md) and [`summary.json`](../../../experiments/2026-12-08_five_model_release_closeout/summary.json); `ratio = T_invariant / T_baseline` `< 1.0` faster; 1-round L0 `--tier fast` diagnostics, distinct from `--tier full` release certification below):
 **`1,784/1,786`** runnable cells `diagnostic_complete` (`87` declared NA, `2` pre-existing `gemma4_rms_norm` `524288 F+B` `partial_validation` over `max_output_bytes = 16 GiB`, `0` missing, `0` timeouts — all 524K `gemma4_attention` SDPA cells completed cleanly):
@@ -32,7 +32,7 @@ All **`3/3`** `+1` cliff canaries (`<= 1.25x`) **PASSED (`24/24` pairs)**: `gemm
 | `gemma4_sliding_attention` | cuDNN (`11/11`) / `flex` (`22/22`) / FlashInfer | `58` (`0/11`) | `39/58` (`67.2%`) | `47/58` (`81.0%`) | `36/58` (`62.1%`) | `25/58` (`43.1%`) | `9` | `0.1434 / 0.7967 / 0.5240 / 1.1675` |
 | **Total (`11/11` families)** | — | **`1,784` (`2/87`)** | **`1,684/1,784` (`94.39%`)** | **`1,758/1,784` (`98.54%`)** | **`1,643/1,784` (`92.10%`)** | **`1,620/1,784` (`90.81%`)** | **`49`** | — |
 
-- **Key delta vs `pre-release 2026-11-25`:** `gemma4_linear` jumped `314/329 (95.4%, max 2.0163x)` -> **`325/329 (98.8%, max 1.0561x, 0 decode fails)`**; `gemma4_attention` closed all 11 prior SDPA timeouts (`48 -> 59/59`, `524K ftrain 0.1698x, b 0.1196x, fb 0.1268x`, `94.9% lat_ok`); `gemma4_gated_gelu` `mem_ok` jumped `54.2% -> 100.0%`; `gemma4_sliding_attention` improved `44/58 (75.9%) -> 47/58 (81.0%)` (with rollout prefill stopped at the `KV=32 / R=128` `0-ULP` floor); `gemma4_moe` held **`128/128 (100%)`** dual-gate.
+- **Key delta vs `pre-release` (`2026-11-25`):** `gemma4_linear` jumped `314/329 (95.4%, max 2.0163x)` -> **`325/329 (98.8%, max 1.0561x, 0 decode fails)`**; `gemma4_attention` closed all 11 prior SDPA timeouts (`48 -> 59/59`, `524K ftrain 0.1698x, b 0.1196x, fb 0.1268x`, `94.9% lat_ok`); `gemma4_gated_gelu` `mem_ok` jumped `54.2% -> 100.0%`; `gemma4_sliding_attention` improved `44/58 (75.9%) -> 47/58 (81.0%)` (with rollout prefill stopped per Decision 0009); `gemma4_moe` held **`128/128 (100%)`** dual-gate.
 
 ---
 
@@ -61,13 +61,13 @@ all `62` controls passing).
 | **Grand Total (Raw, 11 families)** | — | **`1,470` (`125`)** | **`1,371/1,470` (`93.27%`)** | **`1,409/1,470` (`95.85%`)** | — |
 | **Grand Total (Ex-10 Stopped SWA Prefill)** | — | **`1,460` (`125`)** | **`1,371/1,460` (`93.90%`)** | **`1,409/1,460` (`96.51%`)** | — |
 
-Optimization on the 10 `gemma4_sliding_attention` rollout prefill cells (`KV=32 / R=128`, `< 0.006%` of an RL step) was stopped at the `0-ULP` contract floor.
+Optimization on the 10 `gemma4_sliding_attention` rollout prefill cells (`KV=32 / R=128`, `< 0.006%` of an RL step) was stopped per Decision 0009.
 
 ---
 
 ## 3. Historical `tier = "fast"` L0 Matrix (`1K..512K`, `2026-11-25`) & Intermediate Upgrades
 
-Completed on `8x NVIDIA B200` (`Torch 2.13.0+cu130`, `CUDA 13.0`, revision `pre-release 2026-11-25`, raw artifacts `/tmp/kbench_20261125_summary.json` & `/tmp/kbench_20261125_gemma4_fast.log`) across all **11** enabled families in [`tools/kernel_benchmark/campaigns/gemma4.toml`](../../../tools/kernel_benchmark/campaigns/gemma4.toml):
+Completed on `8x NVIDIA B200` (`Torch 2.13.0+cu130`, `CUDA 13.0`, snapshot `pre-release`, raw artifacts `/tmp/kbench_20261125_summary.json` & `/tmp/kbench_20261125_gemma4_fast.log`) across all **11** enabled families in [`tools/kernel_benchmark/campaigns/gemma4.toml`](../../../tools/kernel_benchmark/campaigns/gemma4.toml):
 
 - **Fast L0 matrix (`1K..512K` + decode `1/8/128/256`):** **`1,264`** `diagnostic_complete` cells (`87` declared `NA`; **`11`** `gemma4_attention` `sdpa` `F+B` cells timed out at `7,200s` due to `524288-sdpa` $O(L^2)$ PyTorch SDPA baseline runtime; **`1`** `gemma4_rms_norm` `524288` `F+B` cell hit `partial_validation` exceeding `max_output_bytes`): **`1,225/1,264` (`96.9%`)** latency acceptable (`<= 1.015` / `+0.30 us`), **`1,193/1,264` (`94.4%`)** strict `<= 1.00`, **`1,106/1,264` (`87.5%`)** peak memory acceptable, **`1,067/1,264` (`84.4%`)** dual-gate acceptable (`37` cells `> 1.03x`).
 - **`2026-11-26` targeted re-sweep (`/tmp/kbench_20261126/gemma4/`):**
@@ -101,5 +101,5 @@ Completed on `8x NVIDIA B200` (`Torch 2.13.0+cu130`, `CUDA 13.0`, revision `pre-
 ### Top `> 1.03x` Roofline Bottlenecks (`2026-11-25`) & Recent SM100 Upgrades
 
 - **`gemma4_linear` (`M=256` high-concurrency decode, `17` cells `> 1.03x`) — Priority #2 shared decode GEMM target:** Concentrated strictly at `M=256` decode vs cuBLAS: `n2816k2112` (**`2.016x`**, `9.27 vs 4.60 us`), `n2048k2816` (`1.708x`, `9.02 vs 5.28 us`), `n2816k4096` (`1.665x`, `14.10 vs 8.47 us`), `n2112k2816` (`1.642x`, `9.18 vs 5.59 us`), and `n4224k2816` (`1.594x`, `11.57 vs 7.26 us`).
-- **`gemma4_sliding_attention` (`12` cells `> 1.03x`) & `gemma4_attention` (`5` cells `> 1.03x`):** SWA rollout prefill (`1.202x` at `1024`, `1.123x` at `524288`, `1.098x` at `393216`, `1.068x` at `16384`; `1.073x` at `B=256, KV=512` decode) remains within the stopped rollout-prefill envelope; full attention `> 1.03x` is bounded to `1.031x–1.075x` (`B=1, KV=512`: `9.65 vs 8.98 us`; `524288` prefill: `1.055x`).
+- **`gemma4_sliding_attention` (`12` cells `> 1.03x`) & `gemma4_attention` (`5` cells `> 1.03x`):** SWA rollout prefill (`1.202x` at `1024`, `1.123x` at `524288`, `1.098x` at `393216`, `1.068x` at `16384`; `1.073x` at `B=256, KV=512` decode) remains within the stopped rollout-prefill envelope (Decision 0009); full attention `> 1.03x` is bounded to `1.031x–1.075x` (`B=1, KV=512`: `9.65 vs 8.98 us`; `524288` prefill: `1.055x`).
 - **Recent SM100 upgrades preserved on `pre-release 2026-11-25`:** SWA 1-CTA coalesced `32 KiB` TMA paged prefill (`40.59%` B200 BF16 TC active at `64K`, `1024->1025` cliff `1.426x -> 1.036x`), shared SM100 CuTe wide RMSNorm backward (`H=2816`, `pre-release`, `75.5–79.5%` HBM3e, `0.277–0.291x` vs Liger), `512K` `Int64` closure, and shared FA4 producer (`23/23` CUBIN parity).

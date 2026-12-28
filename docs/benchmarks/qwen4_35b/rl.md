@@ -5,7 +5,7 @@
 
 Per-stage navigation: [Overview](../README.md) | [Kernel](kernel.md) | [Inference](inference.md) | [SFT](sft.md) | **RL**.
 Composable RL config layers live in [`configs/rl/README.md`](../../../configs/rl/README.md);
-closeout archive lives in [`experiments/2026-12-08_five_model_release_closeout/report.md`](../../../experiments/2026-12-08_five_model_release_closeout/report.md).
+full onboarding archive lives in `experiments/2026-12-04_qwen4_35b_onboarding/README.md`.
 
 All runs below execute on `1×8×B200` with the official 40L + 27L ViT `Qwen/Qwen4-35B-A3B` checkpoint
 (`FSDP=8, EP=1`, rollout `TP=1`, `VLLM_COMPILE mode=3` + `FULL_AND_PIECEWISE`, `cpu_offload_gb=48`,
@@ -14,7 +14,7 @@ ppo_mini_batch_size=128`; the 2-step onboarding smokes in Sections 2–4 use `tr
 
 ---
 
-## 1. Latest `release baseline v0.1.0a0-rc` 10-Step 3-Arm Geo3K RL (Post-`(1604, 440)` Fix Closure, `2026-12-06/07`)
+## 1. Latest `v0.1.0a0-rc` 10-Step 3-Arm Geo3K RL (Post-` (1604, 440)` Fix Closure, `2026-12-06/07`)
 
 Executed on `1×8×B200` with the full Geo3K RL recipe (`bs=256, n=8, mb=128`, `FSDP=8, EP=1`, rollout `TP=1`, `VLLM_COMPILE mode=3` + `FULL_AND_PIECEWISE`; archived in [`experiments/2026-12-08_five_model_release_closeout/report.md`](../../../experiments/2026-12-08_five_model_release_closeout/report.md) and [`summary.json`](../../../experiments/2026-12-08_five_model_release_closeout/summary.json)):
 
@@ -24,7 +24,7 @@ Executed on `1×8×B200` with the full Geo3K RL recipe (`bs=256, n=8, mb=128`, `
 | **`invariant_veomni` (BF16)** | **`10` (`10/10`)** | **`0.0` / `0.0`** | `165.94` (`52.76 / 18.98 / 56.44 / 7.36`) | **`104.09s`** (`46.16 / 10.46 / 28.26 / 7.45`, **`2.21×`** vs nat) | **`130.76 / 149.86`** | `0.6685 -> 0.7251` \| `0.7755@s7` |
 | **`invariant_veomni_fp8` (FP8)** | **`10` (`10/10`)** | **`0.0` / `0.0`** | `157.34` (`44.82 / 16.03 / 57.20 / 9.43`) | **`101.21s`** (`41.32 / 10.27 / 28.64 / 9.13`, **`2.28×`** vs nat) | `132.24 / 149.95` | `0.6411 -> 0.7071` \| `0.7666@s8` |
 
-- **Closes the pre-fix `(1604, 440)` `63/100` gap in full RL:** Both `invariant_veomni` (`10/10`) and `invariant_veomni_fp8` (`10/10`) achieve **100% exact `0-ULP`** (`dmax=0.0, dmean=0.0, kl=0.0, pearson=1.0` on every step) while running **`2.21×–2.28×` faster** than `native_veomni` (`update_actor` **`4.09×`** faster: `28.26s` vs `115.62s`) and saving **`-9.4 GiB`** reserved HBM. *(Note: `rl_qwen4_35b` scripts did not export the retired `BATCH_INVARIANT_RL_GATE1_ARTIFACT` path, now `--gate1-artifact`, so parity is logged per-step in VeRL metrics rather than `.f32le.bin`.)*
+- **Closes the pre-fix `(1604, 440)` `63/100` gap in full RL:** Both `invariant_veomni` (`10/10`) and `invariant_veomni_fp8` (`10/10`) achieve **100% exact `0-ULP`** (`dmax=0.0, dmean=0.0, kl=0.0, pearson=1.0` on every step) while running **`2.21×–2.28×` faster** than `native_veomni` (`update_actor` **`4.09×`** faster: `28.26s` vs `115.62s`) and saving **`-9.4 GiB`** reserved HBM. *(Note: `rl_qwen4_35b` scripts did not pass `--gate1-artifact`, so parity is logged per-step in VeRL metrics rather than `.f32le.bin`.)*
 
 ---
 
@@ -69,6 +69,7 @@ Recipe: [`configs/rl/recipes/qwen4_35b_dapo.yaml`](../../../configs/rl/recipes/q
 
 ## 5. Aligned 100-Step 5-Arm Geo3K Multimodal Comparison (`bs=256, n=8, mb=128`)
 
+Full archive: `experiments/2026-12-05_qwen4_35b_geo3k_100step/report.md`.
 Aligned with [`2026-11-21_qwen35_35b_geo3k_100step`](../../../experiments/2026-11-21_qwen35_35b_geo3k_100step/report.md) (`train_batch_size=256`, `n=8`, `ppo_mini_batch_size=128`, `seed=42`, `shuffle=false`, `save_freq=-1`, `100` steps on `1×8×B200` per arm):
 
 | Arm | `Last-10` / `s100` / Peak | Exact `0-ULP` Steps | `rollout_corr/kl` (mean / max) | `update_actor` (avg) | Steady Step Wall (`s2..100`) | Total Wall | Peak Reserved HBM |

@@ -7,7 +7,7 @@ Per-stage navigation: [Overview](../README.md) | [Kernel](kernel.md) | [Inferenc
 Exact `6N` MFU / `8N` HFU methodology lives in [Benchmarks Overview](../README.md#4-exact-6n-mfu-vs-8n-hfu-accounting);
 reproduction CLI commands live in [`docs/runbooks/standalone-sft-and-inference-benchmarks.md`](../../runbooks/standalone-sft-and-inference-benchmarks.md).
 
-Section 1 records the latest `release baseline v0.1.0a0-rc` single-node `8xB200` `EP=8` sweep; Sections 2–4 below executed on single-node `8x NVIDIA B200` (`FSDP=8`, `seq_len=4096`,
+Section 1 records the latest `v0.1.0a0-rc` single-node `8xB200` `EP=8` sweep; Sections 2–4 below executed on single-node `8x NVIDIA B200` (`FSDP=8`, `seq_len=4096`,
 `41.7337` eff / `55.6753` hw GFLOPs/tok, `grad_ckpt=True`, `ple_cpu_offload=True`,
 `opt_step=False`, `seed=42`, `bench=3`). Section 5 records the 4-node `32xB200`
 (`4 × 8 × B200`, `400 Gb/s` RoCEv2, `seq_len=8192`, `41.9667` eff / `55.9902` hw GFLOPs/tok)
@@ -20,7 +20,7 @@ Section 1 records the latest `release baseline v0.1.0a0-rc` single-node `8xB200`
 
 ---
 
-## 1. Latest Single-Node `8×B200` `EP=8` SFT (BF16 & FP8 + `65K` Offload, `release baseline v0.1.0a0-rc`, `2026-12-07`)
+## 1. Latest Single-Node `8×B200` `EP=8` SFT (BF16 & FP8 + `65K` Offload, `v0.1.0a0-rc`, `2026-12-07`)
 
 Executed on `8x NVIDIA B200` (`FSDP=8, EP=8, grad_ckpt=True, reshard=all, ple_cpu_offload=True, opt_step=False`; archived in [`experiments/2026-12-08_five_model_release_closeout/report.md`](../../../experiments/2026-12-08_five_model_release_closeout/report.md) and [`summary.json`](../../../experiments/2026-12-08_five_model_release_closeout/summary.json)):
 
@@ -36,7 +36,7 @@ Executed on `8x NVIDIA B200` (`FSDP=8, EP=8, grad_ckpt=True, reshard=all, ple_cp
 | `invariant_veomni` (`act_offload`) | `(32768, 65536)` | `4,826.19` | `7,169.31` | `11,966.43` | `5,476.65` | `43,813.23` | `10.27% / 12.83%` | `13.70% / 17.13%` | `158.69 / 175.57` | **NEW** `32K@65K` offload point |
 | **`invariant_veomni_fp8` (`act_offload`)** | `(32768, 65536)` | `4,520.89` | `7,092.06` | **`11,737.63`** | **`5,583.41`** | `44,667.27` | `10.47% / 13.08%` | `13.97% / 17.46%` | `159.69 / 175.44` | **NEW** `32K@65K` offload FP8 |
 
-- **Clears `>= 13%` `6N` MFU gate at BOTH `16K` and `32K` (`reshard=all`):** `4K@32K` jumped from `4,843.17 ms` (`12.55%` 6N at `pre-release 2026-12-03`) to **`4,527.57 ms` (`13.42%` 6N, FP8)** and **`4,532.65 ms` (`13.41%` 6N, BF16)**; `4K@16K` FP8 reaches **`2,228.01 ms` (`13.64%` 6N)**. Without activation offload, `65,536 tok/GPU` OOMs as expected on single-node `8×B200`, while `--async-activation-offload` unlocks both `4K@65K` (`11,123.82 ms`, `-12.4%` vs the earlier pre-release build) and `32K@65K` (`11,737.63 ms`).
+- **Clears explicit `>= 10.0%` hardware-bound allowlist floor (Decision 0018, 2026-12-28 amendment raising default to `18.0%`) and original `>= 13%` gate at BOTH `16K` and `32K` (`reshard=all`):** `4K@32K` jumped from `4,843.17 ms` (`12.55%` 6N at `pre-release`) to **`4,527.57 ms` (`13.42%` 6N, FP8)** and **`4,532.65 ms` (`13.41%` 6N, BF16)**; `4K@16K` FP8 reaches **`2,228.01 ms` (`13.64%` 6N)**. Without activation offload, `65,536 tok/GPU` OOMs as expected on single-node `8×B200`, while `--async-activation-offload` unlocks both `4K@65K` (`11,123.82 ms`, `-12.4%` vs `pre-release`) and `32K@65K` (`11,737.63 ms`).
 - *Methodological note:* The single-node `v0.1.0a0-rc` SFT sweep above ran before real-dataset loading was added, with `dataset_path=None` (synthetic tokens, `opt_step=False`); real DAPO-Math-17k parquet (`--dataset-path ./data/dapo17k`, `opt_step=True`) was used for the 32-GPU GLM-5.3 744B closeout run (`sft_glm5_32gpu_fp8.json`) and is the default for all subsequent Stage 3A/3B benchmarks.
 
 ---
@@ -128,13 +128,15 @@ Comparing pure-GPU `--profile-breakdown` buckets at `32K EP=8` between Wave 1 (`
 
 > [!WARNING]
 > **Never export `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` near B200's `178.35 GiB` HBM ceiling.**
-> At `32K EP=8` (`175.66 GiB` reserved / `178.35 GiB` total), `expandable_segments:True` triggered `20 MiB` virtual-segment map OOM-retries that stalled host dispatch by **`+11.2s`** (`5,482.54 -> 16,716.07 ms` in `/tmp/q38_v2_inv_ep8_quick.json` and `17,160.31 ms` in `/tmp/q38_v2_inv_ep8_quick_slab8k.json` while GPU kernels stayed `5,845.08 ms` / `40.52%` busy). Removing `expandable_segments:True` together with `_Q_SLAB_MAX=8192` (capping QSA v2 CSR scratch `<= 50 MiB`) immediately restored full speed (`5,482.54 ms`, `/tmp/q38_v2_inv_ep8_quick_noexp.json`).
+> At `32K EP=8` (`175.66 GiB` reserved / `178.35 GiB` total), `expandable_segments:True` triggered `20 MiB` virtual-segment map OOM-retries that stalled host dispatch by **`+11.2s`** (`5,482.54 -> 16,716.07 ms` in `/tmp/q38_v2_inv_ep8_quick.json` and `17,160.31 ms` in `/tmp/q38_v2_inv_ep8_quick_slab8k.json` while GPU kernels stayed `5,845.08 ms` / `40.52%` busy). Removing `expandable_segments:True` together with `_Q_SLAB_MAX=8192` (`pre-release`, capping QSA v2 CSR scratch `<= 50 MiB`) immediately restored full speed (`5,482.54 ms`, `/tmp/q38_v2_inv_ep8_quick_noexp.json`). See operational notes.
 
 ---
 
 ## 5. Multi-Node `32×B200` (4-Node) `FSDP × EP` Scaling & Cross-Node Hierarchical EP A/B
 
-Measured on `4 × 8 × NVIDIA B200` (`400 Gb/s` RoCEv2 cross-node IB + NVLink 5 intra-node, `seq_len=8192`,
+Archived full report & raw structured JSON:
+`experiments/2026-11-25_qwen38_32gpu_sft_ep_fsdp_mfu/summary.md`
+(`4 × 8 × NVIDIA B200`, `400 Gb/s` RoCEv2 cross-node IB + NVLink 5 intra-node, `seq_len=8192`,
 `41.9667` eff `6N` / `55.9902` hw `8N` GFLOPs/tok, `grad_ckpt=True` with scoped `_QsaCachingTorchDispatchMode` for `ep_fsdp > 1`, `ple_cpu_offload=True`, `async_act_offload=False`, `opt_step=False`, `warmup=2, bench=3`).
 
 ### 5.1 Primary 4-Node `FSDP={32, 16, 8} × EP={1..FSDP}` Frontier (`invariant_veomni` vs `native_veomni`)

@@ -1,0 +1,414 @@
+{
+  "schema_version": 1,
+  "experiment_id": "2026-12-27_v020_full_7model_qualification",
+  "version": "v0.2.0",
+  "date": "2026-12-28",
+  "hardware": "4x 8x NVIDIA B200 (180 GB HBM3e, SM100, 400 Gb/s RoCEv2)",
+  "commits": {
+    "wave1_kbench_and_pytest": "680221fa",
+    "wave1_pytest_closure_wave2_wave3": "d4f9b7a1",
+    "wave1_qwen38_lifecycle_and_wave4": "04cf48fd",
+    "wave3_qwen38_rl_and_wave4_glm5_puregpu_sft": "bc11dc9b",
+    "wave1_gemma4_lifecycle_closure": "eae70168"
+  },
+  "overall_status": "PASS",
+  "summary_counts": {
+    "models_qualified": 7,
+    "precompile_models_passed": 7,
+    "cute_aot_objects_per_node": 1256,
+    "layer1_gpu_pytest_files_passed": 97,
+    "layer1_gpu_pytest_files_total": 97,
+    "tiny_lifecycle_models_passed": 7,
+    "tiny_lifecycle_tests_passed": 14,
+    "kbench_families_passed": 45,
+    "kbench_cells_done": 5810,
+    "kbench_candidate_bugs": 0,
+    "kbench_canary_plus1_passed": 45,
+    "vllm_models_passed": 7,
+    "vllm_zero_ulp_tokens_checked": 3584,
+    "vllm_zero_ulp_bit_mismatches": 0,
+    "sft_models_passed": 7,
+    "sft_ooms": 0,
+    "rl_models_passed": 7,
+    "rl_steps_completed": 110,
+    "rl_gate1_tokens_checked": 29852050,
+    "rl_gate1_bit_mismatches": 0,
+    "rl_ooms": 0
+  },
+  "wave1_kbench": {
+    "commit": "680221fa",
+    "models": {
+      "gemma4": {
+        "families_run": 10,
+        "cells_done": 1655,
+        "canary_plus1_passed": "10/10",
+        "canary_plus1_max_ratio": 1.1899,
+        "family_geomeans": {
+          "gm_fused_add_norm": 0.2824,
+          "gm_gated_gelu": 0.6787,
+          "gm_linear": 0.9739,
+          "gm_moe_infer": 0.7229,
+          "gm_moe_route": 0.415,
+          "gm_rms_norm": 0.6463,
+          "gm_rope": 0.4499,
+          "gm_selected_head": 0.4793,
+          "gm_sliding_attention": 0.5614
+        }
+      },
+      "qwen35": {
+        "families_run": 8,
+        "cells_done": 1058,
+        "canary_plus1_passed": "8/8",
+        "canary_plus1_max_ratio": 1.1149,
+        "family_geomeans": {
+          "gm_attention": 0.6932,
+          "gm_fused_add_norm": 0.7844,
+          "gm_gdn": 0.4822,
+          "gm_gdn_gated_norm": 0.7503,
+          "gm_linear": 0.9689,
+          "gm_moe_infer": 0.9045,
+          "gm_moe_route": 0.4017,
+          "gm_rms_norm": 0.581
+        }
+      },
+      "qwen38": {
+        "families_run": 10,
+        "cells_done": 1189,
+        "canary_plus1_passed": "10/10",
+        "canary_plus1_max_ratio": 1.2294,
+        "family_geomeans": {
+          "gm_gated_residual": 0.6899,
+          "gm_gdn": 0.5073,
+          "gm_linear": 0.9752,
+          "gm_moe_infer": 0.9909,
+          "gm_moe_route": 0.369,
+          "gm_o_projection": 0.9963,
+          "gm_qsa": 0.4946,
+          "gm_rms_norm": 0.7076,
+          "gm_rope": 0.066,
+          "gm_selected_head": 0.6922
+        }
+      },
+      "qwen4_35b": {
+        "families_run": 5,
+        "cells_done": 691,
+        "canary_plus1_passed": "5/5",
+        "canary_plus1_max_ratio": 1.1234,
+        "family_geomeans": {
+          "gm_gated_residual": 0.7144,
+          "gm_gdn": 0.4832,
+          "gm_linear": 0.9797,
+          "gm_moe_infer": 0.9101,
+          "gm_qsa": 0.4416
+        }
+      },
+      "glm5": {
+        "families_run": 2,
+        "cells_done": 335,
+        "canary_plus1_passed": "2/2",
+        "canary_plus1_max_ratio": 1.054,
+        "family_geomeans": {
+          "gm_rms_norm": 0.7674,
+          "gm_selected_head": 0.761
+        }
+      },
+      "inkling2": {
+        "families_run": 1,
+        "cells_done": 96,
+        "canary_plus1_passed": "1/1",
+        "canary_plus1_max_ratio": 1.0259,
+        "family_geomeans": {
+          "gm_rms_norm": 1.0164
+        }
+      },
+      "deepseek_v41": {
+        "families_run": 9,
+        "cells_done": 786,
+        "canary_plus1_passed": "9/9",
+        "canary_plus1_max_ratio": 1.062,
+        "family_geomeans": {
+          "gm_engram": 0.0811,
+          "gm_indexer": 0.0381,
+          "gm_mhc": 0.3807,
+          "gm_moe": 1.0036,
+          "gm_moe_route": 0.1498,
+          "gm_rms_norm": 0.8038,
+          "gm_rope": 0.054,
+          "gm_selected_head": 0.8389,
+          "gm_sparse_mqa": 0.3939
+        }
+      }
+    }
+  },
+  "wave2_vllm": {
+    "commit": "d4f9b7a1",
+    "case": "bs32_p512_g128",
+    "models": {
+      "gemma4": {
+        "tp": 1,
+        "arm": "invariant",
+        "zero_ulp_ok": true,
+        "mismatches": 0,
+        "checked_tokens": 512,
+        "steady_gen_tok_s": 4077.98,
+        "ragged_gen_tok_s": 3124.819,
+        "stock_steady_gen_tok_s": 4225.119,
+        "stock_ragged_gen_tok_s": 3109.951
+      },
+      "qwen35": {
+        "tp": 1,
+        "arm": "invariant",
+        "zero_ulp_ok": true,
+        "mismatches": 0,
+        "checked_tokens": 512,
+        "steady_gen_tok_s": 3890.017,
+        "ragged_gen_tok_s": 3080.827,
+        "stock_steady_gen_tok_s": 4594.087,
+        "stock_ragged_gen_tok_s": 3600.987
+      },
+      "qwen38": {
+        "tp": 4,
+        "arm": "invariant",
+        "zero_ulp_ok": true,
+        "mismatches": 0,
+        "checked_tokens": 512,
+        "steady_gen_tok_s": 2902.683,
+        "ragged_gen_tok_s": 1954.337,
+        "stock_steady_gen_tok_s": 3397.59,
+        "stock_ragged_gen_tok_s": 2305.706
+      },
+      "qwen4_35b": {
+        "tp": 1,
+        "arm": "invariant",
+        "zero_ulp_ok": true,
+        "mismatches": 0,
+        "checked_tokens": 512,
+        "steady_gen_tok_s": 3204.943,
+        "ragged_gen_tok_s": 2206.986,
+        "stock_steady_gen_tok_s": 3024.222,
+        "stock_ragged_gen_tok_s": 2117.504
+      },
+      "glm5": {
+        "tier": "tierb_7l",
+        "tp": 8,
+        "arm": "invariant",
+        "zero_ulp_ok": true,
+        "mismatches": 0,
+        "checked_tokens": 512,
+        "steady_gen_tok_s": 9856.133,
+        "ragged_gen_tok_s": 7547.893,
+        "stock_steady_gen_tok_s": 13137.075,
+        "stock_ragged_gen_tok_s": 8903.869
+      },
+      "inkling2": {
+        "tp": 8,
+        "arm": "invariant",
+        "zero_ulp_ok": true,
+        "mismatches": 0,
+        "checked_tokens": 512,
+        "steady_gen_tok_s": 2431.317,
+        "ragged_gen_tok_s": 1737.896,
+        "stock_steady_gen_tok_s": 1785.45,
+        "stock_ragged_gen_tok_s": 1590.791
+      },
+      "deepseek_v41": {
+        "tp": 8,
+        "arm": "invariant_fp8",
+        "zero_ulp_ok": true,
+        "mismatches": 0,
+        "checked_tokens": 512,
+        "steady_gen_tok_s": 1890.411,
+        "ragged_gen_tok_s": 580.195
+      }
+    }
+  },
+  "waves3_4_sft": {
+    "gemma4": {
+      "commit": "d4f9b7a1",
+      "workload": "8gpu|fsdp=8|ep=1|arm=invariant_veomni|seq=4096|tok=65536",
+      "mfu_6n_2250": 25.01,
+      "step_ms": 2915.85,
+      "peak_hbm_gib": 47.22,
+      "peak_resv_gib": 66.08,
+      "oom_retries": 0,
+      "ooms": 0
+    },
+    "qwen35": {
+      "commit": "d4f9b7a1",
+      "workload": "8gpu|fsdp=8|ep=1|arm=invariant_veomni_fp8|seq=4096|tok=65536",
+      "mfu_6n_2250": 21.76,
+      "step_ms": 2532.53,
+      "peak_hbm_gib": 51.38,
+      "peak_resv_gib": 73.32,
+      "oom_retries": 0,
+      "ooms": 0
+    },
+    "qwen4_35b": {
+      "commit": "d4f9b7a1",
+      "workload": "8gpu|fsdp=8|ep=1|arm=invariant_veomni_fp8|seq=4096|tok=65536",
+      "mfu_6n_2250": 15.55,
+      "step_ms": 3911.56,
+      "peak_hbm_gib": 85.72,
+      "peak_resv_gib": 112.73,
+      "oom_retries": 0,
+      "ooms": 0
+    },
+    "qwen38": {
+      "commit": "d4f9b7a1",
+      "workload": "8gpu|fsdp=8|ep=8|arm=invariant_veomni_fp8|seq=4096|tok=32768",
+      "mfu_6n_2250": 10.31,
+      "step_ms": 5897.46,
+      "peak_hbm_gib": 145.11,
+      "peak_resv_gib": 175.75,
+      "oom_retries": 1,
+      "ooms": 0
+    },
+    "deepseek_v41": {
+      "commit": "04cf48fd",
+      "workload": "32gpu|fsdp=32|ep=8|arm=invariant_veomni_fp8|seq=8192|tok=65536|offload=fsdp_cpu",
+      "mfu_6n_2250": 20.18,
+      "step_ms": 15899.55,
+      "peak_hbm_gib": 135.48,
+      "peak_resv_gib": 170.06,
+      "oom_retries": 0,
+      "ooms": 0
+    },
+    "inkling2": {
+      "commit": "04cf48fd",
+      "workload": "32gpu|fsdp=32|ep=8|arm=invariant_veomni_fp8|seq=32768|tok=131072|offload=fsdp_cpu",
+      "mfu_6n_2250": 23.75,
+      "step_ms": 30878.34,
+      "peak_hbm_gib": 112.85,
+      "peak_resv_gib": 137.76,
+      "oom_retries": 0,
+      "ooms": 0
+    },
+    "glm5_tierb_puregpu": {
+      "commit": "bc11dc9b",
+      "workload": "8gpu|fsdp=8|ep=8|arm=invariant_veomni_fp8|seq=32768|tok=65536|tier=tierb_7l",
+      "mfu_6n_2250": 38.19,
+      "step_ms": 2590.03,
+      "peak_hbm_gib": 97.52,
+      "peak_resv_gib": 123.56,
+      "oom_retries": 0,
+      "ooms": 0
+    },
+    "glm5_tierb_offload": {
+      "commit": "04cf48fd",
+      "workload": "8gpu|fsdp=8|ep=8|arm=invariant_veomni_fp8|seq=4096|tok=32768|offload=fsdp_cpu|tier=tierb_7l",
+      "mfu_6n_2250": 12.78,
+      "step_ms": 3745.22,
+      "peak_hbm_gib": 50.09,
+      "peak_resv_gib": 79.32,
+      "oom_retries": 0,
+      "ooms": 0
+    }
+  },
+  "waves3_4_rl": {
+    "gemma4": {
+      "commit": "d4f9b7a1",
+      "workload": "8gpu|arm=invariant_hf|recipe=gemma4_dapo",
+      "steps": 20,
+      "gate1_tokens": 1800392,
+      "gate1_mismatches": 0,
+      "gate1_sha256_prefix": "4313888aa1a391a1",
+      "med_step_s": 98.809,
+      "med_step_s_all": 98.889,
+      "peak_hbm_gib": 137.79,
+      "peak_resv_gib": 168.01,
+      "diff_max": 0.0,
+      "reward_start": 0.7051,
+      "reward_end": 0.8633
+    },
+    "qwen35": {
+      "commit": "d4f9b7a1",
+      "workload": "8gpu|arm=invariant_veomni_fp8|recipe=qwen35_dapo_fp8",
+      "steps": 20,
+      "gate1_tokens": 13631580,
+      "gate1_mismatches": 0,
+      "gate1_sha256_prefix": "d2d36ccb75c2fb64",
+      "med_step_s": 334.597,
+      "med_step_s_all": 335.925,
+      "peak_hbm_gib": 113.15,
+      "peak_resv_gib": 143.96,
+      "diff_max": 0.0,
+      "reward_start": 0.5182,
+      "reward_end": 0.893
+    },
+    "qwen4_35b": {
+      "commit": "d4f9b7a1",
+      "workload": "8gpu|arm=invariant_veomni_fp8|recipe=qwen4_35b_dapo_fp8",
+      "steps": 20,
+      "gate1_tokens": 5570040,
+      "gate1_mismatches": 0,
+      "gate1_sha256_prefix": "714eb6d53554ddd8",
+      "med_step_s": 285.197,
+      "med_step_s_all": 285.228,
+      "peak_hbm_gib": 133.17,
+      "peak_resv_gib": 167.86,
+      "diff_max": 0.0,
+      "reward_start": 0.6865,
+      "reward_end": 0.8855
+    },
+    "qwen38": {
+      "commit": "bc11dc9b",
+      "workload": "8gpu|arm=invariant_veomni_fp8|recipe=qwen38_dapo_8gpu",
+      "steps": 20,
+      "gate1_tokens": 1678576,
+      "gate1_mismatches": 0,
+      "gate1_sha256_prefix": "295ceabb92859b26",
+      "med_step_s": 172.218,
+      "med_step_s_all": 172.74,
+      "peak_hbm_gib": 147.42,
+      "peak_resv_gib": 164.47,
+      "diff_max": 0.0,
+      "reward_start": 0.3496,
+      "reward_end": 0.8793
+    },
+    "deepseek_v41": {
+      "commit": "04cf48fd",
+      "workload": "32gpu|arm=invariant_veomni_fp8|recipe=deepseek_v41_dapo_fp8_32gpu",
+      "steps": 10,
+      "gate1_tokens": 1245164,
+      "gate1_mismatches": 0,
+      "gate1_sha256_prefix": "77504e32587fb10c",
+      "med_step_s": 195.488,
+      "med_step_s_all": 200.646,
+      "peak_hbm_gib": 100.25,
+      "peak_resv_gib": 118.38,
+      "diff_max": 0.0,
+      "reward_start": 0.775,
+      "reward_end": 0.9227
+    },
+    "inkling2": {
+      "commit": "04cf48fd",
+      "workload": "32gpu|arm=invariant_veomni_fp8|recipe=inkling2_small_dapo_fp8_32gpu",
+      "steps": 10,
+      "gate1_tokens": 4890848,
+      "gate1_mismatches": 0,
+      "gate1_sha256_prefix": "24c54957c6b997e6",
+      "med_step_s": 361.16,
+      "med_step_s_all": 368.102,
+      "peak_hbm_gib": 80.23,
+      "peak_resv_gib": 96.85,
+      "diff_max": 0.0,
+      "reward_start": 0.6701,
+      "reward_end": 0.8754
+    },
+    "glm5": {
+      "commit": "04cf48fd",
+      "workload": "8gpu|arm=invariant_veomni_fp8|recipe=glm5_dapo_fp8_32gpu|tier=tierb_7l",
+      "steps": 10,
+      "gate1_tokens": 1035450,
+      "gate1_mismatches": 0,
+      "gate1_sha256_prefix": "7e04c2e1402a03e2",
+      "med_step_s": 83.742,
+      "med_step_s_all": 83.825,
+      "peak_hbm_gib": 70.01,
+      "peak_resv_gib": 114.36,
+      "diff_max": 0.0,
+      "reward_start": 0.0,
+      "reward_end": 0.0
+    }
+  }
+}

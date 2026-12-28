@@ -3,9 +3,10 @@
 Pure Hugging Face Transformers model operator patches live under
 `src/invariant_kernel/integrations/transformers/`, VeRL/FSDP training and
 orchestration patches live under `src/invariant_kernel/integrations/verl/`,
-and VeOmni FSDP2 adapters live under `src/invariant_kernel/integrations/veomni/`;
-there is no separate training framework. All five supported models (Gemma 4,
-Qwen3.5, Qwen3.8, Qwen4-35B-A3B, and GLM-5.3) follow this shared upstream-patch architecture, while model-forward
+and VeOmni FSDP2 adapters live under `src/invariant_kernel/integrations/veomni/`
+(per Decision 0015);
+there is no separate training framework. All six supported models (Gemma 4,
+Qwen3.5, Qwen3.8, Qwen4-35B-A3B, GLM-5.3, and Inkling-2-Small) follow this shared upstream-patch architecture, while model-forward
 results remain distinct from complete training-lifecycle qualification.
 
 Measured training and RL results live in
@@ -26,13 +27,10 @@ contracts; the tools and GPU test tiers reproduce bounded operator and FSDP chec
   exporter. Its short-lived export hook is removed before lazy iteration.
   Other tensors keep upstream BF16 export; unsupported LoRA/QAT and incorrect
   inventory fail closed. There are no extra gradient collectives or shadow weights.
-- Pure-VeOmni RL (`configs/rl/arms/invariant_veomni.yaml`) runs sequence packing
-  (`use_remove_padding: true`) by default across Qwen3.5, Qwen3.8, Qwen4-35B-A3B,
-  and GLM-5.3 (`203/203` `0-ULP` RL steps verified in the `v0.1.0a0-rc` closeout),
-  while `invariant_hf` (`configs/rl/arms/invariant_hf.yaml`, used by Gemma 4
-  HF/FSDP2 RL) remains dense/right-padded (`use_remove_padding: false`). At the
-  operator and `fully_shard` FSDP2/SFT boundary, SM100 sequence packing
-  (`use_remove_padding`) is implemented and verified across all five models:
+- Dense/right-padded batches are the default input contract. At the operator and
+  `fully_shard` FSDP2 boundary, sequence packing (`use_remove_padding`) is
+  implemented and tested for Qwen3.5, Qwen3.8, and Gemma 4 SM100 text training
+  per decision 0010:
   - Qwen3.5: `integrations/transformers/_packed_row_metadata.py`,
     `integrations/transformers/qwen3_5/row_metadata.py`,
     `integrations/verl/qwen3_5/patches/{fsdp,output_policy}.py`,
@@ -49,15 +47,11 @@ contracts; the tools and GPU test tiers reproduce bounded operator and FSDP chec
     `integrations/transformers/gemma4/{invariant_attention,row_metadata,attention}.py` and
     `integrations/verl/gemma4/patches/{fsdp,output}.py` (`tests/trainer/test_gemma4_sequence_packing.py`),
     routing Global FA4 `D=512` and SWA `D=256` varlen `cu_seqlens` without `O(T^2)`
-    dense masks;
+    dense masks per decision 0014;
     legacy `triton` attention packing remains rejected
     (`validate_gemma4_triton_sequence_packing_compatibility`).
-  End-to-end pure-VeOmni RL (`use_remove_padding: true`) is verified across Qwen3.5,
-  Qwen3.8, Qwen4-35B-A3B, and GLM-5.3 (`203/203` `0-ULP` steps and `10/10` Step-0
-  Gate-1 SHA-256 receipts in the `v0.1.0a0-rc` closeout); Gemma 4 HF/FSDP2 RL
-  (`invariant_hf`) stays dense/right-padded (`use_remove_padding: false`), while
-  Gemma 4 varlen SFT uses `use_remove_padding: true` and legacy Triton packing
-  fails closed.
+  End-to-end VeRL RL `use_remove_padding` certification awaits its Stage 4 Gate 1
+  artifact on disk.
 - Q35 zero-centered RMSNorm backward (`_ZeroCenteredNorm.backward` in
   `integrations/transformers/qwen3_5/modeling.py`) dispatches on SM100 to the shared
   `kernels/common/rms_norm.py:sm100_rms_norm_backward` (`zero_centered=True`).
@@ -129,7 +123,7 @@ LSE per invocation; MoE saves the actual routing and follows the native BF16
 gradient branch order. GDN reconstructs the native prefix/KKT state needed by
 its VJP without an extra complete chunk forward (defaulting on SM100 to
 `kernels/gdn/sm100_backward.py` backed by native CuTe SM100 kernels in
-`kernels/gdn/cute_bwd/`,
+`kernels/gdn/cute_bwd/` per Decision 0015,
 with Triton/FLA fallback off-SM100). Short depthwise conv (`W=4`) defaults on
 SM100 to fused CuTe DSL `sm100_causal_conv1d_bwd`
 (`src/invariant_kernel/kernels/gdn/causal_conv1d_sm100.py`), retaining the
@@ -252,9 +246,11 @@ BF16/FP32:
   unpacking packed `INT32` UE8M0 scales back to finite FP32 on `cuda -> cpu` moves.
 - **Verification & archives:** Pinned by `tests/kernels/test_fp8_w8a8_sm100.py`,
   `tests/trainer/test_qwen35_fp8_integration.py`, and `tests/vllm/test_qwen35_fp8_vllm.py`;
-  B200 Stage 1–4 benchmarks and 100-step Geo3K / DAPO-Math-17k / MMR1-RL summaries live in
-  [`experiments/2026-12-08_five_model_release_closeout/report.md`](../../experiments/2026-12-08_five_model_release_closeout/report.md)
-  and [`docs/benchmarks/qwen35/rl.md`](../benchmarks/qwen35/rl.md).
+  B200 Stage 1–3 benchmarks and 100-step Geo3K / DAPO-Math-17k RL runs are archived under
+  `experiments/2026-11-30_qwen35_fp8_w8a8_e2e/README.md`,
+  `experiments/2026-12-01_qwen35_35b_geo3k_fp8_100step/report.md`,
+  `experiments/2026-12-02_qwen35_35b_dapo32k_fp8_100step/report.md`,
+  and `experiments/2026-12-02_qwen35_35b_mmr1_rl_fp8_100step/report.md`.
 
 ## Qwen3.8 opt-in FP8 W8A8 training and rollout integration
 
@@ -289,7 +285,9 @@ The scoring branch enters the real head hook; output blocks use non-reentrant
 checkpointing with explicit hidden and weight inputs. Gemma's tied head is
 owned by root FSDP. Decoder mixed precision remains unchanged; native root
 `MixedPrecisionPolicy(output_dtype=None)` preserves FP32 selected scores.
-Ordinary HF/SFT and distillation calls keep dense output. Chunked scoring at `DEFAULT_OUTPUT_CHUNK_SIZE = 1024` is enabled unconditionally
+Ordinary HF/SFT and distillation calls keep dense output. Per
+Decision 0011,
+chunked scoring at `DEFAULT_OUTPUT_CHUNK_SIZE = 1024` is enabled unconditionally
 (the legacy `BATCH_INVARIANT_GEMMA4_CHUNKED_OUTPUT` and
 `BATCH_INVARIANT_GEMMA4_OUTPUT_CHUNK_SIZE` env switches are retired; explicit
 Python arguments remain for controlled tests). Other block sizes need their own
@@ -313,7 +311,7 @@ its existing invariant reduction. Backward is not required to be bytewise equal
 across batches: acceptance checks the mathematical gradient error and the
 actual FSDP lifecycle.
 
-Gemma 4 text global and sliding-window layers execute pure causal attention (while `Gemma4ModelWithDummyMediaZeroDependency.forward` and `Gemma4ForConditionalGenerationWithSparseSFTLoss.forward` continue accepting and ignoring `mm_token_type_ids=None`, and the 27-layer ViT vision tower retains bidirectional patch self-attention). For global layers (`D=512, Hq=16, Hkv=2, causal, slide_size=0`), `FlashAttnGQAFunction` in `src/invariant_kernel/kernels/gemma4/attention/training_attention.py` dispatches `kernels/gemma4/attention/bwd_sm100.py:gemma4_d512_backward_sm100` (SM100 2-CTA `tcgen05` GQA backward) across all arbitrary sequence lengths on SM100 — zero-padding `(q, k, v, o, do, lse)` along `N` to `max(256, ceil_128(N))` and slicing `[:N]` when `N < 256` or `N % 128 != 0` — and retains the Triton backward only for non-SM100 or non-standard configurations. For sliding-window layers, default causal training keeps the Triton backward when `cute_swa_backward` is not installed, while `src/invariant_kernel/integrations/transformers/gemma4/cute_swa_backward.py` dispatches `kernels/gemma4/swa/backward_cute.py` (`_Gemma4LocalBackward256`) across all causal SWA sequences with `N >= 16` (falling back below 16 tokens). In earlier internal measurements native Flex was slower on the former multimodal mask, and the pinned FA4 backward interface does not expose `is_local` directly without the `_Gemma4LocalBackward256` wrapper.
+Per Decision 0014, Gemma 4 text global and sliding-window layers execute pure causal attention (while `Gemma4ModelWithDummyMediaZeroDependency.forward` and `Gemma4ForConditionalGenerationWithSparseSFTLoss.forward` continue accepting and ignoring `mm_token_type_ids=None`, and the 27-layer ViT vision tower retains bidirectional patch self-attention). For global layers (`D=512, Hq=16, Hkv=2, causal, slide_size=0`), `FlashAttnGQAFunction` in `src/invariant_kernel/kernels/gemma4/attention/training_attention.py` dispatches `kernels/gemma4/attention/bwd_sm100.py:gemma4_d512_backward_sm100` (SM100 2-CTA `tcgen05` GQA backward) across all arbitrary sequence lengths on SM100 — zero-padding `(q, k, v, o, do, lse)` along `N` to `max(256, ceil_128(N))` and slicing `[:N]` when `N < 256` or `N % 128 != 0` — and retains the Triton backward only for non-SM100 or non-standard configurations. For sliding-window layers, default causal training keeps the Triton backward when `cute_swa_backward` is not installed, while `src/invariant_kernel/integrations/transformers/gemma4/cute_swa_backward.py` dispatches `kernels/gemma4/swa/backward_cute.py` (`_Gemma4LocalBackward256`) across all causal SWA sequences with `N >= 16` (falling back below 16 tokens). In earlier pre-0014 internal measurements native Flex was slower on the former multimodal mask, and the pinned FA4 backward interface does not expose `is_local` directly without the `_Gemma4LocalBackward256` wrapper.
 
 
 ## Q38 RL training state and execution organization
@@ -343,9 +341,10 @@ requirement. At unit temperature it is computed in the fused head's exp-sum
 pass; a request with a greedy `0` row, or with `fused_aux_metrics=False`, keeps
 the chunked route, whose metrics use the clamped temperature.
 
-## Gemma SM100 training operators (enabled by default)
+## Gemma SM100 training operators (enabled by default under Decision 0011)
 
-The legacy `BATCH_INVARIANT_GEMMA4_TRAINING_OPTIMIZATIONS` environment switch is
+Per Decision 0011,
+the legacy `BATCH_INVARIANT_GEMMA4_TRAINING_OPTIMIZATIONS` environment switch is
 retired and `_gemma4_training_optimizations_enabled()` defaults to `True` in the
 VeRL patch (`prepare_gemma4_model_for_training` still accepts an explicit Python
 `enable_training_optimizations` argument for controlled comparisons before FSDP
@@ -365,24 +364,27 @@ without changing the existing VeRL adapter's scoring-row selection. That
 adapter scores all valid rows; response-only operator timings cover a
 different, explicitly declared workload.
 
-The B001 head shared-normalization forward branch requires both entropy and
+The B001 head delta is recorded separately in
+`provenance/gemma4_head_b001.toml`.
+Its shared-normalization forward branch requires both entropy and
 sum-pi-squared; a selected-logprob plus entropy request follows the existing
 two-output forward. The bounded VJP uses the dedicated normalization provider
 under its stated BF16 autocast conditions. Benchmark the actual requested
 outputs, and test selected scores and auxiliary batch/chunk invariance
 separately. The historical A020 lineage remains unchanged.
 
-Subsequent installer checks reject post-FSDP installation and a replaced
-forward behind an existing installation flag. This source-only change does not
-rename the measured B001 wheel or inherit a new model/FSDP admission from its
-benchmarks.
+The subsequent installer checks
+reject post-FSDP installation and a replaced forward behind an existing
+installation flag. This source-only change does not rename the measured B001
+wheel or inherit a new model/FSDP admission from its benchmarks.
 
-The shared installation preflight applies the same root/descendant FSDP checks
-to the independent optimization installers and aggregate preparation, including
-repeated installation. MLP rematerialization also rejects a missing saved
-forward or a replaced installed forward. These are installation-only source
-changes; computation functions and device sources retain their preceding
-candidate identity, while the package payload requires its own qualification.
+The later shared installation preflight
+applies the same root/descendant FSDP checks to the independent optimization
+installers and aggregate preparation, including repeated installation. MLP
+rematerialization also rejects a missing saved forward or a replaced installed
+forward. These are installation-only source changes; computation functions and
+device sources retain their preceding candidate identity, while the package
+payload requires its own qualification.
 
 Preserved auxiliary semantics are not a blanket invariance guarantee: entropy
 and sum-pi-squared can differ bitwise when the scoring rows are split differently.
@@ -396,27 +398,30 @@ Causal SWA installation is process-wide, so qualification compares separate
 current and optimized processes. Unsupported wrappers and preparation after
 FSDP fail closed. Actual kernel routing, forward byte equality, backward
 fidelity, memory, timing and the real sharded checkpoint lifecycle require
-separate evidence. The [kernel benchmark campaign runbook](../runbooks/kernel-benchmark-campaign.md)
-and [testing guide](../testing.md) define those checks and length matrices. Local bounded results do
+separate evidence. The Gemma 4 operator qualification
+defines those checks and the eight-length matrices. Local bounded results do
 not grant full-model, rollout or RL admission.
 
 ## Gemma fused RMSNorm backward
 
-*(Note: the earlier experimental `gemma4/recomputed_mlp.py` whole-MLP rematerialization candidate and its synthetic probes were retired before the public release in favor of `gemma4/fused_mlp_activation.py`.)*
+*(Note: the earlier experimental `gemma4/recomputed_mlp.py` whole-MLP rematerialization candidate and its synthetic probes were retired in pre-release history in favor of `gemma4/fused_mlp_activation.py`; provenance remains in `provenance/gemma4_mlp_remat.toml`.)*
 
 `gemma4/rms_norm_backward.py:install_gemma4_rms_norm_backward(model)` selects
 the shared SM100 backward (`kernels/common/rms_norm.py`) after installing the invariant
 norms and before FSDP wrapping (enabled by default through the VeRL Gemma 4
-training patch). The
+training patch per Decision 0011). The
 forward, split Parameters, module hooks and checkpoint keys are unchanged;
 CPU calls retain the original mathematical backward.
 
 The device entry `gemma4_rms_norm_backward` in `kernels/gemma4/rms_norm.py` delegates to
 `kernels/common/rms_norm.py` (the former `kernels/gemma4_rms_backward/` shim directory was
-folded into `kernels/gemma4/rms_norm.py` before the public release),
+folded into `kernels/gemma4/rms_norm.py` at pre-refactor pre-release history per
+Decision 0013),
 recomputing row statistics without materializing full FP32 intermediates, accumulating grouped
 scale-gradient partials, and casting dW through BF16 before returning FP32 master
 gradients. Supported widths are 256, 512 and 2816, with optional BF16/FP32 scales.
+Extraction lineage records
+the exact source blobs and adaptation deltas.
 
 `tests/trainer/test_gemma4_rms_backward.py` checks installation, state identity, hooks
 and CPU checkpoint fallback, and `tools/kernel_benchmark/` measures RMSNorm backward
@@ -426,7 +431,8 @@ across `256/512/2816` widths.
 
 Qwen4-35B-A3B (`qwen4_moe`, `40L`, `E=256, K=8`, `38.15 GiB` frozen PLE at `ple_layer_ids=[2]`,
 27L ViT) reuses the parameterized Qwen3.8 / GDN stack via the zero-upgrade bridge
-([Qwen3.8 & Qwen4-35B contract](qwen38.md#qwen4-35b-a3b-in-place-parameterization--zero-upgrade-bridge)):
+(Decision 0019,
+[Qwen3.8 & Qwen4-35B contract](qwen38.md#qwen4-35b-a3b-in-place-parameterization--zero-upgrade-bridge)):
 
 - **Entrypoints & bridge:** `src/invariant_kernel/integrations/veomni/verl_qwen4_35b.py` and
   `src/invariant_kernel/integrations/veomni/verl_qwen4_35b_fp8.py` register the BF16 and
@@ -449,3 +455,16 @@ GLM-5.3 (`744B`, `GlmMoeDsaForCausalLM`, [GLM-5.3 contract](glm5.md)) integrates
   Provides GPU-NUMA pinning, THP initialization, deferred `0-ULP` gradient clipping, forward-order
   cross-step CPU `AdamW`, and fast EP stream loading (`src/invariant_kernel/integrations/veomni/fast_stream_load.py`)
   with post-load safetensors Linux page-cache eviction to protect host RAM on `3.8 TiB` nodes.
+
+## Inkling-2-Small VeOmni/VeRL integration
+
+Inkling-2-Small (`594B` MXFP8, `Inkling2ForConditionalGeneration` / `Inkling2ForCausalLM`,
+[Inkling-2-Small contract](inkling2.md)) integrates on the unified `vLLM 0.35.0 / VeRL 0.10.0 /
+Transformers 5.27.1 / VeOmni 0.1.15` stack via
+`src/invariant_kernel/integrations/transformers/inkling2/modeling.py`,
+`src/invariant_kernel/integrations/veomni/inkling2.py`, and
+`src/invariant_kernel/integrations/veomni/verl_inkling2_fp8.py` (alongside
+`verl_inkling2.py`), using `FSDP=32 × EP=8`, `enable_fsdp_offload=true`, frozen 23L Perception
+Encoder ViT (`export_trainable_only=True` with persistent router bias export), Wave-2 SM100 CuTe
+OTF attention/ShortConv/AttnRes/SiTU FP8 MoE backward, and aligned `V=200,064` FP32 softcap-30
+chunked logprob scoring (`src/invariant_kernel/integrations/transformers/inkling2/chunked_output.py`).

@@ -7,7 +7,7 @@ When onboarding a new model architecture or custom `0-ULP` operator that has **n
 
 This runbook establishes **hardware-grounded NVIDIA B200 (SM100) Roofline ceilings, canonical Bytes/FLOPs accounting formulas, and an actionable "When to Stop Optimizing" decision matrix & diagnostic checklist** for zero-baseline and custom-op engineering.
 
-**Evidence scope & provenance.** Reference ceilings and empirical anchors come from B200 benchmark artifacts (`Torch 2.13.0+cu130`, `CUDA 13.0`) under the Gate 3 cache policy (cold L2 via `265 MB` FP32 eviction sweep for prefill/training; hot L2 with `>= 4x L2` rotated KV/weight copies for decode). Live per-model kernel measurements live in [`docs/benchmarks/README.md`](../benchmarks/README.md) and [`docs/benchmarks/{gemma4,qwen35,qwen38,qwen4_35b,glm5}/kernel.md`](../benchmarks/README.md); campaign protocol lives in [`kernel-benchmark-campaign.md`](kernel-benchmark-campaign.md) and kernel design records live in [`docs/optimizations/`](../optimizations/README.md).
+**Evidence scope & provenance.** Reference ceilings and empirical anchors come from B200 benchmark artifacts (`Torch 2.13/2.14+cu130`, `CUDA 13.0/13.1`) under Decision 0006 (cold L2 via `265 MB` FP32 eviction sweep for prefill/training; hot L2 with `>= 4x L2` rotated KV/weight copies for decode). Live per-model kernel measurements live in [`docs/benchmarks/README.md`](../benchmarks/README.md) and [`docs/benchmarks/{gemma4,qwen35,qwen38,qwen4_35b,glm5,inkling2}/kernel.md`](../benchmarks/README.md); campaign protocol lives in [`kernel-benchmark-campaign.md`](kernel-benchmark-campaign.md) and kernel design records live in [`docs/optimizations/`](../optimizations/README.md).
 
 ---
 
@@ -22,16 +22,16 @@ All bandwidth and compute figures in this guide use **decimal SI units** (`1 GB 
 | **HBM3e Memory Bandwidth** | **8.0 TB/s** (`8,000 GB/s`) | **6.8–7.3 TB/s** (STREAM/copy/vectorized) | **85–91%** | Q38 `gr_gate_pdl` `7.12 TB/s` (`89.0%`), Q35 `moe_add_norm` `7.02 TB/s` (`87.8%`), G4 RoPE `7.00 TB/s` (`87.5%`), Q35 Attn Decode `7.18 TB/s` (`89.8%`), Q38 MoE Decode `6.97 TB/s` (`87.1%`) / TRTLLM `7.16 TB/s` (`89.5%`) |
 | **BF16 Dense Tensor Core** (`tcgen05` UMMA) | **2,250 TFLOP/s** (`2.25 PFLOP/s`) | **1,500–1,900 TFLOP/s** (large square GEMM)<br>**1,200–1,550 TFLOP/s** (D=256 Full Attn)<br>**1,000–1,300 TFLOP/s** (MoE / LM-Head) | **67–84%** (GEMM)<br>**53–69%** (Attn)<br>**44–58%** (MoE/Head) | Q35 `n2048k4096` `1,703 TFLOP/s` (`75.7%`, cold-L2), G4 `n8192k2816` `1,694 TFLOP/s` (`75.3%`), Q35 Full Attn `32K` `1,385 TFLOP/s` (`61.5%`), G4 MoE `32K` `1,225 TFLOP/s` (`54.4%`) |
 | **FP8 W8A8 Dense Tensor Core** (`tcgen05` UMMA, `1x128` UE8M0) | **4,500 TFLOP/s** (`4.50 PFLOP/s`) | **2,700–3,500 TFLOP/s** (large GEMM)<br>**1,800–2,500 TFLOP/s** (large MoE) | **60–78%** (GEMM)<br>**40–56%** (MoE) | DeepGEMM / `_LeanSm100Fp8Gemm` large-M; GLM-5.3 / Q38 `small_m_cute` decode hits `95.8%` HBM3e SOL (`1 B/param`) |
-| **FP32 SIMT Compute** (148 SMs, 128 FMA/cyc @ ~1.83 GHz) | **69.3 TFLOP/s** | **55–60 TFLOP/s** (packed `FFMA2`) | **79–87%** | Q35 GDN CPR `f` pass v2 `57.1 TFLOP/s` (`82.3%`) |
+| **FP32 SIMT Compute** (148 SMs, 128 FMA/cyc @ ~1.83 GHz) | **69.3 TFLOP/s** | **55–60 TFLOP/s** (packed `FFMA2`) | **79–87%** | Q35 GDN CPR `f` pass v2 `57.1 TFLOP/s` (`82.3%`, Decision 0012) |
 | **BF16 TC Ridge Point** (`Peak_TC / Peak_HBM`) | **281.25 FLOP/Byte** (`~281`) | **~220–265 FLOP/Byte** (practical) | — | Ops with `AI < 281` are **HBM3e bandwidth-bound**; `AI > 281` transition to **BF16 TC compute-bound** |
 | **FP8 W8A8 TC Ridge Point** (`Peak_FP8 / Peak_HBM`) | **562.5 FLOP/Byte** (`~563`) | **~420–500 FLOP/Byte** (practical) | — | FP8 halves weight bytes (`1 B/param`), doubling HBM decode throughput while shifting compute-bound transition to `AI >= 563` |
 | **FP32 SIMT Ridge Point** (`Peak_FP32 / Peak_HBM`) | **8.66 FLOP/Byte** | **~8.0–8.5 FLOP/Byte** | — | Any FP32 SIMT recurrence with `AI > 9` (e.g., GDN CPR `f` @ `AI ≈ 143`) is **FP32 issue-bound**, `32.5x` below BF16 TC |
-| **L2 Cache Capacity** | **126 MB** | Cold-L2 flush: `265 MB` FP32 sweep | — | Hot-L2 decode rotates `>= 4x L2` (`512 MiB`) weight/KV copies |
+| **L2 Cache Capacity** | **126 MB** | Cold-L2 flush: `265 MB` FP32 sweep | — | Hot-L2 decode rotates `>= 4x L2` (`512 MiB`) weight/KV copies (Decision 0006) |
 | **NVLink 5.0 P2P Bandwidth** (18 links/GPU) | **900 GB/s** uni / **1,800 GB/s** bi | **350–650 GB/s** uni (fused P2P + sync + HBM) | **39–72%** (uni) | `tp_tree` `TP=4` `32K` `390.4 GB/s` uni (`43.4%`, incl. 32 chunk barriers + local HBM + FP32 tree) vs NCCL `200 GB/s` (`22.2%`) |
 | **CUDA Graph Kernel Latency Floor** | — | **1.4–3.5 us** (single simple kernel)<br>**7–25 us** (split-KV Attn / multi-stage MoE)<br>**16–45 us** (`SymmetricMemory` NVLink5 P2P) | — | RMSNorm `1.68 us`, `gr_gate_pdl` `1.04 us`, `scalar_gate+mul` `2.59 us`, GDN decode `2.76–3.12 us`, MoE `M=1` `15–26 us`, `tp_tree` P2P `16–25 us`, `ep_all2all` P2P `34–41 us` |
 
 > [!NOTE]
-> **Thermal / 1000W TDP burst droop.** Sustained multi-hundred-millisecond Tensor Core kernels (e.g., `262K` Full Attention running `475–1,631 ms` continuously) experience `~8–15%` TDP clock droop relative to `16K–32K` bursts (`Q35 Full Attn`: `1,385 TFLOP/s` at `32K` vs `1,186 TFLOP/s` at `262K`; `G4 Global Attn D=512`: `962 TFLOP/s` at `16K` vs `690 TFLOP/s` at `262K`). This is why `known_2x_band` is `[0.475, 0.525]` rather than `[0.495, 0.505]`.
+> **Thermal / 1000W TDP burst droop.** Sustained multi-hundred-millisecond Tensor Core kernels (e.g., `262K` Full Attention running `475–1,631 ms` continuously) experience `~8–15%` TDP clock droop relative to `16K–32K` bursts (`Q35 Full Attn`: `1,385 TFLOP/s` at `32K` vs `1,186 TFLOP/s` at `262K`; `G4 Global Attn D=512`: `962 TFLOP/s` at `16K` vs `690 TFLOP/s` at `262K`). This is why `known_2x_band` is `[0.475, 0.525]` rather than `[0.495, 0.505]` (Decision 0009).
 
 ### 1.2 Small-M Latency Floor & Exact Transition Knees (`Bytes_knee`, `FLOP_knee`)
 
@@ -138,8 +138,9 @@ Point-in-time per-kernel B200 latency, memory, and Roofline measurements are mai
 - **Gemma 4 26B-A4B-it:** [`docs/benchmarks/gemma4/kernel.md`](../benchmarks/gemma4/kernel.md)
 - **Qwen3.5-35B-A3B:** [`docs/benchmarks/qwen35/kernel.md`](../benchmarks/qwen35/kernel.md)
 - **Qwen3.8-Flash-Next:** [`docs/benchmarks/qwen38/kernel.md`](../benchmarks/qwen38/kernel.md)
-- **Qwen4-35B-A3B (`TP=1`):** [`docs/benchmarks/qwen4_35b/kernel.md`](../benchmarks/qwen4_35b/kernel.md)
+- **Qwen4-35B-A3B:** [`docs/benchmarks/qwen4_35b/kernel.md`](../benchmarks/qwen4_35b/kernel.md)
 - **GLM-5.3 (`744B`):** [`docs/benchmarks/glm5/kernel.md`](../benchmarks/glm5/kernel.md)
+- **Inkling-2-Small (`594B`):** [`docs/benchmarks/inkling2/kernel.md`](../benchmarks/inkling2/kernel.md)
 - **Campaign protocol & optimization records:** [`kernel-benchmark-campaign.md`](kernel-benchmark-campaign.md) and [`docs/optimizations/README.md`](../optimizations/README.md)
 
 ---
@@ -164,7 +165,7 @@ Use this table whenever qualifying a **new model architecture, custom operator, 
 | **Fine-Grained Sparse Attention (`top-2048`, 4-tok blocks)** | BF16 TC `% Peak` | **`>= 10–14%`** (`225–315 TFLOP/s`) | `8–10%` | **`< 7%`** (F) / **`< 3%`** (B) | Indirect 4-tok gather + small GQA (`6–12`) limits reuse; verify against sparse KV gather BW |
 | **Attention / SWA / QSA — Decode** (`KV >= 100 MB` active) | HBM3e `% Peak` | **`>= 75–88%`** dense/SWA (`6.0–7.0 TB/s`)<br>**`>= 58–68%`** sparse QSA (`4.6–5.4 TB/s`) | `65–75%` dense/SWA<br>`48–58%` sparse QSA | **`< 60%`** dense/SWA<br>**`< 45%`** sparse QSA | For small KV (`< 60 MB`), judge by **`<= 8–15 us`** latency floor |
 | **GDN / Linear-Recurrence — Decode** (`State >= 100 MB`) | HBM3e `% Peak` | **`>= 70–80%`** (`5.6–6.4 TB/s`) | `60–70%` | **`< 55%`** or `> 4 us` @ `B=1` | Register-only, zero-SMEM, zero-barrier schedule required |
-| **GDN / Linear-Recurrence — CPR `0-ULP` Prefill `f`** | FP32 SIMT `% Peak` | **`>= 75–85%`** of `69.3 TF/s` (`52–59 TF/s`) | `65–75%` | **`< 60%`** (`< 42 TF/s`) | Never compare CPR FP32 SIMT directly against non-invariant TC chunked GEMM |
+| **GDN / Linear-Recurrence — CPR `0-ULP` Prefill `f`** | FP32 SIMT `% Peak` | **`>= 75–85%`** of `69.3 TF/s` (`52–59 TF/s`) | `65–75%` | **`< 60%`** (`< 42 TF/s`) | Never compare CPR FP32 SIMT directly against non-invariant TC chunked GEMM (Decision 0012) |
 | **Routed MoE — Prefill / Train** (`M >= 32K`, `AI >= 400`) | BF16 TC `% Peak` | **`>= 45–56%`** (`1,010–1,260 TFLOP/s`) | `38–45%` (`E >= 512` or `F+B`) | **`< 35%`** (`< 790 TFLOP/s`) | Includes sort + gather + SwiGLU/GEGLU + ordered combine + `W` wire cast (`F_train`) |
 | **Routed MoE — Inference Decode** (`M = 32..256`, `W_act >= 500 MB`) | HBM3e `% Peak` (active `W`) | **`>= 75–87%`** (`6.0–7.0 TB/s`, CuTe `swap_ab`) | `62–75%` (`5.0–6.0 TB/s`) | **`< 60%`** (`< 4.8 TB/s`) or `> 28 us` @ `M=1` | Use exact `E_act(M)` for Uniform vs Zipf! At `M=1` (`50–100 MB`), stop at `15–25 us` (`40–60%`) |
 | **FP8 W8A8 Linear / Routed MoE** (`1x128` UE8M0) | Decode: HBM3e `% Peak`<br>Large-M (`AI >= 563`): FP8 TC `% Peak` (`4,500 TF/s`) | Decode: **`>= 75–90%`** HBM3e (`small_m_cute`)<br>Large GEMM: **`>= 60–75%`** (`2,700–3,375 TF/s`)<br>Large MoE: **`>= 40–52%`** (`1,800–2,340 TF/s`) | Decode: `62–75%`<br>Large GEMM: `50–60%`<br>Large MoE: `32–40%` | Decode: **`< 60%`** HBM3e<br>Large GEMM: **`< 48%`** FP8 TC<br>Large MoE: **`< 30%`** FP8 TC | Includes online `1x128` UE8M0 activation quant + SwiGLU quant + canonical slot combine; never compare FP8 against BF16 ridge `281` |
@@ -178,9 +179,9 @@ Bitwise-identical `P == D == F` invariance imposes specific, quantifiable hardwa
 | `0-ULP` Invariance Mechanism | Legitimate Hardware Tax Budget | Where It Applies | What Is a Real Schedule Bug Instead |
 | --- | --- | --- | --- |
 | **Single-chain K accumulation** (no non-deterministic split-K atomics; canonical `4/8`-leaf binary tree) | **`0–3%`** at large `M`; **`3–10%`** at `M = 128..1024` | Dense Linear (`sm100_core`), `qwen38/o_projection_cute`, `tp_tree` | `> 15%` gap at large `M` (wrong tile/cluster/wave schedule or Triton fallback) |
-| **Fixed attention regions (`R=512` global, `R=128/KV=32` SWA) + exact hardware `ex2.approx.ftz` (no FMA `ex2_emu`)** | **`2–8%`** on `D=256` Full Attn (`64K–131K`); **`9–20%`** on `W=1024` SWA rollout prefill (4× TMEM rescale ops) | `qwen35/fa4`, `gemma4/attention/fa4`, `gemma4/swa/fa4` | `> 15%` gap on `D=256` prefill, or ANY `+1` / prime-split cliff (`nc -> 1` collapse) |
+| **Fixed attention regions (`R=512` global, `R=128/KV=32` SWA) + exact hardware `ex2.approx.ftz` (no FMA `ex2_emu`)** | **`2–8%`** on `D=256` Full Attn (`64K–131K`); **`9–20%`** on `W=1024` SWA rollout prefill (4× TMEM rescale ops, Decision 0009) | `qwen35/fa4`, `gemma4/attention/fa4`, `gemma4/swa/fa4` | `> 15%` gap on `D=256` prefill, or ANY `+1` / prime-split cliff (`nc -> 1` collapse) |
 | **Canonical slot-ordered MoE combine + unshuffled canonical `[E, 2I, H]` weights** (vs TRTLLM `BlockMajorK` shuffle + non-deterministic atomic combine) | **`0–5%`** on decode `M=32..256` (`80–87%` vs TRTLLM `83–89%`); **`0%`** at `M >= 16K` (beats TRTLLM!) | `common/moe/sm100_swiglu.py`, `sm100_cute_small_m.py` | `< 65%` HBM3e on decode `M >= 32` (indicates unfused Triton small-M or missing `swap_ab` / `evict_w`) |
-| **CPR token-by-token FP32 SIMT visible recurrence `f`** (`C=64` boundary resync for `P == D == F`) | **`32.5x`** FP32 SIMT vs BF16 TC peak (`~3.8–4.5x` total prefill vs TileLang `FlashQLA`) | `gdn/cute_prefill.py` (`F_inf` / `F_train`) | `< 70%` of `69.3 TFLOP/s` FP32 SIMT peak (SMEM bank conflicts, scalar FMA instead of `FFMA2`), or eager multi-launch `layer_resync` (`< 10%` HBM3e!) |
+| **CPR token-by-token FP32 SIMT visible recurrence `f`** (`C=64` boundary resync for `P == D == F`) | **`32.5x`** FP32 SIMT vs BF16 TC peak (`~3.8–4.5x` total prefill vs TileLang `FlashQLA`, Decision 0012) | `gdn/cute_prefill.py` (`F_inf` / `F_train`) | `< 70%` of `69.3 TFLOP/s` FP32 SIMT peak (SMEM bank conflicts, scalar FMA instead of `FFMA2`), or eager multi-launch `layer_resync` (`< 10%` HBM3e!) |
 | **Non-atomic deterministic `dW` reduction** (split-M FP32 partials + deterministic Stage 2 reducer) | **`5–15%`** BW vs atomic-free forward (`70–82%` vs `80–85%` HBM3e) | `common/rms_norm_cute_bwd.py`, `common/rms_norm.py`, `gdn/gated_norm_stats.py`, `qwen38/gr/gated_residual.py` | `< 45%` HBM3e in backward (e.g., the earlier `G4 RMSNorm B` was `32.2–33.3%` from `2816 -> 4096` padding waste; resolved to `75.5–79.5%`) |
 | **Separate BF16 rounding boundaries** (e.g., `BF16(attn) * BF16(sigmoid(gate))`, `BF16(shared) * BF16(sigmoid(sc))`) | **`0–2%`** when fused into epilogue/adjacent kernel | Q35 Attn/Scalar gate, Q38 QSA/GR | Separate standalone PyTorch elementwise launch adding `5–25 us/layer` (`0.2–1.0 ms/step`) |
 
@@ -193,7 +194,7 @@ step_delta_ms = (T_cand_us - T_target_us) * num_layers / 1000.0
 step_share_%  = 100.0 * step_delta_ms / T_step_ms
 ```
 
-- **Stop immediately** if `step_share_% < 0.5%` (e.g., Gemma 4 SWA rollout prefill `+1.18–3.35 ms` across 25 layers = `< 0.006%` of an RL step; `pre-release` further cut that gap by `-47%` to `1.061x` geomean).
+- **Stop immediately** if `step_share_% < 0.5%` (e.g., Gemma 4 SWA rollout prefill `+1.18–3.35 ms` across 25 layers = `< 0.006%` of an RL step, Decision 0009; `pre-release` further cut that gap by `-47%` to `1.061x` geomean).
 - **Prioritize immediately** if `step_share_% >= 2.0%` AND the kernel is below its Roofline stop threshold (e.g., Q35 `scalar_gate+mul` was `12%` of a `bs=32` decode step at `24.4 us/layer` -> `pre-release` lifted it to `2.69 us` / `84.4%` HBM3e, saving `~1.0–1.5 ms/step`; Q35 `layer_resync` was `7.8%` HBM3e causing `8.08 ms` bursts every 64 steps -> `pre-release` fused it `3.53x–3.64x` to `2.29 ms` at `bs=32` and `6.63 ms` at `bs=96`, cutting peak HBM `4.6x–7.9x`).
 
 ---
@@ -206,11 +207,11 @@ After the first L0 run (or `ptxas --verbose`), classify the gap against `T_silic
 
 | Observation | Classification | Required Action |
 |---|---|---|
-| `T_meas < T_silicon_floor` (`> 92–100%` peak) | **Measurement / Accounting Bug first** | Verify the `265 MB` cold-L2 flush, rotated decode buffers, exact Section 2 Bytes/FLOPs formula, and non-skipped work. Only if verified clean, log as Model Gap (e.g., unmodeled L2 hit). |
+| `T_meas < T_silicon_floor` (`> 92–100%` peak) | **Measurement / Accounting Bug first** | Verify Decision 0006 `265 MB` cold-L2 flush, rotated decode buffers, exact Section 2 Bytes/FLOPs formula, and non-skipped work. Only if verified clean, log as Model Gap (e.g., unmodeled L2 hit). |
 | `T_meas` meets Section 4.1 STOP / OSS target (or Section 4.3 `< 0.5%` Amdahl) | **Stop Eligible** | Stop micro-tuning and lock the configuration. |
 | `T_meas` matches pre-code bottleneck, yet `T_meas >> T_target` | **Topology Redesign** | *Never* treat "matched my model" as authorization to stop; change algorithm, tile/cluster topology, or fusion boundary. |
 | `T_meas > T_target` with `ptxas`/occupancy violation (`STACK > 0`, `LDG.16`, low `achieved CTAs/SM`, bad `eta_wave`, L2 spill) | **Schedule Bug** | Walk Sections 5.1–5.4 directly to fix the violated resource or pipeline stage. |
-| `T_meas > T_target`, yet all §1.3 checks pass and `ptxas`/occupancy are clean | **Model Gap** | Isolate the hidden hardware wall via NCU/ablation, then update **§1.3** above and record the finding in [`docs/optimizations/README.md`](../optimizations/README.md). |
+| `T_meas > T_target`, yet all §1.3 checks pass and `ptxas`/occupancy are clean | **Model Gap** | Isolate the hidden hardware wall via NCU/ablation, then update **§1.3** above and append an `[Active]` entry to operational notes (and operational notes). |
 
 Walk down the section matching your kernel's active Roofline regime (from Section 1.2):
 
@@ -237,15 +238,22 @@ Walk down the section matching your kernel's active Roofline regime (from Sectio
 6. **Sparse / Indirect Gather & TMEM Occupancy Bottleneck (`QSA`):** When `b=192/256` drops from `61%` to `25%` HBM3e, check SM100 `tcgen05.alloc` 1-CTA/SM serialization (root cause of the earlier QSA `b > sm_count` cliff, resolved to `>= 77.0%` HBM3e / `0.89–0.92x` vs FI by switching `rows > sm_count` to 3-CTA/SM zero-TMEM `mma.sync.m16n8k16` in `QsaDecodeWarpMmaSm100D256`), alongside hybrid TMA (contiguous 64-page fast path) vs `cp.async` fallback, decoupled K/V pipelines, and `_EVICT_FIRST` when working set exceeds `126 MB` L2.
 
 ### 5.4 Distributed NVLink 5.0 P2P Failures (`> 50 us` Small-M or `< 30%` Uni BW at Large-M)
-1. **NCCL Launch & Host-Sync Floor (`100–500 us`):** Never use `dist.all_gather` or `dist.all_to_all_single` on intra-node NVLink decode (`M <= 512`); use PyTorch 2.13 `torch.distributed._symmetric_memory` (`src/invariant_kernel/kernels/common/dist_p2p.py`, `src/invariant_kernel/kernels/common/linear/tp_tree.py`, `src/invariant_kernel/kernels/common/moe/ep_all2all.py`) with static `-1`-padded slots (`0` `.cpu()` split-count syncs).
+1. **NCCL Launch & Host-Sync Floor (`100–500 us`):** Never use `dist.all_gather` or `dist.all_to_all_single` on intra-node NVLink decode (`M <= 512`); use PyTorch 2.14.0 `torch.distributed._symmetric_memory` (`src/invariant_kernel/kernels/common/dist_p2p.py`, `src/invariant_kernel/kernels/common/linear/tp_tree.py`, `src/invariant_kernel/kernels/common/moe/ep_all2all.py`) with static `-1`-padded slots (`0` `.cpu()` split-count syncs).
 2. **Extra Device Barriers:** Double-buffer eager symmetric slots (`SymmSlotRing`: 2 ping-pong slots = **1 barrier/call**, dedicated 3rd slot = 2 barriers for race-free CUDA Graph replay) and fuse the small-M barrier + P2P reduction into a single Triton kernel (`<= 81,920` elems).
 3. **Unbounded Comm Scratch:** Bound symmetric staging rings to `<= 40 MiB` (`chunk_rows <= 1024`) for TP and `<= 157 MiB` for EP, falling back cleanly to bounded chunked NCCL (`<= 20 MiB`) above capacity or across nodes.
 
 ---
 
-## 6. CPU-Only Model & Parallelism Roofline Pre-Flight (`tools/proofline/fsdp_offload_roofline.py`)
+## 6. Offline Proofline Verification Workflow (B200 / SM100)
 
-For zero-GPU pre-screening of FSDP2 / Expert Parallelism / Tensor Parallelism / CPU-offload configurations before launching multi-GPU SFT or vLLM benchmarks, use the zero-dependency analytical Roofline planner [`tools/proofline/fsdp_offload_roofline.py`](../../tools/proofline/fsdp_offload_roofline.py) (see [`standalone-sft-and-inference-benchmarks.md`](standalone-sft-and-inference-benchmarks.md#11-mandatory-cpu-roofline-pre-flight-two-phase-sft-mfu-gates--bottleneck-audit) for `--plan` and `--plan-inference` CLI invocations):
+For rapid symbolic + roofline pre-screening of candidate tile schedules without occupying training/benchmark GPUs, an isolated standalone tool installation of [`proofline`](https://github.com/kongtou20070406/proofline) (`1.4.0`, pinned upstream SHA `d464f10835e85aa7d2cbda86f01fb44db678ee0b`, with `z3-solver==5.4.1.0` / `sympy==1.14.0`) lives outside the pinned repo virtualenvs in `${KBENCH_ROOT}/proofline/` (never add `proofline` to `pyproject.toml`, `uv.lock`, or runtime `provenance/sources.toml`), driven by the repo adapter `tools/proofline/fsdp_offload_roofline.py` (imports `proofline` lazily).
 
-- **Calibrated B200 hardware anchors:** `sm_count=148`, `vram_gb=178.35 GiB`, `F_bf16=1554.7 TFLOP/s` (sustained) / `2250 TFLOP/s` (dense peak), `F_fp32=63.24 TFLOP/s`, `BW=6895.5 GB/s`, `host_bw_gbs=54.66 GB/s`, `tau_graph=0.969 us`.
-- **`0-ULP` & CuTe physical schedule guardrails:** Analytical Roofline estimates rank communication-hiding knees and filter blatant HBM/Host-RAM OOMs (`> 1.15x`), while actual `0-ULP` schedule decisions (canonical reduction order, Causal-WY / CPR chunked recurrence bounds, or `setmaxnreg` register-floor constraints) are always verified against Section 4.2 (`0-ULP` Tax Budget) and `fast-probe` / NCU hardware measurements.
+```bash
+git clone https://github.com/kongtou20070406/proofline "${KBENCH_ROOT:-/tmp/kbench}/proofline/src" && git -C "${KBENCH_ROOT:-/tmp/kbench}/proofline/src" checkout d464f10835e85aa7d2cbda86f01fb44db678ee0b
+python3 -m venv "${KBENCH_ROOT:-/tmp/kbench}/proofline" && "${KBENCH_ROOT:-/tmp/kbench}/proofline/bin/pip" install z3-solver==5.4.1.0 sympy==1.14.0
+"${KBENCH_ROOT:-/tmp/kbench}/proofline/bin/pip" install --no-deps -e "${KBENCH_ROOT:-/tmp/kbench}/proofline/src"
+```
+
+- **Calibrated host hardware profile** (`${KBENCH_ROOT}/proofline/b200_measured.json`, measured via `proofline.measure_machine` on an idle exclusively claimed B200 GPU): `sm_count=148`, `vram_gb=178.35 GiB`, `F_bf16=1554.7 TFLOP/s`, `F_fp32=63.24 TFLOP/s`, `F_sfu=4.366 TFLOP/s`, `BW=6895.5 GB/s`, `host_bw_gbs=54.66 GB/s`, `tau_graph=0.969 us`, `tau_eager=6.798 us`.
+- **SM100 profile loader caveat (`proofline/calibrate.py`)**: `proofline.calibrate.load_profile()` preserves measured compute/memory ceilings and launch overheads (`F`, `F_fp32`, `F_sfu`, `BW`, `sram_bytes`, `sm_count`, `vram_gb`, `tau_eager`, `tau_graph`), **but drops SM100-only topology fields** (`tmem_per_sm_kb -> 0`, `cluster_max_sms -> 1`, `interconnect_bw_gbs -> 0`, `l2_bw_gbs -> None`). Restore SM100 hardware constants (`256 KiB` TMEM/SM, max cluster `8`, `900 GB/s` NVLink, `14.8 TB/s` L2) when scripting against `load_profile()`.
+- **`0-ULP` & CuTe physical schedule guardrails**: Proofline arithmetic/latency estimates never encode `invariant_kernel`'s `0-ULP` equivalence contracts (canonical reduction order, Causal-WY / CPR chunked FP32 SIMT recurrence bounds per Decision 0012, or `setmaxnreg` register-floor constraints). Always cross-check Proofline leads against Section 4.2 (`0-ULP` Tax Budget) and actual `fast-probe` / NCU hardware measurements before altering kernel schedules.

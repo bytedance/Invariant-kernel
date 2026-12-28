@@ -10,7 +10,7 @@ B200/SM100 BF16. Measured benchmark results live in
 | Consumer | Forward entry | Fixed arithmetic |
 | --- | --- | --- |
 | Gemma global P/D | [vLLM backend](../../src/invariant_kernel/integrations/vllm/backends/gemma4_fa4.py) | `kernels/gemma4/attention/fa4/runtime.py` (`run_varlen_paged_virtual` for multi-request ragged varlen+paged SM100 prefill, `Attention`, `decode_sm100.Sm100Decode` when eligible including vLLM `LBNHC` KV strides); pure causal QK512, PV512, KV32, process-wide R512; P is the virtual split |
-| Gemma global F | [HF adapter](../../src/invariant_kernel/integrations/transformers/gemma4/attention_fa4.py) | Same causal phase family and frozen region; virtual split (`run_varlen_contiguous_virtual` + `gemma4_d512_backward_sm100_varlen` for native single-launch packed varlen `use_remove_padding=True`, and `kernels/gemma4/attention/training_attention.py:FlashAttnGQAFunction` + `kernels/gemma4/attention/bwd_sm100.py` for dense causal `slide_size=0, D=512` SM100 lengths, zero-padding `N < 256` or `N % 128 != 0` to `max(256, ceil_128(N))`) |
+| Gemma global F | [HF adapter](../../src/invariant_kernel/integrations/transformers/gemma4/attention_fa4.py) | Same causal phase family and frozen region; virtual split (`run_varlen_contiguous_virtual` + `gemma4_d512_backward_sm100_varlen` for native single-launch packed varlen `use_remove_padding=True`, and `kernels/gemma4/attention/training_attention.py:FlashAttnGQAFunction` + `kernels/gemma4/attention/bwd_sm100.py` for dense causal `slide_size=0, D=512` SM100 lengths, zero-padding `N < 256` or `N % 128 != 0` to `max(256, ceil_128(N))` per Decision 0014) |
 | Gemma sliding attention | [vLLM SWA backend](../../src/invariant_kernel/integrations/vllm/backends/swa.py), [HF SWA adapter](../../src/invariant_kernel/integrations/transformers/gemma4/fused_swa.py) | Pure causal `kernels/gemma4/swa/fa4.py` (`Gemma4SwaForwardSm100` 2-CTA persistent + `Gemma4SwaForward1CtaSm100` 1-CTA contiguous, varlen `gemma4_swa_fa4_varlen_forward`, and paged forward, `KV=32, R=128`, with `kernels/gemma4/swa/{paged_fused,fused}.py` fallbacks and SM100 CuTe/Gluon paged decode in `kernels/gemma4/swa/{decode_sm100,triton}.py`); `cute_swa_backward` / `gemma4_swa_backward_cute_varlen` wrap `kernels/gemma4/swa/backward_cute.py` for dense (`N >= 16`) and packed varlen causal SWA |
 | Qwen3.5 P/D | [vLLM backend](../../src/invariant_kernel/integrations/vllm/backends/qwen35_fa4.py) | `kernels/qwen35/fa4/runtime.py` (`run_varlen_paged_virtual` for native ragged varlen+paged SM100 prefill, `Attention`, `decode_sm100.Sm100Decode` when eligible); D256, KV64, frozen R512; P is the virtual split |
 | Qwen3.5 F | [HF adapter](../../src/invariant_kernel/integrations/transformers/qwen3_5/attention_fa4.py) | Same phase family and frozen region; virtual split |
@@ -18,10 +18,12 @@ B200/SM100 BF16. Measured benchmark results live in
 | Qwen4-35B-A3B QSA | [Qwen4-35B QSA contract](qwen38.md#qwen4-35b-a3b-in-place-parameterization--zero-upgrade-bridge) | In-place `Qwen4ModelSpec` parameterization (`16Q/2KV D=256`, `indexer_budget=2048`, `r_q=14` split schedule) |
 | GLM-5.3 Sparse MLA+DSA | [GLM-5.3 MLA+DSA contract](glm5.md#mla--dsa-indexshare-and-sparse-attention) | SM100 CuTe v5 Sparse MLA (`D_qk=576/D_v=512`) + Lightning Indexer `IndexShare` (`topk=2048`) |
 
-There is no Gemma or Q35 attention-provider fallback switch. The former region environment variables
+There is no Gemma or Q35 attention-provider fallback switch. Per
+Decision 0011,
+the former region environment variables
 (`BATCH_INVARIANT_GEMMA4_FULL_ATTENTION_REGION_SIZE`,
 `BATCH_INVARIANT_QWEN35_ATTENTION_REGION`) are retired; the retained model
-default is frozen at `R = 512` in `kernels/gemma4/attention_config.py` and
+default is frozen at `R = 512` in `attention_config.py` and
 `kernels/qwen35/attention_config.py` (with explicit Python `region_size`
 arguments accepted only for tests/ablations: `256/512` for Gemma,
 `256/512/1024/2048/4096` for Q35). Other values require their own candidate
@@ -92,16 +94,17 @@ HF/FSDP Q/K/V Parameters stay split. Gemma rollout uses native
 checkpoint K loads into both K and V shards; K takes learned norm plus RoPE,
 V takes weightless norm without RoPE. The 25 sliding layers retain independent V.
 Q35 also retains its native packed rollout QKV and split HF state. Packed outputs
-are qualified against split outputs bitwise.
+are qualified against split outputs bitwise; see
+decision 0001.
 
-Pure-VeOmni RL (`configs/rl/arms/invariant_veomni.yaml`) runs SM100 sequence
-packing (`use_remove_padding: true`) across Qwen3.5, Qwen3.8, Qwen4-35B-A3B,
-and GLM-5.3 (`203/203` `0-ULP` RL steps verified), while `invariant_hf`
-(Gemma 4 HF/FSDP2 RL) remains dense/right-padded (`use_remove_padding: false`).
-SM100 text sequence packing (`use_remove_padding`) preserves logical position-0
-region origins via varlen `cu_seqlens` across Qwen3.5 FA4, Qwen3.8/Qwen4-35B
-QSA, GLM-5.3 MLA+DSA, and Gemma 4 SM100 causal text (varlen SFT verified on
-Gemma 4; Gemma 4 legacy Triton packing fails closed). Gemma 4 text global
+Dense/right-padded rows are the default training contract. Per
+decision 0010 and
+decision 0014,
+SM100 text sequence packing (`use_remove_padding`) is implemented at the
+operator and `fully_shard` FSDP2 boundary via varlen `cu_seqlens` preserving
+logical position-0 region origins across Qwen3.5 FA4 and Gemma 4 SM100 causal
+text (Gemma 4 legacy Triton packing remains rejected; end-to-end RL
+`use_remove_padding` awaits its Stage 4 Gate 1 artifact). Gemma 4 text global
 and sliding-window layers execute pure causal attention (vLLM backends retain
 `supports_mm_prefix() -> True` while stripping `mm_req_doc_ranges=None` in
 `build()`, HF `forward` accepts and ignores `mm_token_type_ids=None`, and the

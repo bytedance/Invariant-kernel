@@ -37,7 +37,9 @@ training. A configuration that is not listed is not known to be invariant.
 
 For Qwen3.8, temperature other than 1 is verified at operator level only.
 For Qwen4-35B-A3B (`TP=1`, `FSDP=8`, `load_format: auto`), `8xB200` `0-ULP` RL is verified across Geo3K multimodal BF16 (`invariant_veomni`), Geo3K multimodal FP8 W8A8 (`invariant_veomni_fp8`), and DAPO pure-text BF16 (`invariant_veomni`), including the post-`(1604, 440)`-fix `10/10` BF16 & `10/10` FP8 Geo3K RL closure (`v0.1.0a0-rc`, [`experiments/2026-12-08_five_model_release_closeout`](../experiments/2026-12-08_five_model_release_closeout/report.md)); `TP=2/4` `K=8` EP-tree rollout is out of scope for the current release.
-For GLM-5.3 (`744B`, `TP=8 + EP=8` rollout, `FSDP32 × EP8` with `enable_fsdp_offload=true`), `32xB200` FP8 W8A8 DAPO RL `0-ULP` is verified across 4K-response Run v2 (`5/5` steps), Run v3 (`3/3` steps, `873,838/873,838` tokens), `pre-release` (`1,818,180/1,818,180` tokens), and `v0.1.0a0-rc` 32K-response (`3/3` steps, `8,738,028/8,738,028` Step-0 tokens), alongside `8xB200` Tier-B `TP=1` and `TP=8+EP=8` `0-ULP` RL.
+For GLM-5.3 (`744B`, `TP=8 + EP=8` rollout, `FSDP32 × EP8` with `enable_fsdp_offload=true`), `32xB200` FP8 W8A8 DAPO RL `0-ULP` is verified across 4K-response Run v2 (`5/5` steps), Run v3 (`3/3` steps, `873,838/873,838` tokens), `pre-release` (`1,818,180/1,818,180` tokens), `v0.1.0a0-rc` 32K-response (`3/3` steps, `8,738,028/8,738,028` Step-0 tokens), and Pure-FP8 (`2/2` steps, `8,705,664/8,705,664` plus `64xB200` Gate-1 `8,797,873/8,797,873`), alongside `8xB200` Tier-B `TP=1` and `TP=8+EP=8` `0-ULP` RL.
+For Inkling-2-Small (`594.05B`, `TP=8 + EP=8` rollout, `FSDP32 × EP8` with `enable_fsdp_offload=true`), Stage 1 SM100 CuTe Wave-2 `tcgen05` OTF attention / `H=4608` RMSNorm / ShortConv / AttnRes / Pure-FP8 SiTU MoE / frozen Perception Encoder ViT, Stage 2 `8xB200` standalone vLLM (`0/512` `0-ULP`, `6,153.4 tok/s`), Stage 3B `32xB200` full-48L Wave-2 OTF DAPO-17k Pure-FP8 SFT (`23.29%` 6N MFU at `32K@131K`), and Stage 4 `32xB200` full-48L Geo3K multimodal 10-step FP8 RL (`10/10` steps `0-ULP`, `624,006/624,006` Gate-1 tokens, `acc@1 = 85.36%`, [`experiments/2026-12-08_inkling2_small_wave2_otf_sft_and_geo3k_rl`](../experiments/2026-12-08_inkling2_small_wave2_otf_sft_and_geo3k_rl/report.md)) are GPU-verified on B200.
+For DeepSeek-V4.1-Flash (`748.98B` total / `551.95B` trainable + `188.83 GiB` frozen `1×32` FP8 Engram + frozen 32L ViT & trainable Aligner, `TP=8 + EP=8` rollout, `FSDP32 × EP8`), Stage 1 SM100 kernels (`9/9` `--tier fast` `786/786` `0` fail, `9/9` `+1` canary `60/60`, full-40L Gate-2 `cos=0.9911, KL=0.00788`), Stage 2 `8xB200` full-40L standalone vLLM (`0/1,024` C1, `0/16,384` C2, Geo3K MM `0/1,024` + `sleep(level=2)` `1,016.72 GiB` freed + post-wake `0/512` `0-ULP`), Stage 3B `32xB200` full-40L Pure-FP8 DAPO-17k SFT (`20.90%/26.13%` 6N MFU at `16K@65K`, `20.83%/26.03%` at `32K@65K`, `degradations=[]`), and Stage 4B `32xB200` full-40L Pure-FP8 RL (DAPO `1,265,275/1,265,275` + s2 `0/1,199,224`; Geo3K MM `479,697/479,697` + s2 `0/568,876`, [`experiments/2026-12-23_deepseek_v41_onboarding`](../experiments/2026-12-23_deepseek_v41_onboarding/report.md)) are GPU-verified on B200.
 
 ## Unsupported
 
@@ -56,8 +58,8 @@ These are rejected at startup.
 *Note on sequence packing (`use_remove_padding`):* SM100
 sequence packing preserves logical position-0 reduction origins across pure-VeOmni
 RL (`configs/rl/arms/invariant_veomni.yaml`, `use_remove_padding: true` across
-Qwen3.5, Qwen3.8, Qwen4-35B-A3B, and GLM-5.3; `203/203` `0-ULP` RL steps verified
-in the `v0.1.0a0-rc` closeout alongside standalone varlen SFT across all five models).
+Qwen3.5, Qwen3.8, Qwen4-35B-A3B, GLM-5.3, Inkling-2-Small, and DeepSeek-V4.1-Flash,
+alongside standalone varlen SFT across all seven models).
 By contrast, `invariant_hf` (`configs/rl/arms/invariant_hf.yaml`, used by Gemma 4
 HF/FSDP2 RL) remains dense/right-padded (`use_remove_padding: false`), and Gemma 4
 legacy Triton sequence packing continues to fail closed at startup (as tracked in
@@ -120,8 +122,8 @@ the **Unsupported** table above).
   VeOmni SFT sweeps are separate from full end-to-end RL Stage 4 Gate 1 matrix
   entries above.
 - **Qwen4-35B-A3B (`qwen4_moe`, `Qwen4MoeForConditionalGeneration`, `40L`, `E=256, K=8`).**
-  Runs via the zero-upgrade runtime bridge on pinned `transformers==5.19.0`,
-  `vllm==0.32.0+batchinvariant1`, `veomni==0.1.12`, and `verl==0.9.1`.
+  Runs via the runtime bridge on pinned `transformers==5.27.1`,
+  `vllm==0.35.0+batchinvariant1`, `veomni==0.1.15`, and `verl==0.10.0`.
   Rollout is qualified at `TP=1` (`VLLM_COMPILE mode=3` + `FULL_AND_PIECEWISE`,
   `cpu_offload_gb=48` for `38.15 GiB` frozen BF16 PLE at `ple_layer_ids=[2]`) in
   both BF16 and opt-in FP8 W8A8 (`additional_config.qwen4_fp8_w8a8=true`).
@@ -139,4 +141,17 @@ the **Unsupported** table above).
   `rollout.expert_parallel_size == rollout.tensor_model_parallel_size` when
   `rollout_tp > 1` (fail-closed in `integrations/veomni/main_ppo.py`); see
   [GLM-5.3](implementation/glm5.md).
+- **Inkling-2-Small (`Inkling2ForConditionalGeneration`, `594.05B` / `48L` / `E=384, K=8` / 40L SWA + 8L Full + ShortConv + Block AttnRes + frozen 23L ViT).**
+  Runs on the unified Python 3.12 stack (`transformers==5.27.1`, `vllm==0.35.0+batchinvariant1`,
+  `verl==0.10.0`, `veomni==0.1.15`, `torch==2.14.0`, `cutlass-dsl==4.8.0`).
+  Requires `TP=8 + EP=8` rollout (`TP=4` KV-OOMs on 180 GiB B200) with BF16 KV cache;
+  `mtp.safetensors` / DSpark speculative decoding and ViT unfreezing in RL are excluded.
+  See [Inkling-2-Small](implementation/inkling2.md) and [Benchmarks](benchmarks/inkling2/kernel.md).
+- **DeepSeek-V4.1-Flash (`DeepseekV41ForCausalLM`, `748.98B` / `551.95B` trainable / `40L` / `E=384, K=6` / CSA2 Sparse MQA + Two-Level Indexer + 4-Stream `mHC` + Frozen `188.83 GiB` FP8 Engram + Frozen 32L ViT & Trainable Aligner).**
+  Runs on the unified Python 3.12 stack with Pure-FP8 (`1×128 / 128×128` UE8M0) backbone & MoE
+  (`enable_kv_round=False` default, `actor.optim.weight_decay=0.0`, `rollout.load_format: auto`,
+  `TP=8 + EP=8` rollout with BF16 KV cache, `FSDP32 × EP8` with `enable_fsdp_offload=true`).
+  Training the frozen `188.83 GiB` Engram table, unfreezing the 32L ViT, and 3L DSPark MTP
+  speculative decoding are excluded. See [DeepSeek-V4.1-Flash](implementation/deepseek_v41.md) and
+  [Benchmarks](benchmarks/deepseek_v41/kernel.md).
 - **Backward.** Not bitwise reproducible across batches.

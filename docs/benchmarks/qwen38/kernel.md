@@ -10,7 +10,7 @@ and [`docs/runbooks/sm100-roofline-stopping-criteria.md`](../../runbooks/sm100-r
 
 ---
 
-## 1. Latest `--tier fast` + `--canary-plus1` 11-Family Campaign (`release baseline v0.1.0a0-rc`, `2026-12-06..08`)
+## 1. Latest `--tier fast` + `--canary-plus1` 11-Family Campaign (`v0.1.0a0-rc`, `2026-12-06..08`)
 
 Executed across all **`11/11`** enabled Qwen3.8 families (archived in [`experiments/2026-12-08_five_model_release_closeout/report.md`](../../../experiments/2026-12-08_five_model_release_closeout/report.md) and [`summary.json`](../../../experiments/2026-12-08_five_model_release_closeout/summary.json); `ratio = T_invariant / T_baseline` `< 1.0` faster; 1-round L0 `--tier fast` diagnostics, not `--tier full` release certification):
 **`1,345/1,345`** runnable cells `diagnostic_complete` (`0` failed, `0` missing, `112` declared NA -> `1,457` required):
@@ -40,7 +40,7 @@ All **`3/3`** `+1` cliff canaries (`<= 1.25x`) **PASSED (`21/21` pairs)**: `qwen
 
 ## 2. Historical Kernel vs OSS Campaign Summary (`tier = "fast"`, `1K..512K`, `2026-11-25`)
 
-Completed on `8x NVIDIA B200` (`Torch 2.13.0+cu130`, `CUDA 13.0`, revision `pre-release 2026-11-25`, raw artifacts `/tmp/kbench_20261125_summary.json` & `/tmp/kbench_20261125_qwen38_fast.log`) across all **11** enabled families in [`tools/kernel_benchmark/campaigns/qwen38.toml`](../../../tools/kernel_benchmark/campaigns/qwen38.toml) (incorporating QSA Backward SM100 v2 `pre-release` + `pre-release`, SM100 CuTe DSL `causal_conv1d` `pre-release`, and `126 MiB` L2-resident EP SymmP2P v3):
+Completed on `8x NVIDIA B200` (`Torch 2.13.0+cu130`, `CUDA 13.0`, snapshot `pre-release`, raw artifacts `/tmp/kbench_20261125_summary.json` & `/tmp/kbench_20261125_qwen38_fast.log`) across all **11** enabled families in [`tools/kernel_benchmark/campaigns/qwen38.toml`](../../../tools/kernel_benchmark/campaigns/qwen38.toml) (incorporating QSA Backward SM100 v2 `pre-release`, SM100 CuTe DSL `causal_conv1d` `pre-release`, and `126 MiB` L2-resident EP SymmP2P v3):
 
 - **Fast L0 matrix (`1K..512K` + decode `1/8/128/256`):** **`1,153/1,153`** runnable cells `diagnostic_complete` (`0` errors, `0` missing, `112` declared `NA` -> `1,265` required): **`1,031/1,153` (`89.4%`)** latency acceptable (`<= 1.015` / `+0.30 us`), **`955/1,153` (`82.8%`)** strict `<= 1.00`, **`1,073/1,153` (`93.1%`)** peak memory acceptable, **`972/1,153` (`84.3%`)** dual-gate acceptable (`117` cells `> 1.03x`, of which `57` are GDN CPR `0-ULP` physics-floor cells).
 - **`2026-11-26` targeted re-sweep (`/tmp/kbench_20261126/qwen38/`):**
@@ -54,7 +54,7 @@ Completed on `8x NVIDIA B200` (`Torch 2.13.0+cu130`, `CUDA 13.0`, revision `pre-
   - `qwen38_moe` (`112/112` on `pre-release 2026-11-27`): **`109/112 (97.32%)`** `lat_ok` (`102/112 = 91.07%` strict `<= 1.00`, `100/112 = 89.29%` `mem_ok`, geomean `0.8536x`, max `1.0689x`).
   - `qwen38_selected_head` (`96/96` on `pre-release 2026-11-27`): vs `liger_fused_ce` **`48/48 (100.00%)`** `lat_ok` (`gm=0.4730x`, med `0.8884x`); vs `quack_fused_ce` **`43/48 (89.58%)`** `lat_ok` (**`gm=0.9989x`**, med `0.9948x`, max `1.1407x`, **`48/48 (100.00%)`** `mem_ok`).
   - `qwen38_rms_norm` (`288/288` on `2026-11-28`, `/tmp/kbench_rms_opt/qwen38/`): vs `quack_rms` `lat_ok` jumped **`99/144 (68.75%) -> 141/144 (97.92%)`** (+29.17 pp, **B/F+B `lat_fail`: `40 -> 0` [100% pass]**, `strict <= 1.00`: `59.7% -> 86.8%`, `gm=1.0192x -> 0.8624x`, med `0.8890x`, max `1.5453x -> 1.2241x`, `mem_ok`: `144/144 [100%]`); vs `liger_rms` held **`144/144 (100.00%)`** `lat_ok` (`gm=0.6068x -> 0.5137x`, `mem_ok` `90.28% -> 96.53%`). `--canary-plus1`: `6/6` PASS (`max=1.0239x`).
-- **SM100 Causal-WY (`C=64`) GDN + Stage 2 V-Split:** Supersedes the legacy CPR FP32-SIMT floor below on SM100. `qwen38_gdn` vs `fla_gdn`: **`44/48 (91.67%)` `lat_ok`**, `48/48 (100%)` `mem_ok` (`F_training` `0.867x–0.721x`, `F+B` `0.592x–0.347x`, `vllm_gdn` decode `conc=128/256` `0.639x / 0.860x`, `--canary-plus1` `6/6 PASS`); Stage 2 V-split + mixed fused-`y` cut `262K` `causal_wy_prefill_varlen` `20.012 -> 17.309 ms` (`0.865x`), lifting full `96/96` `qwen38_gdn` `<=1.015x` pass rate `55/96 (57.3%) -> 78/96 (81.2%)` (all `F+B` `1K–524K` faster than `flash_qla_gdn` at `0.877–0.976x` and `0.688x` HBM at `262K`).
+- **SM100 Causal-WY (`C=64`) GDN (Decision 0016) + Stage 2 V-Split:** Supersedes the pre-0016 CPR FP32-SIMT floor below on SM100. `qwen38_gdn` vs `fla_gdn`: **`44/48 (91.67%)` `lat_ok`**, `48/48 (100%)` `mem_ok` (`F_training` `0.867x–0.721x`, `F+B` `0.592x–0.347x`, `vllm_gdn` decode `conc=128/256` `0.639x / 0.860x`, `--canary-plus1` `6/6 PASS`); Stage 2 V-split + mixed fused-`y` cut `262K` `causal_wy_prefill_varlen` `20.012 -> 17.309 ms` (`0.865x`), lifting full `96/96` `qwen38_gdn` `<=1.015x` pass rate `55/96 (57.3%) -> 78/96 (81.2%)` (all `F+B` `1K–524K` faster than `flash_qla_gdn` at `0.877–0.976x` and `0.688x` HBM at `262K`).
 - **`--canary-plus1` (`<= 1.25x` cliff check):** **`11/11` families PASS (`0` FAILs)**.
 
 | Family | Primary Baseline(s) | Done (`NA`) | Strict `<= 1.00` | Lat OK (`<= 1.015` / `+0.3us`) | Peak Mem OK | `> 1.03x` | Ratio min / med / max |
@@ -69,7 +69,7 @@ Completed on `8x NVIDIA B200` (`Torch 2.13.0+cu130`, `CUDA 13.0`, revision `pre-
 | `qwen38_gated_residual` | QuACK `0.6.4` / PyTorch / cuBLAS | `204` (`12`) | `163/204` (`79.9%`) | `184/204` (`90.2%`) | `197/204` (`96.6%`) | `16` | `0.0787 / 0.9275 / 1.3826` |
 | `qwen38_o_projection` | cuBLAS (`torch 2.13.0`, 4-leaf `K=6144`) | `37` (`1`) | `25/37` (`67.6%`) | `31/37` (`83.8%`) | `37/37` (`100.0%`) | `4` | `0.9334 / 0.9923 / 1.8034` |
 | `qwen38_moe_infer` | FlashInfer `0.7.0` `trtllm_moe` | `20` (`0`) | `10/20` (`50.0%`) | `11/20` (`55.0%`) | `18/20` (`90.0%`) | `8` | `0.7478 / 1.0028 / 1.1633` |
-| `qwen38_gdn` *(historical CPR)* | FLA `0.5.2` / `flash_qla_gdn` / vLLM | `96` (`16`) | `39/96` (`40.6%`) | `39/96` (`40.6%`) | `75/96` (`78.1%`) | `57` | `0.1928 / 1.4537 / 5.4410` |
+| `qwen38_gdn` *(historical pre-0016 CPR)* | FLA `0.5.2` / `flash_qla_gdn` / vLLM | `96` (`16`) | `39/96` (`40.6%`) | `39/96` (`40.6%`) | `75/96` (`78.1%`) | `57` | `0.1928 / 1.4537 / 5.4410` |
 | **Total (11 families)** | — | **`1,153` (`112`)** | **`955/1,153` (`82.8%`)** | **`1,031/1,153` (`89.4%`)** | **`1,073/1,153` (`93.1%`)** | **`117`** | — |
 
 ### Top `> 1.03x` Roofline Bottlenecks (`2026-11-25`)
@@ -81,7 +81,7 @@ Completed on `8x NVIDIA B200` (`Torch 2.13.0+cu130`, `CUDA 13.0`, revision `pre-
    - Together these directly explain Qwen3.8's `+15.7%` `bs96_p256_g256` vLLM decode gap.
 2. **`qwen38_moe_infer` (`8` cells `> 1.03x`) — Priority #3 paired rollout target:** Skewed prefill vs `trtllm_moe` at **`M=4096` (`1.163x`, `1,146.0 vs 985.1 us`)** and **`M=8192` (`1.113x`, `1,512.5 vs 1,359.6 us`)**, plus `M=1024` (`1.044x–1.050x`) and `M=1` uniform (`1.040x`, `21.56 vs 20.72 us`).
 3. **`qwen38_qsa` (`68/69 = 98.6% <= 1.00`, `69/69 = 100.0%` `mem_ok`):** After QSA Backward SM100 v2, only **`1`** tiny cell exceeds `1.00x`: rollout paged prefill at `L=1024` vs `flex_qsa` (`2.294x`, `132.1 vs 57.6 us`, where `L <= 2048` is dense and below the sparse budget crossover).
-4. **`qwen38_gdn` (`57` cells `> 1.03x` — historical CPR floor, superseded on SM100):** At `pre-release 2026-11-25`, CPR forward scan vs non-invariant BF16-TC `flash_qla_gdn` (`5.16x–5.44x` on `scan_rollout_tp4` across `131K–524K`) sat at the `0-ULP` FP32-SIMT floor, and was subsequently superseded on SM100 by TensorCore Causal-WY (`C=64`, `44/48` vs `fla_gdn`, `78/96` full pass after Stage 2 V-split).
+4. **`qwen38_gdn` (`57` cells `> 1.03x` — historical pre-0016 CPR floor, superseded on SM100):** At `pre-release`, CPR forward scan vs non-invariant BF16-TC `flash_qla_gdn` (`5.16x–5.44x` on `scan_rollout_tp4` across `131K–524K`) sat at the `0-ULP` FP32-SIMT floor per Decision 0012, and was subsequently superseded on SM100 by TensorCore Causal-WY (`C=64`, `44/48` vs `fla_gdn`, `78/96` full pass after Stage 2 V-split) per Decision 0016.
 
 ---
 
@@ -115,7 +115,7 @@ Split-pass SM100 v2 QSA backward in [`src/invariant_kernel/kernels/qwen38/qsa/ba
 
 ---
 
-## 4. Head-to-Head: QSA SM100 v2 vs cuDNN DSA `1.30.0`
+## 4. Head-to-Head: QSA SM100 v2 vs `vidi_kernels` cuDNN DSA `1.30.0`
 
 | Shape | QSA v2 Fwd (ms) | cuDNN DSA Fwd (ms) | QSA v2 Bwd (ms) | cuDNN DSA Bwd (ms) | QSA v2 F+B (ms) | cuDNN DSA F+B (ms) | F+B Speedup | Peak HBM (QSA v2 / cuDNN DSA) | HBM Savings |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -147,7 +147,7 @@ B200 GPU 3 Cold-L2 (`265 MB` L2 flush) ABBA against production vLLM `causal_conv
 
 ## 6. Cross-Node 2-Level Hierarchical `0-ULP` EP All-to-All (`EP=16/32`, `32×B200`)
 
-Measured on `4 × 8 × NVIDIA B200` (`400 Gb/s` RoCEv2 cross-node IB + NVLink 5 intra-node, `E=512, H=2560, I=640, K=10`) for [`src/invariant_kernel/kernels/common/moe/ep_hier_all2all.py`](../../../src/invariant_kernel/kernels/common/moe/ep_hier_all2all.py) against flat cross-node NCCL `dist.all_to_all_single`:
+Measured on `4 × 8 × NVIDIA B200` (`400 Gb/s` RoCEv2 cross-node IB + NVLink 5 intra-node, `E=512, H=2560, I=640, K=10`, archived in `experiments/2026-11-25_qwen38_32gpu_sft_ep_fsdp_mfu/summary.md`) for [`src/invariant_kernel/kernels/common/moe/ep_hier_all2all.py`](../../../src/invariant_kernel/kernels/common/moe/ep_hier_all2all.py) against flat cross-node NCCL `dist.all_to_all_single`:
 
 - **`0-ULP` Forward & Gate 2 Backward Parity (6/6 suites PASS):** All `EP in {16, 32} × ep_tree_leaves in {4, 8, 0}` suites matched `EP=1` reference bit-for-bit (`m=512` & `m=4096` `fwd_diff_bits_max == 0`, `dshared_diff_bits_max == 0`) with backward cosine similarity `cos_dx >= 0.9999951`, `cos_droute >= 0.9999999999999996`, `cos_dw13 >= 0.999999999449`, `cos_dw2 >= 0.999999999388`.
 - **Raw IB rail deduplication (`m=32768`):** `flat_ep16_10x` `18.302 ms` (`1,600 MiB`, `91.67 GB/s`) -> `rail2_dedup_5x` `10.694 ms` (`800 MiB`, `78.44 GB/s`, **`1.71x`**); `flat_ep32_10x` `30.379 ms` (`1,600 MiB`, `55.23 GB/s`) -> `rail4_dedup_2p5x` `7.184 ms` (`400 MiB`, `58.38 GB/s`, **`4.23x`**). PyTorch NVSHMEM probe confirmed `is_nvshmem_available=True` (`intra_ep8`, `cross_rail4`, `cross_world32` rendezvous all `ok=True`), while `ep_hier_all2all.py` uses rail-aligned NCCL IB + intra-node `SymmetricMemory` NVLink 5 to preserve exact `0-ULP` without external NVSHMEM build coupling.

@@ -7,11 +7,11 @@ Per-stage navigation: [Overview](../README.md) | [Kernel](kernel.md) | [Inferenc
 Exact `6N` MFU / `8N` HFU methodology lives in [Benchmarks Overview](../README.md#4-exact-6n-mfu-vs-8n-hfu-accounting);
 reproduction CLI commands live in [`docs/runbooks/standalone-sft-and-inference-benchmarks.md`](../../runbooks/standalone-sft-and-inference-benchmarks.md).
 
-Section 1 records the latest `release baseline v0.1.0a0-rc` `8xB200` sweep; Sections 2–4 below executed on `8x NVIDIA B200` (`FSDP=8`, `EP=1`, `grad_ckpt=True`,
+Section 1 records the latest `v0.1.0a0-rc` `8xB200` sweep; Sections 2–4 below executed on `8x NVIDIA B200` (`FSDP=8`, `EP=1`, `grad_ckpt=True`,
 `async_act_offload=False`, `opt_step=False`, `seed=42`, `bench=3`, except the single-step
-breakdown `/tmp/q35_256k_inv_profile.json` with `bench=1`). Section 5 records the historical
+breakdown `/tmp/q35_256k_inv_profile.json` with `bench=1`). Section 5 records the archived
 9-topology `FSDP={2,4,8} × EP={1..FSDP}` (`seq_len=4096`, `4K..131K`, `warmup=2, bench=5`)
-pre-opt vs post-opt scaling matrix, Section 6 records the historical `256K`
+pre-opt vs post-opt scaling matrix, Section 6 records the archived `256K`
 high-HBM (`FSDP={4,8}`, `seq_len={8K..64K}`) and `--no-grad-ckpt` (`EP={1,4,8}`) suite,
 and Section 7 records the historical `pre-release 2026-11-30` FP8 W8A8 sweep.
 
@@ -20,11 +20,11 @@ and Section 7 records the historical `pre-release 2026-11-30` FP8 W8A8 sweep.
   - `invariant_veomni (pre-fusion)`: prior to `0-ULP` training glue fusions.
   - `invariant_veomni (post-glue)`: after `0-ULP` glue fusions (`chunked_output`, GDN/Attn splits, residual+RMSNorm, MoE router/shared VJP).
   - `invariant_veomni (+conv1d)`: `--suite long` adding SM100 CuTe DSL `0-ULP` `causal_conv1d` forward + fused sliding-window backward.
-  - **`invariant_veomni (Causal-WY C=64)`**: replaces `CPR` GDN with `C=64` SM100 Causal-WY forward (`tcgen05`) and CuTe backward on top of Wave 1–7 FA4/MoE/RMSNorm optimizations (`warmup=2, bench=3`).
+  - **`invariant_veomni (Causal-WY C=64 pre-release)`**: replaces `CPR` GDN with `C=64` SM100 Causal-WY forward (`tcgen05`, Decision 0016) and CuTe backward on top of Wave 1–7 FA4/MoE/RMSNorm optimizations (`warmup=2, bench=3`).
 
 ---
 
-## 1. Latest `8×B200` `quick` + `long` (`native` vs BF16 vs FP8, `release baseline v0.1.0a0-rc`, `2026-12-07`)
+## 1. Latest `8×B200` `quick` + `long` (`native` vs BF16 vs FP8, `v0.1.0a0-rc`, `2026-12-07`)
 
 Measured on `8x NVIDIA B200` (`FSDP=8, EP=1, grad_ckpt=True, reshard=all, opt_step=False, async_act_offload=False`; archived in [`experiments/2026-12-08_five_model_release_closeout/report.md`](../../../experiments/2026-12-08_five_model_release_closeout/report.md) and [`summary.json`](../../../experiments/2026-12-08_five_model_release_closeout/summary.json)):
 
@@ -137,9 +137,9 @@ From `/tmp/q35_256k_inv_profile.json` (`invariant_veomni` pre-`conv1d` `pre-rele
 
 ## 5. Full `FSDP={2,4,8} × EP={1..FSDP}` 9-Topology Matrix (`seq_len=4096`, `4K..131K`, Pre-Opt vs Post-Opt `pre-release 2026-11-25`)
 
-Historical sweeps (superseded by the `v0.1.0a0-rc` closeout in Section 1 and [`experiments/2026-12-08_five_model_release_closeout/report.md`](../../../experiments/2026-12-08_five_model_release_closeout/report.md)):
-- **Pre-opt baseline (`2026-11-25`):** `90/90` `invariant_veomni` ok; `30/90` `native_veomni` ok (`EP>1` fails with upstream `CheckpointError` under non-reentrant `--grad-ckpt`).
-- **Post-opt re-sweep (`2026-11-25`, `120/120` ok):** `8xB200`, `seq_len=4096`, `tokens/GPU=4096..131072`, `grad_ckpt=True`, `opt_step=False`, `warmup=2, bench=5`; includes `pre-release` SM100 EP `SymmP2P v3` 126 MiB L2 pool + `pre-release`/`pre-release` Qwen3.5 `0-ULP` glue fusions & tempered BF16 LM head.
+Archived artifacts:
+- **Pre-opt baseline:** `experiments/2026-11-25_qwen35_sft_ep_fsdp_mfu/summary.md` (`90/90` `invariant_veomni` ok; `30/90` `native_veomni` ok, `EP>1` fails with upstream `CheckpointError` under non-reentrant `--grad-ckpt`).
+- **Post-opt re-sweep (`pre-release`, `120/120` ok):** `experiments/2026-11-25_qwen35_sft_ep_fsdp_mfu_post_opt/summary.md` (`8xB200`, `seq_len=4096`, `tokens/GPU=4096..131072`, `grad_ckpt=True`, `opt_step=False`, `warmup=2, bench=5`; includes `pre-release` SM100 EP `SymmP2P v3` 126 MiB L2 pool + `pre-release` Qwen3.5 `0-ULP` glue fusions & tempered BF16 LM head).
 
 ### 5.1 Per-Topology Post-Opt Peak & Speedup vs Pre-Opt
 
@@ -169,7 +169,7 @@ Historical sweeps (superseded by the `v0.1.0a0-rc` closeout in Section 1 and [`e
 
 ## 6. High-HBM `256K` Envelope & `--no-grad-ckpt` Ablations (`8×B200`)
 
-Historical 9-run suite (`2026-11-25`, `8xB200` per node across 4 homogeneous nodes, `opt_step=False`, `async_act_offload=False`; superseded by the `v0.1.0a0-rc` `256K` closeout in Section 1 and [`experiments/2026-12-08_five_model_release_closeout/report.md`](../../../experiments/2026-12-08_five_model_release_closeout/report.md)).
+Archived full 9-run suite: `experiments/2026-11-25_qwen35_sft_256k_high_hbm/summary.md` (`8xB200` per node across 4 homogeneous nodes, `opt_step=False`, `async_act_offload=False`, `pre-release`).
 
 ### 6.1 `FSDP=4, EP=1, seq_len=8192`: `invariant_veomni` vs `native_veomni` up to `262K` (`grad_ckpt=True`)
 
@@ -198,7 +198,7 @@ Historical 9-run suite (`2026-11-25`, `8xB200` per node across 4 homogeneous nod
 
 ## 7. Opt-In FP8 W8A8 (`--suite quick`, `8×B200`, `2026-11-30`)
 
-Historical Stage 2B qualification (`2026-11-30`, `FSDP=8, EP=1, grad_ckpt=True`, `--profile-breakdown`; superseded by the `v0.1.0a0-rc` FP8 closeout in Section 1 and [`experiments/2026-12-08_five_model_release_closeout/report.md`](../../../experiments/2026-12-08_five_model_release_closeout/report.md)):
+Full archive: `experiments/2026-11-30_qwen35_fp8_w8a8_e2e/README.md` (`FSDP=8, EP=1, grad_ckpt=True`, `--profile-breakdown`):
 
 | Arm | `seq_len` | `tok/GPU` | fwd_ms | bwd_ms | step_ms | tok/s/GPU | Total tok/s | `6N` MFU (`@2250/@1800`) | Peak HBM (GiB) | Anomalies |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |

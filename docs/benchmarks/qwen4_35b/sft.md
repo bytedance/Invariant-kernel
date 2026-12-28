@@ -9,7 +9,7 @@ reproduction CLI commands live in [`docs/runbooks/standalone-sft-and-inference-b
 
 ---
 
-## 1. Latest `release baseline v0.1.0a0-rc` `1×8×B200` SFT Refresh (`opt_step=False`, `2026-12-06`)
+## 1. Latest `v0.1.0a0-rc` `1×8×B200` SFT Refresh (`opt_step=False`, `2026-12-06`)
 
 Executed on `8× NVIDIA B200` (`FSDP=8, 65,536 tok/GPU, grad_ckpt=True, reshard=all, ple_cpu_offload=True, opt_step=False`; archived in [`experiments/2026-12-08_five_model_release_closeout/report.md`](../../../experiments/2026-12-08_five_model_release_closeout/report.md) and [`summary.json`](../../../experiments/2026-12-08_five_model_release_closeout/summary.json); note `opt_step=False` yields lower alloc HBM `85.56 GiB` than the `opt_step=True` `pre-release` sweep below at `118.16 GiB`):
 
@@ -32,7 +32,7 @@ Executed on `8× NVIDIA B200` (`FSDP=8, 65,536 tok/GPU, grad_ckpt=True, reshard=
 
 ## 2. Full-40L `1×8×B200` SFT Topology Sweep (`opt_step=True`, Merged Stage 3A/3B)
 
-Stage 3A and Stage 3B
+Per Decision 0019, Stage 3A and Stage 3B
 merge (`--merge-3a-3b`) into full-40L single-node `1×8×B200` SFT (`FSDP=8`, `65,536 tok/GPU`,
 `--ple-cpu-offload`, `--optimizer-state-offload none`, `grad_ckpt=True`, `opt_step=True`).
 Active linear/conv parameters: **`3.3227B`** (`6N = 20.88 GFLOPs/tok @4K`, `21.14 GFLOPs/tok @32K`).
@@ -54,7 +54,7 @@ Active linear/conv parameters: **`3.3227B`** (`6N = 20.88 GFLOPs/tok @4K`, `21.1
 
 ## 3. Gate Verdict & Topology Conclusions
 
-- **Stage 3B Hard Gate (`>= 13%` `6N` MFU `@2250`): PASS.**
-  - `EP=1` BF16 clears the gate at **`17.1%`** (`4K`) and **`15.1%`** (`32K`), and `EP=1` FP8 W8A8 clears at **`17.3%`** (`4K`) and **`15.1%`** (`32K`) with **`118.16 GiB`** peak HBM (`~60 GiB` headroom under B200's `178.35 GiB` HBM).
+- **Stage 3B Hard Gate (`>= 14.5%` hardware-bound allowlist floor under the `>= 18.0%` default `6N` MFU `@2250` gate in Decision 0018, 2026-12-28 amendment): PASS.**
+  - Single-node `8×B200` `FSDP=8, EP=1` is FSDP + GDN-SIMT-bound and clears its explicit `>= 14.5%` allowlist floor across both BF16 (**`17.1%`** at `4K`, **`15.1%`** at `32K`) and FP8 W8A8 (**`17.3%–17.38%`** at `4K`, **`15.02%–15.1%`** at `32K`) with `85.56–118.16 GiB` peak HBM (`~60+ GiB` headroom under B200's `178.35 GiB` HBM).
 - **`EP=1` wins decisively on `E=256, I=512`:** Unlike 180B Qwen3.8 (`E=512, I=640`), Qwen4-35B-A3B's expert tables fit cleanly under `FSDP=8, EP=1` (`118.16 GiB` vs `117.86 GiB` at `EP=4` and `118.64 GiB` at `EP=8`), so sharding experts via `EP=4/8` saves zero HBM while adding `909 ms` (`18.3%`) to `1,572 ms` (`28.8%`) of EP P2P dispatch/combine overhead. `configs/rl/models/qwen4_35b.yaml` therefore defaults to `expert_parallel_size: 1`.
 - **HBM Saturation Knee:** `65,536 tok/GPU` is the optimal saturation point on `1×8×B200` (`native_veomni` OOMs at `65,536 tok/GPU` attempting a `128 GiB` allocation, while `invariant_veomni` fits in `118.16 GiB` and only OOMs when doubled to `131,072 tok/GPU`).
