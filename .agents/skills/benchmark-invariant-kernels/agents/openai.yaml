@@ -1,0 +1,7 @@
+# Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
+# SPDX-License-Identifier: MIT
+
+interface:
+  display_name: "Benchmark Invariant Kernels"
+  short_description: "Kernel-boundary invariant vs OSS baseline campaigns"
+  default_prompt: "Use $benchmark-invariant-kernels to measure an invariant kernel family against its open-source baseline with full prefill/decode/F_training/B/F+B coverage, validated cold-L2 graph-difference timing, A/A and known-2x controls, paired process-level intervals, contention rejection and full-population fidelity, and report every cell's status without turning ratios into E2E claims."

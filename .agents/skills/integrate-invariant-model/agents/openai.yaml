@@ -1,0 +1,7 @@
+# Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
+# SPDX-License-Identifier: MIT
+
+interface:
+  display_name: "Integrate Invariant Model"
+  short_description: "Qualify model semantics and full P-D-F fidelity"
+  default_prompt: "Use $integrate-invariant-model to freeze the official checkpoint and real input/history contract, accept qualified operators, qualify Gate 1 exact P-D-F invariance and Gate 2 untouched-HF fidelity, then report Gate 3 same-provider model/package wrapper increment separately from the candidate-versus-default E2E vector; keep an unavailable honest wrapper control not_measured with a reason."

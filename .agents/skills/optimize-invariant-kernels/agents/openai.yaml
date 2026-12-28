@@ -1,0 +1,7 @@
+# Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
+# SPDX-License-Identifier: MIT
+
+interface:
+  display_name: "Optimize Invariant Kernels"
+  short_description: "Qualify and codesign exact GPU arithmetic"
+  default_prompt: "Use $optimize-invariant-kernels to qualify device arithmetic with exactness and fidelity, report the intrinsic Gate 3 latency/resource vector without turning reference ratios into a generic hard gate, enforce explicit feasibility limits, and use a versioned RL workload envelope to construct a kernel Pareto frontier without confusing the estimate with a full-iteration claim."

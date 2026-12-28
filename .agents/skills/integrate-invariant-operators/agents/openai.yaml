@@ -1,0 +1,7 @@
+# Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
+# SPDX-License-Identifier: MIT
+
+interface:
+  display_name: "Integrate Invariant Operators"
+  short_description: "Qualify rollout and FSDP operator frontends"
+  default_prompt: "Use $integrate-invariant-operators to qualify paged and FSDP frontends, including real multimodal inputs, packed/tile mappings, backward/state, installed-package provenance, Gate 1 exactness, Gate 2 fidelity, and Gate 3 same-provider bare-versus-wrapped increment plus a separate candidate-versus-default E2E vector; keep unavailable wrapper controls honestly not_measured with a reason."

@@ -1,0 +1,7 @@
+# Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
+# SPDX-License-Identifier: MIT
+
+interface:
+  display_name: "Author CuTe SM100 Kernels"
+  short_description: "Design evidence-backed SM100 CuTe schedules"
+  default_prompt: "Use $author-cute-sm100-kernels to design or review an SM100 CuTe DSL kernel with explicit ownership, barriers, resource budgets, and measured admission for advanced parallel patterns."
