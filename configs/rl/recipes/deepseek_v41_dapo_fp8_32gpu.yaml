@@ -1,0 +1,32 @@
+# Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
+# SPDX-License-Identifier: MIT
+
+# DeepSeek-V4.1-Flash Pure-FP8 W8A8 (0-ULP, 40L 749B/552B trainable + Frozen 188.83 GiB
+# FP8 Engram) on DAPO-Math-17k for 4x8 B200 (32 GPUs, FSDP32 x EP8 + emb_parallel with
+# FSDP2 CPUOffloadPolicy, rollout TP8 / EP8 x 4 replicas, 16K response length, T_mb=32768).
+
+defaults:
+  - base
+  - models/deepseek_v41
+  - datasets/dapo17k
+  - arms/invariant_veomni_fp8
+
+data:
+  max_response_length: 16384
+
+actor_rollout_ref:
+  actor:
+    ppo_max_token_len_per_gpu: 32768
+    ppo_infer_max_token_len_per_gpu: 32768
+  ref:
+    log_prob_max_token_len_per_gpu: 32768
+  rollout:
+    max_model_len: 20480
+    log_prob_max_token_len_per_gpu: 32768
+
+trainer:
+  nnodes: 4
+  n_gpus_per_node: 8
+  experiment_name: deepseek_v41_dapo_fp8_32gpu_100step
+  total_training_steps: 100
+  save_freq: -1

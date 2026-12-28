@@ -1,0 +1,125 @@
+# Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
+# SPDX-License-Identifier: MIT
+
+# DeepSeek-V4.1-Flash-1214 (749B total / 552B trainable / 16.87B active MoE +
+# 40L CSA2 Sparse MQA + Two-Level Lightning Indexer + mHC + Frozen 188.83 GiB
+# 1x32 UE8M0 FP8 Engram + Frozen 32L ViT + Trainable 2-layer Aligner) model profile.
+#
+# Production 4x8 B200 topology (FSDP32 x EP8 + emb_parallel Engram sharding):
+#   - Rollout TP=8 / EP=8 fits one Pure-FP8 replica inside a single 8xB200 node
+#     (~94.5 GiB/GPU weights incl. 23.6 GiB TP-sharded Engram; +34.5 GiB KV headroom,
+#     safe colocated sleep/wake margin at gmu=0.80, bs=64, seq=17K). Explicit
+#     kv_cache_dtype=bfloat16 prevents SM100 vLLM from overriding auto -> fp8_e4m3.
+#   - Actor uses enable_fsdp_offload=true (FSDP2 CPUOffloadPolicy) with param_offload=false
+#     and optimizer_offload=false (safe colocated HBM headroom at T_mb=32768 without
+#     async activation offload).
+#   - Frozen 32L ViT backbone (freeze_vision_tower=true) & frozen 188.83 GiB FP8 Engram
+#     tables stay frozen outside optimizer states while 2-layer Aligner trains in SFT/RL.
+#   - Explicit actor.optim.weight_decay=0.0 overrides base.yaml (0.01) so decoupled AdamW
+#     never applies 1-ULP FP32 decay to hc_*/attn_sink weights across microbatches
+#     (docs/benchmarks/deepseek_v41/rl.md §1.3).
+
+trainer:
+  nnodes: 4
+  ray_wait_register_center_timeout: 1800
+
+actor_rollout_ref:
+  nccl_timeout: 1800
+  model:
+    path: ./models/DeepSeek-V4.1-Flash-1214
+  actor:
+    use_kl_loss: false
+    freeze_vision_tower: true
+    ppo_max_token_len_per_gpu: 32768
+    ppo_infer_max_token_len_per_gpu: 32768
+    optim:
+      weight_decay: 0.0
+  ref:
+    log_prob_max_token_len_per_gpu: 32768
+  rollout:
+    tensor_model_parallel_size: 8
+    expert_parallel_size: 8
+    load_format: auto
+    gpu_memory_utilization: 0.80
+    max_num_seqs: 64
+    log_prob_max_token_len_per_gpu: 32768
+    disable_log_stats: false
+    prometheus:
+      enable: true
+    engine_kwargs:
+      vllm:
+        kv_cache_dtype: bfloat16
+        compilation_config:
+          cudagraph_mode: FULL_AND_PIECEWISE
+          cudagraph_capture_sizes: [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 256, 512, 768, 1024, 1536, 2048]
+
+# Per-arm model wiring applied by entry.rl.main after the arm layer and
+# stripped from the final resolved VeRL YAML.
+_arm_overrides:
+  native_veomni:
+    actor_rollout_ref:
+      actor:
+        veomni:
+          fsdp_size: 32
+          expert_parallel_size: 8
+          enable_fsdp_offload: true
+          param_offload: false
+          optimizer_offload: false
+          enable_async_activation_offload: false
+      ref:
+        veomni:
+          fsdp_size: 32
+          expert_parallel_size: 8
+          enable_fsdp_offload: true
+          param_offload: false
+  invariant_veomni:
+    actor_rollout_ref:
+      model:
+        external_lib: invariant_kernel.integrations.veomni.verl_deepseek_v41
+      actor:
+        veomni:
+          fsdp_size: 32
+          expert_parallel_size: 8
+          enable_fsdp_offload: true
+          param_offload: false
+          optimizer_offload: false
+          enable_async_activation_offload: false
+          dsa_attention_implementation: eager
+          dsa_indexer_implementation: eager
+          mhc_implementation: eager
+      ref:
+        veomni:
+          fsdp_size: 32
+          expert_parallel_size: 8
+          enable_fsdp_offload: true
+          param_offload: false
+          dsa_attention_implementation: eager
+          dsa_indexer_implementation: eager
+          mhc_implementation: eager
+      rollout:
+        engine_kwargs:
+          vllm:
+            # Invariant DeepSeek-V4.1 calls zero FlashInfer kernels (CSA2 Sparse MQA,
+            # Two-Level Indexer, mHC, Engram, Dual RoPE, VL Top-6 Router, FP8 MoE, and
+            # 32L ViT/Aligner are custom SM100 CuTe/DeepGEMM/Triton kernels).
+            kernel_config:
+              enable_flashinfer_autotune: false
+    ray_kwargs:
+      ray_init:
+        runtime_env:
+          env_vars:
+            VERL_USE_EXTERNAL_MODULES: "invariant_kernel.integrations.veomni.verl_deepseek_v41"
+  invariant_veomni_fp8:
+    actor_rollout_ref:
+      model:
+        external_lib: invariant_kernel.integrations.veomni.verl_deepseek_v41_fp8
+      rollout:
+        engine_kwargs:
+          vllm:
+            additional_config:
+              deepseek_v41_fp8_w8a8: true
+    ray_kwargs:
+      ray_init:
+        runtime_env:
+          env_vars:
+            VERL_USE_EXTERNAL_MODULES: "invariant_kernel.integrations.veomni.verl_deepseek_v41_fp8"

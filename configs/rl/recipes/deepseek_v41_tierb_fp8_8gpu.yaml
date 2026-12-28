@@ -1,0 +1,55 @@
+# Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
+# SPDX-License-Identifier: MIT
+
+# DeepSeek-V4.1-Flash Tier-B (6-layer full-width slice [0,1,2,3,20,24]->[0..5]:
+# 84.09B trainable / 3.83B active + 94.42 GiB L1 frozen FP8 Engram + 32L ViT + Aligner)
+# on DAPO-Math-17k for 1x8 B200 (8 GPUs, FSDP8 x EP8 + 8-way emb_parallel, rollout TP8/EP8).
+# Uses enable_fsdp_offload=true (FSDP2 CPUOffloadPolicy, param_offload=false,
+# optimizer_offload=false) because 84.09B / 8 = 10.51B/GPU (~42 GiB FP32 master + ~21 GiB grad
+# + ~84 GiB AdamW + 11.8 GiB Engram + ~20 GiB mHC/MoE acts >= 179 GiB > 178.35 GiB B200 HBM),
+# while also exercising the exact 32xB200 Full-40L FSDP2 offload + CPU AdamW path (~45 GiB HBM).
+
+defaults:
+  - base
+  - models/deepseek_v41
+  - datasets/dapo17k
+  - arms/invariant_veomni_fp8
+
+data:
+  train_batch_size: 32
+  max_prompt_length: 2048
+  max_response_length: 8192
+
+actor_rollout_ref:
+  model:
+    path: ./models/DeepSeek-V4.1-Flash-tierB-6L
+  actor:
+    ppo_mini_batch_size: 16
+    ppo_max_token_len_per_gpu: 32768
+    ppo_infer_max_token_len_per_gpu: 32768
+    veomni:
+      fsdp_size: 8
+      expert_parallel_size: 8
+      enable_fsdp_offload: true
+      param_offload: false
+      optimizer_offload: false
+      enable_async_activation_offload: false
+  ref:
+    log_prob_max_token_len_per_gpu: 32768
+    veomni:
+      fsdp_size: 8
+      expert_parallel_size: 8
+      enable_fsdp_offload: true
+      param_offload: false
+  rollout:
+    max_model_len: 12288
+    log_prob_max_token_len_per_gpu: 32768
+
+trainer:
+  nnodes: 1
+  n_gpus_per_node: 8
+  experiment_name: deepseek_v41_tierb_fp8_8gpu
+  total_training_steps: 20
+  save_freq: -1
+  logger:
+    - console

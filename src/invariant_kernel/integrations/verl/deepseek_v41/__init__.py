@@ -1,0 +1,68 @@
+# Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
+# SPDX-License-Identifier: MIT
+
+"""VeRL runtime integration seams for DeepSeek-V4.1-Flash."""
+
+from __future__ import annotations
+
+from .compat import (
+    DEEPSEEK_V41_ATTN_SPLITTING_OP,
+    DEEPSEEK_V41_BOS_TOKEN,
+    DEEPSEEK_V41_ENGRAM_HASH_SPLITTING_OP,
+    DEEPSEEK_V41_EOS_TOKEN,
+    DEEPSEEK_V41_IMAGE_TOKEN,
+    DEEPSEEK_V41_IMAGE_TOKEN_ID,
+    DEEPSEEK_V41_PAD_TOKEN,
+    DEEPSEEK_V41_PAD_TOKEN_ID,
+    DEEPSEEK_V41_SLEEP_PRESERVE_ENGRAM_PATTERNS,
+    DEEPSEEK_V41_SLEEP_PRESERVE_PATTERNS,
+    DEEPSEEK_V41_SLEEP_PRESERVE_VISION_PATTERNS,
+    DEEPSEEK_V41_SPLITTING_OPS,
+    DEEPSEEK_V41_SUPPORTED_ROLLOUT_TP_EP,
+    DeepseekV41VerlProcessor,
+    build_deepseek_v41_compilation_config,
+    build_deepseek_v41_image_token_types,
+    collapse_deepseek_v41_image_tokens,
+    deepseek_v41_sleep_preserve_patterns,
+    is_deepseek_v41_frozen_param_name,
+    normalize_deepseek_v41_expanded_image_tokens,
+    normalize_deepseek_v41_tokenizer_special_tokens,
+    patch_verl_deepseek_v41_agent_loop_mm_inputs,
+    patch_verl_deepseek_v41_dedup_image_tokens,
+    patch_verl_deepseek_v41_hf_processor,
+    patch_verl_deepseek_v41_hf_tokenizer,
+    patch_verl_deepseek_v41_vllm_runtime,
+    render_deepseek_v41_chat_template,
+    validate_and_propagate_deepseek_v41_rollout_config,
+)
+
+__all__ = [
+    "DEEPSEEK_V41_ATTN_SPLITTING_OP",
+    "DEEPSEEK_V41_BOS_TOKEN",
+    "DEEPSEEK_V41_ENGRAM_HASH_SPLITTING_OP",
+    "DEEPSEEK_V41_EOS_TOKEN",
+    "DEEPSEEK_V41_IMAGE_TOKEN",
+    "DEEPSEEK_V41_IMAGE_TOKEN_ID",
+    "DEEPSEEK_V41_PAD_TOKEN",
+    "DEEPSEEK_V41_PAD_TOKEN_ID",
+    "DEEPSEEK_V41_SLEEP_PRESERVE_ENGRAM_PATTERNS",
+    "DEEPSEEK_V41_SLEEP_PRESERVE_PATTERNS",
+    "DEEPSEEK_V41_SLEEP_PRESERVE_VISION_PATTERNS",
+    "DEEPSEEK_V41_SPLITTING_OPS",
+    "DEEPSEEK_V41_SUPPORTED_ROLLOUT_TP_EP",
+    "DeepseekV41VerlProcessor",
+    "build_deepseek_v41_compilation_config",
+    "build_deepseek_v41_image_token_types",
+    "collapse_deepseek_v41_image_tokens",
+    "deepseek_v41_sleep_preserve_patterns",
+    "is_deepseek_v41_frozen_param_name",
+    "normalize_deepseek_v41_expanded_image_tokens",
+    "normalize_deepseek_v41_tokenizer_special_tokens",
+    "patch_verl_deepseek_v41_agent_loop_mm_inputs",
+    "patch_verl_deepseek_v41_dedup_image_tokens",
+    "patch_verl_deepseek_v41_hf_processor",
+    "patch_verl_deepseek_v41_hf_tokenizer",
+    "patch_verl_deepseek_v41_vllm_runtime",
+    "render_deepseek_v41_chat_template",
+    "validate_and_propagate_deepseek_v41_rollout_config",
+]
