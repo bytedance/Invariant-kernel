@@ -1,0 +1,52 @@
+# Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
+# SPDX-License-Identifier: MIT
+
+# Inkling-2-Small Tier-B (6-layer full-width shallow slice: 77.7B total / 2.6B active)
+# on DAPO-Math-17k for 1x8 B200 (8 GPUs, FSDP8 x EP8, rollout TP8 / EP8).
+# Fits entirely in single-node 8xB200 HBM with enable_fsdp_offload=false and standard
+# sleep/wake param_offload=true / optimizer_offload=true for Stage 3A & fast RL smoke.
+
+defaults:
+  - base
+  - models/inkling2
+  - datasets/dapo17k
+  - arms/invariant_veomni_fp8
+
+data:
+  train_batch_size: 32
+  max_prompt_length: 2048
+  max_response_length: 8192
+
+actor_rollout_ref:
+  model:
+    path: ./models/Inkling-2-Small-tiny-tierB-MXFP8
+  actor:
+    ppo_mini_batch_size: 16
+    ppo_max_token_len_per_gpu: 32768
+    ppo_infer_max_token_len_per_gpu: 32768
+    veomni:
+      fsdp_size: 8
+      expert_parallel_size: 8
+      enable_fsdp_offload: false
+      param_offload: true
+      optimizer_offload: true
+      enable_async_activation_offload: false
+  ref:
+    log_prob_max_token_len_per_gpu: 32768
+    veomni:
+      fsdp_size: 8
+      expert_parallel_size: 8
+      enable_fsdp_offload: false
+      param_offload: true
+  rollout:
+    max_model_len: 12288
+    log_prob_max_token_len_per_gpu: 32768
+
+trainer:
+  nnodes: 1
+  n_gpus_per_node: 8
+  experiment_name: inkling2_small_tierb_8gpu_fp8
+  total_training_steps: 20
+  save_freq: -1
+  logger:
+    - console

@@ -1,0 +1,112 @@
+# Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
+# SPDX-License-Identifier: MIT
+
+# Inkling-2-Small (594B-A19B MoE + Hybrid 40L SWA / 8L Global Attention + ShortConv +
+# Block AttnRes + Frozen Perception Encoder ViT) model profile.
+# Production 4x8 B200 topology (FSDP32 x EP8); rollout TP=8 / EP=8 fits one MXFP8/FP8 W8A8
+# replica inside a single 8xB200 node (~72.8 GiB/GPU weights, +63.2 GiB KV+Conv headroom,
+# +18.3 GiB wake margin at gmu=0.85, bs=64, seq=16K). Explicit kv_cache_dtype=bfloat16
+# prevents SM100 vLLM from overriding auto -> fp8_e4m3.
+#
+# 32-GPU Roofline-optimal actor memory/batching policy (tools/proofline/fsdp_offload_roofline.py):
+#   - enable_fsdp_offload=true (FSDP2 CPUOffloadPolicy) with param_offload=false and
+#     optimizer_offload=false keeps 594B sharded FP32 params/grads/optimizer states on CPU
+#     (~3.12 TiB/node host RAM, ~60.0 GiB HBM, +118.4 GiB HBM headroom).
+#   - T_mb = 65536 stays in K=1 micro-batch/mini-batch (zero MB2_bwd_acc stall) with
+#     FSDP all-gather hidden 1.64x and PCIe H2D/D2H hidden 4.76x.
+#   - Perception Encoder ViT (0.328B) stays frozen (freeze_vision_tower=true).
+
+trainer:
+  nnodes: 4
+  ray_wait_register_center_timeout: 1800
+
+actor_rollout_ref:
+  nccl_timeout: 1800
+  model:
+    path: ./models/Inkling-2-Small-MXFP8
+  actor:
+    use_kl_loss: false
+    freeze_vision_tower: true
+    ppo_max_token_len_per_gpu: 65536
+    ppo_infer_max_token_len_per_gpu: 65536
+  ref:
+    log_prob_max_token_len_per_gpu: 65536
+  rollout:
+    tensor_model_parallel_size: 8
+    expert_parallel_size: 8
+    gpu_memory_utilization: 0.85
+    max_num_seqs: 64
+    log_prob_max_token_len_per_gpu: 65536
+    disable_log_stats: false
+    prometheus:
+      enable: true
+    engine_kwargs:
+      vllm:
+        kv_cache_dtype: bfloat16
+        compilation_config:
+          cudagraph_mode: FULL_AND_PIECEWISE
+          cudagraph_capture_sizes: [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 256, 512, 768, 1024, 1536, 2048]
+
+# Per-arm model wiring applied by entry.rl.main after the arm layer and
+# stripped from the final resolved VeRL YAML.
+_arm_overrides:
+  native_veomni:
+    actor_rollout_ref:
+      actor:
+        veomni:
+          fsdp_size: 32
+          expert_parallel_size: 8
+          enable_fsdp_offload: true
+          param_offload: false
+          optimizer_offload: false
+          enable_async_activation_offload: false
+      ref:
+        veomni:
+          fsdp_size: 32
+          expert_parallel_size: 8
+          enable_fsdp_offload: true
+          param_offload: false
+  invariant_veomni:
+    actor_rollout_ref:
+      model:
+        external_lib: invariant_kernel.integrations.veomni.verl_inkling2
+      actor:
+        veomni:
+          fsdp_size: 32
+          expert_parallel_size: 8
+          enable_fsdp_offload: true
+          param_offload: false
+          optimizer_offload: false
+          enable_async_activation_offload: false
+      ref:
+        veomni:
+          fsdp_size: 32
+          expert_parallel_size: 8
+          enable_fsdp_offload: true
+          param_offload: false
+      rollout:
+        engine_kwargs:
+          vllm:
+            # Invariant Inkling-2 calls zero FlashInfer kernels (all SWA/Global attention,
+            # ShortConv, AttnRes, MoE, linear, and ViT ops are custom SM100 CuTe/DeepGEMM/Triton).
+            kernel_config:
+              enable_flashinfer_autotune: false
+    ray_kwargs:
+      ray_init:
+        runtime_env:
+          env_vars:
+            VERL_USE_EXTERNAL_MODULES: "invariant_kernel.integrations.veomni.verl_inkling2"
+  invariant_veomni_fp8:
+    actor_rollout_ref:
+      model:
+        external_lib: invariant_kernel.integrations.veomni.verl_inkling2_fp8
+      rollout:
+        engine_kwargs:
+          vllm:
+            additional_config:
+              inkling2_fp8_w8a8: true
+    ray_kwargs:
+      ray_init:
+        runtime_env:
+          env_vars:
+            VERL_USE_EXTERNAL_MODULES: "invariant_kernel.integrations.veomni.verl_inkling2_fp8"
