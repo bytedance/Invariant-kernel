@@ -4353,17 +4353,23 @@ def test_campaign_load_config_kbench_root_env_and_cli_override(monkeypatch, tmp_
     toml_path = BENCH_DIR / "campaigns" / "gemma4.toml"
     monkeypatch.delenv("KBENCH_ROOT", raising=False)
     default_cfg = camp.load_config(toml_path)
-    assert default_cfg["campaign"]["runs_dir"] == f"{camp._resolve_kbench_root()}/gemma4/runs"
-    assert default_cfg["campaign"]["cache_dir"] == f"{camp._resolve_kbench_root()}/gemma4/cache"
-    assert default_cfg["env"]["liger"]["python"] == f"{camp._resolve_kbench_root()}/rl_v32/bin/python"
+    default_root = camp._resolve_kbench_root()
+    assert default_cfg["campaign"]["runs_dir"] == f"{default_root}/gemma4/runs"
+    assert default_cfg["campaign"]["cache_dir"] == f"{default_root}/gemma4/cache"
+    assert default_cfg["env"]["liger"]["python"] == camp._resolve_default_env_python(
+        f"{default_root}/rl_v32/bin/python", kbench_root=default_root, repo_root=camp.ROOT
+    )
 
     env_root = tmp_path / "env_kbench"
     monkeypatch.setenv("KBENCH_ROOT", str(env_root))
     env_cfg = camp.load_config(toml_path)
+    expected_env_py = camp._resolve_default_env_python(
+        f"{env_root}/rl_v32/bin/python", kbench_root=str(env_root), repo_root=camp.ROOT
+    )
     assert env_cfg["campaign"]["runs_dir"] == f"{env_root}/gemma4/runs"
     assert env_cfg["campaign"]["cache_dir"] == f"{env_root}/gemma4/cache"
-    assert env_cfg["env"]["liger"]["python"] == f"{env_root}/rl_v32/bin/python"
-    assert env_cfg["env"]["vllm"]["python"] == f"{env_root}/rl_v32/bin/python"
+    assert env_cfg["env"]["liger"]["python"] == expected_env_py
+    assert env_cfg["env"]["vllm"]["python"] == expected_env_py
     assert env_cfg["families"][0]["runs_dir"].startswith(f"{env_root}/gemma4/runs/")
 
     cli_root = tmp_path / "cli_kbench"
@@ -4373,8 +4379,37 @@ def test_campaign_load_config_kbench_root_env_and_cli_override(monkeypatch, tmp_
     assert args.kbench_root == str(cli_root)
     cli_cfg = camp.load_config(toml_path, kbench_root=args.kbench_root)
     assert cli_cfg["campaign"]["runs_dir"] == f"{cli_root}/gemma4/runs"
-    assert cli_cfg["env"]["liger"]["python"] == f"{cli_root}/rl_v32/bin/python"
+    assert cli_cfg["env"]["liger"]["python"] == camp._resolve_default_env_python(
+        f"{cli_root}/rl_v32/bin/python", kbench_root=str(cli_root), repo_root=camp.ROOT
+    )
     assert cli_cfg["families"][0]["manifests_dir"].startswith(f"{cli_root}/gemma4/manifests/")
+
+    # Verify automatic fallback to <repo_root>/.venv/bin/python when ${KBENCH_ROOT}/rl_v32/bin/python is absent.
+    fake_repo = tmp_path / "fake_repo"
+    fake_venv_py = fake_repo / ".venv" / "bin" / "python"
+    fake_venv_py.parent.mkdir(parents=True)
+    fake_venv_py.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_venv_py.chmod(0o755)
+    fallback_toml = tmp_path / "fallback.toml"
+    fallback_toml.write_text(
+        f'[campaign]\nrepo_root = "{fake_repo}"\n'
+        + toml_path.read_text().split("[campaign]\n", 1)[1],
+        encoding="utf-8",
+    )
+    fb_root = tmp_path / "missing_rl_v32_root"
+    fb_cfg = camp.load_config(fallback_toml, kbench_root=str(fb_root))
+    assert fb_cfg["env"]["liger"]["python"] == str(fake_venv_py)
+    assert fb_cfg["env"]["vllm"]["python"] == str(fake_venv_py)
+    # Isolated external baseline envs (e.g. sonicmoe) keep their dedicated venv path.
+    assert fb_cfg["env"]["sonicmoe"]["python"] == f"{fb_root}/sonicmoe/bin/python"
+
+    # When ${KBENCH_ROOT}/rl_v32/bin/python exists, it takes precedence over .venv.
+    rl_v32_py = fb_root / "rl_v32" / "bin" / "python"
+    rl_v32_py.parent.mkdir(parents=True)
+    rl_v32_py.write_text("#!/bin/sh\n", encoding="utf-8")
+    rl_v32_py.chmod(0o755)
+    prefer_cfg = camp.load_config(fallback_toml, kbench_root=str(fb_root))
+    assert prefer_cfg["env"]["liger"]["python"] == str(rl_v32_py)
 
     # --venv / --python and $KBENCH_VENV / $KBENCH_PYTHON redirect unified envs while leaving isolated envs intact.
     venv_path = tmp_path / "venv_unified"
@@ -5182,10 +5217,16 @@ results_dir = "{tmp_path}/results/fam_two"
         )
 
     # 1. Multi-GPU worker exception propagates out of campaign_main (never swallowed by daemon thread).
+    gpu1_crashed = threading.Event()
+
     def _boom_exec(cmd, out_log, timeout, env=None):
         del out_log, timeout
         if (env or {}).get("CUDA_VISIBLE_DEVICES") == "1":
+            gpu1_crashed.set()
             raise RuntimeError("simulated canary gpu1 crash")
+        # Hold gpu0 until gpu1 claims the second family and raises, preventing gpu0 from
+        # draining both fast mocked families before gpu1 starts under CPU contention.
+        gpu1_crashed.wait(timeout=10.0)
         spec = json.loads(Path(cmd[cmd.index("--spec") + 1]).read_text())
         meas = {p["pair_id"]: {"base_ms": 0.2, "plus1_ms": 0.21} for p in spec["pairs"]}
         v = camp.evaluate_canary_plus1(spec["pairs"], meas, threshold=spec["threshold"])

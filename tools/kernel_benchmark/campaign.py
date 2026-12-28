@@ -120,6 +120,17 @@ def _expand_kbench_root(value: Any, kbench_root: str) -> Any:
     return value
 
 
+def _resolve_default_env_python(
+    py_path: str, *, kbench_root: str, repo_root: str | os.PathLike[str]
+) -> str:
+    """Fall back from `${KBENCH_ROOT}/rl_v32/bin/python` to `<repo_root>/.venv/bin/python` when `rl_v32` is absent."""
+    if py_path == f"{kbench_root}/rl_v32/bin/python" and not os.access(py_path, os.X_OK):
+        repo_venv_python = str(Path(repo_root) / ".venv" / "bin" / "python")
+        if os.access(repo_venv_python, os.X_OK):
+            return repo_venv_python
+    return py_path
+
+
 def _resolve_kbench_python(
     kbench_python: str | os.PathLike[str] | None = None,
     kbench_venv: str | os.PathLike[str] | None = None,
@@ -206,10 +217,10 @@ def load_config(path, *, tier=None, runs_dir=None, manifests_dir=None, results_d
             env["python"] = effective_python or os.path.abspath(sys.executable)
         elif effective_python is not None and raw_env_py == default_unified_python:
             env["python"] = effective_python
-        elif raw_env_py == default_unified_python and not os.access(raw_env_py, os.X_OK):
-            repo_venv_py = str(Path(campaign["repo_root"]) / ".venv" / "bin" / "python")
-            if os.access(repo_venv_py, os.X_OK):
-                env["python"] = repo_venv_py
+        else:
+            env["python"] = _resolve_default_env_python(
+                raw_env_py, kbench_root=effective_kbench_root, repo_root=campaign["repo_root"]
+            )
         if not Path(env.get("python", "")).is_absolute():
             raise CampaignError(f"env.{name}.python must be an absolute path")
         env.setdefault("imports", ["torch", "triton"])
