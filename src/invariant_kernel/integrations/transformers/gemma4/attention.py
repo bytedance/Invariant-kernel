@@ -118,9 +118,11 @@ def prepare_gemma4_attention_backend(attn_implementation: str | None) -> None:
     from invariant_kernel.integrations.transformers.gemma4.invariant_attention import (
         register_gemma4_invariant_frontier_attention,
     )
-    from transformers.utils.import_utils import PACKAGE_DISTRIBUTION_MAPPING
+    import transformers.utils.import_utils as _tf_import_utils
 
-    PACKAGE_DISTRIBUTION_MAPPING.setdefault("flash_attn", ["flash-attn"])
+    _pkg_mapping = getattr(_tf_import_utils, "PACKAGE_DISTRIBUTION_MAPPING", None)
+    if isinstance(_pkg_mapping, dict):
+        _pkg_mapping.setdefault("flash_attn", ["flash-attn"])
     register_gemma4_invariant_frontier_attention()
     _patch_local_gemma4_sequence_layout_for_kernel()
 

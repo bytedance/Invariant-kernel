@@ -264,7 +264,7 @@ def test_gemma4_verl_fsdp_and_chunked_output_accept_remove_padding(monkeypatch):
 )
 def test_gemma4_global_fa4_packed_vs_padded_vs_rollout_and_bwd_sm100(lengths):
     """Verify Global FA4 (D=512, R=512) F_packed == F_padded == P (0-ULP) + SM100 backward."""
-    from invariant_kernel.kernels.gemma4.attention_config import GEMMA4_FULL_ATTENTION_REGION_SIZE
+    from invariant_kernel.attention_config import GEMMA4_FULL_ATTENTION_REGION_SIZE
     from invariant_kernel.integrations.transformers.gemma4.invariant_attention import (
         compute_gemma4_invariant_sequence_layout,
         gemma4_invariant_frontier_attention,

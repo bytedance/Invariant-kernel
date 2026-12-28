@@ -42,7 +42,10 @@ def _rel_l2(actual: torch.Tensor, expected: torch.Tensor) -> float:
 
 @pytest.mark.trainer
 def test_cpu_sparse_vocab_mask_shared_and_strided_guards() -> None:
-    assert q35_co.score_hidden_rows_with_sm100_fastpath is co_base.score_hidden_rows_with_sm100_fastpath
+    assert (
+        q35_co.score_hidden_rows_with_sm100_fastpath
+        is co_base.score_hidden_rows_with_sm100_fastpath
+    )
     assert q38_co.fused_selected_head_forward is co_base.fused_selected_head_forward
     assert q38_co.fused_selected_head_backward is co_base.fused_selected_head_backward
 

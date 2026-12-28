@@ -1,12 +1,17 @@
 # Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
 # SPDX-License-Identifier: MIT
 
-"""Zero-upgrade Hugging Face Transformers runtime bridge for ``qwen4_moe``.
+"""Hugging Face Transformers runtime bridge normalizing ``qwen4_moe`` -> ``qwen4_exp``.
 
-Upstream ``transformers`` (5.26+) defines ``qwen4_moe`` by subclassing
-``qwen4_exp`` with identical forward arithmetic and weight keys.  This module
-registers ``qwen4_moe{,_text,_vision}`` against pinned ``transformers==5.19.0``
-``qwen4_exp`` at runtime without modifying site-packages or ``provenance/``.
+Upstream ``transformers`` (5.26+, PR #51678) defines native ``qwen4_moe`` with
+identical forward arithmetic and weight keys to ``qwen4_exp``, but
+``Qwen4MoeConfig`` does not inherit from ``Qwen4ExpConfig`` at runtime while
+``vllm==0.35.0`` (``Qwen4ExpProcessingInfo.get_hf_config(Qwen4ExpConfig)``),
+``veomni`` (``MODELING_REGISTRY["qwen4_exp"]``), and our ``Qwen4Exp*`` hooks
+expect ``Qwen4Exp*`` types.  This module registers ``qwen4_moe{,_text,_vision}``
+to ``Qwen4Moe*ConfigBridge`` (subclasses of ``Qwen4Exp*Config``) cleanly across
+both ``transformers<5.26`` and ``transformers>=5.26`` without modifying
+site-packages or ``provenance/``.
 """
 
 from __future__ import annotations
@@ -106,12 +111,16 @@ def install_hf_qwen4_moe_bridge() -> bool:
             self.model_type = "qwen4_exp_vision"
 
     cfg_map = configuration_auto.CONFIG_MAPPING
-    if "qwen4_moe" not in cfg_map:
-        cfg_map.register("qwen4_moe", Qwen4MoeConfigBridge)
-    if "qwen4_moe_text" not in cfg_map:
-        cfg_map.register("qwen4_moe_text", Qwen4MoeTextConfigBridge)
-    if "qwen4_moe_vision" not in cfg_map:
-        cfg_map.register("qwen4_moe_vision", Qwen4MoeVisionConfigBridge)
+    for key, bridge_cls in (
+        ("qwen4_moe", Qwen4MoeConfigBridge),
+        ("qwen4_moe_text", Qwen4MoeTextConfigBridge),
+        ("qwen4_moe_vision", Qwen4MoeVisionConfigBridge),
+    ):
+        try:
+            cfg_map.register(key, bridge_cls, exist_ok=True)
+        except TypeError:
+            if key not in cfg_map:
+                cfg_map.register(key, bridge_cls)
 
     # Register AutoModel mappings for both bridged config classes and base classes.
     for mapping, cfg_cls, model_cls in (
@@ -155,9 +164,10 @@ def install_hf_qwen4_moe_bridge() -> bool:
     try:
         from transformers import conversion_mapping
 
-        conv_map = getattr(conversion_mapping, "_MODEL_TO_CONVERSION_MAPPING", None)
-        if isinstance(conv_map, dict) and "qwen4_moe_text" not in conv_map:
-            conv_map["qwen4_moe_text"] = conv_map.get("qwen4_exp_text", "qwen4_exp_text")
+        for attr_name in ("_MODEL_TO_CONVERSION_MAPPING", "_MODEL_TO_CONVERSION_PATTERN"):
+            conv_map = getattr(conversion_mapping, attr_name, None)
+            if isinstance(conv_map, dict) and "qwen4_moe_text" not in conv_map:
+                conv_map["qwen4_moe_text"] = conv_map.get("qwen4_exp_text", "qwen4_exp_text")
     except Exception:
         pass
 

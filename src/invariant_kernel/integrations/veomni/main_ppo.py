@@ -1,10 +1,10 @@
 # Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
 # SPDX-License-Identifier: MIT
 
-"""VeRL 0.9.1 V1 ``model_engine: veomni`` PPO entry points for Qwen3.5-35B-A3B.
+"""VeRL 0.10.0 V1 ``model_engine: veomni`` PPO entry points.
 
-Provides both arms on the identical ``VeRL 0.9.1 V1 (TaskRunnerV1) + VeOmni 0.1.12
-+ vLLM 0.32.0`` stack for single-variable A/B comparison (zero V0 fallback):
+Provides both arms on the identical ``VeRL 0.10.0 V1 (TaskRunnerV1) + VeOmni
++ vLLM 0.35.0`` stack for single-variable A/B comparison (zero V0 fallback):
 
 - ``main()`` (``python -m invariant_kernel.integrations.veomni.main_ppo``):
   **Invariant arm** — VeOmni FSDP2 engine + SM100 invariant Qwen3.5-MoE
@@ -12,7 +12,7 @@ Provides both arms on the identical ``VeRL 0.9.1 V1 (TaskRunnerV1) + VeOmni 0.1.
 - ``default_main()``:
   **Default arm** — VeOmni FSDP2 engine with native FA/FLA/Quack kernels +
   stock vLLM (installs only the zero-arithmetic ``install_veomni_verl_compat``
-  import/API bridge required for VeRL 0.9.1 on VeOmni 0.1.12).
+  import/API bridge required for VeRL 0.10.0 on VeOmni).
 """
 
 from __future__ import annotations
@@ -31,6 +31,7 @@ from invariant_kernel.integrations.veomni.qwen3_5 import (
 from invariant_kernel.integrations.verl.gate1 import (
     extract_gate1_config_kwargs,
     install_rl_gate1_capture,
+    run_with_rl_terminal_receipt,
 )
 from invariant_kernel.integrations.verl._common import (
     patch_verl_padding_without_flash_attn,
@@ -69,7 +70,7 @@ def _require_verl_v1_config(config: Any) -> None:
         use_v1 = getattr(trainer, "use_v1", False)
     if not bool(use_v1):
         raise RuntimeError(
-            "VeOmni RL requires VeRL 0.9.1 V1 (trainer.use_v1=true); "
+            "VeOmni RL requires VeRL 0.10.0 V1 (trainer.use_v1=true); "
             "legacy V0 TaskRunner fallback is disabled."
         )
 
@@ -89,17 +90,38 @@ class Qwen35VeOmniInvariantTaskRunner(_UPSTREAM_TASK_RUNNER_CLASS):
             fp8_w8a8=(ext_lib == "invariant_kernel.integrations.veomni.verl_qwen3_5_fp8")
         )
         install_rl_gate1_capture("qwen35", **extract_gate1_config_kwargs(config, pop=True))
-        return super().run(config)
+        super_run = super().run
+        return run_with_rl_terminal_receipt("qwen35", lambda: super_run(config))
+
+
+def _try_register_deepseek_v41_veomni_modeling() -> bool:
+    """Register DeepSeek-V4.1 VeOmni modeling when the Stage-2B adapter module is present."""
+    try:
+        from invariant_kernel.integrations.veomni.deepseek_v41_modeling import (
+            register_deepseek_v41_veomni_modeling,
+        )
+    except ModuleNotFoundError as exc:
+        if exc.name and "deepseek_v41" in exc.name:
+            return False
+        raise
+    register_deepseek_v41_veomni_modeling()
+    return True
 
 
 @ray.remote
 class VeOmniDefaultTaskRunner(_UPSTREAM_TASK_RUNNER_CLASS):
-    """Run the untouched default VeOmni + stock vLLM arm on VeRL 0.9.1 V1."""
+    """Run the untouched default VeOmni + stock vLLM arm on VeRL 0.10.0 V1."""
 
     def run(self, config):
+        from invariant_kernel.integrations.veomni.inkling2_modeling import (
+            register_inkling2_veomni_modeling,
+        )
+
         _require_verl_v1_config(config)
         install_veomni_verl_compat()
         install_qwen4_moe_veomni_verl_bridges()
+        register_inkling2_veomni_modeling()
+        _try_register_deepseek_v41_veomni_modeling()
         patch_verl_padding_without_flash_attn()
         return super().run(config)
 
@@ -120,7 +142,8 @@ class Qwen38VeOmniInvariantTaskRunner(_UPSTREAM_TASK_RUNNER_CLASS):
             fp8_w8a8=(ext_lib == "invariant_kernel.integrations.veomni.verl_qwen3_8_fp8")
         )
         install_rl_gate1_capture("qwen38", **extract_gate1_config_kwargs(config, pop=True))
-        return super().run(config)
+        super_run = super().run
+        return run_with_rl_terminal_receipt("qwen38", lambda: super_run(config))
 
 
 @ray.remote
@@ -141,7 +164,8 @@ class Qwen4_35BVeOmniInvariantTaskRunner(_UPSTREAM_TASK_RUNNER_CLASS):
             fp8_w8a8=(ext_lib == "invariant_kernel.integrations.veomni.verl_qwen4_35b_fp8"),
         )
         install_rl_gate1_capture("qwen4_35b", **extract_gate1_config_kwargs(config, pop=True))
-        return super().run(config)
+        super_run = super().run
+        return run_with_rl_terminal_receipt("qwen4_35b", lambda: super_run(config))
 
 
 @ray.remote
@@ -178,7 +202,73 @@ class Glm5VeOmniInvariantTaskRunner(_UPSTREAM_TASK_RUNNER_CLASS):
         use_fp8 = ext_lib == "invariant_kernel.integrations.veomni.verl_glm5_fp8"
         apply_glm5_veomni_verl_patches(fp8_w8a8=use_fp8)
         install_rl_gate1_capture("glm5", **extract_gate1_config_kwargs(config, pop=True))
-        return super().run(config)
+        super_run = super().run
+        return run_with_rl_terminal_receipt("glm5", lambda: super_run(config))
+
+
+@ray.remote
+class Inkling2VeOmniInvariantTaskRunner(_UPSTREAM_TASK_RUNNER_CLASS):
+    """Install Inkling-2 VeOmni invariant hooks in the VeRL V1 TaskRunner actor."""
+
+    def run(self, config):
+        from omegaconf import open_dict
+
+        from invariant_kernel.integrations.veomni.inkling2 import (
+            apply_inkling2_veomni_verl_patches,
+        )
+
+        _require_verl_v1_config(config)
+        check_rollout_sampling(config.actor_rollout_ref.rollout, "Inkling-2")
+        rollout_cfg = config.actor_rollout_ref.rollout
+        rollout_tp = int(getattr(rollout_cfg, "tensor_model_parallel_size", 1) or 1)
+        rollout_ep = int(getattr(rollout_cfg, "expert_parallel_size", 1) or 1)
+        if rollout_tp > 1 or rollout_ep > 1:
+            if rollout_ep != rollout_tp:
+                raise RuntimeError(
+                    "Inkling-2 0-ULP RL with rollout tensor_model_parallel_size > 1 or "
+                    "expert_parallel_size > 1 requires matching "
+                    "rollout.expert_parallel_size == rollout.tensor_model_parallel_size "
+                    f"(got tp={rollout_tp}, ep={rollout_ep}) so routed experts replay the exact "
+                    "canonical binary-tree reduction."
+                )
+            with open_dict(config.actor_rollout_ref.model):
+                if config.actor_rollout_ref.model.get("override_config") is None:
+                    config.actor_rollout_ref.model.override_config = {}
+                config.actor_rollout_ref.model.override_config["_inkling2_rollout_tp_tree_leaves"] = rollout_tp
+                config.actor_rollout_ref.model.override_config["_inkling2_rollout_ep_tree_leaves"] = rollout_ep
+        ext_lib = _resolve_model_external_lib(config)
+        use_fp8 = ext_lib == "invariant_kernel.integrations.veomni.verl_inkling2_fp8"
+        apply_inkling2_veomni_verl_patches(fp8_w8a8=use_fp8)
+        install_rl_gate1_capture("inkling2", **extract_gate1_config_kwargs(config, pop=True))
+        super_run = super().run
+        return run_with_rl_terminal_receipt("inkling2", lambda: super_run(config))
+
+
+@ray.remote
+class DeepseekV41VeOmniInvariantTaskRunner(_UPSTREAM_TASK_RUNNER_CLASS):
+    """Install DeepSeek-V4.1 VeOmni invariant hooks in the VeRL V1 TaskRunner actor."""
+
+    def run(self, config):
+        from invariant_kernel.integrations.veomni.deepseek_v41 import (
+            apply_deepseek_v41_veomni_verl_patches,
+        )
+        from invariant_kernel.integrations.verl.deepseek_v41 import (
+            validate_and_propagate_deepseek_v41_rollout_config,
+        )
+        from invariant_kernel.integrations.verl.vllm_compat import (
+            install_verl_vllm_deepseek_v41_compatibility,
+        )
+
+        _require_verl_v1_config(config)
+        check_rollout_sampling(config.actor_rollout_ref.rollout, "DeepSeek-V4.1")
+        validate_and_propagate_deepseek_v41_rollout_config(config)
+        ext_lib = _resolve_model_external_lib(config)
+        use_fp8 = ext_lib == "invariant_kernel.integrations.veomni.verl_deepseek_v41_fp8"
+        install_verl_vllm_deepseek_v41_compatibility(fp8_w8a8=use_fp8)
+        apply_deepseek_v41_veomni_verl_patches(fp8_w8a8=use_fp8)
+        install_rl_gate1_capture("deepseek_v41", **extract_gate1_config_kwargs(config, pop=True))
+        super_run = super().run
+        return run_with_rl_terminal_receipt("deepseek_v41", lambda: super_run(config))
 
 
 def _run_upstream_v1_main(task_runner_class: Any) -> None:
@@ -205,14 +295,22 @@ def main() -> None:
 
 
 def default_main() -> None:
+    from invariant_kernel.integrations.veomni.inkling2_modeling import (
+        register_inkling2_veomni_modeling,
+    )
+
     install_veomni_verl_compat()
     install_qwen4_moe_veomni_verl_bridges()
+    register_inkling2_veomni_modeling()
+    _try_register_deepseek_v41_veomni_modeling()
     patch_verl_padding_without_flash_attn()
     _run_upstream_v1_main(VeOmniDefaultTaskRunner)
 
 
 __all__ = [
+    "DeepseekV41VeOmniInvariantTaskRunner",
     "Glm5VeOmniInvariantTaskRunner",
+    "Inkling2VeOmniInvariantTaskRunner",
     "Qwen35VeOmniInvariantTaskRunner",
     "Qwen38VeOmniInvariantTaskRunner",
     "Qwen4_35BVeOmniInvariantTaskRunner",

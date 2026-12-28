@@ -18,8 +18,8 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 import copy
-import inspect
 from contextlib import contextmanager
+import inspect
 from threading import RLock
 from types import MethodType
 from typing import Any
@@ -105,6 +105,10 @@ def _vllm_vision_linear_forward(self, hidden_states):
 
 def _vllm_vision_rms_norm_forward(self, hidden_states):
     batch_invariant = _load_vllm_vision_api()
+    eps = getattr(self, "eps", None)
+    if eps is None:
+        eps = getattr(self, "variance_epsilon", 1e-6)
+    eps_f = float(eps)
     identity_weight = getattr(
         self,
         "_gemma4_vllm_identity_weight",
@@ -119,14 +123,14 @@ def _vllm_vision_rms_norm_forward(self, hidden_states):
         return batch_invariant.rms_norm_batch_invariant(
             hidden_states,
             identity_weight,
-            float(self.eps),
+            eps_f,
         )
     hidden_states_fp32 = hidden_states.float()
     mean_squared = batch_invariant.mean_dim(
         hidden_states_fp32.pow(2),
         dim=-1,
         keepdim=True,
-    ) + float(self.eps)
+    ) + eps_f
     output = hidden_states_fp32 * torch.pow(mean_squared, -0.5)
     if self.with_scale:
         output = output * self.weight.float()
@@ -405,6 +409,7 @@ def _scoped_get_video_features(
     if (
         pixel_values_videos.ndim not in (3, 4)
         or video_position_ids is None
+        or video_position_ids.ndim != pixel_values_videos.ndim
         or video_position_ids.shape[:-1] != pixel_values_videos.shape[:-1]
     ):
         raise ValueError('Gemma4 video pixels and positions require matching [videos,frames,patches] axes')
@@ -416,7 +421,8 @@ def _scoped_get_video_features(
         positions = video_position_ids
     if not pixels.shape[0]:
         raise ValueError('Gemma4 video requires at least one frame')
-    uses_flat_frames = _accepts_num_frames_per_video(self._gemma4_original_get_video_features)
+    orig_fn = self._gemma4_original_get_video_features
+    uses_flat_frames = _accepts_num_frames_per_video(orig_fn)
     video_frame_counts: list[int] | None = None
     if uses_flat_frames:
         if num_frames_per_video is not None:
@@ -466,7 +472,7 @@ def _scoped_get_video_features(
                         dtype=torch.long,
                         device=chunk_pixels.device,
                     )
-                    out = self._gemma4_original_get_video_features(
+                    out = orig_fn(
                         chunk_pixels,
                         chunk_positions,
                         num_frames_per_video=chunk_frames,
@@ -474,7 +480,7 @@ def _scoped_get_video_features(
                     )
                     chunk_video_indices.append(vid_ids)
                 else:
-                    out = self._gemma4_original_get_video_features(
+                    out = orig_fn(
                         chunk_pixels.unsqueeze(0),
                         chunk_positions.unsqueeze(0),
                         **kwargs,

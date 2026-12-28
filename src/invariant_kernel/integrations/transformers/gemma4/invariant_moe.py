@@ -50,7 +50,9 @@ class _FixedRouteGroupedExperts:
 
     has_gate = True
     has_bias = False
+    has_post_expert_norm = False
     is_transposed = False
+    _is_expert_parallel = False
 
     def __init__(
         self,

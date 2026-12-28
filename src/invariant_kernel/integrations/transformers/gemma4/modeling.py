@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import dataclasses
+import inspect
 import json
 from pathlib import Path
 from typing import Any
@@ -226,18 +228,22 @@ class DummyMediaZeroDependencyMixin:
         )
         return image_features.sum() * 0.0
 
+    def _video_features_requires_num_frames(self) -> bool:
+        target = getattr(self, "_gemma4_original_get_video_features", self.get_video_features)
+        return _accepts_num_frames_per_video(target)
+
     def _call_get_video_features(
         self,
         pixel_values_videos: torch.Tensor,
         video_position_ids: torch.Tensor | None = None,
         num_frames_per_video: torch.Tensor | None = None,
     ) -> Any:
-        if _accepts_num_frames_per_video(self.get_video_features):
+        if self._video_features_requires_num_frames():
             if pixel_values_videos.ndim == 4:
                 if num_frames_per_video is None:
                     num_frames_per_video = torch.full(
-                        (pixel_values_videos.shape[0],),
-                        pixel_values_videos.shape[1],
+                        (int(pixel_values_videos.shape[0]),),
+                        int(pixel_values_videos.shape[1]),
                         dtype=torch.long,
                         device=pixel_values_videos.device,
                     )
@@ -246,7 +252,7 @@ class DummyMediaZeroDependencyMixin:
                     video_position_ids = video_position_ids.flatten(0, 1)
             elif num_frames_per_video is None:
                 num_frames_per_video = torch.tensor(
-                    [pixel_values_videos.shape[0]],
+                    [int(pixel_values_videos.shape[0])],
                     dtype=torch.long,
                     device=pixel_values_videos.device,
                 )
@@ -264,32 +270,53 @@ class DummyMediaZeroDependencyMixin:
 
     def _dummy_video_zero_dep(self, ref_tensor: torch.Tensor) -> torch.Tensor:
         pixel_values, image_position_ids = self._make_dummy_visual_inputs(ref_tensor)
-        pixel_values_videos = (
-            pixel_values.unsqueeze(0)
-            .expand(
-                1,
+        if self._video_features_requires_num_frames():
+            pixel_values_videos = pixel_values.expand(
                 self.dummy_video_num_frames,
                 pixel_values.shape[1],
                 pixel_values.shape[2],
-            )
-            .contiguous()
-        )
-        video_position_ids = (
-            image_position_ids.unsqueeze(0)
-            .expand(
-                1,
+            ).contiguous()
+            video_position_ids = image_position_ids.expand(
                 self.dummy_video_num_frames,
                 image_position_ids.shape[1],
                 image_position_ids.shape[2],
+            ).contiguous()
+            num_frames_per_video = torch.tensor(
+                [self.dummy_video_num_frames],
+                device=ref_tensor.device,
+                dtype=torch.long,
             )
-            .contiguous()
-        )
-        video_features = self._coalesce_pooler_output(
-            self._call_get_video_features(
+            video_output = self._call_get_video_features(
                 pixel_values_videos=pixel_values_videos,
                 video_position_ids=video_position_ids,
-            ).pooler_output
-        )
+                num_frames_per_video=num_frames_per_video,
+            )
+        else:
+            pixel_values_videos = (
+                pixel_values.unsqueeze(0)
+                .expand(
+                    1,
+                    self.dummy_video_num_frames,
+                    pixel_values.shape[1],
+                    pixel_values.shape[2],
+                )
+                .contiguous()
+            )
+            video_position_ids = (
+                image_position_ids.unsqueeze(0)
+                .expand(
+                    1,
+                    self.dummy_video_num_frames,
+                    image_position_ids.shape[1],
+                    image_position_ids.shape[2],
+                )
+                .contiguous()
+            )
+            video_output = self._call_get_video_features(
+                pixel_values_videos=pixel_values_videos,
+                video_position_ids=video_position_ids,
+            )
+        video_features = self._coalesce_pooler_output(video_output.pooler_output)
         return video_features.sum() * 0.0
 
     def _should_add_dummy_audio(self) -> bool:
@@ -398,6 +425,8 @@ if Gemma4Model is not None:
             **kwargs: Any,
         ) -> Any:
             del mm_token_type_ids
+            if past_key_values is None and "cache" in kwargs:
+                past_key_values = kwargs.pop("cache")
             if (input_ids is None) ^ (inputs_embeds is not None):
                 raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
             if input_ids is not None and per_layer_inputs is not None:
@@ -438,19 +467,21 @@ if Gemma4Model is not None:
                     llm_inputs_embeds,
                 )
 
+            image_output = None
+            video_output = None
+            audio_output = None
             image_features = None
             video_features = None
             audio_features = None
             dummy_zero_dep = None
 
             if pixel_values is not None:
-                image_features = self._coalesce_pooler_output(
-                    self.get_image_features(
-                        pixel_values,
-                        image_position_ids,
-                        return_dict=True,
-                    ).pooler_output
+                image_output = self.get_image_features(
+                    pixel_values,
+                    image_position_ids,
+                    return_dict=True,
                 )
+                image_features = self._coalesce_pooler_output(image_output.pooler_output)
                 image_features = image_features.to(inputs_embeds.device, inputs_embeds.dtype)
                 n_image_tokens = image_mask.sum()
                 image_mask_expanded = (
@@ -472,13 +503,12 @@ if Gemma4Model is not None:
                 )
 
             if pixel_values_videos is not None:
-                video_features = self._coalesce_pooler_output(
-                    self._call_get_video_features(
-                        pixel_values_videos,
-                        video_position_ids,
-                        num_frames_per_video=num_frames_per_video,
-                    ).pooler_output
+                video_output = self._call_get_video_features(
+                    pixel_values_videos,
+                    video_position_ids,
+                    num_frames_per_video=num_frames_per_video,
                 )
+                video_features = self._coalesce_pooler_output(video_output.pooler_output)
                 video_features = video_features.to(inputs_embeds.device, inputs_embeds.dtype)
                 n_video_tokens = video_mask.sum()
                 video_mask_expanded = (
@@ -548,31 +578,66 @@ if Gemma4Model is not None:
                     "config": self.config.get_text_config(),
                     "inputs_embeds": inputs_embeds,
                     "attention_mask": attention_mask,
-                    "past_key_values": past_key_values,
                     "position_ids": position_ids,
                 }
+                mask_params = inspect.signature(create_masks_for_generate).parameters
+                if "cache" in mask_params:
+                    mask_kwargs["cache"] = past_key_values
+                else:
+                    mask_kwargs["past_key_values"] = past_key_values
                 causal_mask_mapping = create_masks_for_generate(**mask_kwargs)
 
+            lm_fn = getattr(self.language_model, "forward", self.language_model)
+            lm_params = inspect.signature(lm_fn).parameters
+            lm_cache_kwargs = (
+                {"cache": past_key_values}
+                if "cache" in lm_params
+                else {"past_key_values": past_key_values}
+            )
             outputs = self.language_model(
                 per_layer_inputs=per_layer_inputs,
                 attention_mask=causal_mask_mapping,
                 position_ids=position_ids,
-                past_key_values=past_key_values,
                 inputs_embeds=inputs_embeds,
                 use_cache=use_cache,
                 return_dict=True,
+                **lm_cache_kwargs,
                 **kwargs,
             )
 
-            return Gemma4ModelOutputWithPast(
-                last_hidden_state=outputs.last_hidden_state,
-                past_key_values=outputs.past_key_values,
-                hidden_states=outputs.hidden_states,
-                attentions=outputs.attentions,
-                image_hidden_states=image_features if pixel_values is not None else None,
-                audio_hidden_states=audio_features if input_features is not None else None,
-                shared_kv_states=outputs.shared_kv_states,
-            )
+            out_fields = {f.name for f in dataclasses.fields(Gemma4ModelOutputWithPast)}
+            out_kwargs: dict[str, Any] = {
+                "last_hidden_state": outputs.last_hidden_state,
+                "hidden_states": outputs.hidden_states,
+                "attentions": outputs.attentions,
+                "shared_kv_states": outputs.shared_kv_states,
+            }
+            cache_val = getattr(outputs, "past_key_values", getattr(outputs, "cache", None))
+            if "past_key_values" in out_fields:
+                out_kwargs["past_key_values"] = cache_val
+            elif "cache" in out_fields:
+                out_kwargs["cache"] = cache_val
+            if "image_hidden_states" in out_fields:
+                out_kwargs["image_hidden_states"] = (
+                    image_features if pixel_values is not None else None
+                )
+            elif "image_outputs" in out_fields:
+                out_kwargs["image_outputs"] = (
+                    image_output if pixel_values is not None else None
+                )
+            if "video_outputs" in out_fields:
+                out_kwargs["video_outputs"] = (
+                    video_output if pixel_values_videos is not None else None
+                )
+            if "audio_hidden_states" in out_fields:
+                out_kwargs["audio_hidden_states"] = (
+                    audio_features if input_features is not None else None
+                )
+            elif "audio_outputs" in out_fields:
+                out_kwargs["audio_outputs"] = (
+                    audio_output if input_features is not None else None
+                )
+            return Gemma4ModelOutputWithPast(**out_kwargs)
 
 else:
     Gemma4ModelWithDummyMediaZeroDependency = None
@@ -644,6 +709,8 @@ if Gemma4ForConditionalGeneration is not None:
             **kwargs: Any,
         ) -> Any:
             del mm_token_type_ids, sft_step_total_samples
+            if past_key_values is None and "cache" in kwargs:
+                past_key_values = kwargs.pop("cache")
             num_items_in_batch = kwargs.pop("num_items_in_batch", None)
             if labels is None or (not self.use_sparse_training_loss and not return_response_logps):
                 return super().forward(
@@ -713,16 +780,39 @@ if Gemma4ForConditionalGeneration is not None:
                 loss_result,
                 sft_sample_dataset_ids,
             )
-            output = Gemma4CausalLMOutputWithPast(
-                loss=loss,
-                logits=None,
-                past_key_values=outputs.past_key_values,
-                hidden_states=outputs.hidden_states,
-                attentions=outputs.attentions,
-                image_hidden_states=getattr(outputs, "image_hidden_states", None),
-                audio_hidden_states=getattr(outputs, "audio_hidden_states", None),
-                shared_kv_states=getattr(outputs, "shared_kv_states", None),
-            )
+            lm_out_fields = {f.name for f in dataclasses.fields(Gemma4CausalLMOutputWithPast)}
+            lm_out_kwargs: dict[str, Any] = {
+                "loss": loss,
+                "logits": None,
+                "hidden_states": outputs.hidden_states,
+                "attentions": outputs.attentions,
+                "shared_kv_states": getattr(outputs, "shared_kv_states", None),
+            }
+            if "cache" in lm_out_fields:
+                lm_out_kwargs["cache"] = getattr(
+                    outputs, "cache", getattr(outputs, "past_key_values", None)
+                )
+            elif "past_key_values" in lm_out_fields:
+                lm_out_kwargs["past_key_values"] = getattr(
+                    outputs, "past_key_values", getattr(outputs, "cache", None)
+                )
+            if "image_hidden_states" in lm_out_fields:
+                lm_out_kwargs["image_hidden_states"] = getattr(
+                    outputs, "image_hidden_states", None
+                )
+            elif "image_outputs" in lm_out_fields:
+                lm_out_kwargs["image_outputs"] = getattr(outputs, "image_outputs", None)
+            if "video_outputs" in lm_out_fields:
+                lm_out_kwargs["video_outputs"] = getattr(outputs, "video_outputs", None)
+            if "audio_hidden_states" in lm_out_fields:
+                lm_out_kwargs["audio_hidden_states"] = getattr(
+                    outputs, "audio_hidden_states", None
+                )
+            elif "audio_outputs" in lm_out_fields:
+                lm_out_kwargs["audio_outputs"] = getattr(outputs, "audio_outputs", None)
+            if "router_logits" in lm_out_fields:
+                lm_out_kwargs["router_logits"] = getattr(outputs, "router_logits", None)
+            output = Gemma4CausalLMOutputWithPast(**lm_out_kwargs)
             return attach_sparse_sft_loss_stats(output, per_dataset_stats)
 
 else:
@@ -1025,6 +1115,48 @@ def _install_gemma4_training_optimizations(model: torch.nn.Module) -> dict[str, 
     return stats
 
 
+def _validate_gemma4_shallow_config(config: Any) -> None:
+    """Validate per-layer Gemma 4 26B-A4B invariants while allowing non-30L layer counts."""
+    getter = getattr(config, "get_text_config", None)
+    text_cfg = getter() if callable(getter) else getattr(config, "text_config", config)
+    expected = {
+        "hidden_size": 2816,
+        "num_attention_heads": 16,
+        "num_experts": 128,
+        "top_k_experts": 8,
+        "sliding_window": 1024,
+        "hidden_size_per_layer_input": 0,
+        "num_kv_shared_layers": 0,
+        "attention_k_eq_v": True,
+        "attention_bias": False,
+    }
+    mismatches = [
+        f"{name}={getattr(text_cfg, name, None)!r}, expected {value!r}"
+        for name, value in expected.items()
+        if getattr(
+            text_cfg,
+            name,
+            0 if name in {"hidden_size_per_layer_input", "num_kv_shared_layers"} else None,
+        )
+        != value
+    ]
+    num_layers = int(getattr(text_cfg, "num_hidden_layers", 0) or 0)
+    if num_layers < 1:
+        mismatches.append(f"num_hidden_layers={num_layers!r}, expected >= 1")
+    layer_types = tuple(getattr(text_cfg, "layer_types", ()) or ())
+    if len(layer_types) != num_layers or not set(layer_types).issubset(
+        {"sliding_attention", "full_attention"}
+    ):
+        mismatches.append(
+            f"layer_types must have length {num_layers} with entries in "
+            "{'sliding_attention', 'full_attention'}"
+        )
+    if mismatches:
+        raise RuntimeError(
+            "Unsupported Gemma 4 configuration:\n- " + "\n- ".join(mismatches)
+        )
+
+
 def prepare_gemma4_model_for_training(
     model: torch.nn.Module,
     *,
@@ -1036,18 +1168,24 @@ def prepare_gemma4_model_for_training(
     require_invariant_moe: bool = False,
     require_invariant_vision: bool = False,
     enable_training_optimizations: bool = False,
+    strict_census: bool = True,
 ) -> torch.nn.Module:
     """Prepare the existing HF patch, optionally enabling the qualified operators.
 
     Select optimizations before FSDP/optimizer construction. They preserve
     existing scoring-row semantics and never enable whole-MLP rematerialization.
     Causal SWA forward and direct RoPE are process-wide: optimized and current models run in
-    separate processes. This option does not itself grant model/RL admission.
+    separate processes. Set ``strict_census=False`` for shallow/non-30L models to skip
+    full-depth 30L/27L layer-count census assertions while retaining all core operator
+    replacements and per-layer geometry checks. This option does not itself grant model/RL
+    admission.
     """
     from invariant_kernel.models.gemma4_26b_a4b import validate_config
 
     if type(enable_training_optimizations) is not bool:
         raise TypeError("enable_training_optimizations must be a bool")
+    if type(strict_census) is not bool:
+        raise TypeError("strict_census must be a bool")
     # A separately selected router VJP cannot silently enter either aggregate arm.
     # Fail before any prerequisite/optimization installer mutates the model.
     from .invariant_router import _is_target_router
@@ -1075,7 +1213,10 @@ def prepare_gemma4_model_for_training(
                     is swa._fused_shared_attention_api)
                 or (rope is not None and rope.gemma4_direct_rope_is_selected())):
             raise RuntimeError("Gemma optimized SWA/RoPE is process-wide; use a fresh process for the current route")
-    validate_config(model.config)
+    if strict_census:
+        validate_config(model.config)
+    else:
+        _validate_gemma4_shallow_config(model.config)
     # A previous successful preparation already installed the prerequisites.
     # Do not reapply the legacy Liger step over their bound RMS methods.
     if enable_training_optimizations and hasattr(model, "_gemma4_invariant_experts_patch_stats"):
@@ -1101,6 +1242,7 @@ def prepare_gemma4_model_for_training(
             install_gemma4_invariant_routers,
         )
         from invariant_kernel.integrations.transformers.gemma4.invariant_vision import (
+            _gemma4_core,
             install_gemma4_vllm_vision_frontend,
         )
         from invariant_kernel.integrations.transformers.gemma4.operator_graph import (
@@ -1127,24 +1269,51 @@ def prepare_gemma4_model_for_training(
                 strict=require_invariant_rms_norm,
             )
         )
-        model._gemma4_invariant_vision_patch_stats = (
-            install_gemma4_vllm_vision_frontend(
-                model,
-                strict=require_invariant_vision,
-            )
+        vision_stats = install_gemma4_vllm_vision_frontend(
+            model,
+            strict=require_invariant_vision and strict_census,
         )
+        if require_invariant_vision and not strict_census:
+            if _gemma4_core(model) is None:
+                raise RuntimeError("Gemma 4 invariant vision route found no vision tower")
+            if not vision_stats.get("vllm_provider_available"):
+                raise RuntimeError(
+                    "Gemma 4 invariant vision requires the revision-pinned patched "
+                    "vLLM batch-invariant operator package"
+                )
+        model._gemma4_invariant_vision_patch_stats = vision_stats
         model._gemma4_invariant_o_proj_patch_stats = (
             install_gemma4_invariant_output_projections(
                 model,
                 strict=require_invariant_output_projection,
             )
         )
-        model._gemma4_invariant_split_qkv_patch_stats = (
-            install_gemma4_invariant_split_qkv_projections(
-                model,
-                strict=require_invariant_output_projection,
-            )
+        split_qkv_stats = install_gemma4_invariant_split_qkv_projections(
+            model,
+            strict=require_invariant_output_projection and strict_census,
         )
+        if require_invariant_output_projection and not strict_census:
+            n_split_targets = int(split_qkv_stats.get("target_split_qkv_projections", 0))
+            if n_split_targets > 0:
+                if not split_qkv_stats.get("shared_provider_available"):
+                    raise RuntimeError(
+                        "Gemma 4 invariant split QKV requires the bundled shared "
+                        "linear provider"
+                    )
+                if not split_qkv_stats.get("deep_gemm_runtime_available"):
+                    raise RuntimeError(
+                        "Gemma 4 invariant split QKV requires the exact shared "
+                        "DeepGEMM runtime"
+                    )
+                n_split_covered = int(
+                    split_qkv_stats.get("installed_split_qkv_projections", 0)
+                ) + int(split_qkv_stats.get("already_installed_split_qkv_projections", 0))
+                if n_split_covered != n_split_targets:
+                    raise RuntimeError(
+                        "Gemma 4 invariant split QKV failed to install on every target "
+                        f"projection ({n_split_covered}/{n_split_targets})"
+                    )
+        model._gemma4_invariant_split_qkv_patch_stats = split_qkv_stats
         # The dense MLP was the last forward region still calling cuBLAS.
         model._gemma4_controlled_dense_mlp_patch_stats = (
             install_gemma4_controlled_dense_mlp(model)

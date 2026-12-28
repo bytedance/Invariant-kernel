@@ -17,7 +17,7 @@ import torch.nn as nn
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-VEOMNI_PINNED_REV = "3660a3249d6796d1e7577b424198b059c5cbc69d"
+VEOMNI_PINNED_REV = "abfbaa4e00b92af8712e622de4cdc423daed1914"
 
 _HAS_SM100 = torch.cuda.is_available() and torch.cuda.get_device_capability(0) == (10, 0)
 _REQUIRE_SM100 = pytest.mark.skipif(
@@ -43,12 +43,10 @@ def test_veomni_pin_locked_in_pyproject_lock_and_provenance() -> None:
     lock = tomllib.loads((REPO_ROOT / "uv.lock").read_text(encoding="utf-8"))
 
     veomni_extra = pyproject["project"]["optional-dependencies"]["veomni"]
-    assert "veomni==0.1.12" in veomni_extra
-    assert pyproject["tool"]["uv"]["sources"]["veomni"]["rev"] == VEOMNI_PINNED_REV
-    assert (
-        pyproject["tool"]["uv"]["sources"]["veomni"]["git"]
-        == "https://github.com/ByteDance-Seed/VeOmni.git"
+    expected_spec = (
+        f"veomni @ git+https://github.com/ByteDance-Seed/VeOmni.git@{VEOMNI_PINNED_REV}"
     )
+    assert expected_spec in veomni_extra
     assert "datasets==4.0.0" in pyproject["tool"]["uv"]["override-dependencies"]
 
     assert provenance["upstream"]["veomni"]["revision"] == VEOMNI_PINNED_REV
@@ -62,11 +60,11 @@ def test_veomni_pin_locked_in_pyproject_lock_and_provenance() -> None:
     assert "veomni" in by_name
     assert VEOMNI_PINNED_REV in by_name["veomni"]["source"]["git"]
     for pkg_name, expected_ver in (
-        ("torch", "2.13.0"),
-        ("transformers", "5.19.0"),
-        ("vllm", "0.32.0"),
-        ("verl", "0.9.1"),
-        ("nvidia-cutlass-dsl", "4.7.1"),
+        ("torch", "2.14.0"),
+        ("transformers", "5.27.1"),
+        ("vllm", "0.35.0"),
+        ("verl", "0.10.0"),
+        ("nvidia-cutlass-dsl", "4.8.0"),
         ("quack-kernels", "0.6.5"),
         ("flash-attn-4", "4.0.0b39"),
         ("datasets", "4.0.0"),
@@ -87,7 +85,6 @@ def test_veomni_verl_compat_shim_aliases_relocated_symbols(monkeypatch) -> None:
     sentinel_init = lambda **kw: kw
     fake_ps._init_parallel_state = sentinel_init
 
-    prev_loading = sys.modules.get("veomni.models.checkpoint_tensor_loading")
     monkeypatch.delitem(sys.modules, "veomni.models.checkpoint_tensor_loading", raising=False)
     for mod_name, mod in (
         ("veomni", fake_veomni),
@@ -106,21 +103,15 @@ def test_veomni_verl_compat_shim_aliases_relocated_symbols(monkeypatch) -> None:
     )
     monkeypatch.setitem(sys.modules, "verl.workers.engine", fake_engine)
 
-    try:
-        status = install_veomni_verl_compat()
-        assert status["checkpoint_tensor_loading_aliased"] is True
-        assert status["init_parallel_state_aliased"] is True
-        assert status["verl_engine_registered"] is True
-        assert (
-            sys.modules["veomni.models.checkpoint_tensor_loading"].get_checkpoint_tensor_converter
-            is sentinel_converter
-        )
-        assert fake_ps.init_parallel_state is sentinel_init
-    finally:
-        if prev_loading is None:
-            sys.modules.pop("veomni.models.checkpoint_tensor_loading", None)
-        else:
-            sys.modules["veomni.models.checkpoint_tensor_loading"] = prev_loading
+    status = install_veomni_verl_compat()
+    assert status["checkpoint_tensor_loading_aliased"] is True
+    assert status["init_parallel_state_aliased"] is True
+    assert status["verl_engine_registered"] is True
+    assert (
+        sys.modules["veomni.models.checkpoint_tensor_loading"].get_checkpoint_tensor_converter
+        is sentinel_converter
+    )
+    assert fake_ps.init_parallel_state is sentinel_init
 
 
 def test_veomni_position_id_normalization_and_cu_seqlens_validation() -> None:
@@ -412,29 +403,14 @@ def test_veomni_rope_cpu_fp32_alignment_and_export_contract_cpu() -> None:
 
 
 def test_gdn_rollout_stepping_helper_routes_to_active_causal_wy_cpu(monkeypatch) -> None:
-    """Shared GDN P->D stepping helper exercises active SM100 Causal-WY prefill+decode (docs/implementation/gdn.md)."""
-    import importlib.util
+    """Shared GDN P->D stepping helper exercises active SM100 Causal-WY prefill+decode (Decision 0016)."""
     import inspect
-    from types import ModuleType
 
     from _shared.loaders import load_test_module
-    import invariant_kernel.kernels.gdn as gdn_pkg
-
-    if importlib.util.find_spec("cutlass") is None:
-        cwy_dec = ModuleType("invariant_kernel.kernels.gdn.causal_wy_decode")
-        cwy_dec.CausalWyDecodeState = SimpleNamespace(allocate=None)
-        cwy_dec.causal_wy_decode_step = None
-        cwy_pre = ModuleType("invariant_kernel.kernels.gdn.causal_wy_prefill")
-        cwy_pre.causal_wy_prefill_varlen = None
-        monkeypatch.setitem(sys.modules, cwy_dec.__name__, cwy_dec)
-        monkeypatch.setitem(sys.modules, cwy_pre.__name__, cwy_pre)
-        monkeypatch.setattr(gdn_pkg, "causal_wy_decode", cwy_dec, raising=False)
-        monkeypatch.setattr(gdn_pkg, "causal_wy_prefill", cwy_pre, raising=False)
-    else:
-        from invariant_kernel.kernels.gdn import (
-            causal_wy_decode as cwy_dec,
-            causal_wy_prefill as cwy_pre,
-        )
+    from invariant_kernel.kernels.gdn import (
+        causal_wy_decode as cwy_dec,
+        causal_wy_prefill as cwy_pre,
+    )
 
     smoke_mod = load_test_module("trainer/test_model_plus1_pdf_smoke.py")
     rollout_src = inspect.getsource(_run_vllm_rollout_decode_tail_on_veomni_weights)
@@ -590,7 +566,7 @@ def _run_vllm_rollout_decode_tail_on_veomni_weights(
 
     Advances the last 2 tokens (``t = N-2, N-1``, covering the ``j == 63`` Causal-WY
     inline boundary commit at ``1024`` and ``N=1025`` ``+1`` tail) through the active
-    SM100 Causal-WY prefill+decode providers (docs/implementation/gdn.md) for GDN layers 0..2 and
+    SM100 Causal-WY prefill+decode providers (Decision 0016) for GDN layers 0..2 and
     ``Sm100Decode`` paged FA4 for full-attention layer 3, returning
     ``(logits_d_tail, lp_d_tail)``.
     """
@@ -778,6 +754,8 @@ def test_veomni_qwen35_tiny_conditional_gen_0ulp_and_fb_gate2(monkeypatch) -> No
         _patch_verl_qwen35_output_policy,
     )
     from invariant_kernel.integrations.verl.rollout_sampling import fp32_bits
+
+    monkeypatch.setenv("BATCH_INVARIANT_QWEN35_FLA_SOURCE", os.path.expanduser("~/.cache/invariant_kernel/fla-source"))
 
     # 1. Verify VeRL 0.9.1 <-> VeOmni 0.1.12 compat bridge registers VeOmniEngineWithLMHead.
     compat_status = install_veomni_verl_compat()
@@ -1026,7 +1004,7 @@ def test_veomni_qwen35_tiny_conditional_gen_0ulp_and_fb_gate2(monkeypatch) -> No
     # -----------------------------------------------------------------------
     from veomni.arguments import OpsImplementationConfig
 
-    monkeypatch.syspath_prepend(str(Path("~/.cache/invariant_kernel/fla-source").expanduser()))
+    monkeypatch.syspath_prepend(os.path.expanduser("~/.cache/invariant_kernel/fla-source"))
     default_ops = OpsImplementationConfig(
         attn_implementation="veomni_flash_attention_4",
         moe_implementation="fused_quack",

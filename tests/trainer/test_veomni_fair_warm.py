@@ -145,9 +145,10 @@ def test_sm100_veomni_native_fresh_process_zero_nb_autotune_bubbles(tmp_path: Pa
         pytest.skip("SM100/B200 CUDA required")
 
     cache_root = tmp_path / "rl_cache"
-    aot_dir = cache_root / "invariant_kernel" / "cute_aot"
+    xdg_cache = cache_root / "xdg"
+    aot_dir = xdg_cache / "invariant_kernel" / "cute_aot"
     env = os.environ.copy()
-    env["XDG_CACHE_HOME"] = str(cache_root)
+    env["XDG_CACHE_HOME"] = str(xdg_cache)
     env["TRITON_CACHE_DIR"] = str(cache_root / "triton")
     env["TORCHINDUCTOR_CACHE_DIR"] = str(cache_root / "inductor")
     env["CUTE_DSL_CACHE_DIR"] = str(cache_root / "cute_dsl")

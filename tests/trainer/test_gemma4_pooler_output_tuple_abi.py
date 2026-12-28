@@ -173,8 +173,16 @@ def test_gemma4_model_forward_handles_tuple_and_tensor_pooler_output(
         pixel_values=pixel_values,
         pixel_values_videos=pixel_values_videos,
     )
-    assert isinstance(out.image_hidden_states, torch.Tensor)
-    assert tuple(out.image_hidden_states.shape) == (3, 8)
+    if hasattr(out, "image_outputs"):
+        assert out.image_outputs is not None
+        coalesced_img = DummyMediaZeroDependencyMixin._coalesce_pooler_output(
+            out.image_outputs.pooler_output
+        )
+        assert isinstance(coalesced_img, torch.Tensor)
+        assert tuple(coalesced_img.shape) == (3, 8)
+    else:
+        assert isinstance(out.image_hidden_states, torch.Tensor)
+        assert tuple(out.image_hidden_states.shape) == (3, 8)
     expected_img = model.vision_proj(torch.arange(12, dtype=torch.float32).reshape(3, 4))
     expected_vid = model.vision_proj(torch.arange(8, dtype=torch.float32).reshape(2, 4) + 10.0)
     assert torch.equal(model.captured_embeds[0, 1:4], expected_img)
@@ -184,7 +192,10 @@ def test_gemma4_model_forward_handles_tuple_and_tensor_pooler_output(
     model.zero_grad(set_to_none=True)
     text_only_ids = torch.tensor([[5, 6, 7, 8]], dtype=torch.long)
     out_text = model(input_ids=text_only_ids)
-    assert out_text.image_hidden_states is None
+    if hasattr(out_text, "image_outputs"):
+        assert out_text.image_outputs is None
+    else:
+        assert out_text.image_hidden_states is None
     assert torch.equal(out_text.last_hidden_state, model.embed_tokens(text_only_ids))
     out_text.last_hidden_state.sum().backward()
     assert model.vision_proj.weight.grad is not None

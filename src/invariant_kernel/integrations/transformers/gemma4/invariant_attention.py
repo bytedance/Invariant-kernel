@@ -236,7 +236,12 @@ class _InvariantFrontierAttention(torch.autograd.Function):
             # Triton's dot contract requires K>=16.  Keep the shared frontier
             # forward even for tiny unit/smoke inputs, but use a mathematical
             # PyTorch backward instead of changing the qualified device DAG.
-            with torch.enable_grad():
+            # Pin SDPBackend.MATH so cuDNN (e.g. cuDNN 92400 on torch 2.14)
+            # cannot return dQ=NaN on tiny BF16 scale=1.0 inputs.
+            with (
+                torch.enable_grad(),
+                torch.nn.attention.sdpa_kernel([torch.nn.attention.SDPBackend.MATH]),
+            ):
                 query_ref = query.detach().requires_grad_(True)
                 key_ref = key.detach().requires_grad_(True)
                 value_ref = value.detach().requires_grad_(True)

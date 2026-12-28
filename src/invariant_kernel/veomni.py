@@ -5,22 +5,24 @@
 
 Provides minimal, zero-Parameter-mutation helpers for running VeOmni
 sequence-packed FSDP2 + Expert Parallelism training at 0-ULP parity with
-vLLM rollout across ``qwen35``, ``qwen38``, ``qwen4_35b``, and ``glm5``
-(Gemma 4 uses :mod:`invariant_kernel.transformers` + PyTorch FSDP2 because
-pinned ``veomni==0.1.12`` has no ``gemma4`` foundation-model loader):
+vLLM rollout across ``qwen35``, ``qwen38``, ``qwen4_35b``, ``glm5``,
+``inkling2``, and ``deepseek_v41`` (Gemma 4 uses
+:mod:`invariant_kernel.transformers` + PyTorch FSDP2 because pinned
+``veomni==0.1.15`` has no ``gemma4`` foundation-model loader):
 
 - :func:`veomni_eager_ops_config`: returns an ``OpsImplementationConfig`` that
   prevents VeOmni from installing conflicting Liger/FLA/QuACK hooks before
   Invariant Kernel binds its SM100 operators, and installs runtime bridges for
-  ``Qwen4-35B-A3B`` and ``GLM-5.3``.
+  ``Qwen4-35B-A3B``, ``GLM-5.3``, ``Inkling-2``, and ``DeepSeek-V4.1``.
 - :func:`apply_invariant_kernel_to_veomni`: binds the complete 0-ULP forward,
   SM100 backward, varlen row-metadata propagation, and chunked LM-head hooks
   onto a VeOmni foundation model (both ``init_device="meta"`` and materialized
   models, full or ``--tiny-random`` shallow checkpoints).
 - :func:`veomni_fp32_param_context`: context manager wrapping
   ``build_parallelize_model`` / ``parallelize_model_fsdp2`` to keep FP32
-  ``A_log`` / routers in separate FP32 FSDP2 parameter groups and optionally
-  exclude CPU-offloaded PLE n-gram tables from GPU sharding.
+  ``A_log`` / routers / ShortConv / AttnRes / mHC params in separate FP32
+  FSDP2 parameter groups and optionally exclude CPU-offloaded PLE n-gram tables
+  from GPU sharding.
 """
 
 from __future__ import annotations
@@ -41,6 +43,8 @@ _PROFILE_FULL_LAYERS: dict[str, int] = {
     "qwen38": 48,
     "qwen4_35b": 40,
     "glm5": 78,
+    "inkling2": 48,
+    "deepseek_v41": 40,
 }
 
 
@@ -60,18 +64,20 @@ def veomni_eager_ops_config(model: str | os.PathLike[str] | Any = "auto") -> Any
     """Return a VeOmni ``OpsImplementationConfig`` ready for Invariant Kernel binding.
 
     Installs zero-arithmetic VeOmni compatibility seams and ``qwen4_moe`` /
-    ``glm_moe_dsa`` runtime bridges so ``veomni.models.auto.build_foundation_model``
-    succeeds cleanly across ``qwen35``, ``qwen38``, ``qwen4_35b``, and ``glm5``
-    without overwriting invariant operators with Liger, FLA, or QuACK kernels.
-    Fails fast with :class:`ValueError` on ``gemma4`` (unsupported by pinned
-    ``veomni==0.1.12``; use :mod:`invariant_kernel.transformers` + PyTorch FSDP2).
+    ``glm_moe_dsa`` / ``inkling2`` / ``deepseek_v41`` runtime bridges so
+    ``veomni.models.auto.build_foundation_model`` succeeds cleanly across
+    ``qwen35``, ``qwen38``, ``qwen4_35b``, ``glm5``, ``inkling2``, and
+    ``deepseek_v41`` without overwriting invariant operators with Liger, FLA,
+    or QuACK kernels. Fails fast with :class:`ValueError` on ``gemma4``
+    (unsupported by pinned ``veomni==0.1.15``; use
+    :mod:`invariant_kernel.transformers` + PyTorch FSDP2).
     """
     profile: str | None = None
     if model is not None and not (isinstance(model, str) and model.strip().lower() == "auto"):
         profile = resolve_model_profile(model)
     if profile == "gemma4":
         raise ValueError(
-            "Gemma 4 is not supported by pinned VeOmni 0.1.12 (no 'gemma4' foundation-model "
+            "Gemma 4 is not supported by pinned VeOmni 0.1.15 (no 'gemma4' foundation-model "
             "loader in veomni.models). Use invariant_kernel.transformers "
             "(AutoInvariantModelForConditionalGeneration / apply_invariant_kernel_to_gemma4) "
             "with PyTorch FSDP2 instead."
@@ -90,6 +96,20 @@ def veomni_eager_ops_config(model: str | os.PathLike[str] | Any = "auto") -> Any
     install_hf_qwen4_moe_bridge()
     install_qwen4_moe_veomni_verl_bridges()
 
+    if profile in (None, "inkling2"):
+        from invariant_kernel.integrations.veomni.inkling2_modeling import (
+            register_inkling2_veomni_modeling,
+        )
+
+        register_inkling2_veomni_modeling()
+
+    if profile in (None, "deepseek_v41"):
+        from invariant_kernel.integrations.veomni.deepseek_v41_modeling import (
+            register_deepseek_v41_veomni_modeling,
+        )
+
+        register_deepseek_v41_veomni_modeling()
+
     if profile == "glm5":
         from invariant_kernel.integrations.veomni.glm5 import (
             build_glm5_veomni_eager_ops_config,
@@ -98,6 +118,20 @@ def veomni_eager_ops_config(model: str | os.PathLike[str] | Any = "auto") -> Any
 
         patch_veomni_glm_moe_dsa_mask_abi()
         return build_glm5_veomni_eager_ops_config()
+
+    if profile == "inkling2":
+        from invariant_kernel.integrations.veomni.inkling2 import (
+            build_inkling2_veomni_eager_ops_config,
+        )
+
+        return build_inkling2_veomni_eager_ops_config()
+
+    if profile == "deepseek_v41":
+        from invariant_kernel.integrations.veomni.deepseek_v41 import (
+            build_deepseek_v41_veomni_eager_ops_config,
+        )
+
+        return build_deepseek_v41_veomni_eager_ops_config()
 
     return build_veomni_eager_ops_config()
 
@@ -142,7 +176,7 @@ def apply_invariant_kernel_to_veomni(
     profile = resolve_model_profile(model)
     if profile == "gemma4":
         raise ValueError(
-            "Gemma 4 is not supported by pinned VeOmni 0.1.12 (no 'gemma4' foundation-model "
+            "Gemma 4 is not supported by pinned VeOmni 0.1.15 (no 'gemma4' foundation-model "
             "loader in veomni.models). Use invariant_kernel.transformers "
             "(AutoInvariantModelForConditionalGeneration / apply_invariant_kernel_to_gemma4) "
             "with PyTorch FSDP2 instead."
@@ -224,6 +258,54 @@ def apply_invariant_kernel_to_veomni(
         ep_leaves = 0 if resolved_tp == 1 else resolved_tp
         census = dict(
             install_glm5_veomni_forward(
+                model,
+                fp8_w8a8=fp8_w8a8,
+                strict=effective_strict,
+                tp_tree_leaves=tp_leaves,
+                ep_tree_leaves=ep_leaves,
+            )
+        )
+    elif profile == "inkling2":
+        from invariant_kernel.integrations.transformers.inkling2.modeling import (
+            ensure_meta_inkling2_fp32_params,
+        )
+        from invariant_kernel.integrations.veomni.inkling2 import (
+            install_inkling2_veomni_forward,
+        )
+
+        if isinstance(tp_size, bool) or resolved_tp not in (1, 2, 4, 8):
+            raise ValueError(
+                f"Inkling-2 VeOmni invariant forward requires rollout tp_size in (1, 2, 4, 8), got {tp_size!r}"
+            )
+        ensure_meta_inkling2_fp32_params(model)
+        tp_leaves = 1 if resolved_tp == 1 else resolved_tp
+        ep_leaves = 0 if resolved_tp == 1 else resolved_tp
+        census = dict(
+            install_inkling2_veomni_forward(
+                model,
+                fp8_w8a8=fp8_w8a8,
+                strict=effective_strict,
+                tp_tree_leaves=tp_leaves,
+                ep_tree_leaves=ep_leaves,
+            )
+        )
+    elif profile == "deepseek_v41":
+        from invariant_kernel.integrations.transformers.deepseek_v41.modeling import (
+            ensure_meta_deepseek_v41_fp32_params,
+        )
+        from invariant_kernel.integrations.veomni.deepseek_v41 import (
+            install_deepseek_v41_veomni_forward,
+        )
+
+        if isinstance(tp_size, bool) or resolved_tp not in (1, 2, 4, 8):
+            raise ValueError(
+                f"DeepSeek-V4.1 VeOmni invariant forward requires rollout tp_size in (1, 2, 4, 8), got {tp_size!r}"
+            )
+        ensure_meta_deepseek_v41_fp32_params(model)
+        tp_leaves = 1 if resolved_tp == 1 else resolved_tp
+        ep_leaves = 0 if resolved_tp == 1 else resolved_tp
+        census = dict(
+            install_deepseek_v41_veomni_forward(
                 model,
                 fp8_w8a8=fp8_w8a8,
                 strict=effective_strict,
@@ -355,6 +437,22 @@ def veomni_fp32_param_context(
 
         ensure_meta_glm5_fp32_params(model)
         fp32_params = glm5_fp32_parameters(model)
+    elif profile == "inkling2":
+        from invariant_kernel.integrations.transformers.inkling2.modeling import (
+            ensure_meta_inkling2_fp32_params,
+            inkling2_fp32_parameters,
+        )
+
+        ensure_meta_inkling2_fp32_params(model)
+        fp32_params = inkling2_fp32_parameters(model)
+    elif profile == "deepseek_v41":
+        from invariant_kernel.integrations.transformers.deepseek_v41.modeling import (
+            deepseek_v41_fp32_parameters,
+            ensure_meta_deepseek_v41_fp32_params,
+        )
+
+        ensure_meta_deepseek_v41_fp32_params(model)
+        fp32_params = deepseek_v41_fp32_parameters(model)
     else:
         fp32_params = []
 

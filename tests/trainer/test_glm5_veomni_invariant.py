@@ -464,6 +464,11 @@ def test_glm5_engine_config_validation_and_compilation_policy_cpu() -> None:
         veomni_glm5.apply_glm5_veomni_verl_patches = orig_apply
         sys.modules.pop("invariant_kernel.integrations.veomni.verl_glm5_fp8", None)
 
+    # FP8 spec wires post-parallelize (comm overlap + FP8 AG + BF16 D2H) and post-optimizer cache invalidation.
+    assert veomni_glm5._GLM5_SPEC.post_optimizer_fn is None
+    assert veomni_glm5._GLM5_FP8_SPEC.post_parallelize_fn is veomni_glm5._glm5_fp8_post_parallelize
+    assert veomni_glm5._GLM5_FP8_SPEC.post_optimizer_fn is veomni_glm5._glm5_fp8_post_optimizer
+
 
 @pytest.mark.trainer
 @pytest.mark.contract
@@ -2270,6 +2275,7 @@ def _glm5_colocated_ep_gloo_worker(rank: int, world_size: int, port: int) -> Non
 
     install_veomni_verl_compat()
     from verl.workers.engine.veomni import transformer_impl as veomni_ti
+    from verl.workers.engine.veomni import utils as veomni_utils
 
     dist.init_process_group(
         "gloo",
@@ -2281,7 +2287,7 @@ def _glm5_colocated_ep_gloo_worker(rank: int, world_size: int, port: int) -> Non
     orig_build = veomni_ti.VeOmniEngine._build_model_optimizer
     orig_get_ps = veomni_ti.parallel_state.get_parallel_state
     orig_dev = veomni_ti.get_device_id
-    orig_handler = veomni_ti.get_moe_param_handler
+    orig_handler = veomni_utils.get_moe_param_handler
     orig_conv = veomni_ti.get_checkpoint_tensor_converter
     orig_convert_keys = veomni_ti.convert_weight_keys
     try:
@@ -2343,7 +2349,7 @@ def _glm5_colocated_ep_gloo_worker(rank: int, world_size: int, port: int) -> Non
         veomni_ti.get_device_id = lambda: torch.device("cpu")
         veomni_ti.get_checkpoint_tensor_converter = lambda _m: None
         veomni_ti.convert_weight_keys = lambda sd, _m: sd
-        veomni_ti.get_moe_param_handler = lambda _mt, _ep: (
+        veomni_utils.get_moe_param_handler = lambda _mt, _ep: (
             lambda name, t, expert_id_base=0: [
                 (f"{name}.e{expert_id_base + i}", t[i]) for i in range(t.size(0))
             ]
@@ -2398,7 +2404,7 @@ def _glm5_colocated_ep_gloo_worker(rank: int, world_size: int, port: int) -> Non
         veomni_ti.VeOmniEngine._build_model_optimizer = orig_build
         veomni_ti.parallel_state.get_parallel_state = orig_get_ps
         veomni_ti.get_device_id = orig_dev
-        veomni_ti.get_moe_param_handler = orig_handler
+        veomni_utils.get_moe_param_handler = orig_handler
         veomni_ti.get_checkpoint_tensor_converter = orig_conv
         veomni_ti.convert_weight_keys = orig_convert_keys
         dist.destroy_process_group()
@@ -2824,3 +2830,164 @@ def test_fast_stream_load_evicts_page_cache_on_cpu_offload_cpu(
         clear_parallel_state()
         _clear_dtensor_caches()
         dist.destroy_process_group()
+
+
+@pytest.mark.gpu
+@pytest.mark.sm100
+@pytest.mark.trainer
+def test_glm5_checkpoint_fp8_mla_recomp_router_topk_cache_0ulp_and_no_checkpoint_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pass-1 router topk_ids cache prevents FP8 MLA recompute flips, CheckpointError & leaks."""
+    import gc
+    import math
+    from types import MethodType
+
+    from invariant_kernel.integrations.transformers.glm5 import modeling as glm5_mod
+    from invariant_kernel.kernels.common.arch import is_sm100
+    import invariant_kernel.kernels.glm5.sparse_mla as sm_mod
+
+    if not torch.cuda.is_available() or not is_sm100(torch.device("cuda", 0)):
+        pytest.skip("SM100 CUDA required")
+
+    dev = torch.device("cuda", 0)
+    t_q, num_heads, kv_rank, pe_dim, k_top = 129, 64, 512, 64, 64
+    num_experts, top_k = 256, 8
+    sm_scale = 1.0 / math.sqrt(576.0)
+
+    gen = torch.Generator(device=dev).manual_seed(4242)
+    q_nope_base = (torch.randn((t_q, num_heads, kv_rank), generator=gen, device=dev, dtype=torch.bfloat16) * 0.2).contiguous()
+    q_pe_base = (torch.randn((t_q, num_heads, pe_dim), generator=gen, device=dev, dtype=torch.bfloat16) * 0.2).contiguous()
+    kv_base = (torch.randn((t_q, kv_rank + pe_dim), generator=gen, device=dev, dtype=torch.bfloat16) * 0.2).contiguous()
+    topk_attn = torch.randint(0, t_q, (t_q, k_top), generator=gen, device=dev, dtype=torch.int32)
+    # Gate projection matching router hidden width (512) -> 256 experts with near-tie logits
+    # so FP8 MLA recompute perturbation reliably flips raw top-8 expert selection without cache.
+    gate = torch.nn.Module()
+    gate.weight = torch.nn.Parameter(
+        (torch.randn((num_experts, kv_rank), generator=gen, device=dev, dtype=torch.float32) * 0.02)
+    )
+    gate.register_buffer(
+        "e_score_correction_bias",
+        torch.zeros((num_experts,), device=dev, dtype=torch.float32),
+    )
+    gate.num_group = 1
+    gate.topk_group = 1
+    gate.top_k = top_k
+    gate.norm_topk_prob = True
+    gate.routed_scaling_factor = 2.5
+    gate.forward = MethodType(glm5_mod._glm5_router_forward, gate)
+
+    # Dynamic-shape autograd op mimicking NCCL EP fallback: saves a tensor whose length equals
+    # the count of selected tokens routed to even experts (any single topk_ids flip raises CheckpointError!).
+    # Uses non-uniform per-slot coefficients so d(loss)/d(topk_weights) is non-constant across slots
+    # (remember sum_k normalized_topk_w == routed_scaling_factor is constant!).
+    slot_scale = torch.linspace(0.5, 2.0, top_k, device=dev, dtype=torch.float32).unsqueeze(0)
+
+    class _DynamicShapeEpProbeFn(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x_in: torch.Tensor, topk_w: torch.Tensor, topk_i: torch.Tensor) -> torch.Tensor:
+            even_mask = (topk_i & 1) == 0
+            dyn_saved = topk_w[even_mask].contiguous()
+            ctx.save_for_backward(x_in, topk_w, dyn_saved)
+            ctx.even_mask = even_mask
+            w_eff = (topk_w * slot_scale).sum(dim=-1, keepdim=True)
+            return (x_in.float() * w_eff).to(x_in.dtype)
+
+        @staticmethod
+        def backward(ctx, grad_out: torch.Tensor):
+            x_in, topk_w, _dyn_saved = ctx.saved_tensors
+            go = grad_out.float()
+            w_eff = (topk_w * slot_scale).sum(dim=-1, keepdim=True)
+            dx = (go * w_eff).to(x_in.dtype)
+            dw = ((go * x_in.float()).sum(dim=-1, keepdim=True) * slot_scale).contiguous()
+            return dx, dw, None
+
+    recomp_calls = 0
+    orig_recomp = sm_mod._try_cute_sparse_mla_fp8_recomp_forward
+
+    def _spy_recomp(*args, **kwargs):
+        nonlocal recomp_calls
+        recomp_calls += 1
+        return orig_recomp(*args, **kwargs)
+
+    monkeypatch.setattr(sm_mod, "_try_cute_sparse_mla_fp8_recomp_forward", _spy_recomp)
+
+    observed_ids: list[torch.Tensor] = []
+    observed_hidden: list[torch.Tensor] = []
+    observed_cached_dtype: list[torch.dtype] = []
+
+    def _layer_block(qn, qp, kv):
+        attn_out = sm_mod.glm5_sparse_mla_autograd(qn, qp, kv, topk_attn, sm_scale)
+        h = attn_out[:, 0, :].contiguous()
+        observed_hidden.append(h.detach().clone())
+        _logits, topk_w, topk_i = gate(h)
+        observed_ids.append(topk_i.detach().clone())
+        mode, frame = glm5_mod._active_checkpoint_frame()
+        if mode == 1 and frame is not None:
+            cached = glm5_mod._lookup_checkpoint_router_topk(frame, id(gate))
+            assert cached is not None
+            observed_cached_dtype.append(cached.dtype)
+        return _DynamicShapeEpProbeFn.apply(h, topk_w, topk_i)
+
+    # 1. Direct (non-checkpointed) Pass-1 0-ULP reference.
+    with torch.no_grad():
+        attn_ref = sm_mod.glm5_sparse_mla_autograd(q_nope_base, q_pe_base, kv_base, topk_attn, sm_scale)
+        h_ref = attn_ref[:, 0, :].contiguous()
+        _, tw_ref, ti_ref = gate(h_ref)
+        out_ref = (h_ref.float() * (tw_ref * slot_scale).sum(dim=-1, keepdim=True)).to(h_ref.dtype)
+
+    # 2. Checkpointed forward + backward under gc.disable() to verify deterministic refcount cleanup.
+    qn = q_nope_base.detach().clone().requires_grad_(True)
+    qp = q_pe_base.detach().clone().requires_grad_(True)
+    kv = kv_base.detach().clone().requires_grad_(True)
+    dout = (torch.randn_like(out_ref) * 0.5).contiguous()
+
+    gc_was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        out_ckpt = torch.utils.checkpoint.checkpoint(_layer_block, qn, qp, kv, use_reentrant=False)
+        assert recomp_calls == 0, "Pass-1 must remain 0-ULP BF16 Sparse MLA"
+        assert (out_ckpt.detach().view(torch.uint16) != out_ref.view(torch.uint16)).sum().item() == 0
+        assert observed_cached_dtype == [torch.uint8], f"expected uint8 packing for E<=256, got {observed_cached_dtype}"
+
+        # Backward recompute runs FP8 MLA + cached Pass-1 router topk_ids -> ZERO CheckpointError!
+        out_ckpt.backward(dout)
+        del out_ckpt
+    finally:
+        if gc_was_enabled:
+            gc.enable()
+
+    assert recomp_calls == 1, f"expected Pass-2 FP8 MLA recompute, got {recomp_calls}"
+    assert len(observed_ids) == 2
+    # Confirm Pass-1 vs Pass-2 hidden_states actually differed (FP8 MLA perturbation),
+    # yet Pass-2 topk_ids matched Pass-1 bit-for-bit (0/N flips)!
+    assert not torch.equal(observed_hidden[0], observed_hidden[1]), "Pass-2 FP8 MLA should perturb hidden_states"
+    assert torch.equal(observed_ids[0], observed_ids[1]), "Pass-2 router topk_ids must match Pass-1 0/N flips"
+    assert torch.equal(observed_ids[0], ti_ref)
+    assert len(glm5_mod._CHECKPOINT_ROUTER_TOPK_CACHE) == 0, "WeakKeyDictionary must drain to 0 under gc.disable()"
+
+    # 3. Verify mlp.gate.weight.grad is finite and matches analytical reference on Pass-2 hidden_states + Pass-1 ids.
+    assert gate.weight.grad is not None and torch.isfinite(gate.weight.grad).all()
+    w_ref = gate.weight.detach().clone().requires_grad_(True)
+    h2_ref = observed_hidden[1].detach().clone()
+    logits_r = torch.nn.functional.linear(h2_ref.float(), w_ref)
+    sel_s = logits_r.gather(1, observed_ids[0].long()).sigmoid()
+    tw_r = (sel_s / (sel_s.sum(dim=-1, keepdim=True) + 1e-20)) * 2.5
+    loss_r = ((h2_ref.float() * (tw_r * slot_scale).sum(dim=-1, keepdim=True)) * dout.float()).sum()
+    loss_r.backward()
+    cos_dw = torch.nn.functional.cosine_similarity(
+        gate.weight.grad.float().flatten(), w_ref.grad.float().flatten(), dim=0
+    ).item()
+    assert cos_dw >= 0.999, f"mlp.gate.weight.grad cosine too low: {cos_dw:.6f}"
+
+    # 4. Verify int32 fallback when num_experts > 256.
+    class _DummyFrame:
+        pass
+
+    dummy_frame = _DummyFrame()
+    big_ids = torch.tensor([[0, 255, 256, 300]], device=dev, dtype=torch.int32)
+    glm5_mod._store_checkpoint_router_topk(dummy_frame, 999999, big_ids, num_experts=320)
+    got_big = glm5_mod._lookup_checkpoint_router_topk(dummy_frame, 999999)
+    assert got_big is not None and got_big.dtype is torch.int32 and torch.equal(got_big, big_ids)
+    del dummy_frame
+    assert len(glm5_mod._CHECKPOINT_ROUTER_TOPK_CACHE) == 0

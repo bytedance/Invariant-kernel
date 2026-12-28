@@ -16,6 +16,10 @@ from typing import Any
 
 import torch
 
+from invariant_kernel.integrations.transformers._gradient_checkpointing import (
+    call_with_gradient_checkpointing,
+    unwrap_gradient_checkpointing_forward,
+)
 from invariant_kernel.integrations.verl._common import native_fp32_param_groups
 from .compat import (
     _has_non_cpu_tensor,
@@ -35,7 +39,9 @@ _VEOMNI_VARLEN_KWARGS: tuple[str, ...] = (
 _COLOCATED_ROLLOUT_EP_ATTR = "_veomni_colocated_rollout_ep_config"
 _COLOCATED_ROLLOUT_EP_PATCH_ATTR = "_veomni_colocated_ep_refit_patched"
 _SUPPORTED_COLOCATED_ROLLOUT_EP_SIZES: tuple[int, ...] = (2, 4, 8)
-_COLOCATED_ROLLOUT_EP_MODEL_TYPES: frozenset[str] = frozenset({"qwen4_exp", "qwen4_moe", "glm_moe_dsa"})
+_COLOCATED_ROLLOUT_EP_MODEL_TYPES: frozenset[str] = frozenset(
+    {"qwen4_exp", "qwen4_moe", "glm_moe_dsa", "inkling2", "inkling2_text"}
+)
 
 
 @dataclass(frozen=True)
@@ -408,7 +414,7 @@ class VeOmniModelSpec:
     export_frozen_on_initial_sync: bool = False
     colocated_ep_3d_refit: bool = False
     supports_expert_parallel: bool = False
-    ep_sharded_stream_load: bool = False
+    extra_parallel_stream_load: bool = False
     align_rope_inv_freq: bool = True
     validate_num_experts_from_config: bool = False
     fp32_params_fn: Callable[[torch.nn.Module], list[torch.nn.Parameter]] | None = None
@@ -429,6 +435,7 @@ class VeOmniModelSpec:
         | None
     ) = None
     post_parallelize_fn: Callable[[torch.nn.Module, Any], None] | None = None
+    post_optimizer_fn: Callable[[Any, torch.nn.Module, Any], None] | None = None
 
 
 def print_rank0(message: str) -> None:
@@ -450,6 +457,285 @@ def resolve_veomni_ep_state() -> tuple[int, int, Any | None]:
     if ep_size <= 1:
         return 1, 0, None
     return ep_size, int(ps.ep_rank), ps.ep_group
+
+
+def resolve_veomni_sp_state() -> tuple[bool, Any | None]:
+    """Resolve active VeOmni sequence-parallel ``(sp_enabled, sp_group)`` without side effects."""
+    try:
+        from veomni.distributed import parallel_state
+    except Exception:
+        return False, None
+    if not parallel_state.is_parallel_state_initialized():
+        return False, None
+    ps = parallel_state.get_parallel_state()
+    if ps is None or not bool(getattr(ps, "sp_enabled", False)):
+        return False, None
+    return True, getattr(ps, "sp_group", None)
+
+
+class _FallbackReduceLoss(torch.autograd.Function):
+    """Autograd fallback matching ``veomni.distributed.sequence_parallel.loss.ReduceLoss``."""
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        loss: torch.Tensor,
+        num_valid_tokens: torch.Tensor,
+        group: Any = None,
+    ) -> torch.Tensor:
+        loss = torch.where(num_valid_tokens > 0, loss, torch.zeros_like(loss))
+        local_num_tokens = num_valid_tokens.detach().clone()
+        total_loss = loss * num_valid_tokens
+        global_num_tokens = num_valid_tokens.detach().clone()
+        torch.distributed.all_reduce(total_loss, group=group)
+        torch.distributed.all_reduce(global_num_tokens, group=group)
+        ctx.save_for_backward(local_num_tokens, global_num_tokens)
+        ctx.sp_world_size = (
+            torch.distributed.get_world_size(group)
+            if group is not None
+            else torch.distributed.get_world_size()
+        )
+        return total_loss / global_num_tokens.clamp_min(1)
+
+    @staticmethod
+    def backward(ctx: Any, grad_output: torch.Tensor):
+        local_num_tokens, global_num_tokens = ctx.saved_tensors
+        grad_loss = (
+            ctx.sp_world_size
+            * local_num_tokens
+            * grad_output
+            / global_num_tokens.clamp_min(1)
+        )
+        return grad_loss, None, None
+
+
+def _reduce_veomni_chunked_loss(
+    local_mean_loss: torch.Tensor,
+    num_valid_tokens: torch.Tensor,
+    *,
+    group: Any = None,
+    sp_group: Any = None,
+) -> torch.Tensor:
+    """Reduce per-rank mean CE loss via VeOmni ``reduce_sequence_parallel_loss`` or fallback."""
+    try:
+        from veomni.distributed.sequence_parallel import (
+            get_unified_sequence_parallel_group,
+            reduce_sequence_parallel_loss,
+        )
+    except Exception:
+        return _FallbackReduceLoss.apply(
+            local_mean_loss,
+            num_valid_tokens,
+            group if group is not None else sp_group,
+        )
+    if group is not None or get_unified_sequence_parallel_group() is not None:
+        return reduce_sequence_parallel_loss(local_mean_loss, num_valid_tokens, group=group)
+    return _FallbackReduceLoss.apply(local_mean_loss, num_valid_tokens, sp_group)
+
+
+def resolve_veomni_causal_targets(
+    hidden_states: torch.Tensor,
+    *,
+    labels: torch.Tensor | None = None,
+    shift_labels: torch.Tensor | None = None,
+    ignore_index: int = -100,
+    sp_enabled: bool | None = None,
+    error_prefix: str = "VeOmni",
+    missing_target_message: str | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Size, bool, Any | None]:
+    """Resolve flattened hidden rows and aligned causal targets under VeOmni SP/non-SP semantics.
+
+    Target precedence matches ``veomni.models.loss_utils.cross_entropy_loss._select_causal_target``:
+    ``shift_labels`` > SP-pre-shifted ``labels`` (1:1 with ``hidden_states``) >
+    non-SP causal shift (``pad(labels, (0, 1), ignore_index)[..., 1:]``).
+    """
+    if sp_enabled is None:
+        resolved_sp_enabled, resolved_sp_group = resolve_veomni_sp_state()
+    else:
+        resolved_sp_enabled = bool(sp_enabled)
+        _, resolved_sp_group = resolve_veomni_sp_state() if resolved_sp_enabled else (False, None)
+
+    if shift_labels is not None:
+        target = shift_labels
+    elif labels is not None:
+        if resolved_sp_enabled:
+            target = labels
+        else:
+            target = torch.nn.functional.pad(labels, (0, 1), value=ignore_index)[..., 1:]
+    else:
+        raise ValueError(
+            missing_target_message
+            or f"Either labels or shift_labels must be provided for {error_prefix} loss computation."
+        )
+
+    flat_hidden = hidden_states.reshape(-1, hidden_states.shape[-1])
+    flat_targets = target.reshape(-1).to(device=flat_hidden.device, dtype=torch.long)
+    if flat_hidden.shape[0] != flat_targets.numel():
+        raise ValueError(
+            f"{error_prefix} chunked CE token count mismatch: "
+            f"hidden_states has {flat_hidden.shape[0]} rows vs "
+            f"{flat_targets.numel()} target labels."
+        )
+    return flat_hidden, flat_targets, target.shape, resolved_sp_enabled, resolved_sp_group
+
+
+def compute_veomni_chunked_ce_loss(
+    hidden_states: torch.Tensor,
+    score_valid_logprobs_fn: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor],
+    *,
+    labels: torch.Tensor | None = None,
+    shift_labels: torch.Tensor | None = None,
+    ignore_index: int = -100,
+    num_items_in_batch: torch.Tensor | int | None = None,
+    loss_reduction_group: Any | None = None,
+    sp_enabled: bool | None = None,
+    error_prefix: str = "VeOmni",
+) -> torch.Tensor:
+    """Compute bounded-memory chunked FP32 CE matching VeOmni ``ForCausalLMLoss`` semantics.
+
+    Target selection matches ``veomni.models.loss_utils.cross_entropy_loss._select_causal_target``:
+    ``shift_labels`` > non-SP causal shift (``pad(labels, (0, 1), ignore_index)[..., 1:]``) >
+    SP-pre-shifted ``labels`` (1:1 with ``hidden_states``).
+
+    Every rank—including ranks with ``n_valid == 0``—crosses ``score_valid_logprobs_fn``
+    (and therefore any FSDP2-wrapped ``lm_head``) symmetrically once via a 1-row
+    zero-contribution probe so FSDP2 forward ``all_gather`` and backward ``reduce_scatter``
+    never deadlock, maintains autograd connectivity with exact zero gradients, and
+    participates in ``reduce_sequence_parallel_loss`` when ``num_items_in_batch is None``
+    and ``loss_reduction_group is not None or sp_enabled``.
+    """
+    flat_hidden, flat_targets, _, resolved_sp_enabled, resolved_sp_group = (
+        resolve_veomni_causal_targets(
+            hidden_states,
+            labels=labels,
+            shift_labels=shift_labels,
+            ignore_index=ignore_index,
+            sp_enabled=sp_enabled,
+            error_prefix=error_prefix,
+        )
+    )
+
+    valid_indices = torch.nonzero(flat_targets != ignore_index, as_tuple=False).squeeze(-1)
+    n_valid = int(valid_indices.numel())
+    if n_valid == 0:
+        # Cross the scoring callback (and FSDP2-wrapped lm_head) symmetrically with a
+        # single 0-weight probe row so all-ignored ranks participate in the exact same
+        # FSDP2 all_gather/reduce_scatter collectives as peers with n_valid > 0 while
+        # contributing exact 0.0 to loss and gradients.
+        probe_hidden = (
+            flat_hidden[:1]
+            if flat_hidden.shape[0] > 0
+            else flat_hidden.new_zeros((1, flat_hidden.shape[-1]))
+        )
+        probe_indices = flat_hidden.new_zeros((1,), dtype=torch.long)
+        probe_labels = flat_hidden.new_zeros((1,), dtype=torch.long)
+        probe_log_probs = score_valid_logprobs_fn(probe_hidden, probe_indices, probe_labels)
+        local_loss = (
+            flat_hidden.sum().to(torch.float32) * 0.0
+            + probe_log_probs.to(torch.float32).sum() * 0.0
+        )
+    else:
+        valid_labels = flat_targets.index_select(0, valid_indices)
+        log_probs = score_valid_logprobs_fn(flat_hidden, valid_indices, valid_labels)
+        total_loss = -log_probs.to(torch.float32).sum()
+        if num_items_in_batch is not None:
+            if isinstance(num_items_in_batch, torch.Tensor):
+                denom = num_items_in_batch.to(device=total_loss.device, dtype=torch.float32)
+                denom = torch.where(denom == 0, torch.ones_like(denom), denom)
+            else:
+                denom = 1.0 if float(num_items_in_batch) == 0.0 else float(num_items_in_batch)
+            return total_loss / denom
+        local_loss = total_loss / float(n_valid)
+
+    if (
+        num_items_in_batch is None
+        and (loss_reduction_group is not None or resolved_sp_enabled)
+        and torch.distributed.is_available()
+        and torch.distributed.is_initialized()
+    ):
+        n_valid_tensor = flat_hidden.new_tensor(n_valid, dtype=torch.long)
+        return _reduce_veomni_chunked_loss(
+            local_loss,
+            n_valid_tensor,
+            group=loss_reduction_group,
+            sp_group=resolved_sp_group,
+        )
+    return local_loss
+
+
+def compute_veomni_chunked_log_probs(
+    hidden_states: torch.Tensor,
+    score_valid_fn: Callable[
+        [torch.Tensor, torch.Tensor, torch.Tensor, bool], dict[str, torch.Tensor]
+    ],
+    *,
+    labels: torch.Tensor | None = None,
+    shift_labels: torch.Tensor | None = None,
+    ignore_index: int = -100,
+    compute_entropy: bool = True,
+    sp_enabled: bool | None = None,
+    error_prefix: str = "VeOmni",
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Compute bounded-memory per-token ``log_probs`` (and optional ``entropy``) with SP parity.
+
+    Shares :func:`resolve_veomni_causal_targets` with :func:`compute_veomni_chunked_ce_loss`
+    so ``sp_enabled=True`` preserves collator-shifted ``labels`` without double shifting, and
+    all-ignored ranks (``n_valid == 0``) still cross ``score_valid_fn`` (and FSDP2 ``lm_head``)
+    symmetrically once with a zero-contribution probe preserving autograd graph connectivity.
+    """
+    flat_hidden, flat_targets, target_shape, _, _ = resolve_veomni_causal_targets(
+        hidden_states,
+        labels=labels,
+        shift_labels=shift_labels,
+        ignore_index=ignore_index,
+        sp_enabled=sp_enabled,
+        error_prefix=error_prefix,
+        missing_target_message="return_log_probs=True requires labels or shift_labels.",
+    )
+    n_tokens = int(flat_targets.shape[0])
+    valid_indices = torch.nonzero(flat_targets != ignore_index, as_tuple=False).squeeze(-1)
+    log_probs_flat = flat_hidden.new_zeros((n_tokens,), dtype=torch.float32)
+    entropy_flat = (
+        flat_hidden.new_zeros((n_tokens,), dtype=torch.float32) if compute_entropy else None
+    )
+    if int(valid_indices.numel()) > 0:
+        valid_labels = flat_targets.index_select(0, valid_indices)
+        scores = score_valid_fn(
+            flat_hidden, valid_indices, valid_labels, bool(compute_entropy)
+        )
+        log_probs_flat = log_probs_flat.index_copy(
+            0, valid_indices, scores["log_probs"].to(torch.float32)
+        )
+        if compute_entropy and entropy_flat is not None:
+            entropy_flat = entropy_flat.index_copy(
+                0, valid_indices, scores["entropy"].to(torch.float32)
+            )
+    else:
+        probe_hidden = (
+            flat_hidden[:1]
+            if flat_hidden.shape[0] > 0
+            else flat_hidden.new_zeros((1, flat_hidden.shape[-1]))
+        )
+        probe_indices = flat_hidden.new_zeros((1,), dtype=torch.long)
+        probe_labels = flat_hidden.new_zeros((1,), dtype=torch.long)
+        probe_scores = score_valid_fn(
+            probe_hidden, probe_indices, probe_labels, bool(compute_entropy)
+        )
+        zero_lp_anchor = (
+            flat_hidden.sum().to(torch.float32) * 0.0
+            + probe_scores["log_probs"].to(torch.float32).sum() * 0.0
+        )
+        log_probs_flat = log_probs_flat + zero_lp_anchor
+        if compute_entropy and entropy_flat is not None:
+            zero_ent_anchor = (
+                flat_hidden.sum().to(torch.float32) * 0.0
+                + probe_scores["entropy"].to(torch.float32).sum() * 0.0
+            )
+            entropy_flat = entropy_flat + zero_ent_anchor
+
+    log_probs = log_probs_flat.reshape(target_shape)
+    entropy = entropy_flat.reshape(target_shape) if entropy_flat is not None else None
+    return log_probs, entropy
 
 
 def verify_veomni_ep_local_experts(
@@ -701,7 +987,7 @@ def install_veomni_row_metadata(text: torch.nn.Module, spec: VeOmniModelSpec) ->
         return
     decoder_forward_attr = f"{spec.attr_prefix}_veomni_decoder_forward"
 
-    def _veomni_decoder_layer_forward(self, *args, **kwargs):
+    def _veomni_decoder_layer_body(self, *args, **kwargs):
         if kwargs.get("return_router_logits", False) or kwargs.get("output_router_logits", False):
             raise RuntimeError(
                 f"{spec.model_label} VeOmni invariant forward does not admit auxiliary router-logit loss"
@@ -717,10 +1003,19 @@ def install_veomni_row_metadata(text: torch.nn.Module, spec: VeOmniModelSpec) ->
         finally:
             spec.active_rows_var.reset(token)
 
+    def _veomni_decoder_layer_forward(self, *args, **kwargs):
+        return call_with_gradient_checkpointing(
+            self, _veomni_decoder_layer_body, *args, **kwargs
+        )
+
     original = text.forward
     for layer in getattr(text, "layers", ()):
         if not hasattr(layer, decoder_forward_attr):
-            setattr(layer, decoder_forward_attr, layer.forward)
+            setattr(
+                layer,
+                decoder_forward_attr,
+                unwrap_gradient_checkpointing_forward(layer.forward),
+            )
         layer.forward = MethodType(_veomni_decoder_layer_forward, layer)
 
     def _text_forward(
@@ -1105,6 +1400,7 @@ def install_veomni_invariant_engine(spec: VeOmniModelSpec) -> None:
     from veomni.distributed.torch_parallelize import build_parallelize_model
     from veomni.models.auto import build_foundation_model
     from verl.workers.engine.veomni import transformer_impl as veomni_ti
+    from verl.workers.engine.veomni import utils as veomni_utils
 
     engine_cls = veomni_ti.VeOmniEngine
     build_patch_attr = f"{spec.attr_prefix}_veomni_invariant_patched"
@@ -1222,7 +1518,7 @@ def install_veomni_invariant_engine(spec: VeOmniModelSpec) -> None:
                 logger=veomni_ti.logger,
             )
             use_ep_stream_load = bool(
-                spec.ep_sharded_stream_load
+                spec.extra_parallel_stream_load
                 and int(getattr(self.engine_config, "expert_parallel_size", 1) or 1) > 1
             )
             parallelize_extra: dict[str, Any] = {}
@@ -1230,7 +1526,7 @@ def install_veomni_invariant_engine(spec: VeOmniModelSpec) -> None:
                 from .fast_stream_load import install_veomni_fast_ep_stream_load
 
                 install_veomni_fast_ep_stream_load()
-                parallelize_extra["ep_sharded_stream_load"] = True
+                parallelize_extra["extra_parallel_stream_load"] = True
             with (
                 native_fp32_param_groups(fp32_params),
                 exclude_cpu_params_from_fsdp2(cpu_ignored_params, cpu_preloaded_names),
@@ -1239,7 +1535,7 @@ def install_veomni_invariant_engine(spec: VeOmniModelSpec) -> None:
                     module,
                     init_device=self.engine_config.init_device,
                     weights_path=self.model_config.local_path,
-                    enable_full_shard=self.engine_config.enable_full_shard,
+                    enable_reshard_after_forward=self.engine_config.enable_full_shard,
                     mixed_precision=veomni_mixed_precision_config,
                     enable_gradient_checkpointing=self.model_config.enable_gradient_checkpointing,
                     enable_fsdp_offload=self.engine_config.enable_fsdp_offload,
@@ -1265,6 +1561,8 @@ def install_veomni_invariant_engine(spec: VeOmniModelSpec) -> None:
 
             if not is_ref:
                 optimizer = self._build_optimizer(module)
+                if spec.post_optimizer_fn is not None:
+                    spec.post_optimizer_fn(optimizer, module, self)
                 lr_scheduler = self._build_lr_scheduler(optimizer)
             else:
                 optimizer = None
@@ -1308,6 +1606,13 @@ def install_veomni_invariant_engine(spec: VeOmniModelSpec) -> None:
         def _wrapped_get_per_tensor_param(self, *args, **kwargs):
             if not getattr(self.module, installed_attr, False):
                 return current_export(self, *args, **kwargs)
+            from .fsdp2_cpu_offload_opt import (
+                drain_async_cpu_grad_acc,
+                drain_forward_pipelined_cpu_adamw,
+            )
+
+            drain_async_cpu_grad_acc()
+            drain_forward_pipelined_cpu_adamw()
 
             def _normalize_exported_tensor(
                 name: str, tensor: torch.Tensor, fp32_seen: int
@@ -1488,7 +1793,7 @@ def install_veomni_invariant_engine(spec: VeOmniModelSpec) -> None:
 
                 ps = veomni_ti.parallel_state.get_parallel_state()
                 model_type = getattr(self.module.config, "model_type", "default")
-                process_func = veomni_ti.get_moe_param_handler(model_type, ps.ep_enabled)
+                process_func = veomni_utils.get_moe_param_handler(model_type, ps.ep_enabled)
                 device = veomni_ti.get_device_id()
 
                 colocated_plan: ColocatedRolloutEpConfig | None = kwargs.pop(
@@ -1565,7 +1870,7 @@ def install_veomni_invariant_engine(spec: VeOmniModelSpec) -> None:
                                     params_sd,
                                     getattr(self.module, "_fsdp_wrapped_module", self.module),
                                 )
-                            process_func = veomni_ti.get_moe_param_handler(
+                            process_func = veomni_utils.get_moe_param_handler(
                                 model_type, ps.ep_enabled
                             )
                             device = veomni_ti.get_device_id()
@@ -1618,6 +1923,7 @@ def install_qwen4_moe_veomni_verl_bridges() -> None:
         install_hf_qwen4_moe_bridge,
     )
     from invariant_kernel.integrations.verl.qwen3_8.worker import (
+        patch_verl_qwen4_dedup_image_tokens_module,
         patch_verl_qwen4_hf_processor_module,
         patch_verl_qwen4_vl_type2index_module,
     )
@@ -1701,6 +2007,271 @@ def install_qwen4_moe_veomni_verl_bridges() -> None:
     else:
         patch_verl_qwen4_vl_type2index_module(verl_veomni_utils)
 
+    try:
+        from verl.workers.rollout import utils as verl_rollout_utils
+    except ModuleNotFoundError as exc:
+        if not (exc.name and exc.name.startswith("verl")):
+            raise
+    else:
+        patch_verl_qwen4_dedup_image_tokens_module(verl_rollout_utils)
+
+
+def extract_rollout_tree_forward_kwargs(
+    engine: Any,
+    strict_census: bool,
+    *,
+    attr_prefix: str,
+    default_tp_leaves: int = 1,
+    default_ep_leaves: int = 0,
+) -> dict[str, Any]:
+    """Extract canonical rollout TP/EP binary-tree leaf counts from engine config."""
+    hf_config = getattr(getattr(engine, "model_config", None), "hf_config", None)
+    override_cfg = getattr(getattr(engine, "model_config", None), "override_config", None) or {}
+    tp_key = f"{attr_prefix}_rollout_tp_tree_leaves"
+    ep_key = f"{attr_prefix}_rollout_ep_tree_leaves"
+    tp_tree_leaves = int(
+        override_cfg.get(tp_key, getattr(hf_config, tp_key, default_tp_leaves)) or 1
+    )
+    raw_ep_leaves = override_cfg.get(ep_key, getattr(hf_config, ep_key, default_ep_leaves))
+    ep_tree_leaves = int(0 if raw_ep_leaves is None else raw_ep_leaves)
+    return {
+        "strict": strict_census,
+        "tp_tree_leaves": tp_tree_leaves,
+        "ep_tree_leaves": ep_tree_leaves,
+    }
+
+
+def run_veomni_fp8_post_parallelize(
+    module: torch.nn.Module,
+    engine: Any,
+    *,
+    attr_prefix: str,
+    is_fp32_param_name_fn: Callable[[str], bool] | None = None,
+    keep_dense_unsharded_after_forward: bool = False,
+) -> None:
+    """Install FSDP2 comm overlap, coalesced FP8 AllGather, and BF16 grad D2H hooks."""
+    from .fp8_all_gather import (
+        configure_glm5_fsdp2_comm_overlap,
+        install_fsdp2_bf16_grad_d2h_patch,
+        register_glm5_fp8_all_gather,
+    )
+
+    comm_summary = configure_glm5_fsdp2_comm_overlap(
+        module,
+        keep_dense_unsharded_after_forward=keep_dense_unsharded_after_forward,
+    )
+    fp8_ag_count = 0
+    if comm_summary.get("fsdp_modules", 0) > 0:
+        reg_kwargs: dict[str, Any] = {
+            "gpu_fp8_cache": True,
+            "gpu_l2_cache": False,
+        }
+        if is_fp32_param_name_fn is not None:
+            reg_kwargs["is_fp32_param_name_fn"] = is_fp32_param_name_fn
+        fp8_ag_count = register_glm5_fp8_all_gather(module, **reg_kwargs)
+    if bool(getattr(getattr(engine, "engine_config", None), "enable_fsdp_offload", False)):
+        install_fsdp2_bf16_grad_d2h_patch(enabled=True)
+    setattr(module, f"{attr_prefix}_fsdp2_comm_overlap", comm_summary)
+    setattr(module, f"{attr_prefix}_fp8_all_gather_registered", fp8_ag_count)
+
+
+def run_veomni_fp8_post_optimizer(
+    optimizer: Any,
+    module: torch.nn.Module,
+    *,
+    attr_prefix: str,
+    is_fp32_param_name_fn: Callable[[str], bool] | None = None,
+) -> None:
+    """Hook optimizer step FP8 cache invalidation & record CPU AdamW state summary."""
+    from .fp8_all_gather import hook_optimizer_fp8_cache_invalidation
+    from .fsdp2_cpu_offload_opt import summarize_cpu_offload_adamw_state_config
+
+    hook_kwargs: dict[str, Any] = {"bf16_optimizer_states": True}
+    if is_fp32_param_name_fn is not None:
+        hook_kwargs["is_fp32_param_name_fn"] = is_fp32_param_name_fn
+    hook_optimizer_fp8_cache_invalidation(optimizer, module, **hook_kwargs)
+    setattr(
+        module,
+        f"{attr_prefix}_cpu_adamw_state_summary",
+        summarize_cpu_offload_adamw_state_config(optimizer),
+    )
+
+
+def build_veomni_fp8_extra_audit(
+    module: torch.nn.Module,
+    *,
+    attr_prefix: str,
+    include_fp8_backward: bool = True,
+) -> dict[str, Any]:
+    """Build structured FP8 AllGather / FSDP2 comm-overlap / CPU AdamW audit payload."""
+    from .fp8_all_gather import glm5_fp8_cache_stats
+
+    stats = glm5_fp8_cache_stats(module)
+    comm = dict(getattr(module, f"{attr_prefix}_fsdp2_comm_overlap", {}) or {})
+    adamw_summary = dict(getattr(module, f"{attr_prefix}_cpu_adamw_state_summary", {}) or {})
+    payload: dict[str, Any] = {"fp8_w8a8": True}
+    if include_fp8_backward:
+        payload["fp8_backward"] = True
+    payload.update(
+        {
+            "fp8_all_gather_params": int(
+                getattr(module, f"{attr_prefix}_fp8_all_gather_registered", 0)
+            ),
+            "fsdp2_comm_overlap": comm,
+            "fp32_groups_coalesced_from": int(comm.get("fp32_groups_coalesced_from", 0)),
+            "fp32_groups_coalesced_to": int(comm.get("fp32_groups_coalesced_to", 0)),
+            "fp32_params_coalesced": int(comm.get("fp32_params_coalesced", 0)),
+            "fp32_prefetch_pruned": int(comm.get("fp32_prefetch_pruned", 0)),
+            "dense_groups_kept_unsharded_after_forward": int(
+                comm.get("dense_groups_kept_unsharded_after_forward", 0)
+            ),
+            "forward_prefetch_blocks_configured": int(
+                comm.get("forward_prefetch_blocks_configured", 0)
+            ),
+            "fp8_cpu_cache_enabled_params": int(stats["cpu_cache_enabled_params"]),
+            "fp8_gpu_l2_cache_enabled_params": int(stats["gpu_l2_cache_enabled_params"]),
+            "fp8_cpu_cache_prefilled_params": int(stats["valid_cpu_cached_params"]),
+            "cpu_adamw_state_dtype": str(adamw_summary.get("state_dtype", "unset")),
+            "cpu_adamw_bf16_elems_pct": float(adamw_summary.get("bf16_state_elems_pct", 0.0)),
+        }
+    )
+    return payload
+
+
+def patch_verl_model_veomni_engine(
+    target_spec: VeOmniModelSpec,
+    *,
+    fp8_w8a8: bool = False,
+) -> None:
+    """Install or re-mode a model's ``VeOmniEngine._build_model_optimizer`` hook."""
+    from verl.workers.engine.veomni import transformer_impl as veomni_ti
+
+    prefix = target_spec.attr_prefix
+    patch_attr = f"{prefix}_veomni_invariant_patched"
+    mode_attr = f"{prefix}_veomni_mode_key"
+    spec_attr = f"{prefix}_veomni_spec"
+
+    mode_key = bool(fp8_w8a8)
+    engine_cls = veomni_ti.VeOmniEngine
+    current_build = engine_cls._build_model_optimizer
+    if (
+        getattr(current_build, patch_attr, False)
+        and getattr(current_build, mode_attr, None) != mode_key
+    ):
+        orig = getattr(current_build, "_original_build_model_optimizer", None)
+        if orig is not None:
+            engine_cls._build_model_optimizer = orig
+
+    install_veomni_invariant_engine(target_spec)
+    if getattr(engine_cls._build_model_optimizer, patch_attr, False):
+        setattr(engine_cls._build_model_optimizer, mode_attr, mode_key)
+        setattr(engine_cls._build_model_optimizer, spec_attr, target_spec)
+
+
+def dict_compilation_config(value: Any) -> dict[str, Any]:
+    """Normalize a vLLM ``compilation_config`` value (dict, JSON string, or model) into a dict."""
+    if value is None:
+        return {}
+    if isinstance(value, str):
+        return json.loads(value)
+    if isinstance(value, dict):
+        return dict(value)
+    if hasattr(value, "model_dump"):
+        return dict(value.model_dump())
+    if hasattr(value, "to_dict"):
+        return dict(value.to_dict())
+    return dict(value)
+
+
+def patch_verl_vllm_invariant_runtime(
+    *,
+    model_label: str,
+    attr_prefix: str,
+    is_target_config: Callable[[Any], bool],
+    compilation_config_fn: Callable[..., dict[str, Any]],
+    fp8_w8a8: bool,
+    fp8_config_prefix: str,
+    sleep_preserve_patterns_fn: Callable[[Any, dict[str, Any]], list[str]] | None = None,
+) -> None:
+    """Enforce model-scoped invariant vLLM rollout settings inside VeRL's ``vLLMHttpServer``."""
+    from verl.workers.rollout.vllm_rollout import vllm_async_server
+
+    patch_attr = f"{attr_prefix}_invariant_patched"
+    mode_attr = f"{attr_prefix}_vllm_mode_key"
+
+    server_cls = vllm_async_server.vLLMHttpServer
+    mode_key = bool(fp8_w8a8)
+    current = server_cls._preprocess_engine_kwargs
+    if getattr(current, patch_attr, False):
+        if getattr(current, mode_attr, None) == mode_key:
+            return
+        orig = getattr(current, "_original_preprocess_engine_kwargs", None)
+        if orig is not None:
+            current = orig
+
+    def _wrapped_preprocess(self, engine_kwargs):
+        current(self, engine_kwargs)
+        hf_config = getattr(getattr(self, "model_config", None), "hf_config", None)
+        if not is_target_config(hf_config):
+            return
+
+        os.environ["VLLM_BATCH_INVARIANT"] = "1"
+        if engine_kwargs.get("enforce_eager", False):
+            raise RuntimeError(f"{model_label} invariant VeRL rollout requires CUDA Graphs")
+        if engine_kwargs.get("speculative_config") is not None:
+            raise RuntimeError(
+                f"{model_label} invariant VeRL rollout does not admit speculative decoding"
+            )
+        if int(engine_kwargs.get("pipeline_parallel_size", 1)) != 1:
+            raise RuntimeError(f"{model_label} invariant VeRL rollout requires PP=1")
+
+        requested = dict_compilation_config(engine_kwargs.get("compilation_config"))
+        graph_mode = str(
+            requested.get("cudagraph_mode", "FULL_AND_PIECEWISE")
+            if isinstance(requested, dict)
+            else "FULL_AND_PIECEWISE"
+        ).strip()
+
+        additional = dict(engine_kwargs.get("additional_config") or {})
+        if mode_key:
+            additional[f"{fp8_config_prefix}_fp8_w8a8"] = True
+            additional.setdefault(f"{fp8_config_prefix}_fp8_use_ue8m0", True)
+
+        updates: dict[str, Any] = {
+            "dtype": "bfloat16",
+            "kv_cache_dtype": "bfloat16",
+            "enforce_eager": False,
+            "compilation_config": compilation_config_fn(
+                requested, cudagraph_mode=graph_mode
+            ),
+        }
+        if additional:
+            updates["additional_config"] = additional
+
+        if sleep_preserve_patterns_fn is not None:
+            preserve_patterns = sleep_preserve_patterns_fn(hf_config, engine_kwargs)
+            if preserve_patterns:
+                try:
+                    from invariant_kernel.integrations.verl.sleep_preserve import (
+                        merge_preserve_patterns,
+                        vllm_supports_sleep_preserve_parameter_names,
+                    )
+
+                    if vllm_supports_sleep_preserve_parameter_names():
+                        updates["sleep_preserve_parameter_names"] = merge_preserve_patterns(
+                            engine_kwargs.get("sleep_preserve_parameter_names"),
+                            preserve_patterns,
+                        )
+                except Exception:
+                    pass
+
+        engine_kwargs.update(updates)
+
+    setattr(_wrapped_preprocess, patch_attr, True)
+    setattr(_wrapped_preprocess, mode_attr, mode_key)
+    _wrapped_preprocess._original_preprocess_engine_kwargs = current
+    server_cls._preprocess_engine_kwargs = _wrapped_preprocess
+
 
 __all__ = [
     "ColocatedRolloutEpConfig",
@@ -1709,8 +2280,13 @@ __all__ = [
     "align_text_rope_inv_freq_cpu_fp32",
     "bind_veomni_rows_kwarg",
     "build_veomni_eager_ops_config",
+    "build_veomni_fp8_extra_audit",
+    "compute_veomni_chunked_ce_loss",
+    "compute_veomni_chunked_log_probs",
+    "dict_compilation_config",
     "ensure_meta_a_log_fp32",
     "exclude_cpu_params_from_fsdp2",
+    "extract_rollout_tree_forward_kwargs",
     "freeze_visual_encoder_keep_merger",
     "gather_colocated_ep_expert_tensor",
     "install_qwen4_moe_veomni_verl_bridges",
@@ -1720,12 +2296,18 @@ __all__ = [
     "layer_type",
     "make_veomni_gdn_forward",
     "normalize_veomni_position_ids",
+    "patch_verl_model_veomni_engine",
+    "patch_verl_vllm_invariant_runtime",
     "plan_colocated_ep_p2p",
     "pop_veomni_varlen_kwargs",
     "print_rank0",
     "refresh_veomni_vision_cache",
     "resolve_colocated_rollout_ep_config",
+    "resolve_veomni_causal_targets",
     "resolve_veomni_ep_state",
+    "resolve_veomni_sp_state",
+    "run_veomni_fp8_post_optimizer",
+    "run_veomni_fp8_post_parallelize",
     "tensor_version",
     "text_model",
     "validate_explicit_cu_seqlens",

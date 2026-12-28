@@ -56,6 +56,12 @@ def _install_stubbed_veomni_engine(
         lambda name, t, expert_id_base=0: [(name, t)]
     )
     stub_veomni_ti.get_device_id = lambda: torch.device("cpu")
+    stub_veomni_utils = ModuleType("verl.workers.engine.veomni.utils")
+    stub_veomni_utils.get_moe_param_handler = stub_veomni_ti.get_moe_param_handler
+    stub_veomni_utils.offload_veomni_model_to_cpu = lambda *a, **kw: None
+    stub_veomni_utils.load_veomni_model_to_gpu = lambda *a, **kw: None
+    stub_veomni_utils.offload_veomni_optimizer = lambda *a, **kw: None
+    stub_veomni_utils.load_veomni_optimizer = lambda *a, **kw: None
 
     stub_veomni.arguments = stub_veomni_args
     stub_veomni.distributed = stub_veomni_dist
@@ -66,6 +72,7 @@ def _install_stubbed_veomni_engine(
     stub_verl_workers.engine = stub_verl_engine
     stub_verl_engine.veomni = stub_verl_veomni
     stub_verl_veomni.transformer_impl = stub_veomni_ti
+    stub_verl_veomni.utils = stub_veomni_utils
 
     for mod_name, mod_obj in (
         ("veomni", stub_veomni),
@@ -79,6 +86,7 @@ def _install_stubbed_veomni_engine(
         ("verl.workers.engine", stub_verl_engine),
         ("verl.workers.engine.veomni", stub_verl_veomni),
         ("verl.workers.engine.veomni.transformer_impl", stub_veomni_ti),
+        ("verl.workers.engine.veomni.utils", stub_veomni_utils),
     ):
         monkeypatch.setitem(sys.modules, mod_name, mod_obj)
 

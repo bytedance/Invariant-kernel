@@ -18,6 +18,11 @@ from typing import Any, Callable, ClassVar
 
 import torch
 
+from ._gradient_checkpointing import (
+    call_with_gradient_checkpointing,
+    unwrap_gradient_checkpointing_forward,
+)
+
 
 @dataclass(frozen=True)
 class DenseRowMetadata:
@@ -129,6 +134,42 @@ def packed_lengths_from_position_ids(
     return [b - a for a, b in zip(offsets, offsets[1:])]
 
 
+def compression_mask_to_2d_padding(
+    attention_mask: torch.Tensor,
+    batch: int,
+    tokens: int,
+    *,
+    error_prefix: str = "Invariant forward",
+) -> torch.Tensor:
+    """Convert a ``transformers>=5.26`` ``[B, S+1]`` compression mask to a ``[B, S]`` bool mask.
+
+    ``create_compression_mask`` returns right-aligned cumulative valid-token
+    counts starting at ``0`` for stateless forwards (e.g. ``[0, 1, 2, 3, 3, 3]``).
+    Rejects non-zero prefixes (stateful/static cache), negative diffs, and packed
+    jumps ``> 1``.
+    """
+    if (
+        attention_mask.ndim != 2
+        or tuple(attention_mask.shape) != (batch, tokens + 1)
+        or attention_mask.is_floating_point()
+        or attention_mask.dtype == torch.bool
+    ):
+        raise RuntimeError(
+            f"{error_prefix} received invalid compression attention mask "
+            f"(shape={tuple(attention_mask.shape)}, dtype={attention_mask.dtype})"
+        )
+    if not bool((attention_mask[:, 0] == 0).all()):
+        raise RuntimeError(
+            f"{error_prefix} rejects compression mask with non-zero cache prefix"
+        )
+    increments = attention_mask[:, 1:] - attention_mask[:, :-1]
+    if not bool(((increments == 0) | (increments == 1)).all()):
+        raise RuntimeError(
+            f"{error_prefix} rejects packed or non-monotonic compression masks"
+        )
+    return increments.to(dtype=torch.bool)
+
+
 def validate_right_padded_lengths(
     attention_mask: torch.Tensor | None,
     batch: int,
@@ -136,7 +177,7 @@ def validate_right_padded_lengths(
     *,
     error_prefix: str = "Invariant forward",
 ) -> list[int]:
-    """Validate canonical dense/right-padded 2D or 4D masks and return sequence lengths."""
+    """Validate canonical dense/right-padded 2D, 2D compression ``[B, S+1]``, or 4D masks."""
     if attention_mask is None:
         return [tokens] * batch
     if attention_mask.ndim == 4:
@@ -162,11 +203,21 @@ def validate_right_padded_lengths(
                 f"{error_prefix} rejects non-causal, packed, and non-right-padded 4D masks"
             )
         return lengths
-    if attention_mask.ndim != 2 or tuple(attention_mask.shape) != (batch, tokens):
+    if (
+        attention_mask.ndim == 2
+        and tuple(attention_mask.shape) == (batch, tokens + 1)
+        and not attention_mask.is_floating_point()
+        and attention_mask.dtype != torch.bool
+    ):
+        mask = compression_mask_to_2d_padding(
+            attention_mask, batch, tokens, error_prefix=error_prefix
+        )
+    elif attention_mask.ndim != 2 or tuple(attention_mask.shape) != (batch, tokens):
         raise RuntimeError(
             f"{error_prefix} accepts only a dense 2D right-padding mask"
         )
-    mask = attention_mask.to(dtype=torch.bool)
+    else:
+        mask = attention_mask.to(dtype=torch.bool)
     lengths = [int(value) for value in mask.sum(-1).cpu().tolist()]
     columns = torch.arange(tokens, device=mask.device)[None, :]
     canonical = columns < torch.tensor(lengths, device=mask.device)[:, None]
@@ -206,6 +257,12 @@ class PackedRowMetadata:
     # Retain identities as well as versions, never a shape-only cache.
     masks: list[tuple[torch.Tensor | None, int | None]] = field(default_factory=list)
     qsa_masks: list = field(default_factory=list)
+    # Declared as a dataclass field so PyTorch FSDP2's ``_apply_to_tensors``
+    # dataclass reconstruction preserves cached ``validate_explicit_cu_seqlens``
+    # entries across decoder layers instead of forcing per-layer GPU->CPU syncs.
+    _validated_cu_seqlens: list[tuple[torch.Tensor, int | None, torch.Tensor, int | None]] = field(
+        default_factory=list, repr=False, compare=False
+    )
     dense_batch: int | None = None
     packed: bool = False
     error_prefix: str = "Invariant"
@@ -533,10 +590,10 @@ def create_row_metadata_helpers(
     """Build per-model ``ContextVar``, layer wrapper, and ``install_row_metadata`` hooks."""
     active_rows, current_rows = create_row_context(context_name)
 
-    def _decoder_forward(self, *args, **kwargs):
-        # Native GradientCheckpointingLayer captures kwargs on each invocation and
-        # invokes this method again for replay. No request state lives on a module,
-        # and looking up the ContextVar by name keeps the closure cloudpickle-safe
+    def _decoder_body(self, *args, **kwargs):
+        # Run row-metadata ContextVar binding inside the checkpointed callable so
+        # both Pass 1 and Pass 2 (backward recomputation) observe the same rows.
+        # Looking up the ContextVar by name keeps the closure cloudpickle-safe
         # on Python 3.12+.
         rows_var = _get_context_var(context_name)
         token = rows_var.set(kwargs.get(kwarg_name))
@@ -544,6 +601,9 @@ def create_row_metadata_helpers(
             return getattr(self, decoder_forward_attr)(*args, **kwargs)
         finally:
             rows_var.reset(token)
+
+    def _decoder_forward(self, *args, **kwargs):
+        return call_with_gradient_checkpointing(self, _decoder_body, *args, **kwargs)
 
     def prepare_rows(mask, batch, tokens, device, *, validator, position_ids=None):
         return prepare_packed_rows(
@@ -575,7 +635,11 @@ def create_row_metadata_helpers(
             return
         original = text.forward
         for layer in getattr(text, "layers", ()):
-            setattr(layer, decoder_forward_attr, layer.forward)
+            setattr(
+                layer,
+                decoder_forward_attr,
+                unwrap_gradient_checkpointing_forward(layer.forward),
+            )
             layer.forward = MethodType(_decoder_forward, layer)
 
         def forward(
@@ -601,18 +665,24 @@ def create_row_metadata_helpers(
             )
             kwargs[kwarg_name] = rows
             if compact_masks:
+                import inspect
                 from transformers.masking_utils import create_recurrent_attention_mask
 
                 # HF accepts a precomputed mask mapping. Keep its recurrent/PLE
                 # mask semantics and attention backend; QSA reads padding/cu_seqlens
                 # directly without materializing a dense 4D [B, 1, S, S] causal mask.
                 raw_mask = attention_mask
-                recurrent_mask = create_recurrent_attention_mask(
-                    config=self.config,
-                    inputs_embeds=values,
-                    attention_mask=raw_mask,
-                    past_key_values=None,
-                )
+                rec_params = inspect.signature(create_recurrent_attention_mask).parameters
+                rec_kwargs: dict[str, Any] = {
+                    "config": self.config,
+                    "inputs_embeds": values,
+                    "attention_mask": raw_mask,
+                }
+                if "cache" in rec_params:
+                    rec_kwargs["cache"] = None
+                else:
+                    rec_kwargs["past_key_values"] = None
+                recurrent_mask = create_recurrent_attention_mask(**rec_kwargs)
                 attention_mask = {
                     "full_attention": raw_mask,
                     "indexed_attention": raw_mask,

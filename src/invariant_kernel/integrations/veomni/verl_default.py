@@ -27,6 +27,12 @@ from invariant_kernel.integrations.veomni._common import (
     install_qwen4_moe_veomni_verl_bridges,
 )
 from invariant_kernel.integrations.veomni.compat import install_veomni_verl_compat
+from invariant_kernel.integrations.veomni.fast_stream_load import (
+    install_veomni_fast_ep_stream_load,
+)
+from invariant_kernel.integrations.veomni.inkling2_modeling import (
+    register_inkling2_veomni_modeling,
+)
 from invariant_kernel.integrations.verl._common import (
     is_qwen35_config,
     is_qwen4_family_config,
@@ -389,17 +395,34 @@ def _install_qwen4_native_vllm_bridge_hook() -> None:
         result = orig(self, engine_kwargs)
         if is_q4:
             from invariant_kernel.integrations.verl.qwen3_8.worker import (
-                _merge_preserve_patterns,
-                _qwen38_sleep_preserve_parameter_names,
-                _vllm_supports_sleep_preserve_parameter_names,
+                qwen38_sleep_preserve_parameter_names,
+            )
+            from invariant_kernel.integrations.verl.sleep_preserve import (
+                merge_preserve_patterns,
+                vllm_supports_sleep_preserve_parameter_names,
             )
 
             # Preserve frozen ViT + GPU-resident PLE weights across vLLM sleep(level=2)
             # symmetrically with invariant_veomni (VeOmni export_trainable_only=True
             # skips frozen weights on update_weights; wiping them blinds Step 1 rollout).
-            patterns = _qwen38_sleep_preserve_parameter_names(hf_cfg, engine_kwargs)
-            if patterns and _vllm_supports_sleep_preserve_parameter_names():
-                engine_kwargs["sleep_preserve_parameter_names"] = _merge_preserve_patterns(
+            patterns = qwen38_sleep_preserve_parameter_names(hf_cfg, engine_kwargs)
+            if patterns and vllm_supports_sleep_preserve_parameter_names():
+                engine_kwargs["sleep_preserve_parameter_names"] = merge_preserve_patterns(
+                    engine_kwargs.get("sleep_preserve_parameter_names"),
+                    patterns,
+                )
+        elif getattr(hf_cfg, "model_type", None) in ("inkling2", "inkling2_text"):
+            from invariant_kernel.integrations.veomni.inkling2 import (
+                inkling2_sleep_preserve_patterns,
+            )
+            from invariant_kernel.integrations.verl.sleep_preserve import (
+                merge_preserve_patterns,
+                vllm_supports_sleep_preserve_parameter_names,
+            )
+
+            patterns = inkling2_sleep_preserve_patterns(hf_cfg, engine_kwargs)
+            if patterns and vllm_supports_sleep_preserve_parameter_names():
+                engine_kwargs["sleep_preserve_parameter_names"] = merge_preserve_patterns(
                     engine_kwargs.get("sleep_preserve_parameter_names"),
                     patterns,
                 )
@@ -412,8 +435,8 @@ def _install_qwen4_native_vllm_bridge_hook() -> None:
 def _install_qwen4_native_tilelang_qsa_selector() -> None:
     """Select VeOmni's native ``tilelang`` QSA backend when VeRL omits the field.
 
-    VeRL 0.9.1's ``VeOmniEngineConfig`` does not yet expose ``qsa_attention_implementation``,
-    so ``_build_ops_implementation_config`` leaves VeOmni 0.1.12 on ``"eager"`` (which
+    VeRL 0.10.0's ``VeOmniEngineConfig`` does not yet expose ``qsa_attention_implementation``,
+    so ``_build_ops_implementation_config`` leaves VeOmni 0.1.15 on ``"eager"`` (which
     materializes a quadratic ``[1, H, S, S]`` score tensor and OOMs at ~287 GiB on packed
     RL micro-batches).  Forwarding ``"tilelang"`` activates VeOmni's own sparse QSA kernel
     when ``tilelang`` is installed, without introducing any custom arithmetic.
@@ -447,20 +470,28 @@ def _install_qwen4_native_tilelang_qsa_selector() -> None:
 
 install_veomni_verl_compat()
 install_qwen4_moe_veomni_verl_bridges()
-try:
-    patch_verl_padding_without_flash_attn()
-except ModuleNotFoundError as exc:
-    if not (exc.name and exc.name.startswith("verl")):
-        raise
+register_inkling2_veomni_modeling()
+install_veomni_fast_ep_stream_load()
+patch_verl_padding_without_flash_attn()
 _install_symmetric_vision_freeze()
 _install_qwen4_native_tilelang_qsa_selector()
 _install_qwen4_native_vllm_bridge_hook()
 canonicalize_fla_unused_nb_keys()
+try:
+    from invariant_kernel.integrations.veomni.inkling2 import (
+        install_inkling2_flops_counter_patch,
+    )
+
+    install_inkling2_flops_counter_patch()
+except Exception:
+    pass
 
 
 __all__ = [
     "canonicalize_fla_unused_nb_keys",
     "discover_fla_unused_nb_kernels",
     "install_qwen4_moe_veomni_verl_bridges",
+    "install_veomni_fast_ep_stream_load",
     "install_veomni_verl_compat",
+    "register_inkling2_veomni_modeling",
 ]

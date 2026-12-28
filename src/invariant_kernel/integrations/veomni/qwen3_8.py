@@ -36,6 +36,9 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
+from invariant_kernel.integrations.transformers._gradient_checkpointing import (
+    call_with_gradient_checkpointing,
+)
 from invariant_kernel.integrations.transformers.qwen3_8.attention import (
     _gdn_attention_forward,
     _gdn_right_padded_lengths,
@@ -592,6 +595,7 @@ def _veomni_ple_forward(
     packed_seq_lens: list[int] | tuple[int, ...] | None = None,
     packed_positions: torch.Tensor | None = None,
     packed_boundary_indices: torch.Tensor | None = None,
+    **_kwargs: Any,
 ) -> torch.Tensor:
     """Adapt VeOmni's sharded FP32 PLE + packed kwargs onto Q38 invariant PLE."""
     del cu_seq_lens_q, packed_seq_lens, packed_boundary_indices
@@ -664,7 +668,7 @@ def _veomni_ple_forward(
     return gated_value + self._short_conv(normalized, past_key_values)
 
 
-def _veomni_qwen38_decoder_layer_forward(
+def _veomni_qwen38_decoder_layer_body(
     self,
     hidden_states: torch.Tensor,
     position_embeddings: tuple[torch.Tensor, torch.Tensor],
@@ -726,6 +730,13 @@ def _veomni_qwen38_decoder_layer_forward(
 
     hidden_states = qwen38_gr_inject_combine(hyper_input, hidden_states, injection_weights)
     return hidden_states
+
+
+@wraps(_veomni_qwen38_decoder_layer_body)
+def _veomni_qwen38_decoder_layer_forward(self, *args: Any, **kwargs: Any) -> torch.Tensor:
+    return call_with_gradient_checkpointing(
+        self, _veomni_qwen38_decoder_layer_body, *args, **kwargs
+    )
 
 
 def _preserve_qwen38_a_log_across_module_to(model: torch.nn.Module) -> None:

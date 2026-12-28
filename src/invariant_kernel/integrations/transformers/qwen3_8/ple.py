@@ -29,7 +29,7 @@ _ALLOWED_PLE_HIDDEN_SIZES: frozenset[int] = frozenset(
 )
 
 
-def _ple_forward(self, hidden_states, input_ids, past_key_values, conv_mask=None):
+def _ple_forward(self, hidden_states, input_ids, past_key_values, conv_mask=None, **_kwargs):
     from invariant_kernel.kernels.common.reductions import sum_last_dim
     from transformers.models.qwen4_exp.modeling_qwen4_exp import apply_mask_to_padding_states
     from .row_metadata import current_rows

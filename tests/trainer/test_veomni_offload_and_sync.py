@@ -93,6 +93,7 @@ def test_veomni_offload_compat_patches_non_blocking_helpers_and_export_cpu(monke
     fake_veomni_utils.load_veomni_model_to_gpu = _orig_load_model
     fake_veomni_utils.offload_veomni_optimizer = _orig_offload_opt
     fake_veomni_utils.load_veomni_optimizer = _orig_load_opt
+    fake_veomni_utils.get_moe_param_handler = lambda _mt, _ep: (lambda n, t, expert_id_base=0: [(n, t)])
 
     fake_veomni_ti.offload_veomni_model_to_cpu = _orig_offload_model
     fake_veomni_ti.load_veomni_model_to_gpu = _orig_load_model
@@ -103,7 +104,6 @@ def test_veomni_offload_compat_patches_non_blocking_helpers_and_export_cpu(monke
     fake_veomni_ti.fsdp_version = lambda _m: 2
     fake_veomni_ti.convert_weight_keys = lambda params, _m: params
     fake_veomni_ti.parallel_state = fake_ps
-    fake_veomni_ti.get_moe_param_handler = lambda _mt, _ep: (lambda n, t, expert_id_base=0: [(n, t)])
     fake_veomni_ti.get_device_id = lambda: "cpu"
 
     for mod_name, mod in (
@@ -340,6 +340,88 @@ def test_validate_explicit_cu_seqlens_caches_per_rows_and_fails_closed_cpu(monke
     assert equal_calls == 9
 
 
+def test_packed_row_metadata_validated_cu_seqlens_survives_fsdp2_apply_to_tensors_cpu(
+    monkeypatch,
+) -> None:
+    """FSDP2 _apply_to_tensors dataclass reconstruction must preserve _validated_cu_seqlens."""
+    import dataclasses
+    import functools
+
+    from torch.distributed.fsdp._fully_shard._fsdp_state import (
+        _apply_to_tensors,
+        _cast_fp_tensor,
+    )
+
+    from invariant_kernel.integrations.transformers._packed_row_metadata import (
+        PackedRowMetadata,
+    )
+    from invariant_kernel.integrations.veomni._common import (
+        validate_explicit_cu_seqlens,
+    )
+
+    field_names = {f.name for f in dataclasses.fields(PackedRowMetadata)}
+    assert "_validated_cu_seqlens" in field_names
+
+    equal_calls = 0
+    orig_equal = torch.equal
+
+    def _counting_equal(a, b):
+        nonlocal equal_calls
+        equal_calls += 1
+        return orig_equal(a, b)
+
+    monkeypatch.setattr(torch, "equal", _counting_equal)
+
+    cu_expected = torch.tensor([0, 3, 5], dtype=torch.int32)
+    explicit_cu = torch.tensor([0, 3, 5], dtype=torch.int32)
+    rows = PackedRowMetadata(
+        lengths=[3, 2],
+        tokens=5,
+        indices=torch.arange(5, dtype=torch.long),
+        cu_seqlens=cu_expected,
+        dense_batch=1,
+        packed=True,
+    )
+
+    # First validation populates rows._validated_cu_seqlens with 1 torch.equal call.
+    validate_explicit_cu_seqlens(explicit_cu, rows.cu_seqlens, rows=rows, model_label="Inkling2")
+    assert equal_calls == 1
+    assert len(rows._validated_cu_seqlens) == 1
+
+    # Simulate FSDPState._cast_forward_inputs across 48 decoder layers via real _apply_to_tensors.
+    cast_fn = functools.partial(_cast_fp_tensor, torch.bfloat16)
+    layer_kwargs = {
+        "hidden_states": torch.zeros((1, 5, 4), dtype=torch.float32),
+        "cu_seq_lens_q": explicit_cu,
+        "_rows": rows,
+    }
+    cur_rows = rows
+    for _ in range(48):
+        cast_kwargs = _apply_to_tensors(cast_fn, {**layer_kwargs, "_rows": cur_rows})
+        reconstructed = cast_kwargs["_rows"]
+        assert reconstructed is not cur_rows
+        assert cast_kwargs["hidden_states"].dtype is torch.bfloat16
+        validate_explicit_cu_seqlens(
+            cast_kwargs["cu_seq_lens_q"],
+            reconstructed.cu_seqlens,
+            rows=reconstructed,
+            model_label="Inkling2",
+        )
+        cur_rows = reconstructed
+    assert equal_calls == 1, f"Expected 0 extra torch.equal calls after FSDP2 _apply_to_tensors, got {equal_calls - 1}"
+
+    # Fail-closed: in-place mutation of cu_seq_lens_q still invalidates the preserved cache entry.
+    explicit_cu[1] = 4
+    with pytest.raises(RuntimeError, match="disagreeing with validated rows"):
+        validate_explicit_cu_seqlens(
+            explicit_cu,
+            cur_rows.cu_seqlens,
+            rows=cur_rows,
+            model_label="Inkling2",
+        )
+    assert equal_calls == 2
+
+
 def test_veomni_decoder_layers_skip_redundant_cu_seqlens_syncs_cpu(monkeypatch) -> None:
     from invariant_kernel.integrations.veomni import qwen3_5 as veomni_q35
     from invariant_kernel.kernels.qwen35 import moe_cute
@@ -495,14 +577,6 @@ def test_symmetric_vision_freeze_handles_all_vlm_attr_names(monkeypatch) -> None
 
     fake_ti = types.ModuleType("verl.workers.engine.veomni.transformer_impl")
     fake_ti.build_foundation_model = lambda cls: cls()
-    for pkg_name in (
-        "verl",
-        "verl.workers",
-        "verl.workers.engine",
-        "verl.workers.engine.veomni",
-    ):
-        if pkg_name not in sys.modules:
-            monkeypatch.setitem(sys.modules, pkg_name, types.ModuleType(pkg_name))
     monkeypatch.setitem(sys.modules, "verl.workers.engine.veomni.transformer_impl", fake_ti)
     veomni_pkg = sys.modules.get("verl.workers.engine.veomni")
     if veomni_pkg is not None:
@@ -744,6 +818,7 @@ def test_veomni_update_weights_and_export_reclaim_hbm_before_kv_wakeup_cpu(monke
     fake_utils.load_veomni_model_to_gpu = fake_ti.load_veomni_model_to_gpu
     fake_utils.offload_veomni_optimizer = fake_ti.offload_veomni_optimizer
     fake_utils.load_veomni_optimizer = fake_ti.load_veomni_optimizer
+    fake_utils.get_moe_param_handler = fake_ti.get_moe_param_handler
 
     class _FakeWorker:
         def __init__(self, engine):
@@ -760,28 +835,32 @@ def test_veomni_update_weights_and_export_reclaim_hbm_before_kv_wakeup_cpu(monke
     fake_ew = types.ModuleType("verl.workers.engine_workers")
     fake_ew.ActorRolloutRefWorker = _FakeWorker
 
-    for pkg_name in (
-        "verl",
-        "verl.utils",
-        "verl.workers",
-        "verl.workers.engine",
-        "verl.workers.engine.veomni",
-    ):
-        if pkg_name not in sys.modules:
-            monkeypatch.setitem(sys.modules, pkg_name, types.ModuleType(pkg_name))
+    stub_verl = types.ModuleType("verl")
+    stub_verl_utils = types.ModuleType("verl.utils")
+    stub_verl_workers = types.ModuleType("verl.workers")
+    stub_verl_engine = types.ModuleType("verl.workers.engine")
+    stub_verl_veomni = types.ModuleType("verl.workers.engine.veomni")
+    stub_verl.utils = stub_verl_utils
+    stub_verl_utils.device = fake_verl_device
+    stub_verl.workers = stub_verl_workers
+    stub_verl_workers.engine = stub_verl_engine
+    stub_verl_workers.engine_workers = fake_ew
+    stub_verl_engine.veomni = stub_verl_veomni
+    stub_verl_veomni.transformer_impl = fake_ti
+    stub_verl_veomni.utils = fake_utils
+
     for name, mod in (
+        ("verl", stub_verl),
+        ("verl.utils", stub_verl_utils),
+        ("verl.utils.device", fake_verl_device),
+        ("verl.workers", stub_verl_workers),
+        ("verl.workers.engine", stub_verl_engine),
+        ("verl.workers.engine.veomni", stub_verl_veomni),
         ("verl.workers.engine.veomni.transformer_impl", fake_ti),
         ("verl.workers.engine.veomni.utils", fake_utils),
         ("verl.workers.engine_workers", fake_ew),
-        ("verl.utils.device", fake_verl_device),
     ):
         monkeypatch.setitem(sys.modules, name, mod)
-    monkeypatch.setattr(sys.modules["verl.workers"], "engine_workers", fake_ew, raising=False)
-    monkeypatch.setattr(sys.modules["verl.utils"], "device", fake_verl_device, raising=False)
-    parent_pkg = sys.modules.get("verl.workers.engine.veomni")
-    if parent_pkg is not None:
-        monkeypatch.setattr(parent_pkg, "transformer_impl", fake_ti, raising=False)
-        monkeypatch.setattr(parent_pkg, "utils", fake_utils, raising=False)
 
     monkeypatch.setattr(
         compat_mod, "drain_async_cpu_grad_acc", lambda: events.append("drain_async_grad")
@@ -1152,3 +1231,109 @@ def test_veomni_fsdp2_multigroup_pinned_offload_reload_and_export_gpu() -> None:
         if init_pg_here and dist.is_initialized():
             dist.destroy_process_group()
         torch.cuda.empty_cache()
+
+
+def test_compat_bridges_ep_sharded_stream_load_to_extra_parallel_stream_load(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """verl 0.10.0 passing ep_sharded_stream_load=True must never silently disable VeOmni stream load."""
+    veomni_tp = pytest.importorskip("veomni.distributed.torch_parallelize")
+    veomni_ti = pytest.importorskip("verl.workers.engine.veomni.transformer_impl")
+    from invariant_kernel.integrations.veomni.compat import (
+        _patch_veomni_extra_parallel_stream_load_bridge,
+        install_veomni_verl_compat,
+    )
+
+    seen_build: list[dict[str, object]] = []
+    seen_fsdp2: list[dict[str, object]] = []
+    seen_ti: list[dict[str, object]] = []
+
+    def _raw_build(model, weights_path=None, extra_parallel_only=False, enable_reshard_after_forward=True, **kwargs):
+        seen_build.append(
+            {
+                "extra_parallel_only": extra_parallel_only,
+                "enable_reshard_after_forward": enable_reshard_after_forward,
+                "extra_parallel_stream_load": bool(kwargs.get("extra_parallel_stream_load")),
+                "has_legacy_ep_kw": "ep_sharded_stream_load" in kwargs,
+                "has_legacy_full_shard_kw": "enable_full_shard" in kwargs,
+            }
+        )
+        return model
+
+    def _raw_fsdp2(model, weights_path=None, extra_parallel_only=False, enable_reshard_after_forward=True, **kwargs):
+        seen_fsdp2.append(
+            {
+                "extra_parallel_only": extra_parallel_only,
+                "enable_reshard_after_forward": enable_reshard_after_forward,
+                "extra_parallel_stream_load": bool(kwargs.get("extra_parallel_stream_load")),
+                "has_legacy_ep_kw": "ep_sharded_stream_load" in kwargs,
+            }
+        )
+        return model
+
+    def _raw_ti_build(model, **kwargs):
+        seen_ti.append(
+            {
+                "extra_parallel_stream_load": bool(kwargs.get("extra_parallel_stream_load")),
+                "has_legacy_ep_kw": "ep_sharded_stream_load" in kwargs,
+            }
+        )
+        return model
+
+    monkeypatch.setattr(veomni_tp, "build_parallelize_model", _raw_build)
+    monkeypatch.setattr(veomni_tp, "parallelize_model_fsdp2", _raw_fsdp2)
+    monkeypatch.setattr(veomni_ti, "build_parallelize_model", _raw_ti_build)
+
+    assert _patch_veomni_extra_parallel_stream_load_bridge() is True
+    # Idempotency: installing twice must not double-wrap.
+    wrapped_build = veomni_tp.build_parallelize_model
+    assert _patch_veomni_extra_parallel_stream_load_bridge() is True
+    assert veomni_tp.build_parallelize_model is wrapped_build
+
+    dummy = nn.Linear(2, 2)
+    # 1. Legacy verl 0.10.0 call passing ep_sharded_stream_load=True + enable_full_shard=False.
+    veomni_tp.build_parallelize_model(
+        dummy,
+        weights_path="/tmp/ckpt",
+        ep_sharded_stream_load=True,
+        enable_full_shard=False,
+    )
+    assert seen_build[-1] == {
+        "extra_parallel_only": False,
+        "enable_reshard_after_forward": False,
+        "extra_parallel_stream_load": True,
+        "has_legacy_ep_kw": False,
+        "has_legacy_full_shard_kw": False,
+    }
+
+    # 2. Explicit extra_parallel_stream_load=False is respected even if legacy kwarg is absent or True.
+    veomni_tp.build_parallelize_model(
+        dummy,
+        weights_path="/tmp/ckpt",
+        ep_sharded_stream_load=True,
+        extra_parallel_stream_load=False,
+    )
+    assert seen_build[-1]["extra_parallel_stream_load"] is False
+    assert seen_build[-1]["has_legacy_ep_kw"] is False
+
+    # 3. Direct parallelize_model_fsdp2 and verl transformer_impl binding also bridge cleanly.
+    veomni_tp.parallelize_model_fsdp2(dummy, weights_path="/tmp/ckpt", ep_sharded_stream_load=True)
+    assert seen_fsdp2[-1] == {
+        "extra_parallel_only": False,
+        "enable_reshard_after_forward": True,
+        "extra_parallel_stream_load": True,
+        "has_legacy_ep_kw": False,
+    }
+    veomni_ti.build_parallelize_model(dummy, weights_path="/tmp/ckpt", ep_sharded_stream_load=True)
+    assert seen_ti[-1] == {
+        "extra_parallel_stream_load": True,
+        "has_legacy_ep_kw": False,
+    }
+
+    # 4. Also verify live install_veomni_verl_compat() reports bridge active on real modules.
+    monkeypatch.undo()
+    status = install_veomni_verl_compat()
+    assert status["extra_parallel_stream_load_bridged"] is True
+    assert getattr(veomni_tp.build_parallelize_model, "_veomni_stream_load_bridge_patched", False)
+    assert getattr(veomni_tp.parallelize_model_fsdp2, "_veomni_stream_load_bridge_patched", False)
+    assert getattr(veomni_ti.build_parallelize_model, "_veomni_stream_load_bridge_patched", False)

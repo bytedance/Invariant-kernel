@@ -424,8 +424,23 @@ def _qsa_selected_mask(
     return selected_mask
 
 
+def _module_uses_topk_indexer_abi(module: torch.nn.Module) -> bool:
+    """Return True on ``transformers>=5.26`` (PR #51202) where ``indexer.forward`` returns ``topk_indices``."""
+    import sys
+
+    owner_mod = sys.modules.get(module.__class__.__module__)
+    return owner_mod is not None and hasattr(owner_mod, "build_attention_mask_from_topk")
+
+
 @contextmanager
-def _qsa_saved_route_indexer(module, selected, attention_mask):
+def _qsa_saved_route_indexer(
+    module,
+    selected,
+    attention_mask,
+    *,
+    batch: int | None = None,
+    sequence: int | None = None,
+):
     """Substitute only the discrete indexer while the HF VJP graph is built.
 
     IDs belong to this autograd invocation and its saved-tensor hooks, never to
@@ -433,12 +448,19 @@ def _qsa_saved_route_indexer(module, selected, attention_mask):
     method binding even if HF graph construction fails.
     """
 
-    selected_mask = _qsa_selected_mask(selected, attention_mask)
+    if _module_uses_topk_indexer_abi(module):
+        if batch is None or sequence is None:
+            batch, _, sequence, _ = attention_mask.shape
+        # PR #51202: Qwen4ExpTextAttention passes indexer output directly to
+        # build_attention_mask_from_topk(topk_indices=..., kv_length=...).
+        saved_result = selected.view(batch, sequence, -1).to(dtype=torch.int32)
+    else:
+        saved_result = _qsa_selected_mask(selected, attention_mask)
     indexer = module.indexer
     had_instance_forward = "forward" in indexer.__dict__
     original_forward = indexer.forward
     try:
-        indexer.forward = lambda *args, **kwargs: selected_mask
+        indexer.forward = lambda *args, **kwargs: saved_result
         yield
     finally:
         if had_instance_forward:
@@ -491,6 +513,8 @@ class _QsaAttention(torch.autograd.Function):
         saved = ctx.saved_tensors
         hidden_states, cos, sin, attention_mask, selected = saved[:5]
         parameters = saved[5:]
+        uses_topk_abi = _module_uses_topk_indexer_abi(ctx.module)
+        batch_size, seq_len = int(hidden_states.shape[0]), int(hidden_states.shape[1])
         if ctx.packed_rows is not None:
             _, qpos, reqs, starts, _ = _qsa_packed_metadata(
                 ctx.packed_rows, hidden_states.device
@@ -498,21 +522,28 @@ class _QsaAttention(torch.autograd.Function):
             if selected.numel() > 0 and starts.numel() > 1:
                 row_starts = starts.index_select(0, reqs.long()).to(dtype=selected.dtype)[:, None]
                 selected = torch.where(selected >= 0, selected + row_starts, selected)
-            attention_mask = (
-                (reqs[:, None] == reqs[None, :]) & (qpos[:, None] >= qpos[None, :])
-            )[None, None]
-        elif attention_mask is None or attention_mask.ndim == 2:
-            # The original HF VJP still consumes a dense causal mask. Build it
+            if not uses_topk_abi:
+                attention_mask = (
+                    (reqs[:, None] == reqs[None, :]) & (qpos[:, None] >= qpos[None, :])
+                )[None, None]
+        elif not uses_topk_abi and (attention_mask is None or attention_mask.ndim == 2):
+            # The legacy (<5.26) HF VJP consumes a dense 4D causal mask. Build it
             # only for this backward invocation; forward retains padding only.
+            import inspect
             from transformers.masking_utils import create_causal_mask
 
-            attention_mask = create_causal_mask(
-                config=ctx.module.config,
-                inputs_embeds=hidden_states,
-                attention_mask=attention_mask,
-                past_key_values=None,
-                allow_is_causal_skip=False,
-            )
+            mask_params = inspect.signature(create_causal_mask).parameters
+            mask_kwargs: dict[str, Any] = {
+                "config": ctx.module.config,
+                "inputs_embeds": hidden_states,
+                "attention_mask": attention_mask,
+                "allow_is_causal_skip": False,
+            }
+            if "cache" in mask_params:
+                mask_kwargs["cache"] = None
+            else:
+                mask_kwargs["past_key_values"] = None
+            attention_mask = create_causal_mask(**mask_kwargs)
         needs_hidden = ctx.needs_input_grad[0]
         parameter_needs = ctx.needs_input_grad[7:]
         with torch.enable_grad():
@@ -528,6 +559,12 @@ class _QsaAttention(torch.autograd.Function):
                     strict=True,
                 )
             )
+            import inspect
+
+            orig_qsa_params = inspect.signature(
+                ctx.module._qwen38_original_qsa_forward
+            ).parameters
+            cache_kw = {"cache": None} if "cache" in orig_qsa_params else {"past_key_values": None}
             with (
                 _reparametrize_module(
                     ctx.module,
@@ -536,13 +573,19 @@ class _QsaAttention(torch.autograd.Function):
                     strict=False,
                 ),
                 _qsa_original_projection_forwards(ctx.module),
-                _qsa_saved_route_indexer(ctx.module, selected, attention_mask),
+                _qsa_saved_route_indexer(
+                    ctx.module,
+                    selected,
+                    attention_mask,
+                    batch=batch_size,
+                    sequence=seq_len,
+                ),
             ):
                 reference = ctx.module._qwen38_original_qsa_forward(
                     hidden_leaf,
                     position_embeddings=(cos, sin),
                     attention_mask=attention_mask,
-                    past_key_values=None,
+                    **cache_kw,
                     **ctx.kwargs,
                 )[0]
             differentiable = []
@@ -792,9 +835,24 @@ def _qsa_dense_metadata_uncached(
     if attention_mask is None:
         sequence_lengths = torch.full((batch,), sequence, dtype=torch.int32, device=device)
     elif attention_mask.ndim == 2:
-        if attention_mask.shape != (batch, sequence):
-            raise ValueError("Qwen3.8 QSA padding mask requires [batch, seq]")
-        padding = attention_mask.to(dtype=torch.bool)
+        if attention_mask.shape == (batch, sequence):
+            padding = attention_mask.to(dtype=torch.bool)
+        elif (
+            attention_mask.shape == (batch, sequence + 1)
+            and not attention_mask.is_floating_point()
+            and attention_mask.dtype != torch.bool
+        ):
+            # transformers>=5.26 (PR #51202) create_compression_mask returns
+            # cumulative valid-token counts [batch, seq + 1] starting at 0.
+            increments = attention_mask[:, 1:] - attention_mask[:, :-1]
+            torch._assert_async(
+                torch.all(attention_mask[:, 0] == 0)
+                & torch.all((increments == 0) | (increments == 1)),
+                "Qwen3.8 contiguous QSA supports only stateless causal dense/right-padded compression masks",
+            )
+            padding = increments.to(dtype=torch.bool)
+        else:
+            raise ValueError("Qwen3.8 QSA padding mask requires [batch, seq] or [batch, seq + 1]")
         sequence_lengths = padding.sum(dim=-1, dtype=torch.int32)
         torch._assert_async(
             torch.all(padding == (positions[None, :] < sequence_lengths[:, None])),

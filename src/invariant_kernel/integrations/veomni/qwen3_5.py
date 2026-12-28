@@ -21,13 +21,16 @@ engine while changing only the device operators:
 from __future__ import annotations
 
 from dataclasses import replace
-from functools import partial
+from functools import partial, wraps
 import os
 from types import MethodType
 from typing import Any
 
 import torch
 
+from invariant_kernel.integrations.transformers._gradient_checkpointing import (
+    call_with_gradient_checkpointing,
+)
 from invariant_kernel.integrations.transformers.qwen3_5.chunked_output import (
     install_chunked_output,
 )
@@ -154,7 +157,7 @@ def _veomni_attention_forward(
     )
 
 
-def _veomni_qwen35_decoder_layer_forward(
+def _veomni_qwen35_decoder_layer_body(
     self,
     hidden_states: torch.Tensor,
     position_embeddings: tuple[torch.Tensor, torch.Tensor],
@@ -214,6 +217,13 @@ def _veomni_qwen35_decoder_layer_forward(
     if return_router_logits:
         return hidden_states, router_logits
     return hidden_states
+
+
+@wraps(_veomni_qwen35_decoder_layer_body)
+def _veomni_qwen35_decoder_layer_forward(self, *args: Any, **kwargs: Any):
+    return call_with_gradient_checkpointing(
+        self, _veomni_qwen35_decoder_layer_body, *args, **kwargs
+    )
 
 
 def _install_veomni_row_metadata(text: torch.nn.Module) -> None:

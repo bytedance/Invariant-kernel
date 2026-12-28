@@ -27,7 +27,6 @@ from __future__ import annotations
 
 from dataclasses import replace
 from functools import partial, wraps
-import json
 import os
 import sys
 from types import MethodType
@@ -70,9 +69,16 @@ from ._common import (
     VeOmniModelSpec,
     bind_veomni_rows_kwarg,
     build_veomni_eager_ops_config,
-    install_veomni_invariant_engine,
+    build_veomni_fp8_extra_audit,
+    compute_veomni_chunked_ce_loss,
+    dict_compilation_config as _dict_compilation_config,
+    extract_rollout_tree_forward_kwargs,
     install_veomni_row_metadata,
+    patch_verl_model_veomni_engine,
+    patch_verl_vllm_invariant_runtime,
     resolve_veomni_ep_state,
+    run_veomni_fp8_post_optimizer,
+    run_veomni_fp8_post_parallelize,
     validate_veomni_engine_config,
     verify_veomni_ep_local_experts,
 )
@@ -261,19 +267,226 @@ def _veomni_glm5_attention_forward(
     )
 
 
+def _glm5_safe_logprobs_from_logits(
+    logits: torch.Tensor,
+    labels: torch.Tensor,
+    inplace_backward: bool = True,
+) -> torch.Tensor:
+    """Compute exact selected log-probs cleanly even when VeRL hooks are not installed."""
+    from invariant_kernel.integrations.transformers.glm5 import (
+        invariant_logprob as glm5_lp_mod,
+    )
+
+    if glm5_lp_mod._ORIGINAL_LOGPROBS is not None or (
+        logits.is_cuda
+        and logits.shape[-1] == GLM5_VOCAB_SIZE
+        and logits.dtype in (torch.bfloat16, torch.float32)
+    ):
+        return glm5_lp_mod._glm5_logprobs_from_logits(
+            logits, labels, inplace_backward=inplace_backward
+        )
+    return (
+        torch.nn.functional.log_softmax(logits.float(), dim=-1)
+        .gather(-1, labels.to(device=logits.device, dtype=torch.long).unsqueeze(-1))
+        .squeeze(-1)
+    )
+
+
+def _is_glm5_sm100_fused_head_eligible(
+    flat_hidden: torch.Tensor,
+    weight: Any,
+    bias: torch.Tensor | None,
+    request: ScoringRequest,
+    *,
+    require_same_device: bool,
+) -> bool:
+    """Return True when ``(flat_hidden, weight)`` qualifies for SM100 fused selected LM-head."""
+    from invariant_kernel.integrations.transformers.glm5 import (
+        chunked_output as glm5_chunked_mod,
+    )
+    from invariant_kernel.kernels.common.arch import is_sm100
+
+    return bool(
+        bias is None
+        and not request.calculate_entropy
+        and not request.calculate_sum_pi_squared
+        and flat_hidden.is_cuda
+        and flat_hidden.dtype is torch.bfloat16
+        and int(flat_hidden.shape[-1]) == glm5_chunked_mod.GLM5_HEAD_HIDDEN_SIZE
+        and isinstance(weight, torch.Tensor)
+        and weight.shape == (GLM5_VOCAB_SIZE, glm5_chunked_mod.GLM5_HEAD_HIDDEN_SIZE)
+        and weight.dtype in (torch.bfloat16, torch.float32)
+        and (not require_same_device or weight.device == flat_hidden.device)
+        and is_sm100(flat_hidden.device)
+    )
+
+
+def _glm5_score_with_unsharded_weight_fallback(
+    hidden_states: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    request: ScoringRequest,
+) -> dict[str, torch.Tensor]:
+    """Score GLM-5.3 rows with unsharded ``weight`` (SM100 ``score_hidden_rows`` when eligible, else checkpointed)."""
+    from invariant_kernel.integrations.transformers._chunked_output_base import (
+        score_chunked_lm_head_rows,
+    )
+    from invariant_kernel.integrations.transformers.glm5 import (
+        chunked_output as glm5_chunked_mod,
+        invariant_logprob as glm5_lp_mod,
+    )
+
+    if bias is None and (
+        _is_glm5_sm100_fused_head_eligible(
+            hidden_states,
+            weight,
+            bias,
+            request,
+            require_same_device=True,
+        )
+        or glm5_lp_mod._ORIGINAL_LOGPROBS is not None
+    ):
+        return glm5_chunked_mod.score_hidden_rows(hidden_states, weight, request)
+
+    glm5_head_linear = glm5_chunked_mod._head_linear
+    if bias is None:
+        linear_fn = glm5_head_linear
+    else:
+        def linear_fn(h: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            return glm5_head_linear(h, w) + bias.to(device=h.device, dtype=h.dtype)
+
+    return score_chunked_lm_head_rows(
+        hidden_states,
+        weight,
+        request,
+        linear=linear_fn,
+        logprobs_fn=_glm5_safe_logprobs_from_logits,
+        entropy_fn=glm5_lp_mod._glm5_entropy_from_logits,
+        error_prefix="GLM-5.3",
+        require_vocabulary_mask=request.vocabulary_mask is not None,
+    )
+
+
+def _glm5_veomni_head_fallback_forward(
+    self: torch.nn.Module,
+    hidden_states: torch.Tensor,
+    **kwargs: Any,
+) -> Any:
+    """Cloudpickle-safe single-crossing FSDP2 LM-head hook routing to SM100 ``score_hidden_rows`` or fallback."""
+    fallback_req = kwargs.pop("_glm5_veomni_chunked_ce_fallback", None)
+    if fallback_req is None:
+        return self._glm5_veomni_pre_fallback_head_forward(hidden_states, **kwargs)
+    return _glm5_score_with_unsharded_weight_fallback(
+        hidden_states,
+        self.weight,
+        getattr(self, "bias", None),
+        fallback_req,
+    )
+
+
+def _score_glm5_flat_hidden_with_lm_head(
+    flat_hidden: torch.Tensor,
+    lm_head: torch.nn.Module,
+    request: ScoringRequest,
+) -> dict[str, torch.Tensor]:
+    """Score valid GLM-5.3 hidden rows crossing FSDP2 ``lm_head`` once via ``glm5/chunked_output``."""
+    from invariant_kernel.integrations.transformers.glm5 import (
+        chunked_output as glm5_chunked_mod,
+        invariant_logprob as glm5_lp_mod,
+    )
+
+    weight = getattr(lm_head, "weight", None)
+    bias = getattr(lm_head, "bias", None)
+    can_use_sm100_fastpath = _is_glm5_sm100_fused_head_eligible(
+        flat_hidden,
+        weight,
+        bias,
+        request,
+        require_same_device=False,
+    )
+    can_use_chunked_output = can_use_sm100_fastpath or (
+        bias is None and glm5_lp_mod._ORIGINAL_LOGPROBS is not None
+    )
+
+    if can_use_chunked_output and hasattr(lm_head, "_glm5_dense_head_forward"):
+        # Cross the FSDP2-wrapped `lm_head` module boundary once so FSDP2 unshards/CPU-H2Ds
+        # `self.weight` before `glm5/chunked_output.score_hidden_rows` runs.
+        return lm_head(flat_hidden, _glm5_scoring=request)
+    if hasattr(lm_head, "_glm5_veomni_pre_fallback_head_forward"):
+        return lm_head(flat_hidden, _glm5_veomni_chunked_ce_fallback=request)
+    if (
+        can_use_chunked_output
+        and isinstance(weight, torch.Tensor)
+        and weight.device == flat_hidden.device
+    ):
+        return glm5_chunked_mod.score_hidden_rows(flat_hidden, weight, request)
+    assert isinstance(weight, torch.Tensor)
+    return _glm5_score_with_unsharded_weight_fallback(flat_hidden, weight, bias, request)
+
+
+def _glm5_chunked_ce_loss(
+    hidden_states: torch.Tensor,
+    lm_head: torch.nn.Module,
+    *,
+    labels: torch.Tensor | None = None,
+    shift_labels: torch.Tensor | None = None,
+    ignore_index: int = -100,
+    num_items_in_batch: torch.Tensor | int | None = None,
+    loss_reduction_group: Any | None = None,
+    chunk_size: int = GLM5_DEFAULT_OUTPUT_CHUNK_SIZE,
+) -> torch.Tensor:
+    """Bounded-memory 0-ULP chunked FP32 CE for GLM-5.3 (zero ``[T, 154880]`` logits materialized)."""
+
+    def _score_valid(
+        flat_hidden: torch.Tensor,
+        valid_indices: torch.Tensor,
+        valid_labels: torch.Tensor,
+    ) -> torch.Tensor:
+        req = ScoringRequest(
+            indices=valid_indices,
+            labels=valid_labels,
+            temperatures=1.0,
+            calculate_entropy=False,
+            chunk_size=int(chunk_size),
+            vocabulary_mask=None,
+            temperature_is_one=True,
+        )
+        return _score_glm5_flat_hidden_with_lm_head(flat_hidden, lm_head, req)["log_probs"]
+
+    return compute_veomni_chunked_ce_loss(
+        hidden_states,
+        _score_valid,
+        labels=labels,
+        shift_labels=shift_labels,
+        ignore_index=ignore_index,
+        num_items_in_batch=num_items_in_batch,
+        loss_reduction_group=loss_reduction_group,
+        error_prefix="GLM-5.3",
+    )
+
+
 def _install_glm5_veomni_causal_lm_labels_hook(model: torch.nn.Module) -> None:
-    """Ensure ``labels is not None`` routes through ``self.lm_head`` (0-ULP + FSDP2-safe).
+    """Route ``labels is not None`` through bounded-memory chunked 0-ULP CE (FSDP2-safe).
 
     VeOmni's ``GlmMoeDsaForCausalLM.forward`` bypasses ``self.lm_head`` when
     ``labels is not None`` and passes ``weights=self.lm_head.weight`` straight
-    into ``ForCausalLMLoss`` (which calls cuBLAS ``F.linear`` under eager CE).
-    Routing through ``self.lm_head`` preserves 0-ULP DeepGEMM logits and FSDP2
-    all-gather boundaries on both ``labels is None`` and ``labels is not None``.
+    into ``ForCausalLMLoss`` (which calls cuBLAS ``F.linear`` under eager CE),
+    while materializing full ``[T, 154880]`` logits OOMs at ``65K..131K``.
+    Routing through ``integrations/transformers/glm5/chunked_output.py`` crosses
+    FSDP2 ``self.lm_head`` once, preserves 0-ULP DeepGEMM + ``sm100_selected``
+    arithmetic, and retains zero ``[T, V]`` logit tensors in autograd.
     """
     if getattr(model, "_glm5_veomni_labels_hook_installed", False):
         return
-    if not (hasattr(model, "model") and hasattr(model, "lm_head") and hasattr(model, "loss_function")):
+    if not (hasattr(model, "model") and hasattr(model, "lm_head")):
         return
+
+    head = model.lm_head
+    if not getattr(head, "_glm5_veomni_head_fallback_installed", False):
+        if getattr(head.forward, "__func__", None) is not _glm5_veomni_head_fallback_forward:
+            head._glm5_veomni_pre_fallback_head_forward = head.forward
+            head.forward = MethodType(_glm5_veomni_head_fallback_forward, head)
+        head._glm5_veomni_head_fallback_installed = True
 
     original = model.forward
 
@@ -290,7 +503,8 @@ def _install_glm5_veomni_causal_lm_labels_hook(model: torch.nn.Module) -> None:
         logits_to_keep=0,
         **kwargs,
     ):
-        if labels is None or kwargs.get("return_log_probs", False):
+        shift_labels = kwargs.get("shift_labels", None)
+        if (labels is None and shift_labels is None) or kwargs.get("return_log_probs", False):
             return original(
                 input_ids=input_ids,
                 attention_mask=attention_mask,
@@ -303,6 +517,11 @@ def _install_glm5_veomni_causal_lm_labels_hook(model: torch.nn.Module) -> None:
                 logits_to_keep=logits_to_keep,
                 **kwargs,
             )
+        backbone_kwargs = {
+            k: v
+            for k, v in kwargs.items()
+            if k not in ("num_items_in_batch", "ignore_index", "shift_labels", "loss_reduction_group")
+        }
         outputs = self.model(
             input_ids=input_ids,
             attention_mask=attention_mask,
@@ -311,38 +530,28 @@ def _install_glm5_veomni_causal_lm_labels_hook(model: torch.nn.Module) -> None:
             inputs_embeds=inputs_embeds,
             use_cache=use_cache,
             cache_position=cache_position,
-            **kwargs,
+            **backbone_kwargs,
         )
         hidden_states = outputs.last_hidden_state
-        slice_indices = (
-            slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
-        )
-        logits = self.lm_head(hidden_states[:, slice_indices, :])
-        loss_kwargs = {
-            k: v
-            for k, v in kwargs.items()
-            if k in ("num_items_in_batch", "ignore_index", "shift_labels", "loss_reduction_group")
-        }
-        loss_result = self.loss_function(
-            logits=logits,
+        # Match upstream VeOmni GlmMoeDsaForCausalLM.forward: ignore logits_to_keep on the
+        # labels/shift_labels loss branch so logits_to_keep=1 with labels never truncates hidden_states.
+        loss = _glm5_chunked_ce_loss(
+            hidden_states,
+            self.lm_head,
             labels=labels,
-            vocab_size=self.config.vocab_size,
-            **loss_kwargs,
+            shift_labels=shift_labels,
+            ignore_index=int(kwargs.get("ignore_index", -100)),
+            num_items_in_batch=kwargs.get("num_items_in_batch"),
+            loss_reduction_group=kwargs.get("loss_reduction_group"),
         )
-        if isinstance(loss_result, tuple):
-            loss, out_logits, fused_linear_aux = loss_result
-            if out_logits is None:
-                out_logits = logits
-        else:
-            loss, out_logits, fused_linear_aux = loss_result, logits, None
 
         try:
             from veomni.utils.model_outputs import CausalLMOutputWithLogProbs
 
             return CausalLMOutputWithLogProbs(
                 loss=loss,
-                logits=out_logits,
-                fused_linear_aux=fused_linear_aux,
+                logits=None,
+                fused_linear_aux=None,
                 past_key_values=outputs.past_key_values,
                 hidden_states=outputs.hidden_states,
                 attentions=outputs.attentions,
@@ -352,7 +561,7 @@ def _install_glm5_veomni_causal_lm_labels_hook(model: torch.nn.Module) -> None:
 
             return CausalLMOutputWithPast(
                 loss=loss,
-                logits=out_logits,
+                logits=None,
                 past_key_values=outputs.past_key_values,
                 hidden_states=outputs.hidden_states,
                 attentions=outputs.attentions,
@@ -454,7 +663,7 @@ def _is_glm5_worker_config(config: Any) -> bool:
     if ext_lib:
         if "glm5" in ext_lib:
             return True
-        if any(other in ext_lib for other in ("qwen3_5", "qwen3_8", "qwen4_35b", "gemma4")):
+        if any(other in ext_lib for other in ("qwen3_5", "qwen3_8", "qwen4_35b", "gemma4", "inkling2")):
             return False
     hf_cfg = _cfg_get(model_cfg, "hf_config")
     if hf_cfg is not None:
@@ -463,7 +672,7 @@ def _is_glm5_worker_config(config: Any) -> bool:
     if model_path:
         if any(tok in model_path for tok in ("glm5", "glm-5", "glm_5", "glm_moe_dsa")):
             return True
-        if any(tok in model_path for tok in ("qwen", "gemma")):
+        if any(tok in model_path for tok in ("qwen", "gemma", "inkling")):
             return False
     return True
 
@@ -553,27 +762,15 @@ def _glm5_install_forward_kwargs(
     _module: torch.nn.Module,
     strict_census: bool,
 ) -> dict[str, Any]:
-    hf_config = getattr(getattr(engine, "model_config", None), "hf_config", None)
-    override_cfg = getattr(getattr(engine, "model_config", None), "override_config", None) or {}
     fallback_tp = _ACTIVE_GLM5_ROLLOUT_TP_LEAVES if _ACTIVE_GLM5_ROLLOUT_TP_LEAVES is not None else 1
     fallback_ep = _ACTIVE_GLM5_ROLLOUT_EP_LEAVES if _ACTIVE_GLM5_ROLLOUT_EP_LEAVES is not None else 0
-    tp_tree_leaves = int(
-        override_cfg.get(
-            "_glm5_rollout_tp_tree_leaves",
-            getattr(hf_config, "_glm5_rollout_tp_tree_leaves", fallback_tp),
-        )
-        or 1
+    return extract_rollout_tree_forward_kwargs(
+        engine,
+        strict_census,
+        attr_prefix="_glm5",
+        default_tp_leaves=fallback_tp,
+        default_ep_leaves=fallback_ep,
     )
-    raw_ep_leaves = override_cfg.get(
-        "_glm5_rollout_ep_tree_leaves",
-        getattr(hf_config, "_glm5_rollout_ep_tree_leaves", fallback_ep),
-    )
-    ep_tree_leaves = int(0 if raw_ep_leaves is None else raw_ep_leaves)
-    return {
-        "strict": strict_census,
-        "tp_tree_leaves": tp_tree_leaves,
-        "ep_tree_leaves": ep_tree_leaves,
-    }
 
 
 def _glm5_post_parallelize(module: torch.nn.Module, engine: Any) -> None:
@@ -624,7 +821,7 @@ _GLM5_SPEC = VeOmniModelSpec(
     export_trainable_only=False,
     colocated_ep_3d_refit=True,
     supports_expert_parallel=True,
-    ep_sharded_stream_load=True,
+    extra_parallel_stream_load=True,
     align_rope_inv_freq=False,
     validate_num_experts_from_config=True,
     fp32_params_fn=glm5_fp32_parameters,
@@ -641,12 +838,36 @@ _GLM5_SPEC = VeOmniModelSpec(
     post_parallelize_fn=_glm5_post_parallelize,
 )
 
+def _glm5_fp8_post_parallelize(module: torch.nn.Module, engine: Any) -> None:
+    _glm5_post_parallelize(module, engine)
+    run_veomni_fp8_post_parallelize(
+        module,
+        engine,
+        attr_prefix="_glm5",
+        keep_dense_unsharded_after_forward=False,
+    )
+
+
+def _glm5_fp8_post_optimizer(optimizer: Any, module: torch.nn.Module, _engine: Any) -> None:
+    run_veomni_fp8_post_optimizer(optimizer, module, attr_prefix="_glm5")
+
+
+def _glm5_fp8_extra_audit(_eng: Any, mod: torch.nn.Module) -> dict[str, Any]:
+    return build_veomni_fp8_extra_audit(
+        mod,
+        attr_prefix="_glm5",
+        include_fp8_backward=False,
+    )
+
+
 _GLM5_FP8_SPEC = replace(
     _GLM5_SPEC,
     candidate_name="glm5.3-veomni-invariant-fp8",
     log_prefix="GLM5_VEOMNI_INVARIANT_FP8_TRAINING_ROUTE",
     install_forward_fn=partial(install_glm5_veomni_forward, fp8_w8a8=True),
-    extra_audit_fn=lambda _eng, _mod: {"fp8_w8a8": True},
+    extra_audit_fn=_glm5_fp8_extra_audit,
+    post_parallelize_fn=_glm5_fp8_post_parallelize,
+    post_optimizer_fn=_glm5_fp8_post_optimizer,
 )
 
 
@@ -715,43 +936,15 @@ def _patch_verl_glm5_output_policy(
 
 def _patch_verl_glm5_veomni_engine(*, fp8_w8a8: bool = False) -> None:
     """Install GLM-5.3-scoped ``VeOmniEngine`` build, FSDP2 FP32 groups, and 3D EP refit hooks."""
-    from verl.workers.engine.veomni import transformer_impl as veomni_ti
-
-    target_spec = _spec_for_mode(fp8_w8a8=fp8_w8a8)
-    mode_key = bool(fp8_w8a8)
-    engine_cls = veomni_ti.VeOmniEngine
-    current_build = engine_cls._build_model_optimizer
-    if (
-        getattr(current_build, "_glm5_veomni_invariant_patched", False)
-        and getattr(current_build, "_glm5_veomni_mode_key", None) != mode_key
-    ):
-        orig = getattr(current_build, "_original_build_model_optimizer", None)
-        if orig is not None:
-            engine_cls._build_model_optimizer = orig
-
-    install_veomni_invariant_engine(target_spec)
-    if getattr(engine_cls._build_model_optimizer, "_glm5_veomni_invariant_patched", False):
-        engine_cls._build_model_optimizer._glm5_veomni_mode_key = mode_key
-        engine_cls._build_model_optimizer._glm5_veomni_spec = target_spec
+    patch_verl_model_veomni_engine(
+        _spec_for_mode(fp8_w8a8=fp8_w8a8),
+        fp8_w8a8=fp8_w8a8,
+    )
 
 
 # ---------------------------------------------------------------------------
 # VeRL vLLM Rollout Runtime Contract for GLM-5.3
 # ---------------------------------------------------------------------------
-
-
-def _dict_compilation_config(value: Any) -> dict[str, Any]:
-    if value is None:
-        return {}
-    if isinstance(value, str):
-        return json.loads(value)
-    if isinstance(value, dict):
-        return dict(value)
-    if hasattr(value, "model_dump"):
-        return dict(value.model_dump())
-    if hasattr(value, "to_dict"):
-        return dict(value.to_dict())
-    return dict(value)
 
 
 def _glm5_compilation_config(
@@ -769,62 +962,14 @@ def _glm5_compilation_config(
 
 def _patch_verl_vllm_glm5_invariant_runtime(*, fp8_w8a8: bool = False) -> None:
     """Enforce GLM-5.3 invariant vLLM rollout settings inside VeRL's ``vLLMHttpServer``."""
-    from verl.workers.rollout.vllm_rollout import vllm_async_server
-
-    server_cls = vllm_async_server.vLLMHttpServer
-    mode_key = bool(fp8_w8a8)
-    current = server_cls._preprocess_engine_kwargs
-    if getattr(current, "_glm5_invariant_patched", False):
-        if getattr(current, "_glm5_vllm_mode_key", None) == mode_key:
-            return
-        orig = getattr(current, "_original_preprocess_engine_kwargs", None)
-        if orig is not None:
-            current = orig
-
-    def _wrapped_preprocess(self, engine_kwargs):
-        current(self, engine_kwargs)
-        hf_config = getattr(getattr(self, "model_config", None), "hf_config", None)
-        if not is_glm5_config(hf_config):
-            return
-
-        os.environ["VLLM_BATCH_INVARIANT"] = "1"
-        if engine_kwargs.get("enforce_eager", False):
-            raise RuntimeError("GLM-5.3 invariant VeRL rollout requires CUDA Graphs")
-        if engine_kwargs.get("speculative_config") is not None:
-            raise RuntimeError(
-                "GLM-5.3 invariant VeRL rollout does not admit speculative decoding"
-            )
-        if int(engine_kwargs.get("pipeline_parallel_size", 1)) != 1:
-            raise RuntimeError("GLM-5.3 invariant VeRL rollout requires PP=1")
-
-        requested = _dict_compilation_config(engine_kwargs.get("compilation_config"))
-        graph_mode = str(
-            requested.get("cudagraph_mode", "FULL_AND_PIECEWISE")
-            if isinstance(requested, dict)
-            else "FULL_AND_PIECEWISE"
-        ).strip()
-
-        additional = dict(engine_kwargs.get("additional_config") or {})
-        if mode_key:
-            additional["glm5_fp8_w8a8"] = True
-            additional.setdefault("glm5_fp8_use_ue8m0", True)
-
-        updates: dict[str, Any] = {
-            "dtype": "bfloat16",
-            "kv_cache_dtype": "bfloat16",
-            "enforce_eager": False,
-            "compilation_config": _glm5_compilation_config(
-                requested, cudagraph_mode=graph_mode
-            ),
-        }
-        if additional:
-            updates["additional_config"] = additional
-        engine_kwargs.update(updates)
-
-    _wrapped_preprocess._glm5_invariant_patched = True
-    _wrapped_preprocess._glm5_vllm_mode_key = mode_key
-    _wrapped_preprocess._original_preprocess_engine_kwargs = current
-    server_cls._preprocess_engine_kwargs = _wrapped_preprocess
+    patch_verl_vllm_invariant_runtime(
+        model_label="GLM-5.3",
+        attr_prefix="_glm5",
+        is_target_config=is_glm5_config,
+        compilation_config_fn=_glm5_compilation_config,
+        fp8_w8a8=fp8_w8a8,
+        fp8_config_prefix="glm5",
+    )
 
 
 # ---------------------------------------------------------------------------

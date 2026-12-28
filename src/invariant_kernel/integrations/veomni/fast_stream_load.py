@@ -128,6 +128,40 @@ class _ExpertTargetPlan:
 
 
 @dataclass(frozen=True)
+class _Mxfp8SlicePayload:
+    """Compact raw MXFP8/NVFP4 weight/scale slice(s) read on a prefetch worker thread."""
+
+    segments: tuple[tuple[torch.Tensor, Optional[torch.Tensor], bool], ...]
+    raw_bytes: int
+    amax: Optional[torch.Tensor] = None
+    outer_scale_denominator: Optional[torch.Tensor] = None
+
+
+@dataclass(frozen=True)
+class _Mxfp8ExpertPlan:
+    """Resolved per-target FSDP x EP streaming plan for a 3D MXFP8/NVFP4 fused expert group."""
+
+    fused_name: str
+    weight_raw_name: str
+    scale_raw_name: Optional[str]
+    weight_file: str
+    scale_file: Optional[str]
+    deinterleave_dim1: bool
+    e_start: int
+    e_len: int
+    dim1_start: int
+    dim1_len: int
+    dim1_global: int
+    expected_full_shape: tuple[int, ...]
+    expected_local_shape: tuple[int, ...]
+    dispatch_as_local_shard: bool
+    amax_raw_name: Optional[str] = None
+    amax_file: Optional[str] = None
+    outer_scale_denom_raw_name: Optional[str] = None
+    outer_scale_denom_file: Optional[str] = None
+
+
+@dataclass(frozen=True)
 class _ReadSpec:
     """One pure read-only safetensors fetch planned for a shard file."""
 
@@ -138,6 +172,7 @@ class _ReadSpec:
         "buffer",
         "ep_persistent",
         "ep_direct_local",
+        "ep_mxfp8_local",
         "ep_dim0",
         "dense_local",
         "dense_full",
@@ -156,6 +191,10 @@ class _ReadSpec:
     dt_plan: Optional[_DTensorShardPlan] = None
     ep_in_mesh: bool = False
     persistent_param: Any = None
+    mxfp8_plan: Optional[_Mxfp8ExpertPlan] = None
+    scale_file_path: Optional[str] = None
+    amax_file_path: Optional[str] = None
+    outer_scale_denom_file_path: Optional[str] = None
 
 
 def _resolve_dtensor_shard_plan(parameter: torch.Tensor) -> Optional[_DTensorShardPlan]:
@@ -434,7 +473,17 @@ def _read_dense_local_slice(f: Any, spec: _ReadSpec) -> torch.Tensor:
     """Read a non-ExtraParallel FSDP parameter's exact rank-local slice."""
     dt_plan = spec.dt_plan
     assert dt_plan is not None
+    max_dim0 = spec.expected_dim0 if spec.expected_dim0 > 0 else 0
     if not dt_plan.is_sharded:
+        if max_dim0 > 0:
+            sl = f.get_slice(spec.raw_name)
+            real_shape = tuple(int(s) for s in sl.get_shape())
+            if real_shape[0] < max_dim0 or (max_dim0, *real_shape[1:]) != dt_plan.global_shape:
+                raise RuntimeError(
+                    f"{spec.dest_name}: checkpoint shape {real_shape} (unpad dim0={max_dim0}) "
+                    f"does not match model shape {dt_plan.global_shape}."
+                )
+            return sl[:max_dim0]
         tensor = f.get_tensor(spec.raw_name)
         if tuple(tensor.shape) != dt_plan.global_shape:
             raise RuntimeError(
@@ -445,7 +494,13 @@ def _read_dense_local_slice(f: Any, spec: _ReadSpec) -> torch.Tensor:
 
     sl = f.get_slice(spec.raw_name)
     real_shape = tuple(int(s) for s in sl.get_shape())
-    if real_shape != dt_plan.global_shape:
+    if max_dim0 > 0:
+        if real_shape[0] < max_dim0 or (max_dim0, *real_shape[1:]) != dt_plan.global_shape:
+            raise RuntimeError(
+                f"{spec.dest_name}: checkpoint shape {real_shape} (unpad dim0={max_dim0}) "
+                f"does not match model shape {dt_plan.global_shape}."
+            )
+    elif real_shape != dt_plan.global_shape:
         raise RuntimeError(
             f"{spec.dest_name}: checkpoint shape {real_shape} does not match model shape {dt_plan.global_shape}."
         )
@@ -457,16 +512,152 @@ def _read_dense_local_slice(f: Any, spec: _ReadSpec) -> torch.Tensor:
     return sl[slices]
 
 
-def _read_shard_file(file_path: str, specs: list[_ReadSpec]) -> list[tuple[_ReadSpec, torch.Tensor]]:
+def _read_ep_mxfp8_local_payload(
+    f_weight: Any,
+    spec: _ReadSpec,
+) -> _Mxfp8SlicePayload:
+    """Read only this rank's FSDP x EP slice of a 3D MXFP8 or NVFP4 expert weight group."""
+    from veomni.models.checkpoint import weights as veomni_weights
+
+    plan = spec.mxfp8_plan
+    assert plan is not None
+    w_sl = f_weight.get_slice(plan.weight_raw_name)
+    real_w_shape = tuple(int(s) for s in w_sl.get_shape())
+    is_nvfp4 = (
+        plan.amax_raw_name is not None
+        or (
+            len(real_w_shape) == len(plan.expected_full_shape)
+            and real_w_shape[:-1] == plan.expected_full_shape[:-1]
+            and real_w_shape[-1] * 2 == plan.expected_full_shape[-1]
+        )
+    )
+    if is_nvfp4:
+        if (
+            real_w_shape[:-1] != plan.expected_full_shape[:-1]
+            or real_w_shape[-1] * 2 != plan.expected_full_shape[-1]
+        ):
+            raise RuntimeError(
+                f"{plan.fused_name}: NVFP4 checkpoint weight shape {real_w_shape} does not match "
+                f"expected unpacked full shape {plan.expected_full_shape}."
+            )
+    elif real_w_shape != plan.expected_full_shape:
+        raise RuntimeError(
+            f"{plan.fused_name}: checkpoint weight shape {real_w_shape} does not match "
+            f"expected full shape {plan.expected_full_shape}."
+        )
+
+    e0, e1 = plan.e_start, plan.e_start + plan.e_len
+    d0, d1 = plan.dim1_start, plan.dim1_start + plan.dim1_len
+
+    amax_t: Optional[torch.Tensor] = None
+    denom_t: Optional[torch.Tensor] = None
+    extra_bytes = 0
+    if plan.amax_raw_name is not None or plan.outer_scale_denom_raw_name is not None:
+        opened_extra: dict[str, Any] = {}
+        try:
+            def _open_extra(file_key: Optional[str], file_path: Optional[str]) -> Any:
+                if file_key == plan.weight_file:
+                    return f_weight
+                assert file_path is not None
+                handle = opened_extra.get(file_path)
+                if handle is None:
+                    handle = veomni_weights.safe_open(file_path, framework="pt", device="cpu")
+                    handle.__enter__()
+                    opened_extra[file_path] = handle
+                return handle
+
+            if plan.amax_raw_name is not None:
+                f_amax = _open_extra(plan.amax_file, spec.amax_file_path)
+                amax_sl = f_amax.get_slice(plan.amax_raw_name)
+                amax_shape = tuple(int(s) for s in amax_sl.get_shape())
+                if len(amax_shape) == 1 and amax_shape[0] == plan.expected_full_shape[0]:
+                    amax_t = amax_sl[e0:e1]
+                else:
+                    amax_t = f_amax.get_tensor(plan.amax_raw_name)
+                extra_bytes += amax_t.numel() * amax_t.element_size()
+
+            if plan.outer_scale_denom_raw_name is not None:
+                f_denom = _open_extra(plan.outer_scale_denom_file, spec.outer_scale_denom_file_path)
+                denom_t = f_denom.get_tensor(plan.outer_scale_denom_raw_name)
+                extra_bytes += denom_t.numel() * denom_t.element_size()
+        finally:
+            for handle in opened_extra.values():
+                handle.__exit__(None, None, None)
+
+    def _slice_with_scale(s_sl: Any | None) -> _Mxfp8SlicePayload:
+        if s_sl is not None:
+            real_s_shape = tuple(int(s) for s in s_sl.get_shape())
+            group_size = 16 if is_nvfp4 else 32
+            expected_k = plan.expected_full_shape[-1]
+            if real_s_shape[:-1] != real_w_shape[:-1] or real_s_shape[-1] * group_size != expected_k:
+                raise RuntimeError(
+                    f"{plan.fused_name}: checkpoint scale shape {real_s_shape} does not match "
+                    f"weight shape {real_w_shape} (expected_k={expected_k}, group_size={group_size})."
+                )
+
+        segments: list[tuple[torch.Tensor, Optional[torch.Tensor], bool]] = []
+        raw_bytes = extra_bytes
+
+        if not plan.deinterleave_dim1:
+            w_t = w_sl[e0:e1, d0:d1, :]
+            s_t = s_sl[e0:e1, d0:d1, :] if s_sl is not None else None
+            raw_bytes += w_t.numel() * w_t.element_size()
+            if s_t is not None:
+                raw_bytes += s_t.numel() * s_t.element_size()
+            segments.append((w_t, s_t, False))
+        elif d0 == 0 and d1 == plan.dim1_global:
+            # Reading full dim-1 contiguously is faster on disk than two strided passes.
+            w_t = w_sl[e0:e1, :, :]
+            s_t = s_sl[e0:e1, :, :] if s_sl is not None else None
+            raw_bytes += w_t.numel() * w_t.element_size()
+            if s_t is not None:
+                raw_bytes += s_t.numel() * s_t.element_size()
+            segments.append((w_t, s_t, True))
+        else:
+            half = plan.dim1_global // 2
+            g0, g1 = max(0, d0), min(half, d1)
+            u0, u1 = max(0, d0 - half), min(half, d1 - half)
+            if g0 < g1:
+                w_g = w_sl[e0:e1, 2 * g0 : 2 * g1 : 2, :]
+                s_g = s_sl[e0:e1, 2 * g0 : 2 * g1 : 2, :] if s_sl is not None else None
+                raw_bytes += w_g.numel() * w_g.element_size()
+                if s_g is not None:
+                    raw_bytes += s_g.numel() * s_g.element_size()
+                segments.append((w_g, s_g, False))
+            if u0 < u1:
+                w_u = w_sl[e0:e1, 2 * u0 + 1 : 2 * u1 + 1 : 2, :]
+                s_u = s_sl[e0:e1, 2 * u0 + 1 : 2 * u1 + 1 : 2, :] if s_sl is not None else None
+                raw_bytes += w_u.numel() * w_u.element_size()
+                if s_u is not None:
+                    raw_bytes += s_u.numel() * s_u.element_size()
+                segments.append((w_u, s_u, False))
+
+        return _Mxfp8SlicePayload(
+            segments=tuple(segments),
+            raw_bytes=raw_bytes,
+            amax=amax_t,
+            outer_scale_denominator=denom_t,
+        )
+
+    if plan.scale_raw_name is None:
+        return _slice_with_scale(None)
+    if plan.scale_file == plan.weight_file:
+        return _slice_with_scale(f_weight.get_slice(plan.scale_raw_name))
+    assert spec.scale_file_path is not None
+    with veomni_weights.safe_open(spec.scale_file_path, framework="pt", device="cpu") as f_scale:
+        return _slice_with_scale(f_scale.get_slice(plan.scale_raw_name))
+
+
+def _read_shard_file(file_path: str, specs: list[_ReadSpec]) -> list[tuple[_ReadSpec, Any]]:
     """Pure read-only worker function fetching all planned tensors/slices from one shard."""
     from veomni.models.checkpoint import weights as veomni_weights
 
-    results: list[tuple[_ReadSpec, torch.Tensor]] = []
+    results: list[tuple[_ReadSpec, Any]] = []
     with veomni_weights.safe_open(file_path, framework="pt", device="cpu") as f:
         for spec in specs:
             kind = spec.kind
             if kind in ("expert_full", "whole_convert", "buffer", "dense_full"):
-                tensor = f.get_tensor(spec.raw_name)
+                payload: Any = f.get_tensor(spec.raw_name)
             elif kind == "expert_dim1":
                 sl = f.get_slice(spec.raw_name)
                 real_shape = tuple(int(s) for s in sl.get_shape())
@@ -477,20 +668,22 @@ def _read_shard_file(file_path: str, specs: list[_ReadSpec]) -> list[tuple[_Read
                     )
                 assert spec.row_slice is not None
                 r0, r1 = spec.row_slice
-                tensor = sl[r0:r1]
+                payload = sl[r0:r1]
             elif kind == "dense_local":
-                tensor = _read_dense_local_slice(f, spec)
+                payload = _read_dense_local_slice(f, spec)
             elif kind == "ep_direct_local":
-                tensor = _read_ep_direct_local_slice(f.get_slice(spec.raw_name), spec)
+                payload = _read_ep_direct_local_slice(f.get_slice(spec.raw_name), spec)
+            elif kind == "ep_mxfp8_local":
+                payload = _read_ep_mxfp8_local_payload(f, spec)
             elif kind == "ep_persistent":
-                tensor = veomni_weights._read_persistent_extra_parallel_slice(
+                payload = veomni_weights._read_persistent_extra_parallel_slice(
                     f.get_slice(spec.raw_name),
                     name=spec.dest_name,
                     parameter=spec.persistent_param,
                     zero_pad_dim0=spec.zero_pad,
                 )
             elif kind == "ep_dim0":
-                tensor = veomni_weights._read_ep_dim0_slice(
+                payload = veomni_weights._read_ep_dim0_slice(
                     f.get_slice(spec.raw_name),
                     name=spec.dest_name,
                     target0=spec.ep_target0,
@@ -500,7 +693,7 @@ def _read_shard_file(file_path: str, specs: list[_ReadSpec]) -> list[tuple[_Read
                 )
             else:
                 raise RuntimeError(f"Unknown fast stream load spec kind: {kind!r}")
-            results.append((spec, tensor))
+            results.append((spec, payload))
     return results
 
 
@@ -702,18 +895,143 @@ def load_model_weights_ep_sharded_fast(
     expert_converters: dict[tuple[int, int], Any] = {}
     dim1_accumulators: dict[str, _Dim1SlicedPerExpertAccumulator] = {}
     expert_plans: dict[str, _ExpertTargetPlan] = {}
+    mxfp8_plans_by_weight_raw: dict[str, _Mxfp8ExpertPlan] = {}
+    mxfp8_scale_raw_keys: set[str] = set()
     supports_expert_streaming = checkpoint_converter_supports_expert_streaming(converter)
+    fused_mxfp8_target_fn = getattr(converter, "fused_mxfp8_expert_target", None) if converter is not None else None
+    resolve_direct_target_fn = getattr(converter, "resolve_direct_target", None) if converter is not None else None
     unbuilt_expert_keys: set[str] = set()
+
+    def _build_mxfp8_expert_plan(
+        fused_name: str,
+        weight_raw: str,
+        scale_raw: Optional[str],
+        deinterleave: bool,
+        *,
+        amax_raw: Optional[str] = None,
+        outer_scale_denom_raw: Optional[str] = None,
+    ) -> _Mxfp8ExpertPlan:
+        target_shape = param_shapes[fused_name]
+        if len(target_shape) != 3:
+            raise NotImplementedError(
+                f"ep_sharded_stream_load: MXFP8 expert target '{fused_name}' must be 3D, got {target_shape}."
+            )
+        target0 = target_shape[0]
+        shard_group = parallel_plan._get_shard_parameter_groupname(fused_name)
+        spec_info = getattr(model, "_fqn2spec_info", {}).get(fused_name)
+        if shard_group is not None and spec_info is not None and spec_info.persistent_fsdp_shard_dim is not None:
+            raise NotImplementedError(
+                f"ep_sharded_stream_load: MXFP8 expert target '{fused_name}' is a persistent ExtraParallel parameter."
+            )
+
+        parameter = params_by_name[fused_name]
+        dt_plan = _resolve_dtensor_shard_plan(parameter)
+
+        if shard_group is None:
+            ep_base_start = 0
+            expected_full0 = target0
+            ep_in_mesh = False
+        elif dt_plan is not None and shard_group in dt_plan.mesh_dim_names:
+            ep_base_start = 0
+            expected_full0 = target0
+            ep_in_mesh = True
+        else:
+            _, para_rank, expected_full0 = veomni_weights._ep_dim0_slice_meta(parallel_state, shard_group, target0)
+            ep_base_start = para_rank * target0
+            ep_in_mesh = False
+
+        expected_full_shape = (expected_full0, target_shape[1], target_shape[2])
+        if (
+            dt_plan is not None
+            and dt_plan.sharded_dims.issubset({0, 1})
+            and all(sz > 0 for sz in dt_plan.local_shape)
+            and (0 not in dt_plan.sharded_dims or dt_plan.dim_even[0])
+            and (1 not in dt_plan.sharded_dims or dt_plan.dim_even[1])
+            and (not deinterleave or expected_full_shape[1] % 2 == 0)
+        ):
+            e_start = dt_plan.dim_offsets[0] if ep_in_mesh else (ep_base_start + dt_plan.dim_offsets[0])
+            e_len = dt_plan.local_shape[0]
+            dim1_start = dt_plan.dim_offsets[1]
+            dim1_len = dt_plan.local_shape[1]
+            return _Mxfp8ExpertPlan(
+                fused_name=fused_name,
+                weight_raw_name=weight_raw,
+                scale_raw_name=scale_raw,
+                weight_file=key_to_file[weight_raw],
+                scale_file=key_to_file[scale_raw] if scale_raw is not None else None,
+                deinterleave_dim1=deinterleave,
+                e_start=e_start,
+                e_len=e_len,
+                dim1_start=dim1_start,
+                dim1_len=dim1_len,
+                dim1_global=expected_full_shape[1],
+                expected_full_shape=expected_full_shape,
+                expected_local_shape=dt_plan.local_shape,
+                dispatch_as_local_shard=True,
+                amax_raw_name=amax_raw,
+                amax_file=key_to_file[amax_raw] if amax_raw is not None else None,
+                outer_scale_denom_raw_name=outer_scale_denom_raw,
+                outer_scale_denom_file=(
+                    key_to_file[outer_scale_denom_raw] if outer_scale_denom_raw is not None else None
+                ),
+            )
+
+        return _Mxfp8ExpertPlan(
+            fused_name=fused_name,
+            weight_raw_name=weight_raw,
+            scale_raw_name=scale_raw,
+            weight_file=key_to_file[weight_raw],
+            scale_file=key_to_file[scale_raw] if scale_raw is not None else None,
+            deinterleave_dim1=deinterleave,
+            e_start=ep_base_start,
+            e_len=target0,
+            dim1_start=0,
+            dim1_len=expected_full_shape[1],
+            dim1_global=expected_full_shape[1],
+            expected_full_shape=expected_full_shape,
+            expected_local_shape=target_shape,
+            dispatch_as_local_shard=False,
+            amax_raw_name=amax_raw,
+            amax_file=key_to_file[amax_raw] if amax_raw is not None else None,
+            outer_scale_denom_raw_name=outer_scale_denom_raw,
+            outer_scale_denom_file=(
+                key_to_file[outer_scale_denom_raw] if outer_scale_denom_raw is not None else None
+            ),
+        )
 
     if converter is not None:
         expert_ranges: dict[tuple[int, int], str] = {}
         expert_key_counts: dict[str, dict[int, int]] = {}
         num_experts_by_target: dict[str, int] = {}
+        mxfp8_pairs: dict[str, dict[str, Any]] = {}
         for raw_name in key_to_file:
             bare_name = veomni_weights._convert_weight_key(raw_name, model)
             if checkpoint_converter_should_skip_without_loading(converter, bare_name):
                 continue
             if not _converter_transforms(bare_name):
+                continue
+            if callable(fused_mxfp8_target_fn):
+                mxfp8_info = fused_mxfp8_target_fn(bare_name)
+                if mxfp8_info is not None:
+                    dest_bare, role, should_deinterleave = mxfp8_info
+                    fused_name = _apply_peft_override(dest_bare)
+                    if fused_name not in param_shapes:
+                        unbuilt_expert_keys.add(raw_name)
+                        continue
+                    entry = mxfp8_pairs.setdefault(
+                        fused_name,
+                        {
+                            "weight": None,
+                            "scale": None,
+                            "amax": None,
+                            "outer_scale_denominator": None,
+                            "deinterleave": bool(should_deinterleave),
+                        },
+                    )
+                    entry[role] = raw_name
+                    entry["deinterleave"] = bool(should_deinterleave)
+                    continue
+            if callable(resolve_direct_target_fn) and resolve_direct_target_fn(bare_name) is not None:
                 continue
             target = checkpoint_converter_fused_expert_target(converter, bare_name)
             if target is None:
@@ -744,6 +1062,28 @@ def load_model_weights_ep_sharded_fast(
                     expert_ranges.setdefault((plan.expert_start, plan.expert_count), fused_name)
             counts = expert_key_counts.setdefault(fused_name, {})
             counts[target[1]] = counts.get(target[1], 0) + 1
+
+        for fused_name, entry in mxfp8_pairs.items():
+            w_raw = entry["weight"]
+            s_raw = entry["scale"]
+            amax_raw = entry.get("amax")
+            denom_raw = entry.get("outer_scale_denominator")
+            if w_raw is None:
+                raise RuntimeError(
+                    f"ep_sharded_stream_load: quantized expert companion key '{s_raw or amax_raw or denom_raw}' "
+                    f"for '{fused_name}' has no companion weight key."
+                )
+            mxfp8_plans_by_weight_raw[w_raw] = _build_mxfp8_expert_plan(
+                fused_name,
+                w_raw,
+                s_raw,
+                bool(entry["deinterleave"]),
+                amax_raw=amax_raw,
+                outer_scale_denom_raw=denom_raw,
+            )
+            for comp_raw in (s_raw, amax_raw, denom_raw):
+                if comp_raw is not None:
+                    mxfp8_scale_raw_keys.add(comp_raw)
 
         for fused_name, counts in expert_key_counts.items():
             expected = set(range(num_experts_by_target[fused_name]))
@@ -796,6 +1136,81 @@ def load_model_weights_ep_sharded_fast(
             if raw_name in unbuilt_expert_keys:
                 unexpected_keys.append(name)
                 continue
+            if raw_name in mxfp8_scale_raw_keys:
+                continue
+            if raw_name in mxfp8_plans_by_weight_raw:
+                mplan = mxfp8_plans_by_weight_raw[raw_name]
+                file_specs.append(
+                    _ReadSpec(
+                        kind="ep_mxfp8_local",
+                        raw_name=raw_name,
+                        bare_name=bare_name,
+                        dest_name=mplan.fused_name,
+                        mxfp8_plan=mplan,
+                        scale_file_path=(
+                            file_to_path[mplan.scale_file] if mplan.scale_file is not None else None
+                        ),
+                        amax_file_path=(
+                            file_to_path[mplan.amax_file] if mplan.amax_file is not None else None
+                        ),
+                        outer_scale_denom_file_path=(
+                            file_to_path[mplan.outer_scale_denom_file]
+                            if mplan.outer_scale_denom_file is not None
+                            else None
+                        ),
+                    )
+                )
+                planned_direct_params.add(mplan.fused_name)
+                continue
+
+            direct_target = (
+                resolve_direct_target_fn(bare_name) if callable(resolve_direct_target_fn) else None
+            )
+            if direct_target is not None:
+                direct_dest_bare, direct_max_dim0 = direct_target
+                direct_dest = _apply_peft_override(direct_dest_bare)
+                if direct_dest in buffer_dict:
+                    file_specs.append(
+                        _ReadSpec(
+                            kind="buffer",
+                            raw_name=raw_name,
+                            bare_name=bare_name,
+                            dest_name=direct_dest,
+                        )
+                    )
+                    continue
+                if direct_dest not in parameter_names_to_load or direct_dest in planned_direct_params:
+                    unexpected_keys.append(direct_dest)
+                    continue
+                if parallel_plan._get_shard_parameter_groupname(direct_dest) is None:
+                    parameter = params_by_name[direct_dest]
+                    dt_plan = None if converter_has_tensor_hook else _resolve_dtensor_shard_plan(parameter)
+                    if dt_plan is not None:
+                        if any(sz == 0 for sz in dt_plan.local_shape):
+                            empty_dense_params.append(direct_dest)
+                        else:
+                            file_specs.append(
+                                _ReadSpec(
+                                    kind="dense_local",
+                                    raw_name=raw_name,
+                                    bare_name=bare_name,
+                                    dest_name=direct_dest,
+                                    expected_dim0=int(direct_max_dim0 or 0),
+                                    dt_plan=dt_plan,
+                                )
+                            )
+                        planned_direct_params.add(direct_dest)
+                        continue
+                    file_specs.append(
+                        _ReadSpec(
+                            kind="whole_convert",
+                            raw_name=raw_name,
+                            bare_name=bare_name,
+                            dest_name=direct_dest,
+                        )
+                    )
+                    planned_direct_params.add(direct_dest)
+                    continue
 
             expert_target = (
                 checkpoint_converter_fused_expert_target(converter, bare_name)
@@ -1005,11 +1420,64 @@ def load_model_weights_ep_sharded_fast(
         else:
             unexpected_keys.append(dest)
 
-    def _dispatch_loaded_items(loaded_items: list[tuple[_ReadSpec, torch.Tensor]]) -> None:
+    def _dispatch_loaded_items(loaded_items: list[tuple[_ReadSpec, Any]]) -> None:
         nonlocal n_ep, n_dense, n_buf, n_expert_reads, bytes_read
-        for spec, tensor in loaded_items:
-            bytes_read += tensor.numel() * tensor.element_size()
+        for spec, payload in loaded_items:
             kind = spec.kind
+            if kind == "ep_mxfp8_local":
+                assert isinstance(payload, _Mxfp8SlicePayload)
+                assert spec.mxfp8_plan is not None
+                bytes_read += payload.raw_bytes
+                target_param = params_by_name.get(spec.dest_name)
+                compute_dev: Optional[torch.device] = None
+                if target_param is not None:
+                    local_t = target_param.to_local() if isinstance(target_param, DTensor) else target_param
+                    if local_t.is_cuda:
+                        compute_dev = local_t.device
+                    elif torch.cuda.is_available() and torch.cuda.is_initialized():
+                        compute_dev = torch.device("cuda", torch.cuda.current_device())
+                dequant_fn = getattr(converter, "dequantize_mxfp8_slice", None)
+                if not callable(dequant_fn):
+                    raise RuntimeError(
+                        f"ep_sharded_stream_load: converter {type(converter).__name__} declared "
+                        "fused_mxfp8_expert_target without dequantize_mxfp8_slice."
+                    )
+                if payload.amax is not None or payload.outer_scale_denominator is not None:
+                    deq_parts = [
+                        dequant_fn(
+                            w_seg,
+                            s_seg,
+                            weight_amax=payload.amax,
+                            outer_scale_denominator=payload.outer_scale_denominator,
+                            deinterleave_dim1=seg_deint,
+                            compute_device=compute_dev,
+                        )
+                        for w_seg, s_seg, seg_deint in payload.segments
+                    ]
+                else:
+                    deq_parts = [
+                        dequant_fn(w_seg, s_seg, deinterleave_dim1=seg_deint, compute_device=compute_dev)
+                        for w_seg, s_seg, seg_deint in payload.segments
+                    ]
+                fused_tensor = deq_parts[0] if len(deq_parts) == 1 else torch.cat(deq_parts, dim=1)
+                mplan = spec.mxfp8_plan
+                if tuple(fused_tensor.shape) != mplan.expected_local_shape:
+                    raise RuntimeError(
+                        f"ep_sharded_stream_load: MXFP8 expert slice {spec.dest_name} has shape "
+                        f"{tuple(fused_tensor.shape)}, expected {mplan.expected_local_shape}."
+                    )
+                if mplan.dispatch_as_local_shard:
+                    _dispatch_local_dtensor_shard(model, spec.dest_name, fused_tensor)
+                else:
+                    veomni_weights._dispatch_parameter(
+                        model, spec.dest_name, fused_tensor, dtensor_factory, None, dtensor_to_cpu
+                    )
+                parameter_names_to_load.discard(spec.dest_name)
+                n_ep += 1
+                continue
+
+            tensor = payload
+            bytes_read += tensor.numel() * tensor.element_size()
             if kind == "expert_full":
                 ep_plan = expert_plans[spec.dest_name]
                 expert_converter = expert_converters[(ep_plan.expert_start, ep_plan.expert_count)]

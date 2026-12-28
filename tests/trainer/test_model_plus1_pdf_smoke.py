@@ -78,7 +78,7 @@ def gdn_causal_wy_prefill_and_decode_step(
     chunk_size: int = 64,
     return_full: bool = False,
 ) -> torch.Tensor:
-    """Execute SM100 Causal-WY (docs/implementation/gdn.md) prefill -> paged decode across C=64 boundary +1 tail.
+    """Execute SM100 Causal-WY (Decision 0016) prefill -> paged decode across C=64 boundary +1 tail.
 
     Prefills ``[0:prefill_len]`` via ``causal_wy_prefill_varlen`` into non-trivial paged
     ``e_pool[2]`` and open-tail slot ``1`` (default ``prefill_len = 989 = 15*64 + 29``),
@@ -163,7 +163,7 @@ def gdn_causal_wy_prefill_and_decode_step(
 @_REQUIRE_SM100
 def test_gemma4_n1025_pdf_0ulp_and_sm100_backward(monkeypatch) -> None:
     """Gemma 4 tiny 2-layer (SWA + Global FA4) N=1025 P-D-F 0-ULP & SM100 training backward."""
-    from invariant_kernel.kernels.gemma4.attention_config import GEMMA4_FULL_ATTENTION_REGION_SIZE
+    from invariant_kernel.attention_config import GEMMA4_FULL_ATTENTION_REGION_SIZE
     from invariant_kernel.integrations.transformers.gemma4 import (
         cute_swa_backward,
         fused_swa,

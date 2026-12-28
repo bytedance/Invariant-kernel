@@ -9,6 +9,9 @@ from typing import Any
 import torch
 from torch.nn.modules import module as module_api
 
+from invariant_kernel.integrations.transformers._gradient_checkpointing import (
+    call_with_gradient_checkpointing,
+)
 from invariant_kernel.kernels.common.arch import is_sm100
 from invariant_kernel.kernels.gemma4.sft_glue import (
     GEMMA4_GLUE_HIDDEN_SIZE,
@@ -600,15 +603,22 @@ def _gemma4_training_decoder_layer_forward(
     return rows.scatter(hidden_states) if rows is not None else hidden_states
 
 
-def gemma4_training_decoder_layer_forward(layer, *args, **kwargs):
+def _gemma4_training_decoder_layer_with_rows(layer, *args, **kwargs):
     from .row_metadata import _ACTIVE_ROWS
 
-    # Native GradientCheckpointingLayer retains these kwargs for recompute.
+    # Bind row metadata inside the checkpointed callable so both Pass 1 and
+    # backward recomputation observe the active rows.
     token = _ACTIVE_ROWS.set(kwargs.get("_gemma4_rows"))
     try:
         return _gemma4_training_decoder_layer_forward(layer, *args, **kwargs)
     finally:
         _ACTIVE_ROWS.reset(token)
+
+
+def gemma4_training_decoder_layer_forward(layer, *args, **kwargs):
+    return call_with_gradient_checkpointing(
+        layer, _gemma4_training_decoder_layer_with_rows, *args, **kwargs
+    )
 
 
 def install_gemma4_training_operator_graph(

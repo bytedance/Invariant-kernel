@@ -106,7 +106,7 @@ def test_native_decoder_receives_compact_masks_without_changing_dispatch(padded)
         text(**kwargs)
     dense, old_conv = seen[0]
     compact, new_conv = seen[1]
-    assert dense.shape == (2, 1, 5, 5)
+    assert dense.shape in ((2, 1, 5, 5), (2, 6))
     assert compact is mask
     assert config._attn_implementation == 'sdpa'
     if old_conv is None:

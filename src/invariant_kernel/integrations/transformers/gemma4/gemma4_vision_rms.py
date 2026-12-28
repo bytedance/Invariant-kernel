@@ -14,6 +14,15 @@ import torch
 
 from invariant_kernel.integrations.transformers.gemma4._installation import modules_before_fsdp
 
+def _rms_norm_eps(module: torch.nn.Module) -> float:
+    eps = getattr(module, "eps", None)
+    if eps is None:
+        eps = getattr(module, "variance_epsilon", None)
+    if eps is None:
+        raise RuntimeError("Gemma vision RMS module has neither eps nor variance_epsilon")
+    return float(eps)
+
+
 def _fused_hf_forward(self, hidden_states):
     if self.with_scale and self.weight.requires_grad:
         raise RuntimeError("Gemma vision RMS requires frozen HF tower scales")
@@ -21,7 +30,7 @@ def _fused_hf_forward(self, hidden_states):
 
     # HF's frozen tower can run under grad-enabled outer training; only actual
     # tensor gradient dependencies are forbidden by the forward-only kernel.
-    return gemma4_vision_rms_fused(hidden_states, self.weight if self.with_scale else None, float(self.eps))
+    return gemma4_vision_rms_fused(hidden_states, self.weight if self.with_scale else None, _rms_norm_eps(self))
 
 
 def _fused_vllm_forward(self, hidden_states):
@@ -29,7 +38,7 @@ def _fused_vllm_forward(self, hidden_states):
         raise RuntimeError("Gemma vLLM vision RMS is inference/no-grad only")
     from invariant_kernel.kernels.gemma4.vision.rms_fused import gemma4_vision_rms_fused
 
-    return gemma4_vision_rms_fused(hidden_states, self.weight if self.with_scale else None, float(self.eps))
+    return gemma4_vision_rms_fused(hidden_states, self.weight if self.with_scale else None, _rms_norm_eps(self))
 
 
 def _vllm_invariant_enabled():
@@ -68,7 +77,7 @@ def _install(model: torch.nn.Module, target: str) -> dict[str, int]:
     installed = 0
     for name,module in modules.items():
         width,weighted = roles[name]
-        if type(module) is not Gemma4RMSNorm or module.with_scale is not weighted or float(module.eps) != 1e-6:
+        if type(module) is not Gemma4RMSNorm or module.with_scale is not weighted or _rms_norm_eps(module) != 1e-6:
             raise RuntimeError("Gemma vision RMS module contract differs: "+name)
         if hasattr(module,"_gemma4_vllm_identity_weight"):
             raise RuntimeError("Projector norm must remain outside the vision tower fusion")

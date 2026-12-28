@@ -1,6 +1,6 @@
 # Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
 # SPDX-License-Identifier: MIT
-"""Validated QSA training backward and selective-checkpoint configuration (docs/implementation/knobs.md)."""
+"""Validated QSA training backward and selective-checkpoint configuration (Decision 0011)."""
 
 from __future__ import annotations
 

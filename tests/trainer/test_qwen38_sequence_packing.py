@@ -320,6 +320,7 @@ def test_qwen38_output_policy_supports_packed_remove_padding_and_entropy(
     engine = SimpleNamespace(
         model_config=cfg,
         engine_config=SimpleNamespace(
+            batch_invariant=False,
             entropy_checkpointing=False,
             entropy_from_logits_with_chunking=False,
         ),
@@ -703,7 +704,9 @@ def test_qwen38_gdn_ple_gr_moe_packed_vs_padded_vs_rollout_and_backward():
         out_gdn_padded = gdn(x_dense, attention_mask=dense_mask, _qwen38_rows=dense_rows)
         assert _diff_bits(out_gdn_packed.squeeze(0), dense_rows.pack(out_gdn_padded)) == 0
 
-        # Rollout P (state_mode="pool"): 0-ULP with F_packed!
+        # Rollout P (Causal-WY Decision 0016): 0-ULP with F_packed + Gate-2 fidelity vs legacy pool!
+        from invariant_kernel.kernels.gdn.causal_wy_prefill import causal_wy_prefill_varlen
+
         cu = packed_rows.cu_seqlens
         qkv_p = gdn.in_proj_qkv(x_packed.squeeze(0))
         z_p = gdn.in_proj_z(x_packed.squeeze(0)).view(-1, 48, 128)
@@ -713,15 +716,23 @@ def test_qwen38_gdn_ple_gr_moe_packed_vs_padded_vs_rollout_and_backward():
             qkv_p, gdn.conv1d.weight.squeeze(1).contiguous(), getattr(gdn.conv1d, "bias", None),
             cu_seqlens=cu, activation=gdn.activation,
         )
+        e_pool = torch.zeros((len(lengths), 48, 128, 128), dtype=torch.float32, device=device)
+        core_p_cwy, _ = causal_wy_prefill_varlen(
+            a=a_p, b=b_p, A_log=gdn.A_log, dt_bias=gdn.dt_bias,
+            cu_seqlens=cu, Hk=16, Hv=48, y=mixed_p, lens_host=list(lengths), out_E=e_pool,
+        )
+        out_gdn_p = gdn.out_proj(gdn.norm(core_p_cwy.view(-1, 48, 128), z_p).view(-1, 6144))
+        assert _diff_bits(out_gdn_packed.squeeze(0), out_gdn_p) == 0
+
         qp, kp, vp = torch.split(mixed_p, (2048, 2048, 6144), dim=-1)
-        core_p = gdn_native_chunk_synced(
+        core_pool = gdn_native_chunk_synced(
             qp.contiguous().view(1, -1, 16, 128),
             kp.contiguous().view(1, -1, 16, 128),
             vp.contiguous().view(1, -1, 48, 128),
             a_p, b_p, gdn.A_log, gdn.dt_bias, cu_seqlens=cu, state_mode="pool",
         ).view(-1, 48, 128)
-        out_gdn_p = gdn.out_proj(gdn.norm(core_p, z_p).view(-1, 6144))
-        assert _diff_bits(out_gdn_packed.squeeze(0), out_gdn_p) == 0
+        out_gdn_pool = gdn.out_proj(gdn.norm(core_pool, z_p).view(-1, 6144))
+        assert _cos_sim(out_gdn_packed.squeeze(0), out_gdn_pool) > 0.9999
 
     gdn.zero_grad(set_to_none=True)
     xp_iso = x_packed.detach().clone().requires_grad_(True)
@@ -902,7 +913,7 @@ def test_qwen38_full_decoder_fsdp2_and_selective_checkpoint_packing():
     with torch.device("meta"):
         model = Qwen4ExpForCausalLM(cfg)
     model = model.to_empty(device=device).to(dtype=torch.bfloat16)
-    model.model.rotary_emb = Qwen4ExpTextRotaryEmbedding(config=cfg, device=device)
+    model.model.rotary_emb = Qwen4ExpTextRotaryEmbedding(config=cfg).to(device=device)
     with torch.no_grad():
         for name, param in model.named_parameters():
             if name.endswith("linear_attn.A_log"):
@@ -918,6 +929,7 @@ def test_qwen38_full_decoder_fsdp2_and_selective_checkpoint_packing():
 
     # Keep PLE ngram table on CPU BF16 just like production Qwen3.8 FSDP2.
     ngram_mod = model.model.layers[1].ple.ple_embedding
+    model._init_weights(ngram_mod)
     ngram_mod.ngram_embedding = ngram_mod.ngram_embedding.to(device="cpu", dtype=torch.bfloat16)
 
     def _install_all(m: Qwen4ExpForCausalLM) -> None:

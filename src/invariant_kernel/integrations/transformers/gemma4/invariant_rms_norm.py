@@ -173,10 +173,13 @@ def _invariant_rms_norm_forward(
     hidden_states: torch.Tensor,
 ) -> torch.Tensor:
     weight = getattr(self, "weight", None) if getattr(self, "with_scale", True) else None
+    eps = getattr(self, "eps", None)
+    if eps is None:
+        eps = getattr(self, "variance_epsilon", 1e-6)
     return _InvariantRMSNorm.apply(
         hidden_states,
         weight,
-        float(getattr(self, "eps", 1e-6)),
+        float(eps),
         self._gemma4_allow_reference_rms_norm,
     )
 

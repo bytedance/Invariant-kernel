@@ -931,7 +931,7 @@ def test_qwen38_qsa_fp8_projections_shared_quant_0ulp_and_ste_backward_sm100() -
 def test_qwen38_veomni_tp_ep_tree_leaves_coupling_cpu(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Auto-derived ep_tree_leaves couples to rollout tp_size (4/8; 1->0 when strict=False) and fails closed otherwise."""
+    """Auto-derived ep_tree_leaves couples to rollout tp_size (4/8) and fails closed on 1/2."""
     from invariant_kernel.integrations.veomni import qwen3_8 as veomni_q38
 
     model = _MockQwen38Model()

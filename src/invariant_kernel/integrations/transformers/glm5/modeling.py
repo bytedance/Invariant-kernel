@@ -33,23 +33,36 @@ sibling ``integrations.transformers`` modules (never ``veomni``/``verl``/``vllm`
 
 from __future__ import annotations
 
-from functools import partial
+from functools import partial, wraps
 import sys
 import threading
 from types import MethodType
 from typing import Any
+import weakref
 
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
+from .._gradient_checkpointing import call_with_gradient_checkpointing
 from invariant_kernel.kernels.common.arch import is_sm100
+from invariant_kernel.kernels.common.checkpoint_frame import (
+    active_checkpoint_frame as _active_checkpoint_frame,
+)
+from invariant_kernel.kernels.common.fp8.backward import (
+    sm100_fp8_linear_backward,
+    sm100_fp8_swiglu_mlp_backward,
+)
 from invariant_kernel.kernels.common.fp8.linear import (
     sm100_fp8_linear_autograd,
     sm100_fp8_linear_eligible,
 )
 from invariant_kernel.kernels.common.fp8.moe import (
     sm100_fp8_swiglu_moe_autograd,
+)
+from invariant_kernel.kernels.common.fp8.quant import (
+    extract_fp8_weight_for_deepgemm as _extract_fp8_weight_pair,
+    is_fp8_weight_carrier as _is_fp8_weight_wrapper,
 )
 from invariant_kernel.kernels.common.linear.deep_gemm_loader import (
     DEFAULT_DEEP_GEMM_VERSION,
@@ -119,6 +132,153 @@ _CACHED_DG_MOD: Any = None
 _CACHED_BF16_GEMM_NT: Any = None
 _ROPE_CACHE_LOCK = threading.Lock()
 _ROPE_CACHE: dict[tuple[torch.device, int, float], torch.Tensor] = {}
+
+# Weak-keyed per-CheckpointFrame cache of Pass-1 non-differentiable indexer top-k
+# indices (already uint16-packed when max_doc_len < 65535). Keys are PyTorch
+# `_CheckpointFrame` instances, so entries share the exact same Tensor object
+# already kept alive via `prev_topk_indices` across layers (0 extra peak HBM) and
+# are deterministically freed by refcounting when each layer's backward finishes
+# (even under `gc.disable()`, multi-microbatching, `retain_graph=True`, or errors).
+_CHECKPOINT_INDEXER_TOPK_LOCK = threading.Lock()
+_CHECKPOINT_INDEXER_TOPK_CACHE: weakref.WeakKeyDictionary[
+    Any, dict[int, list[torch.Tensor]]
+] = weakref.WeakKeyDictionary()
+_CHECKPOINT_INDEXER_RECOMP_CURSOR: weakref.WeakKeyDictionary[
+    Any, dict[tuple[int, int], int]
+] = weakref.WeakKeyDictionary()
+
+# Weak-keyed per-CheckpointFrame cache of Pass-1 MoE router `topk_ids` (packed to
+# uint8 when n_routed_experts <= 256 -> 512 KiB/layer @ 64K tokens = 38 MiB total
+# across 75 layers; int32 fallback for >256). Ensures Pass-2 FP8 Sparse MLA
+# recomputation never flips MoE expert assignments between Pass-1 and Pass-2 while
+# still computing fresh differentiable `router_logits` and `topk_weights`.
+_CHECKPOINT_ROUTER_TOPK_LOCK = threading.Lock()
+_CHECKPOINT_ROUTER_TOPK_CACHE: weakref.WeakKeyDictionary[
+    Any, dict[int, list[torch.Tensor]]
+] = weakref.WeakKeyDictionary()
+_CHECKPOINT_ROUTER_RECOMP_CURSOR: weakref.WeakKeyDictionary[
+    Any, dict[tuple[int, int], int]
+] = weakref.WeakKeyDictionary()
+
+
+def _can_reuse_checkpoint_indexer(indexer: torch.nn.Module) -> bool:
+    """Return True iff ``indexer`` is the stateless ``@torch.no_grad()`` invariant indexer.
+
+    Gates recompute skipping strictly to non-differentiable indexers without
+    module hooks so any custom/auxiliary-loss indexer or hook is never bypassed.
+    """
+    if getattr(indexer.forward, "__func__", None) is not _glm5_indexer_forward:
+        return False
+    for mod in indexer.modules():
+        if _has_module_hooks(mod):
+            return False
+    return True
+
+
+def _store_checkpoint_frame_tensor(
+    lock: threading.Lock,
+    cache: weakref.WeakKeyDictionary[Any, dict[int, list[torch.Tensor]]],
+    frame: Any,
+    mod_id: int,
+    tensor: torch.Tensor,
+) -> None:
+    with lock:
+        per_mod = cache.get(frame)
+        if per_mod is None:
+            per_mod = {}
+            cache[frame] = per_mod
+        entries = per_mod.get(mod_id)
+        if entries is None:
+            per_mod[mod_id] = [tensor]
+        else:
+            entries.append(tensor)
+
+
+def _lookup_checkpoint_frame_tensor(
+    lock: threading.Lock,
+    cache: weakref.WeakKeyDictionary[Any, dict[int, list[torch.Tensor]]],
+    cursor_cache: weakref.WeakKeyDictionary[Any, dict[tuple[int, int], int]],
+    frame: Any,
+    mod_id: int,
+) -> torch.Tensor | None:
+    with lock:
+        per_mod = cache.get(frame)
+        if per_mod is None:
+            return None
+        entries = per_mod.get(mod_id)
+        if not entries:
+            return None
+        if len(entries) == 1:
+            return entries[0]
+        try:
+            gid = int(torch._C._current_graph_task_id())
+        except Exception:
+            gid = -1
+        cursors = cursor_cache.get(frame)
+        if cursors is None:
+            cursors = {}
+            cursor_cache[frame] = cursors
+        key = (mod_id, gid)
+        idx = cursors.get(key, 0)
+        if idx >= len(entries):
+            return None
+        cursors[key] = idx + 1
+        return entries[idx]
+
+
+def _store_checkpoint_indexer_topk(
+    frame: Any,
+    attn_id: int,
+    topk_indices: torch.Tensor,
+) -> None:
+    _store_checkpoint_frame_tensor(
+        _CHECKPOINT_INDEXER_TOPK_LOCK,
+        _CHECKPOINT_INDEXER_TOPK_CACHE,
+        frame,
+        attn_id,
+        topk_indices,
+    )
+
+
+def _lookup_checkpoint_indexer_topk(frame: Any, attn_id: int) -> torch.Tensor | None:
+    return _lookup_checkpoint_frame_tensor(
+        _CHECKPOINT_INDEXER_TOPK_LOCK,
+        _CHECKPOINT_INDEXER_TOPK_CACHE,
+        _CHECKPOINT_INDEXER_RECOMP_CURSOR,
+        frame,
+        attn_id,
+    )
+
+
+def _store_checkpoint_router_topk(
+    frame: Any,
+    gate_id: int,
+    topk_indices: torch.Tensor,
+    *,
+    num_experts: int,
+) -> None:
+    packed = (
+        topk_indices.detach().to(dtype=torch.uint8).contiguous()
+        if int(num_experts) <= 256
+        else topk_indices.detach().to(dtype=torch.int32).contiguous()
+    )
+    _store_checkpoint_frame_tensor(
+        _CHECKPOINT_ROUTER_TOPK_LOCK,
+        _CHECKPOINT_ROUTER_TOPK_CACHE,
+        frame,
+        gate_id,
+        packed,
+    )
+
+
+def _lookup_checkpoint_router_topk(frame: Any, gate_id: int) -> torch.Tensor | None:
+    return _lookup_checkpoint_frame_tensor(
+        _CHECKPOINT_ROUTER_TOPK_LOCK,
+        _CHECKPOINT_ROUTER_TOPK_CACHE,
+        _CHECKPOINT_ROUTER_RECOMP_CURSOR,
+        frame,
+        gate_id,
+    )
 
 
 def _get_bf16_gemm_nt() -> Any:
@@ -298,7 +458,7 @@ def glm5_bf16_linear_forward(
 
 
 class _Glm5RowParallelTreeLinearFn(torch.autograd.Function):
-    """0-ULP row-parallel linear replaying ``tp_tree_leaves`` TP partial sums with monolithic STE bwd."""
+    """0-ULP row-parallel linear replaying ``tp_tree_leaves`` TP partial sums with FP8/BF16 bwd."""
 
     @staticmethod
     def forward(
@@ -337,6 +497,7 @@ class _Glm5RowParallelTreeLinearFn(torch.autograd.Function):
         ctx.x_shape = orig_shape
         ctx.x_dtype = x.dtype
         ctx.w_dtype = weight.dtype
+        ctx.use_fp8 = bool(use_fp8)
         if any(bool(ctx.needs_input_grad[i]) for i in range(2)):
             ctx.save_for_backward(x_2d, weight)
         out = out_2d.view(*orig_shape[:-1], int(out_2d.shape[-1]))
@@ -354,6 +515,18 @@ class _Glm5RowParallelTreeLinearFn(torch.autograd.Function):
         g_2d = grad_output.reshape(-1, int(grad_output.shape[-1]))
         if g_2d.dtype is not torch.bfloat16 or not g_2d.is_contiguous():
             g_2d = g_2d.to(torch.bfloat16).contiguous()
+        if ctx.use_fp8 and g_2d.is_cuda and is_sm100(g_2d.device):
+            dx_2d, dw = sm100_fp8_linear_backward(
+                g_2d,
+                x_2d,
+                weight,
+                need_x=need_x,
+                need_w=need_w,
+                x_dtype=ctx.x_dtype,
+                w_dtype=ctx.w_dtype,
+            )
+            dx = None if dx_2d is None else dx_2d.view(ctx.x_shape)
+            return dx, dw, None, None, None
         dx = None
         dw = None
         if need_x:
@@ -394,7 +567,12 @@ def _glm5_fp8_linear_forward(self: torch.nn.Linear, hidden_states: torch.Tensor)
         return _Glm5RowParallelTreeLinearFn.apply(
             hidden_states, self.weight, tp_leaves, True, use_ue8m0
         )
-    return sm100_fp8_linear_autograd(hidden_states, self.weight, use_ue8m0=use_ue8m0)
+    return sm100_fp8_linear_autograd(
+        hidden_states,
+        self.weight,
+        use_ue8m0=use_ue8m0,
+        fp8_backward=True,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -416,7 +594,7 @@ def _glm5_rms_norm_forward(self: torch.nn.Module, hidden_states: torch.Tensor) -
     return _Glm5RMSNormFn.apply(hidden_states, self.weight, eps)
 
 
-def _glm5_decoder_layer_forward(
+def _glm5_decoder_layer_body(
     self: torch.nn.Module,
     hidden_states: torch.Tensor,
     attention_mask: torch.Tensor | None = None,
@@ -475,6 +653,17 @@ def _glm5_decoder_layer_forward(
     hidden_states = self.mlp(hidden_states)
     hidden_states = residual + hidden_states
     return hidden_states, topk_indices
+
+
+@wraps(_glm5_decoder_layer_body)
+def _glm5_decoder_layer_forward(
+    self: torch.nn.Module,
+    *args: Any,
+    **kwargs: Any,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    return call_with_gradient_checkpointing(
+        self, _glm5_decoder_layer_body, *args, **kwargs
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -587,18 +776,13 @@ def _glm5_swiglu_mlp_fwd_core(
         )
         from invariant_kernel.kernels.common.fp8.quant import (
             fp8_quantize_act_1x128,
-            fp8_quantize_weight_128x128,
         )
 
         x_fp8, x_scale = fp8_quantize_act_1x128(x_2d, use_ue8m0=use_ue8m0, pack_ue8m0=True)
-        wg_fp8, wg_scale = fp8_quantize_weight_128x128(
-            gate_w, use_ue8m0=use_ue8m0, round_bf16=True, transform_for_deepgemm=True
-        )
+        wg_fp8, wg_scale = _extract_fp8_weight_pair(gate_w, use_ue8m0=use_ue8m0)
         gate = sm100_fp8_linear_forward_prequant(x_fp8, x_scale, wg_fp8, wg_scale)
         del wg_fp8, wg_scale
-        wu_fp8, wu_scale = fp8_quantize_weight_128x128(
-            up_w, use_ue8m0=use_ue8m0, round_bf16=True, transform_for_deepgemm=True
-        )
+        wu_fp8, wu_scale = _extract_fp8_weight_pair(up_w, use_ue8m0=use_ue8m0)
         up = sm100_fp8_linear_forward_prequant(x_fp8, x_scale, wu_fp8, wu_scale)
         del x_fp8, x_scale, wu_fp8, wu_scale
         act = bf16_silu_mul(gate, up)
@@ -616,9 +800,7 @@ def _glm5_swiglu_mlp_fwd_core(
                 use_ue8m0=use_ue8m0,
             )
         else:
-            wd_fp8, wd_scale = fp8_quantize_weight_128x128(
-                down_w, use_ue8m0=use_ue8m0, round_bf16=True, transform_for_deepgemm=True
-            )
+            wd_fp8, wd_scale = _extract_fp8_weight_pair(down_w, use_ue8m0=use_ue8m0)
             out = sm100_fp8_linear_forward(act, wd_fp8, wd_scale, use_ue8m0=use_ue8m0)
             del wd_fp8, wd_scale
     else:
@@ -662,11 +844,30 @@ def _glm5_swiglu_mlp_bwd_core(
     wu_dtype: torch.dtype,
     wd_dtype: torch.dtype,
     dx_accum: torch.Tensor | None = None,
+    use_fp8: bool = False,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
-    """Fused BF16 STE SwiGLU MLP backward using ``_shared_silu_mul_bwd_kernel`` + ``addmm``."""
+    """Fused FP8 or BF16 STE SwiGLU MLP backward."""
     need_x, need_wg, need_wu, need_wd = needs
     if not (need_x or need_wg or need_wu or need_wd):
         return dx_accum, None, None, None
+
+    if use_fp8 and x_c.is_cuda and is_sm100(x_c.device):
+        return sm100_fp8_swiglu_mlp_backward(
+            grad_bf16,
+            x_c,
+            gate,
+            up,
+            act,
+            gate_w,
+            up_w,
+            down_w,
+            needs=needs,
+            x_dtype=x_dtype,
+            wg_dtype=wg_dtype,
+            wu_dtype=wu_dtype,
+            wd_dtype=wd_dtype,
+            dx_accum=dx_accum,
+        )
 
     m = int(x_c.shape[0])
     if m == 0:
@@ -749,6 +950,7 @@ class _Glm5SwiGLUMlpFn(torch.autograd.Function):
         ctx.wg_dtype = gate_w.dtype
         ctx.wu_dtype = up_w.dtype
         ctx.wd_dtype = down_w.dtype
+        ctx.use_fp8 = bool(use_fp8)
         if need_any_bwd:
             assert gate is not None and up is not None and act is not None
             ctx.save_for_backward(x_2d, gate, up, act, gate_w, up_w, down_w)
@@ -786,6 +988,7 @@ class _Glm5SwiGLUMlpFn(torch.autograd.Function):
             wg_dtype=ctx.wg_dtype,
             wu_dtype=ctx.wu_dtype,
             wd_dtype=ctx.wd_dtype,
+            use_fp8=bool(ctx.use_fp8),
         )
         return dx, dw_gate, dw_up, dw_down, None, None, None
 
@@ -1123,6 +1326,9 @@ def _cpu_sparse_mla_forward(
     sm_scale: float,
     cu_seqlens: torch.Tensor,
 ) -> torch.Tensor:
+    from invariant_kernel.kernels.glm5.indexer import glm5_unpack_topk_indices_int32
+
+    topk_i32 = glm5_unpack_topk_indices_int32(topk_indices)
     t_valid, num_heads, kv_rank = q_nope.shape
     out = torch.zeros((t_valid, num_heads, kv_rank), device=q_nope.device, dtype=q_nope.dtype)
     offsets = cu_seqlens.tolist()
@@ -1138,7 +1344,7 @@ def _cpu_sparse_mla_forward(
         scores = (
             torch.einsum("ihr,jr->ihj", q_n, c_doc) + torch.einsum("ihd,jd->ihj", q_p, kpe_doc)
         ) * float(sm_scale)
-        idx_doc = topk_indices[start:end]  # [L, K_top]
+        idx_doc = topk_i32[start:end]  # [L, K_top]
         allow = torch.zeros((length, length), device=q_nope.device, dtype=torch.bool)
         for i in range(length):
             valid_idx = idx_doc[i][idx_doc[i] >= 0].long()
@@ -1166,11 +1372,8 @@ class _Glm5QKvAProjFn(torch.autograd.Function):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if qa_fp8:
             from invariant_kernel.kernels.common.fp8.linear import sm100_fp8_linear_forward
-            from invariant_kernel.kernels.common.fp8.quant import fp8_quantize_weight_128x128
 
-            w_fp8, w_scale = fp8_quantize_weight_128x128(
-                qa_w, use_ue8m0=qa_ue8m0, round_bf16=True, transform_for_deepgemm=True
-            )
+            w_fp8, w_scale = _extract_fp8_weight_pair(qa_w, use_ue8m0=qa_ue8m0)
             q_a = sm100_fp8_linear_forward(x_2d, w_fp8, w_scale, use_ue8m0=qa_ue8m0)
             del w_fp8, w_scale
         else:
@@ -1181,6 +1384,7 @@ class _Glm5QKvAProjFn(torch.autograd.Function):
         ctx.x_dtype = x_2d.dtype
         ctx.qa_dtype = qa_w.dtype
         ctx.kva_dtype = kva_w.dtype
+        ctx.qa_fp8 = bool(qa_fp8)
         return q_a, kv_a
 
     @staticmethod
@@ -1215,11 +1419,17 @@ class _Glm5QKvAProjFn(torch.autograd.Function):
         dx: torch.Tensor | None = None
         dw_qa: torch.Tensor | None = None
         dw_kva: torch.Tensor | None = None
-        if need_x:
-            if g_qa is not None:
-                qa_b = qa_w if qa_w.dtype is torch.bfloat16 else qa_w.to(torch.bfloat16)
-                dx = torch.mm(g_qa, qa_b)
-            if g_kva is not None:
+        if ctx.qa_fp8 and g_qa is not None and g_qa.is_cuda and is_sm100(g_qa.device):
+            dx, dw_qa = sm100_fp8_linear_backward(
+                g_qa,
+                x_2d,
+                qa_w,
+                need_x=need_x,
+                need_w=need_qa,
+                x_dtype=torch.bfloat16,
+                w_dtype=ctx.qa_dtype,
+            )
+            if need_x and g_kva is not None:
                 kva_b = kva_w if kva_w.dtype is torch.bfloat16 else kva_w.to(torch.bfloat16)
                 if dx is not None:
                     torch.addmm(dx, g_kva, kva_b, out=dx)
@@ -1227,11 +1437,24 @@ class _Glm5QKvAProjFn(torch.autograd.Function):
                     dx = torch.mm(g_kva, kva_b)
             if dx is not None and ctx.x_dtype is not torch.bfloat16:
                 dx = dx.to(ctx.x_dtype)
-        if need_qa and g_qa is not None:
-            x_b = x_2d if x_2d.dtype is torch.bfloat16 else x_2d.to(torch.bfloat16)
-            dw_qa = torch.mm(g_qa.t(), x_b)
-            if ctx.qa_dtype is not torch.bfloat16:
-                dw_qa = dw_qa.to(ctx.qa_dtype)
+        else:
+            if need_x:
+                if g_qa is not None:
+                    qa_b = qa_w if qa_w.dtype is torch.bfloat16 else qa_w.to(torch.bfloat16)
+                    dx = torch.mm(g_qa, qa_b)
+                if g_kva is not None:
+                    kva_b = kva_w if kva_w.dtype is torch.bfloat16 else kva_w.to(torch.bfloat16)
+                    if dx is not None:
+                        torch.addmm(dx, g_kva, kva_b, out=dx)
+                    else:
+                        dx = torch.mm(g_kva, kva_b)
+                if dx is not None and ctx.x_dtype is not torch.bfloat16:
+                    dx = dx.to(ctx.x_dtype)
+            if need_qa and g_qa is not None:
+                x_b = x_2d if x_2d.dtype is torch.bfloat16 else x_2d.to(torch.bfloat16)
+                dw_qa = torch.mm(g_qa.t(), x_b)
+                if ctx.qa_dtype is not torch.bfloat16:
+                    dw_qa = dw_qa.to(ctx.qa_dtype)
         if need_kva and g_kva is not None:
             x_b = x_2d if x_2d.dtype is torch.bfloat16 else x_2d.to(torch.bfloat16)
             dw_kva = torch.mm(g_kva.t(), x_b)
@@ -1292,10 +1515,13 @@ def _glm5_attention_forward(
     t_valid = int(packed_hidden.shape[0])
     cu = rows.cu_seqlens
     if t_valid == 0:
+        from invariant_kernel.kernels.glm5.indexer import glm5_can_pack_topk_uint16
+
+        empty_dtype = torch.uint16 if glm5_can_pack_topk_uint16(0) else torch.int32
         empty_topk = torch.empty(
             (0, int(getattr(self.config, "index_topk", 2048))),
             device=hidden_states.device,
-            dtype=torch.int32,
+            dtype=empty_dtype,
         )
         return rows.scatter(packed_hidden), None, empty_topk
 
@@ -1354,17 +1580,51 @@ def _glm5_attention_forward(
     q_pe = _apply_glm5_interleaved_rope(q_pe, positions_1d, cos_sin_cache)
     k_pe = _apply_glm5_interleaved_rope(k_pe, positions_1d, cos_sin_cache)
 
+    max_doc_len = max(rows.lengths, default=0)
     if self.indexer is not None:
         if q_resid is None:
             raise RuntimeError("GLM-5.3 DSA indexer requires q_lora_rank / q_resid")
-        topk_indices = self.indexer(
-            packed_hidden,
-            q_resid,
-            positions_1d,
-            cos_sin_cache,
-            cu,
-            max_seqlen_k=max(rows.lengths, default=0),
-        )
+        ckpt_mode = 0
+        ckpt_frame: Any | None = None
+        if _can_reuse_checkpoint_indexer(self.indexer):
+            ckpt_mode, ckpt_frame = _active_checkpoint_frame()
+        cached_topk: torch.Tensor | None = None
+        if ckpt_mode == 2 and ckpt_frame is not None:
+            cand = _lookup_checkpoint_indexer_topk(ckpt_frame, id(self))
+            if (
+                cand is not None
+                and int(cand.shape[0]) == t_valid
+                and cand.device == packed_hidden.device
+            ):
+                cached_topk = cand
+        if cached_topk is not None:
+            topk_indices = cached_topk
+        else:
+            topk_indices = self.indexer(
+                packed_hidden,
+                q_resid,
+                positions_1d,
+                cos_sin_cache,
+                cu,
+                max_seqlen_k=max_doc_len,
+            )
+            if isinstance(topk_indices, torch.Tensor):
+                from invariant_kernel.kernels.glm5.indexer import (
+                    glm5_pack_topk_indices_uint16,
+                )
+
+                packed_topk = glm5_pack_topk_indices_uint16(
+                    topk_indices, max_doc_len=max_doc_len
+                )
+                del topk_indices
+                topk_indices = packed_topk
+                if (
+                    ckpt_mode == 1
+                    and ckpt_frame is not None
+                    and not topk_indices.requires_grad
+                    and topk_indices.grad_fn is None
+                ):
+                    _store_checkpoint_indexer_topk(ckpt_frame, id(self), topk_indices)
     else:
         if prev_topk_indices is None:
             raise ValueError(
@@ -1499,16 +1759,40 @@ def _glm5_router_forward(
         )
     from invariant_kernel.kernels.glm5.router_rope import glm5_topk_router
 
-    return glm5_topk_router(
+    ckpt_mode, ckpt_frame = _active_checkpoint_frame()
+    fixed_topk_indices: torch.Tensor | None = None
+    top_k = int(self.top_k)
+    n_rows = int(hidden_states.numel()) // int(hidden_states.shape[-1])
+    if ckpt_mode == 2 and ckpt_frame is not None:
+        cand = _lookup_checkpoint_router_topk(ckpt_frame, id(self))
+        if (
+            cand is not None
+            and cand.ndim == 2
+            and int(cand.shape[0]) == n_rows
+            and int(cand.shape[1]) == top_k
+            and cand.device == hidden_states.device
+        ):
+            fixed_topk_indices = cand.to(dtype=torch.int32).contiguous()
+
+    router_logits, topk_weights, topk_indices = glm5_topk_router(
         hidden_states,
         self.weight,
         self.e_score_correction_bias,
         n_group=int(self.num_group),
         topk_group=int(self.topk_group),
-        top_k=int(self.top_k),
+        top_k=top_k,
         norm_topk_prob=bool(self.norm_topk_prob),
         routed_scaling_factor=float(self.routed_scaling_factor),
+        fixed_topk_indices=fixed_topk_indices,
     )
+    if ckpt_mode == 1 and ckpt_frame is not None:
+        _store_checkpoint_router_topk(
+            ckpt_frame,
+            id(self),
+            topk_indices,
+            num_experts=int(self.weight.shape[0]),
+        )
+    return router_logits, topk_weights, topk_indices
 
 
 class _Glm5Bf16RoutedMoEFn(torch.autograd.Function):
@@ -1691,8 +1975,10 @@ def glm5_fp8_ep_all2all_moe(
         if (x.dtype is torch.bfloat16 and x.is_contiguous())
         else x.to(torch.bfloat16).contiguous()
     )
-    w13_b = local_expert_bf16(w13)
-    w2_b = local_expert_bf16(w2)
+    w13_local = w13.to_local() if hasattr(w13, "to_local") else w13
+    w2_local = w2.to_local() if hasattr(w2, "to_local") else w2
+    w13_b = w13_local if _is_fp8_weight_wrapper(w13_local) else local_expert_bf16(w13)
+    w2_b = w2_local if _is_fp8_weight_wrapper(w2_local) else local_expert_bf16(w2)
     w_f32 = (
         topk_weights
         if (topk_weights.dtype is torch.float32 and topk_weights.is_contiguous())
@@ -1797,6 +2083,7 @@ def glm5_fp8_ep_all2all_moe(
                     wg_dtype=sg_dtype,
                     wu_dtype=su_dtype,
                     wd_dtype=sd_dtype,
+                    use_fp8=sh_fp8,
                 )
 
             shared_bwd_vjp_fn = _shared_bwd_vjp
@@ -1818,6 +2105,7 @@ def glm5_fp8_ep_all2all_moe(
             shared_bwd_params=shared_bwd_params,
             fp8_w8a8=True,
             fp8_use_ue8m0=bool(use_ue8m0),
+            fp8_backward=True,
             combine_fn=combine_fn,
             shared_mlp_fn=shared_mlp_fn,
         )
@@ -1979,6 +2267,7 @@ def _glm5_experts_forward(
             weights,
             topk_ids,
             use_ue8m0=use_ue8m0,
+            fp8_backward=True,
         )
 
     need_grad = torch.is_grad_enabled() and any(

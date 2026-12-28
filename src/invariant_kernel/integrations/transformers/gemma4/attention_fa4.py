@@ -6,7 +6,7 @@ from collections import OrderedDict
 
 import torch
 
-from ....kernels.gemma4.attention_config import GEMMA4_FULL_ATTENTION_REGION_SIZE
+from ....attention_config import GEMMA4_FULL_ATTENTION_REGION_SIZE
 from ....kernels.gemma4.attention.fa4.runtime import (
     Attention,
     Config,

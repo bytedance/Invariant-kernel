@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import importlib.util
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -607,7 +606,12 @@ def test_qwen38_ep8_recipes_validate_with_verl_schema_and_models_untouched() -> 
         "actor_rollout_ref"
     ]["actor"]["veomni"]
 
-    has_verl_schema = all(importlib.util.find_spec(m) is not None for m in ("verl", "omegaconf", "hydra"))
+    import importlib.util
+
+    has_verl_schema = all(
+        importlib.util.find_spec(m) is not None for m in ("verl", "omegaconf", "hydra")
+    )
+
     for recipe in ("qwen38_geo3k_8gpu", "qwen38_dapo_8gpu"):
         inv = compose_recipe(recipe, arm="invariant_veomni")
         nat = compose_recipe(recipe, arm="native_veomni")

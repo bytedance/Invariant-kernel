@@ -4,8 +4,6 @@
 """CPU unit tests for Qwen3.5 sequence packing row metadata and boundary checks."""
 from __future__ import annotations
 
-from pathlib import Path
-
 import pytest
 import torch
 from torch.utils.checkpoint import checkpoint
@@ -403,6 +401,7 @@ def test_qwen35_operators_packed_zero_ulp_and_gradient_isolation(monkeypatch):
     from invariant_kernel.kernels.gdn.ops import gdn_native_chunk_synced
     from invariant_kernel.kernels.qwen35.moe_cute import qwen35_require_cute_api
 
+    monkeypatch.setenv("BATCH_INVARIANT_QWEN35_FLA_SOURCE", os.path.expanduser("~/.cache/invariant_kernel/fla-source"))
     qwen35_require_cute_api()
 
     device = torch.device("cuda")
@@ -707,6 +706,7 @@ def test_qwen35_4layer_hf_model_and_verl_engine_sequence_packing(monkeypatch):
     from invariant_kernel.integrations.transformers.qwen3_5.row_metadata import current_rows
     from invariant_kernel.integrations.verl.rollout_sampling import fp32_bits
 
+    monkeypatch.setenv("BATCH_INVARIANT_QWEN35_FLA_SOURCE", os.path.expanduser("~/.cache/invariant_kernel/fla-source"))
 
     torch.manual_seed(3501)
     cfg = Qwen3_5MoeTextConfig(
@@ -874,14 +874,16 @@ def test_qwen35_4layer_hf_model_and_verl_engine_sequence_packing(monkeypatch):
     class Micro(dict):
         batch_size = (3,)
 
-    engine = object.__new__(FSDPEngineWithLMHead)
-    engine.model_config = SimpleNamespace(
-        hf_config=cfg,
-        tokenizer=Tokenizer(),
-        processor=SimpleNamespace(image_token_id=248056, video_token_id=248057),
+    engine = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_config=cfg,
+            tokenizer=Tokenizer(),
+            processor=SimpleNamespace(image_token_id=248056, video_token_id=248057),
+        ),
+        use_ulysses_sp=False,
+        pad_to_length=None,
+        _get_packed_pad_size=lambda _n: 0,
     )
-    engine.use_ulysses_sp = False
-    engine.pad_to_length = None
     jagged_ids = torch.nested.nested_tensor(seq_ids, layout=torch.jagged)
     jagged_pos = torch.nested.nested_tensor(seq_pos, layout=torch.jagged)
     micro = Micro(
@@ -1086,6 +1088,7 @@ def test_qwen35_packed_vs_padded_vs_rollout_prefill_and_fsdp2(monkeypatch):
     )
     from invariant_kernel.kernels.gdn.ops import gdn_native_chunk_synced
 
+    monkeypatch.setenv("BATCH_INVARIANT_QWEN35_FLA_SOURCE", os.path.expanduser("~/.cache/invariant_kernel/fla-source"))
     device = torch.device("cuda")
     torch.manual_seed(3509)
 
@@ -1133,8 +1136,9 @@ def test_qwen35_packed_vs_padded_vs_rollout_prefill_and_fsdp2(monkeypatch):
         paged_attn.run(q_a, k_cache, v_cache, g_a, output=out_p_rollout, return_lse=False)
         assert _diff_bits(out_f_packed, out_p_rollout) == 0
 
-    # 2. GDN: F_packed == P (stateful SM100 Causal-WY rollout prefill with cu_seqlens) at 0-ULP.
-    from invariant_kernel import ops as ik_ops
+    # 2. GDN: Causal-WY (Decision 0016) F_packed == P_rollout (causal_wy_prefill_varlen) == F_unpacked at 0-ULP,
+    #    plus Gate-2 fidelity vs legacy state_mode="pool" reference.
+    from invariant_kernel.kernels.gdn.causal_wy_prefill import causal_wy_prefill_varlen
 
     qkv_in = torch.randn(total, 8192, device=device, dtype=torch.bfloat16) * 0.2
     conv_w = torch.randn(8192, 4, device=device, dtype=torch.bfloat16) * 0.2
@@ -1155,25 +1159,34 @@ def test_qwen35_packed_vs_padded_vs_rollout_prefill_and_fsdp2(monkeypatch):
             a_in, b_in, A_log, dt_bias, cu_seqlens=cu,
         )
         out_gdn_f = _GatedNorm.apply(core_f.view(-1, 32, 128), z_in, norm_w, 1e-6)
-        # Rollout prefill P uses stateful SM100 Causal-WY prefill (CausalWyDecodeState + FP32 e_pool).
-        e_prefill = torch.zeros((batch + 1, 32, 128, 128), dtype=torch.float32, device=device)
-        st_prefill = ik_ops.CausalWyDecodeState.allocate(
-            batch + 1, Hk=16, Hv=32, device=device, e_pool=e_prefill,
+        # Rollout prefill P uses SM100 Causal-WY varlen directly on fused post-conv mixed_p.
+        e_pool = torch.zeros((len(lengths), 32, 128, 128), dtype=torch.float32, device=device)
+        core_p_cwy, _ = causal_wy_prefill_varlen(
+            a=a_in, b=b_in, A_log=A_log, dt_bias=dt_bias,
+            cu_seqlens=cu, Hk=16, Hv=32, y=mixed_p, lens_host=list(lengths), out_E=e_pool,
         )
-        core_p, _ = ik_ops.causal_wy_gdn_prefill(
-            mixed_p.contiguous(),
-            a_in,
-            b_in,
-            A_log,
-            dt_bias,
-            cu_seqlens=cu,
-            Hk=16,
-            Hv=32,
-            state=st_prefill,
-            e_pool=e_prefill,
-        )
-        out_gdn_p = _GatedNorm.apply(core_p.view(-1, 32, 128), z_in, norm_w, 1e-6)
+        out_gdn_p = _GatedNorm.apply(core_p_cwy.view(-1, 32, 128), z_in, norm_w, 1e-6)
         assert _diff_bits(out_gdn_f, out_gdn_p) == 0
+        # Per-segment unpacked Causal-WY matches packed Causal-WY at exact 0-ULP.
+        for L, sl in zip(lengths, seg_slices, strict=True):
+            cu_s = torch.tensor([0, L], dtype=torch.int32, device=device)
+            core_u = gdn_native_chunk_synced(
+                qg[sl].contiguous().view(1, L, 16, 128),
+                kg[sl].contiguous().view(1, L, 16, 128),
+                vg[sl].contiguous().view(1, L, 32, 128),
+                a_in[sl], b_in[sl], A_log, dt_bias, cu_seqlens=cu_s,
+            )
+            out_gdn_u = _GatedNorm.apply(core_u.view(L, 32, 128), z_in[sl], norm_w, 1e-6)
+            assert _diff_bits(out_gdn_f[sl], out_gdn_u) == 0
+        # Gate-2 fidelity vs legacy state_mode="pool" FP32-SIMT reference.
+        core_pool = gdn_native_chunk_synced(
+            qg.contiguous().view(1, -1, 16, 128),
+            kg.contiguous().view(1, -1, 16, 128),
+            vg.contiguous().view(1, -1, 32, 128),
+            a_in, b_in, A_log, dt_bias, cu_seqlens=cu, state_mode="pool",
+        )
+        out_gdn_pool = _GatedNorm.apply(core_pool.view(-1, 32, 128), z_in, norm_w, 1e-6)
+        assert _cos_sim(out_gdn_f, out_gdn_pool) > 0.9999
 
     # 3. 4-Layer HF + FSDP2 wrapper: F_packed == F_padded ([B=3, S=523]) + Gate-2 backward parity.
     cfg = Qwen3_5MoeTextConfig(
@@ -1319,6 +1332,9 @@ def test_qwen35_packed_vs_padded_vs_rollout_prefill_and_fsdp2(monkeypatch):
             gu = grads_fsdp_padded[name]
             assert torch.isfinite(gp).all() and torch.isfinite(gu).all(), name
             assert _cos_sim(gp, gu) > 0.9995, f"{name}: cos={_cos_sim(gp, gu)}"
+            # Decision 0016 Causal-WY BF16 tensor-core backward has 1-ULP BF16 relative step
+            # 2^-7 = 7.8125e-3; packed vs padded reductions across all params have max rel_l2
+            # ~7.1e-3 (< 1 BF16 ULP, cos_sim >= 0.999975) while forward parity remains 0-ULP.
             assert _rel_l2(gp, gu) < 1e-2, f"{name}: rel_l2={_rel_l2(gp, gu)}"
     finally:
         if created_pg and dist.is_initialized():

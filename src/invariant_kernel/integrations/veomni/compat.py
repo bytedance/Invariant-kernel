@@ -1,16 +1,21 @@
 # Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
 # SPDX-License-Identifier: MIT
 
-"""Runtime compatibility bridge between pinned VeRL 0.9.1 and VeOmni 0.1.12.
+"""Runtime compatibility bridge between pinned VeRL 0.10.0 and VeOmni.
 
-``verl==0.9.1`` imports two VeOmni symbols that were relocated/made private in
-``ByteDance-Seed/VeOmni @ 3660a3249d6796d1e7577b424198b059c5cbc69d``:
+Bridges API/signature deltas between ``verl==0.10.0`` and ``veomni@abfbaa4e00``:
 
-1. ``veomni.models.checkpoint_tensor_loading.get_checkpoint_tensor_converter``
-   moved to ``veomni.models.checkpoint.get_checkpoint_tensor_converter``.
-2. ``veomni.distributed.parallel_state.init_parallel_state`` was renamed to
-   ``veomni.distributed.parallel_state._init_parallel_state`` with an identical
-   keyword signature for the arguments ``VeOmniEngine.__init__`` passes.
+1. ``ep_sharded_stream_load`` (passed by ``verl==0.10.0``'s ``VeOmniEngine``) ->
+   ``extra_parallel_stream_load`` (renamed in VeOmni ``v0.1.15``/``main`` so
+   ``ep_sharded_stream_load=True`` would otherwise silently degrade to full-weight
+   loads and OOM on large MoE models), plus ``enable_full_shard`` ->
+   ``enable_reshard_after_forward`` for legacy callers.
+2. ``veomni.models.checkpoint_tensor_loading`` -> ``veomni.models.checkpoint``
+   and ``veomni.distributed.parallel_state.init_parallel_state`` ->
+   ``_init_parallel_state`` idempotent aliases for legacy callers/tools.
+3. FSDP2 pinned non-blocking CPU offload, async activation offload reset,
+   optimizer override forwarding (``SwapAdamW`` / CPU AdamW), and lazy FSDP2
+   ``get_per_tensor_param`` export.
 
 This bridge changes zero model arithmetic and is intended for **both** the
 default (native FA/FLA/Quack) and invariant ``model_engine: veomni`` arms so
@@ -19,11 +24,14 @@ both arms execute on the exact same FSDP2 engine.
 
 from __future__ import annotations
 
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from functools import wraps
 import gc
 import importlib
 import logging
 import sys
+from typing import Any
 
 from .fsdp2_cpu_offload_opt import (
     configure_cpu_offload_adamw,
@@ -37,31 +45,200 @@ from .fsdp2_cpu_offload_opt import (
 logger = logging.getLogger(__name__)
 
 
+def _wrap_veomni_stream_load_bridge(fn):
+    """Bridge legacy ``ep_sharded_stream_load`` / ``enable_full_shard`` kwargs to VeOmni >=0.1.15."""
+    if getattr(fn, "_veomni_stream_load_bridge_patched", False):
+        return fn
+
+    @wraps(fn)
+    def _bridged(*args, **kwargs):
+        ep_stream_load = kwargs.pop("ep_sharded_stream_load", None)
+        if ep_stream_load is not None and "extra_parallel_stream_load" not in kwargs:
+            kwargs["extra_parallel_stream_load"] = bool(ep_stream_load)
+        legacy_full_shard = kwargs.pop("enable_full_shard", None)
+        if legacy_full_shard is not None and "enable_reshard_after_forward" not in kwargs:
+            kwargs["enable_reshard_after_forward"] = bool(legacy_full_shard)
+        return fn(*args, **kwargs)
+
+    _bridged._veomni_stream_load_bridge_patched = True
+    _bridged._original_parallelize_fn = fn
+    return _bridged
+
+
+def _patch_veomni_extra_parallel_stream_load_bridge() -> bool:
+    """Ensure ``verl 0.10.0``'s ``ep_sharded_stream_load=True`` triggers VeOmni's ``extra_parallel_stream_load``."""
+    bridged = False
+    try:
+        tp_mod = importlib.import_module("veomni.distributed.torch_parallelize")
+    except ModuleNotFoundError:
+        return False
+
+    for attr in ("build_parallelize_model", "parallelize_model_fsdp2"):
+        orig = getattr(tp_mod, attr, None)
+        if callable(orig):
+            wrapped = _wrap_veomni_stream_load_bridge(orig)
+            if wrapped is not orig:
+                setattr(tp_mod, attr, wrapped)
+            bridged = True
+
+    veomni_ti = sys.modules.get("verl.workers.engine.veomni.transformer_impl")
+    if veomni_ti is not None:
+        orig_ti = getattr(veomni_ti, "build_parallelize_model", None)
+        if callable(orig_ti):
+            wrapped_ti = _wrap_veomni_stream_load_bridge(orig_ti)
+            if wrapped_ti is not orig_ti:
+                veomni_ti.build_parallelize_model = wrapped_ti
+            bridged = True
+    return bridged
+
+
+def _count_media_items(media) -> int:
+    """Count media items in a single-sample or 1-batch nested list/tuple."""
+    if media is None:
+        return 0
+    if isinstance(media, (list, tuple)):
+        if len(media) == 0:
+            return 0
+        if len(media) == 1 and isinstance(media[0], (list, tuple)):
+            return len(media[0])
+        return len(media)
+    return 1
+
+
+def patch_verl_multimodal_processor_placeholder_compat() -> bool:
+    """Recover stripped special media placeholders in VeRL ``build_multimodal_processor_inputs``.
+
+    ``verl.experimental.agent_loop.agent_loop.AgentLoopWorker._compute_multi_modal_inputs``
+    decodes prompt token IDs with ``skip_special_tokens=True`` before calling
+    ``build_multimodal_processor_inputs`` and immediately discards ``input_ids`` /
+    ``attention_mask``. Under ``transformers>=5.25`` (``5.27.1``), ``ProcessorMixin.validate_inputs``
+    and custom processors (``Qwen3VLProcessor``, ``Qwen4VLProcessor``, ``Inkling2Processor``)
+    raise ``ValueError: Found total 0 <|image_pad|> tokens and N images`` whenever
+    ``skip_special_tokens=True`` stripped special media placeholder tokens.
+
+    When ``images`` or ``videos`` are non-empty and the processor declares a special
+    ``image_token`` / ``video_token`` that is completely absent from a single-sample
+    ``text`` argument, inject the exact missing placeholder count before delegating
+    (leaving already-tagged prompts and text-only prompts untouched).
+    """
+    try:
+        import verl.utils  # noqa: F401
+        import verl.utils.tokenizer  # noqa: F401
+        import verl.utils.tokenizer.tokenizer as verl_tok_mod
+    except ModuleNotFoundError as exc:
+        if not (exc.name and exc.name.startswith("verl")):
+            raise
+        return False
+
+    current = getattr(verl_tok_mod, "build_multimodal_processor_inputs", None)
+    if current is None:
+        return False
+
+    if getattr(current, "_verl_mm_inputs_placeholder_patched", False):
+        patched = current
+    else:
+        original_build_mm = getattr(current, "_original_build_mm", current)
+
+        @wraps(original_build_mm)
+        def _wrapped_build_multimodal_processor_inputs(
+            processor,
+            *,
+            text,
+            images=None,
+            videos=None,
+            audio=None,
+            mm_processor_kwargs=None,
+            return_tensors: str = "pt",
+        ):
+            if processor is not None and (images is not None or videos is not None):
+                n_images = _count_media_items(images)
+                n_videos = _count_media_items(videos)
+                image_token = getattr(processor, "image_token", None)
+                video_token = getattr(processor, "video_token", None)
+
+                sample_text: str | None = None
+                is_singleton_seq = False
+                if isinstance(text, str):
+                    sample_text = text
+                elif (
+                    isinstance(text, (list, tuple))
+                    and len(text) == 1
+                    and isinstance(text[0], str)
+                ):
+                    sample_text = text[0]
+                    is_singleton_seq = True
+
+                if sample_text is not None:
+                    missing_parts: list[str] = []
+                    if (
+                        n_images > 0
+                        and isinstance(image_token, str)
+                        and image_token
+                        and image_token not in sample_text
+                    ):
+                        missing_parts.append(image_token * n_images)
+                    if (
+                        n_videos > 0
+                        and isinstance(video_token, str)
+                        and video_token
+                        and video_token not in sample_text
+                    ):
+                        missing_parts.append(video_token * n_videos)
+                    if missing_parts:
+                        injected = "".join(missing_parts)
+                        text = [injected] if is_singleton_seq else injected
+
+            return original_build_mm(
+                processor,
+                text=text,
+                images=images,
+                videos=videos,
+                audio=audio,
+                mm_processor_kwargs=mm_processor_kwargs,
+                return_tensors=return_tensors,
+            )
+
+        _wrapped_build_multimodal_processor_inputs._verl_mm_inputs_placeholder_patched = True
+        _wrapped_build_multimodal_processor_inputs._inkling2_mm_inputs_patched = True
+        _wrapped_build_multimodal_processor_inputs._original_build_mm = original_build_mm
+        verl_tok_mod.build_multimodal_processor_inputs = _wrapped_build_multimodal_processor_inputs
+        patched = _wrapped_build_multimodal_processor_inputs
+
+    for mod_name in (
+        "verl.utils.tokenizer",
+        "verl.utils",
+        "verl.experimental.agent_loop.agent_loop",
+        "verl.workers.rollout.schemas",
+        "verl.utils.dataset.rl_dataset",
+        "verl.utils.tokenizer.continuous_token",
+    ):
+        reexport_mod = sys.modules.get(mod_name)
+        if reexport_mod is not None and hasattr(reexport_mod, "build_multimodal_processor_inputs"):
+            reexport_mod.build_multimodal_processor_inputs = patched
+    return True
+
+
 def install_veomni_verl_compat() -> dict[str, bool]:
-    """Install non-invasive import/API shims required by ``verl==0.9.1`` on VeOmni."""
+    """Install non-invasive import/API shims required by ``verl==0.10.0`` on VeOmni."""
     status = {
         "checkpoint_tensor_loading_aliased": False,
         "init_parallel_state_aliased": False,
+        "extra_parallel_stream_load_bridged": False,
         "verl_engine_registered": False,
         "fsdp2_cpu_offload_opt_installed": False,
+        "verl_mm_placeholder_compat_installed": False,
     }
 
-    try:
-        checkpoint_mod = importlib.import_module("veomni.models.checkpoint")
-    except ModuleNotFoundError:
-        checkpoint_mod = None
-    if checkpoint_mod is not None and "veomni.models.checkpoint_tensor_loading" not in sys.modules:
+    checkpoint_mod = importlib.import_module("veomni.models.checkpoint")
+    if "veomni.models.checkpoint_tensor_loading" not in sys.modules:
         try:
             importlib.import_module("veomni.models.checkpoint_tensor_loading")
         except ModuleNotFoundError:
             sys.modules["veomni.models.checkpoint_tensor_loading"] = checkpoint_mod
             status["checkpoint_tensor_loading_aliased"] = True
 
-    try:
-        parallel_state = importlib.import_module("veomni.distributed.parallel_state")
-    except ModuleNotFoundError:
-        parallel_state = None
-    if parallel_state is not None and not hasattr(parallel_state, "init_parallel_state"):
+    parallel_state = importlib.import_module("veomni.distributed.parallel_state")
+    if not hasattr(parallel_state, "init_parallel_state"):
         private_init = getattr(parallel_state, "_init_parallel_state", None)
         if not callable(private_init):
             raise RuntimeError(
@@ -70,6 +247,10 @@ def install_veomni_verl_compat() -> dict[str, bool]:
             )
         parallel_state.init_parallel_state = private_init
         status["init_parallel_state_aliased"] = True
+
+    status["extra_parallel_stream_load_bridged"] = (
+        _patch_veomni_extra_parallel_stream_load_bridge()
+    )
 
     # If verl.workers.engine was already imported before the compat shim ran,
     # its optional VeOmni import silently caught ModuleNotFoundError and left
@@ -83,6 +264,8 @@ def install_veomni_verl_compat() -> dict[str, bool]:
         status["verl_engine_registered"] = "veomni" in getattr(
             EngineRegistry, "_engines", {}
         ).get("language_model", {})
+        if _patch_veomni_extra_parallel_stream_load_bridge():
+            status["extra_parallel_stream_load_bridged"] = True
         _patch_veomni_offload_multi_param_group()
     except ModuleNotFoundError:
         pass
@@ -100,8 +283,24 @@ def install_veomni_verl_compat() -> dict[str, bool]:
             "[veomni-compat] failed to install GLM-5.3 DSA mask ABI patch: %s", exc
         )
 
+    try:
+        from invariant_kernel.integrations.veomni.inkling2_modeling import (
+            register_inkling2_veomni_modeling,
+        )
+
+        register_inkling2_veomni_modeling()
+    except ModuleNotFoundError:
+        pass
+    except Exception as exc:
+        logger.warning(
+            "[veomni-compat] failed to register Inkling-2 VeOmni modeling: %s", exc
+        )
+
     opt_status = install_fsdp2_cpu_offload_opt()
     status["fsdp2_cpu_offload_opt_installed"] = any(opt_status.values())
+    status["verl_mm_placeholder_compat_installed"] = (
+        patch_verl_multimodal_processor_placeholder_compat()
+    )
 
     return status
 
@@ -250,6 +449,24 @@ def _reclaim_training_caches() -> dict[str, int | bool]:
         if callable(clear_rope):
             rope_cleared = int(clear_rope() or 0)
 
+    dsv41_rope_cleared = 0
+    dsv41_mod = sys.modules.get("invariant_kernel.integrations.transformers.deepseek_v41.modeling")
+    if dsv41_mod is not None:
+        clear_dsv41 = getattr(dsv41_mod, "clear_deepseek_v41_rope_cache", None)
+        if callable(clear_dsv41):
+            dsv41_rope_cleared = int(clear_dsv41() or 0)
+        else:
+            dsv41_cache = getattr(dsv41_mod, "_ROPE_CACHE", None)
+            if isinstance(dsv41_cache, dict):
+                lock = getattr(dsv41_mod, "_ROPE_CACHE_LOCK", None)
+                if lock is not None:
+                    with lock:
+                        dsv41_rope_cleared = len(dsv41_cache)
+                        dsv41_cache.clear()
+                else:
+                    dsv41_rope_cleared = len(dsv41_cache)
+                    dsv41_cache.clear()
+
     fp8_cleared = False
     fp8_quant_mod = sys.modules.get("invariant_kernel.kernels.common.fp8.quant")
     if fp8_quant_mod is not None:
@@ -261,6 +478,7 @@ def _reclaim_training_caches() -> dict[str, int | bool]:
     grad_acc_released = bool(release_async_cpu_grad_acc_buffers())
     return {
         "glm5_rope_cleared": rope_cleared,
+        "deepseek_v41_rope_cleared": dsv41_rope_cleared,
         "fp8_scratch_cleared": fp8_cleared,
         "async_grad_acc_released": grad_acc_released,
     }
@@ -285,6 +503,14 @@ def _reclaim_veomni_actor_hbm(module=None) -> None:
             sync_streams=True,
             clear_host_pool=True,
         )
+        if getattr(module, "_glm5_fp8_all_gather_enabled", False) or getattr(
+            module, "_fp8_all_gather_enabled", False
+        ):
+            fp8_ag = sys.modules.get("invariant_kernel.integrations.veomni.fp8_all_gather")
+            if fp8_ag is not None:
+                release_fp8_cache = getattr(fp8_ag, "release_glm5_fp8_weight_cache", None)
+                if callable(release_fp8_cache):
+                    release_fp8_cache(module, gpu_only=True)
         if hasattr(module, "reshard"):
             module.reshard()
     _reclaim_training_caches()
@@ -689,6 +915,14 @@ def _patch_veomni_offload_multi_param_group() -> None:
                 sync_streams=True,
                 clear_host_pool=True,
             )
+            if getattr(model, "_glm5_fp8_all_gather_enabled", False) or getattr(
+                model, "_fp8_all_gather_enabled", False
+            ):
+                fp8_ag = sys.modules.get("invariant_kernel.integrations.veomni.fp8_all_gather")
+                if fp8_ag is not None:
+                    release_fp8_cache = getattr(fp8_ag, "release_glm5_fp8_weight_cache", None)
+                    if callable(release_fp8_cache):
+                        release_fp8_cache(model, gpu_only=True)
             _reclaim_training_caches()
 
             for module in model.modules():
@@ -813,28 +1047,42 @@ def _patch_veomni_offload_multi_param_group() -> None:
                 from veomni.arguments import OptimizerConfig
 
                 override_dict = dict(override)
+                build_kwargs: dict[str, Any] = {
+                    "lr": self.optimizer_config.lr,
+                    "betas": self.optimizer_config.betas,
+                    "weight_decay": self.optimizer_config.weight_decay,
+                    "optimizer_type": self.optimizer_config.optimizer,
+                }
+                for key in ("fused", "eps"):
+                    if key in override_dict:
+                        build_kwargs[key] = override_dict.pop(key)
                 valid_fields = {f.name for f in dataclass_fields(OptimizerConfig)}
                 unknown = sorted(set(override_dict) - valid_fields)
                 if unknown:
                     raise ValueError(
                         f"Unknown VeOmni OptimizerConfig override key(s) {unknown}; "
-                        f"valid keys include {sorted(valid_fields)}"
+                        f"valid keys include {sorted(valid_fields | {'fused', 'eps'})}"
                     )
-                opt_cfg = OptimizerConfig(
-                    type=self.optimizer_config.optimizer,
-                    lr=self.optimizer_config.lr,
-                    betas=tuple(self.optimizer_config.betas),
-                    weight_decay=self.optimizer_config.weight_decay,
-                    **override_dict,
-                )
-                optimizer = veomni_ti.build_optimizer(
-                    module,
-                    lr=self.optimizer_config.lr,
-                    betas=self.optimizer_config.betas,
-                    weight_decay=self.optimizer_config.weight_decay,
-                    optimizer_type=self.optimizer_config.optimizer,
-                    optimizer_config=opt_cfg,
-                )
+                if override_dict:
+                    opt_cfg_kwargs = {
+                        "type": self.optimizer_config.optimizer,
+                        "lr": self.optimizer_config.lr,
+                        "betas": tuple(self.optimizer_config.betas),
+                        "weight_decay": self.optimizer_config.weight_decay,
+                        **override_dict,
+                    }
+                    if "betas" in opt_cfg_kwargs:
+                        opt_cfg_kwargs["betas"] = tuple(opt_cfg_kwargs["betas"])
+                    opt_cfg = OptimizerConfig(**opt_cfg_kwargs)
+                    build_kwargs["optimizer_config"] = opt_cfg
+                    for key in ("lr", "betas", "weight_decay"):
+                        if key in override_dict:
+                            build_kwargs[key] = override_dict[key]
+                if bool(
+                    getattr(getattr(self, "engine_config", None), "enable_fsdp_offload", False)
+                ):
+                    build_kwargs.setdefault("fused", True)
+                optimizer = veomni_ti.build_optimizer(module, **build_kwargs)
                 get_optimizer_pre_hook = getattr(module, "get_optimizer_pre_hook", None)
                 if get_optimizer_pre_hook is not None:
                     optimizer_pre_hook = get_optimizer_pre_hook(
@@ -918,7 +1166,7 @@ def _patch_veomni_offload_multi_param_group() -> None:
 
             ps = veomni_ti.parallel_state.get_parallel_state()
             model_type = getattr(self.module.config, "model_type", "default")
-            process_func = veomni_ti.get_moe_param_handler(model_type, ps.ep_enabled)
+            process_func = veomni_utils.get_moe_param_handler(model_type, ps.ep_enabled)
             device = veomni_ti.get_device_id()
 
             def param_generator():
@@ -965,7 +1213,10 @@ def _patch_veomni_offload_multi_param_group() -> None:
                     tensor = None
                     _reclaim_veomni_actor_hbm(self.module)
 
-            return param_generator(), None
+            stream = param_generator()
+            if getattr(self, "_rollout_weight_quantizer", None) is not None:
+                stream = self._quantize_for_rollout(stream)
+            return stream, None
 
         _fast_get_per_tensor_param._fast_fsdp2_export_patched = True
         _fast_get_per_tensor_param._original_get_per_tensor_param = orig_export
@@ -975,8 +1226,66 @@ def _patch_veomni_offload_multi_param_group() -> None:
     _patch_swap_adamw_stream_hygiene()
 
 
+@contextmanager
+def temporarily_exclude_no_split_modules(
+    module: Any,
+    excluded_class_names: Sequence[str],
+) -> Iterator[None]:
+    """Strip ``excluded_class_names`` from ``_no_split_modules`` on ``module`` and submodels during FSDP2 wrap.
+
+    VeOmni's ``parallelize_model_fsdp2`` takes the union
+    ``set(model._no_split_modules) | set(basic_modules)``, so omitting a frozen
+    vision encoder layer from ``basic_modules`` alone is a no-op unless
+    ``_no_split_modules`` is also filtered around wrapping.
+    """
+    excluded = frozenset(excluded_class_names)
+    if not excluded:
+        yield
+        return
+
+    import torch
+
+    targets: list[torch.nn.Module] = [module]
+    inner = getattr(module, "model", None)
+    if isinstance(inner, torch.nn.Module):
+        targets.append(inner)
+        vt = getattr(inner, "vision_tower", None)
+        if isinstance(vt, torch.nn.Module):
+            targets.append(vt)
+    vt_top = getattr(module, "vision_tower", None)
+    if isinstance(vt_top, torch.nn.Module):
+        targets.append(vt_top)
+
+    saved: list[tuple[torch.nn.Module, bool, Any]] = []
+    seen_ids: set[int] = set()
+    for target in targets:
+        tid = id(target)
+        if tid in seen_ids:
+            continue
+        seen_ids.add(tid)
+        cur = getattr(target, "_no_split_modules", None)
+        if isinstance(cur, (list, tuple, set)):
+            has_own = "_no_split_modules" in target.__dict__
+            saved.append((target, has_own, cur))
+            filtered = [name for name in cur if name not in excluded]
+            target._no_split_modules = filtered
+    try:
+        yield
+    finally:
+        for target, has_own, orig in saved:
+            if has_own:
+                target._no_split_modules = orig
+            else:
+                try:
+                    delattr(target, "_no_split_modules")
+                except AttributeError:
+                    target._no_split_modules = orig
+
+
 __all__ = [
     "_is_host_resident_optimizer",
     "_reset_veomni_async_activation_offload",
     "install_veomni_verl_compat",
+    "patch_verl_multimodal_processor_placeholder_compat",
+    "temporarily_exclude_no_split_modules",
 ]
