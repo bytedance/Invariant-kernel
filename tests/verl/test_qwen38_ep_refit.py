@@ -681,11 +681,14 @@ def test_update_weights_scoping_and_ep1_to_ep4_export_cpu(
     fake_ti.parallel_state = SimpleNamespace(
         get_parallel_state=lambda: SimpleNamespace(ep_enabled=False, ep_size=1, ep_rank=0, ep_group=None)
     )
-    fake_ti.get_moe_param_handler = lambda _mt, _ep: _default_handler
     fake_ti.get_device_id = lambda: torch.device("cpu")
+
+    fake_utils = ModuleType("verl.workers.engine.veomni.utils")
+    fake_utils.get_moe_param_handler = lambda _mt, _ep: _default_handler
 
     fake_veomni_pkg = ModuleType("verl.workers.engine.veomni")
     fake_veomni_pkg.transformer_impl = fake_ti
+    fake_veomni_pkg.utils = fake_utils
     fake_engine_pkg = ModuleType("verl.workers.engine")
     fake_engine_pkg.veomni = fake_veomni_pkg
     fake_workers_pkg = ModuleType("verl.workers")
@@ -715,6 +718,7 @@ def test_update_weights_scoping_and_ep1_to_ep4_export_cpu(
     monkeypatch.setitem(sys.modules, "verl.workers.engine", fake_engine_pkg)
     monkeypatch.setitem(sys.modules, "verl.workers.engine.veomni", fake_veomni_pkg)
     monkeypatch.setitem(sys.modules, "verl.workers.engine.veomni.transformer_impl", fake_ti)
+    monkeypatch.setitem(sys.modules, "verl.workers.engine.veomni.utils", fake_utils)
     monkeypatch.setitem(sys.modules, "verl.workers.engine_workers", fake_ew_mod)
     monkeypatch.setitem(sys.modules, "veomni", fake_veomni_root)
     monkeypatch.setitem(sys.modules, "veomni.arguments", fake_veomni_args)

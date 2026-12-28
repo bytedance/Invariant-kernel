@@ -31,7 +31,7 @@ from vllm.config import VllmConfig
 from vllm.model_executor.models.utils import maybe_prefix
 
 from .attention import Glm5InvariantAttention
-from .comm import glm5_tp_all_gather_fast, init_glm5_tp_comm
+from ..symm_p2p import init_model_tp_comm, model_tp_all_gather_fast
 from .config import (
     glm5_fp8_policy,
     resolve_glm5_layer_types,
@@ -412,7 +412,7 @@ class GlmMoeDsaForCausalLM(nn.Module):
                 "(received non-None intermediate_tensors)."
             )
         if self.tp_size > 1 and not self._tp_comm_initialized:
-            init_glm5_tp_comm(self.tp_size)
+            init_model_tp_comm(self.tp_size)
             self._tp_comm_initialized = True
         return self.model(
             input_ids=input_ids,
@@ -423,7 +423,7 @@ class GlmMoeDsaForCausalLM(nn.Module):
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         logits = self.lm_head(hidden_states)
         if self.tp_size > 1:
-            logits = glm5_tp_all_gather_fast(logits, self.tp_size, dim=-1)
+            logits = model_tp_all_gather_fast(logits, self.tp_size, dim=-1)
         return logits
 
     @torch.no_grad()

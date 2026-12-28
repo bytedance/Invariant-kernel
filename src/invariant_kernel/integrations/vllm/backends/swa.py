@@ -195,7 +195,7 @@ class BatchInvariantSwaImpl(BatchInvariantTritonImpl):
             return output
 
         # The C++ cache writer above owns the preceding slot-mapped write. The
-        # public vLLM cache packs K/V in its content dimension; the
+        # public vLLM 0.28 cache packs K/V in its content dimension; the
         # default NHD strides survive these zero-copy views and match the
         # package's paged reader.
         key_cache, value_cache = split_nhd_kv_cache(kv_cache, self.head_size)

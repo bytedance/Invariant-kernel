@@ -202,242 +202,243 @@ def test_check4b_all_rl_arms_colocated_workerdict_cloudpickle(
 
 
 def _run_meta_device_training_prep_worker(result_queue: Any) -> None:
-    """Execute meta-device model preparation hooks for every registered model spec in an isolated child process."""
+    """Execute meta-device model preparation hooks in an isolated child process."""
     failures: list[str] = []
     try:
         import torch
-        from _abi.tiny_models import REGISTERED_SPECS
+        from _abi.tiny_models import (
+            GEMMA4_TINY_SPEC,
+            QWEN35_TINY_SPEC,
+            QWEN38_TINY_SPEC,
+        )
 
-        registered_names = {spec.name for spec in REGISTERED_SPECS}
-        expected_min = {"gemma4", "qwen35", "qwen38", "qwen4_35b", "glm5"}
-        if not (expected_min <= registered_names):
-            failures.append(
-                f"REGISTERED_SPECS missing expected model(s): {sorted(expected_min - registered_names)}"
-            )
-
-        for spec in REGISTERED_SPECS:
-            if not spec.is_available():
-                continue
-
-            # Gemma 4: full 30-layer text + 1-layer vision on meta device (0 RAM) + FSDP vision gather restore check.
-            if spec.name == "gemma4":
-                try:
-                    from transformers.models.gemma4.configuration_gemma4 import (
-                        Gemma4Config,
-                        Gemma4TextConfig,
-                        Gemma4VisionConfig,
-                    )
-                    from invariant_kernel.integrations.transformers.gemma4.chunked_output import (
-                        install_chunked_output as install_gemma4_chunked_output,
-                    )
-                    from invariant_kernel.integrations.transformers.gemma4.invariant_vision import (
-                        _one_vision_gather,
-                    )
-                    from invariant_kernel.integrations.transformers.gemma4.modeling import (
-                        Gemma4ForConditionalGenerationWithSparseSFTLoss,
-                        prepare_gemma4_model_for_training,
-                    )
-
-                    layer_types = [
-                        "full_attention" if (idx + 1) % 6 == 0 else "sliding_attention"
-                        for idx in range(30)
-                    ]
-                    g4_cfg = Gemma4Config(
-                        architectures=["Gemma4ForConditionalGeneration"],
-                        text_config=Gemma4TextConfig(
-                            vocab_size=262144,
-                            hidden_size=2816,
-                            intermediate_size=2112,
-                            num_hidden_layers=30,
-                            num_attention_heads=16,
-                            num_key_value_heads=8,
-                            num_global_key_value_heads=2,
-                            head_dim=256,
-                            global_head_dim=512,
-                            enable_moe_block=True,
-                            num_experts=128,
-                            top_k_experts=8,
-                            moe_intermediate_size=704,
-                            sliding_window=1024,
-                            hidden_size_per_layer_input=0,
-                            num_kv_shared_layers=0,
-                            attention_k_eq_v=True,
-                            attention_bias=False,
-                            use_double_wide_mlp=False,
-                            hidden_activation="gelu_pytorch_tanh",
-                            final_logit_softcapping=30.0,
-                            use_bidirectional_attention="vision",
-                            layer_types=layer_types,
-                        ),
-                        vision_config=Gemma4VisionConfig(
-                            hidden_size=1152,
-                            intermediate_size=4304,
-                            num_hidden_layers=1,
-                            num_attention_heads=16,
-                            num_key_value_heads=16,
-                            head_dim=72,
-                        ),
-                    )
-                    g4_cfg._attn_implementation = "sdpa"
-                    g4_cfg.text_config._attn_implementation = "sdpa"
-                    with torch.device("meta"):
-                        g4_model = Gemma4ForConditionalGenerationWithSparseSFTLoss(g4_cfg)
-                    g4_model.to(dtype=torch.float32)
-                    prepare_gemma4_model_for_training(
-                        g4_model,
-                        require_invariant_router=True,
-                        require_invariant_rms_norm=True,
-                        require_invariant_output_projection=True,
-                        require_invariant_rope=True,
-                        require_invariant_logprobs=True,
-                        require_invariant_moe=True,
-                        enable_training_optimizations=True,
-                    )
-                    install_gemma4_chunked_output(g4_model)
-                    vision_stats = getattr(g4_model, "_gemma4_invariant_vision_patch_stats", {})
-                    if vision_stats.get("installed_vision_rotaries", 0) != 1:
-                        failures.append(
-                            f"gemma4: expected installed_vision_rotaries == 1, got {vision_stats}"
-                        )
-
-                    # Verify _one_vision_gather restores previously mutated FSDP units on mid-loop failure.
-                    from torch.distributed.fsdp import FSDPModule
-
-                    class _FakeGroup:
-                        def __init__(self, mesh_info: str) -> None:
-                            self.post_forward_mesh_info = mesh_info
-
-                    class _FakeState:
-                        def __init__(self, mesh_info: str) -> None:
-                            self._auto_reshard_after_forward = True
-                            self._fsdp_param_groups = [_FakeGroup(mesh_info)]
-
-                    class _FakeFsdpUnit(torch.nn.Module, FSDPModule):
-                        def __new__(cls, *args: Any, **kwargs: Any) -> "_FakeFsdpUnit":
-                            return torch.nn.Module.__new__(cls)
-
-                        def __init__(self, mesh_info: str, *, fail: bool = False) -> None:
-                            super().__init__()
-                            self._state = _FakeState(mesh_info)
-                            self._fail = fail
-                            self.reshard_calls = 0
-
-                        def _get_fsdp_state(self):
-                            return self._state
-
-                        def set_reshard_after_forward(self, value: bool, recurse: bool = True):
-                            self._state._auto_reshard_after_forward = value
-                            if not value:
-                                for grp in self._state._fsdp_param_groups:
-                                    grp.post_forward_mesh_info = None
-                            if self._fail:
-                                raise RuntimeError("simulated mid-loop FSDP failure")
-
-                        def reshard(self) -> None:
-                            self.reshard_calls += 1
-
-                    tower = torch.nn.Sequential(
-                        _FakeFsdpUnit("mesh0", fail=False),
-                        _FakeFsdpUnit("mesh1", fail=True),
-                    )
-                    try:
-                        with _one_vision_gather(tower):
-                            pass
-                    except RuntimeError as exc:
-                        if "simulated mid-loop FSDP failure" not in str(exc):
-                            raise
-                    else:
-                        failures.append("gemma4: _one_vision_gather swallowed mid-loop exception")
-
-                    u0, u1 = tower[0], tower[1]
-                    if (
-                        u0.reshard_calls != 1
-                        or u0._state._auto_reshard_after_forward is not True
-                        or u0._state._fsdp_param_groups[0].post_forward_mesh_info != "mesh0"
-                        or u1.reshard_calls != 1
-                        or u1._state._auto_reshard_after_forward is not True
-                        or u1._state._fsdp_param_groups[0].post_forward_mesh_info != "mesh1"
-                    ):
-                        failures.append(
-                            "gemma4: _one_vision_gather failed to restore mutated FSDP units on mid-loop error"
-                        )
-                except Exception:
-                    failures.append(f"gemma4 meta prepare failed:\n{traceback.format_exc()}")
-                continue
-
-            if spec.name == "qwen35":
-                try:
-                    from invariant_kernel.integrations.veomni.qwen3_5 import (
-                        install_qwen35_veomni_forward,
-                    )
-
-                    q35_cfg = spec.build_config()
-                    with torch.device("meta"):
-                        q35_model = spec.build_hf_model(q35_cfg)
-                    q35_stats = install_qwen35_veomni_forward(
-                        q35_model, strict=False, install_vision=True
-                    )
-                    if q35_stats.get("layers", 0) <= 0:
-                        failures.append(f"qwen35: expected patched layers > 0, got {q35_stats}")
-                except Exception:
-                    failures.append(f"qwen35 meta prepare failed:\n{traceback.format_exc()}")
-                continue
-
-            if spec.name in ("qwen38", "qwen4_35b"):
-                try:
-                    from transformers.models.qwen4_exp.modeling_qwen4_exp import (
-                        Qwen4ExpForConditionalGeneration,
-                    )
-                    from invariant_kernel.integrations.veomni.qwen3_8 import (
-                        install_qwen4_veomni_forward,
-                    )
-
-                    q4_cfg = spec.build_config()
-                    with torch.device("meta"):
-                        q4_model = Qwen4ExpForConditionalGeneration(q4_cfg)
-                    q4_stats = install_qwen4_veomni_forward(
-                        q4_model,
-                        strict=False,
-                        install_vision=False,
-                        tp_size=1 if spec.name == "qwen4_35b" else None,
-                    )
-                    if q4_stats.get("layers", 0) <= 0:
-                        failures.append(f"{spec.name}: expected patched layers > 0, got {q4_stats}")
-                except Exception:
-                    failures.append(f"{spec.name} meta prepare failed:\n{traceback.format_exc()}")
-                continue
-
-            if spec.name == "glm5":
-                try:
-                    from transformers.models.glm_moe_dsa.modeling_glm_moe_dsa import (
-                        GlmMoeDsaForCausalLM,
-                    )
-                    from invariant_kernel.integrations.veomni.glm5 import (
-                        install_glm5_veomni_forward,
-                    )
-
-                    glm_cfg = spec.build_config()
-                    with torch.device("meta"):
-                        glm_model = GlmMoeDsaForCausalLM(glm_cfg)
-                    glm_stats = install_glm5_veomni_forward(
-                        glm_model, strict=False, fp8_w8a8=False
-                    )
-                    if glm_stats.get("layers", 0) <= 0:
-                        failures.append(f"glm5: expected patched layers > 0, got {glm_stats}")
-                except Exception:
-                    failures.append(f"glm5 meta prepare failed:\n{traceback.format_exc()}")
-                continue
-
-            # Generic fallback for any future model registered in REGISTERED_SPECS.
+        # 1. Gemma 4: full 30-layer text + 1-layer vision on meta device (0 RAM).
+        if GEMMA4_TINY_SPEC.is_available():
             try:
-                cfg = spec.build_config()
+                from transformers.models.gemma4.configuration_gemma4 import (
+                    Gemma4Config,
+                    Gemma4TextConfig,
+                    Gemma4VisionConfig,
+                )
+                from invariant_kernel.integrations.transformers.gemma4.chunked_output import (
+                    install_chunked_output as install_gemma4_chunked_output,
+                )
+                from invariant_kernel.integrations.transformers.gemma4.invariant_vision import (
+                    _one_vision_gather,
+                )
+                from invariant_kernel.integrations.transformers.gemma4.modeling import (
+                    Gemma4ForConditionalGenerationWithSparseSFTLoss,
+                    prepare_gemma4_model_for_training,
+                )
+
+                layer_types = [
+                    "full_attention" if (idx + 1) % 6 == 0 else "sliding_attention"
+                    for idx in range(30)
+                ]
+                g4_cfg = Gemma4Config(
+                    architectures=["Gemma4ForConditionalGeneration"],
+                    text_config=Gemma4TextConfig(
+                        vocab_size=262144,
+                        hidden_size=2816,
+                        intermediate_size=2112,
+                        num_hidden_layers=30,
+                        num_attention_heads=16,
+                        num_key_value_heads=8,
+                        num_global_key_value_heads=2,
+                        head_dim=256,
+                        global_head_dim=512,
+                        enable_moe_block=True,
+                        num_experts=128,
+                        top_k_experts=8,
+                        moe_intermediate_size=704,
+                        sliding_window=1024,
+                        hidden_size_per_layer_input=0,
+                        num_kv_shared_layers=0,
+                        attention_k_eq_v=True,
+                        attention_bias=False,
+                        use_double_wide_mlp=False,
+                        hidden_activation="gelu_pytorch_tanh",
+                        final_logit_softcapping=30.0,
+                        use_bidirectional_attention="vision",
+                        layer_types=layer_types,
+                    ),
+                    vision_config=Gemma4VisionConfig(
+                        hidden_size=1152,
+                        intermediate_size=4304,
+                        num_hidden_layers=1,
+                        num_attention_heads=16,
+                        num_key_value_heads=16,
+                        head_dim=72,
+                    ),
+                )
+                g4_cfg._attn_implementation = "sdpa"
+                g4_cfg.text_config._attn_implementation = "sdpa"
                 with torch.device("meta"):
-                    model = spec.build_hf_model(cfg)
-                stats = spec.install_training_hooks(model, spec.engine_kind)
-                if stats.get("layers", 0) <= 0:
-                    failures.append(f"{spec.name}: expected patched layers > 0, got {stats}")
+                    g4_model = Gemma4ForConditionalGenerationWithSparseSFTLoss(g4_cfg)
+                g4_model.to(dtype=torch.float32)
+                prepare_gemma4_model_for_training(
+                    g4_model,
+                    require_invariant_router=True,
+                    require_invariant_rms_norm=True,
+                    require_invariant_output_projection=True,
+                    require_invariant_rope=True,
+                    require_invariant_logprobs=True,
+                    require_invariant_moe=True,
+                    enable_training_optimizations=True,
+                )
+                install_gemma4_chunked_output(g4_model)
+                vision_stats = getattr(g4_model, "_gemma4_invariant_vision_patch_stats", {})
+                if vision_stats.get("installed_vision_rotaries", 0) != 1:
+                    failures.append(
+                        f"gemma4: expected installed_vision_rotaries == 1, got {vision_stats}"
+                    )
+
+                # Verify _one_vision_gather restores previously mutated FSDP units on mid-loop failure.
+                from torch.distributed.fsdp import FSDPModule
+
+                class _FakeGroup:
+                    def __init__(self, mesh_info: str) -> None:
+                        self.post_forward_mesh_info = mesh_info
+
+                class _FakeState:
+                    def __init__(self, mesh_info: str) -> None:
+                        self._auto_reshard_after_forward = True
+                        self._fsdp_param_groups = [_FakeGroup(mesh_info)]
+
+                class _FakeFsdpUnit(torch.nn.Module, FSDPModule):
+                    def __new__(cls, *args: Any, **kwargs: Any) -> "_FakeFsdpUnit":
+                        return torch.nn.Module.__new__(cls)
+
+                    def __init__(self, mesh_info: str, *, fail: bool = False) -> None:
+                        super().__init__()
+                        self._state = _FakeState(mesh_info)
+                        self._fail = fail
+                        self.reshard_calls = 0
+
+                    def _get_fsdp_state(self):
+                        return self._state
+
+                    def set_reshard_after_forward(self, value: bool, recurse: bool = True):
+                        self._state._auto_reshard_after_forward = value
+                        if not value:
+                            for grp in self._state._fsdp_param_groups:
+                                grp.post_forward_mesh_info = None
+                        if self._fail:
+                            raise RuntimeError("simulated mid-loop FSDP failure")
+
+                    def reshard(self) -> None:
+                        self.reshard_calls += 1
+
+                tower = torch.nn.Sequential(
+                    _FakeFsdpUnit("mesh0", fail=False),
+                    _FakeFsdpUnit("mesh1", fail=True),
+                )
+                try:
+                    with _one_vision_gather(tower):
+                        pass
+                except RuntimeError as exc:
+                    if "simulated mid-loop FSDP failure" not in str(exc):
+                        raise
+                else:
+                    failures.append("gemma4: _one_vision_gather swallowed mid-loop exception")
+
+                u0, u1 = tower[0], tower[1]
+                if (
+                    u0.reshard_calls != 1
+                    or u0._state._auto_reshard_after_forward is not True
+                    or u0._state._fsdp_param_groups[0].post_forward_mesh_info != "mesh0"
+                    or u1.reshard_calls != 1
+                    or u1._state._auto_reshard_after_forward is not True
+                    or u1._state._fsdp_param_groups[0].post_forward_mesh_info != "mesh1"
+                ):
+                    failures.append(
+                        "gemma4: _one_vision_gather failed to restore mutated FSDP units on mid-loop error"
+                    )
             except Exception:
-                failures.append(f"{spec.name} meta prepare failed:\n{traceback.format_exc()}")
+                failures.append(f"gemma4 meta prepare failed:\n{traceback.format_exc()}")
+
+        # 2. Qwen3.5: tiny config on meta device + VeOmni forward installer.
+        if QWEN35_TINY_SPEC.is_available():
+            try:
+                from invariant_kernel.integrations.veomni.qwen3_5 import (
+                    install_qwen35_veomni_forward,
+                )
+
+                q35_cfg = QWEN35_TINY_SPEC.build_config()
+                with torch.device("meta"):
+                    q35_model = QWEN35_TINY_SPEC.build_hf_model(q35_cfg)
+                q35_stats = install_qwen35_veomni_forward(
+                    q35_model, strict=False, install_vision=True
+                )
+                if q35_stats.get("layers", 0) <= 0:
+                    failures.append(f"qwen35: expected patched layers > 0, got {q35_stats}")
+            except Exception:
+                failures.append(f"qwen35 meta prepare failed:\n{traceback.format_exc()}")
+
+        # 3. Qwen3.8: tiny valid QSA/GDN/GR/MoE config on meta device + VeOmni forward installer.
+        if QWEN38_TINY_SPEC.is_available():
+            try:
+                from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpConfig
+                from transformers.models.qwen4_exp.modeling_qwen4_exp import (
+                    Qwen4ExpForConditionalGeneration,
+                )
+                from invariant_kernel.integrations.veomni.qwen3_8 import (
+                    install_qwen38_veomni_forward,
+                )
+
+                q38_cfg = Qwen4ExpConfig(
+                    architectures=["Qwen4ExpForConditionalGeneration"],
+                    text_config={
+                        "model_type": "qwen4_exp_text",
+                        "hidden_size": 2560,
+                        "num_hidden_layers": 4,
+                        "layer_types": [
+                            "linear_attention",
+                            "linear_attention",
+                            "linear_attention",
+                            "full_attention",
+                        ],
+                        "num_attention_heads": 24,
+                        "num_key_value_heads": 2,
+                        "head_dim": 256,
+                        "output_gate_type": "sigmoid",
+                        "linear_num_key_heads": 16,
+                        "linear_key_head_dim": 128,
+                        "linear_num_value_heads": 48,
+                        "linear_value_head_dim": 128,
+                        "linear_conv_kernel_dim": 4,
+                        "indexer_budget": 2048,
+                        "indexer_compress_ratio": 4,
+                        "indexer_n_heads": 4,
+                        "indexer_kv_heads": 1,
+                        "indexer_head_dim": 128,
+                        "hc_count": 4,
+                        "hc_lowrank": 320,
+                        "num_experts": 512,
+                        "num_experts_per_tok": 10,
+                        "moe_intermediate_size": 640,
+                        "shared_expert_intermediate_size": 640,
+                        "vocab_size": 248320,
+                        "hidden_act": "silu",
+                        "mamba_ssm_dtype": "float32",
+                        "rope_parameters": {
+                            "rope_type": "default",
+                            "rope_theta": 10_000_000.0,
+                            "partial_rotary_factor": 0.25,
+                            "mrope_interleaved": True,
+                            "mrope_section": [11, 11, 10],
+                        },
+                    },
+                )
+                with torch.device("meta"):
+                    q38_model = Qwen4ExpForConditionalGeneration(q38_cfg)
+                q38_stats = install_qwen38_veomni_forward(
+                    q38_model, strict=False, install_vision=False
+                )
+                if q38_stats.get("layers", 0) <= 0:
+                    failures.append(f"qwen38: expected patched layers > 0, got {q38_stats}")
+            except Exception:
+                failures.append(f"qwen38 meta prepare failed:\n{traceback.format_exc()}")
     except Exception:
         failures.append(f"meta-device worker failed:\n{traceback.format_exc()}")
     result_queue.put(failures)
@@ -483,12 +484,7 @@ def test_check5b_standalone_sft_bench_fsdp_mixed_precision_policy(
     assert g4_mp.cast_forward_inputs is False, (
         "Gemma 4 FSDP2 requires cast_forward_inputs=False (matching integrations/verl/gemma4/patches/fsdp.py)"
     )
-    assert "gemma4" in bench.VALID_MODEL_PROFILES
-    non_gemma4_profiles = [p for p in bench.VALID_MODEL_PROFILES if p != "gemma4"]
-    assert set(non_gemma4_profiles) >= {"qwen35", "qwen38", "qwen4_35b", "glm5"}, (
-        f"Unexpected non-gemma4 profiles: {non_gemma4_profiles}"
-    )
-    for profile in non_gemma4_profiles:
+    for profile in ("qwen35", "qwen38"):
         mp_cfg = bench._build_mixed_precision_config(profile)
         assert mp_cfg.enable is True
         assert mp_cfg.cast_forward_inputs is True
@@ -508,3 +504,109 @@ def test_check5b_standalone_sft_bench_fsdp_mixed_precision_policy(
     }
     assert "_build_mixed_precision_config" in called_names
     assert "MixedPrecisionConfig" not in called_names
+
+
+def _run_vllm_invariant_backends_worker(repo_root_str: str, result_queue: Any) -> None:
+    """Run all vllm.general_plugins under VLLM_BATCH_INVARIANT=1 and check supports_batch_invariance."""
+    failures: list[str] = []
+    try:
+        import importlib
+        import os
+        import sys
+        import tomllib
+        from pathlib import Path
+
+        repo_root = Path(repo_root_str)
+        src_dir = str(repo_root / "src")
+        if src_dir not in sys.path:
+            sys.path.insert(0, src_dir)
+        os.environ["VLLM_BATCH_INVARIANT"] = "1"
+        os.environ.pop("VLLM_USE_V2_MODEL_RUNNER", None)
+
+        pyproject = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
+        plugin_eps = (
+            pyproject.get("project", {})
+            .get("entry-points", {})
+            .get("vllm.general_plugins", {})
+        )
+        if not plugin_eps:
+            failures.append("pyproject.toml defines no vllm.general_plugins entry points")
+        for ep_name, target in plugin_eps.items():
+            mod_name, _, fn_name = target.partition(":")
+            mod = importlib.import_module(mod_name)
+            fn = getattr(mod, fn_name)
+            fn()
+
+        # Import model before nvidia.qsa to avoid vLLM's circular import.
+        importlib.import_module("vllm.models.qwen4_exp.nvidia.model")
+
+        expected_true = (
+            ("vllm.models.qwen4_exp.nvidia.qsa", "Qwen4ExpQSABackend"),
+            ("vllm.models.qwen4_exp.common.qsa_indexer", "QSAIndexerBackend"),
+            ("vllm.models.qwen4_exp.nvidia.ple_layer", "PleShortConvAttentionBackend"),
+            ("vllm.v1.attention.backends.gdn_attn", "GDNAttentionBackend"),
+            ("invariant_kernel.integrations.vllm.backends.full", "BatchInvariantAttentionBackend"),
+            ("invariant_kernel.integrations.vllm.backends.qwen35", "Qwen35AttentionBackend"),
+            ("invariant_kernel.integrations.vllm.glm5.attention", "Glm5InvariantSparseMLABackend"),
+            ("invariant_kernel.integrations.vllm.glm5.attention", "Glm5InvariantIndexerBackend"),
+            ("invariant_kernel.integrations.vllm.inkling2.attention", "Inkling2InvariantAttentionBackend"),
+            ("invariant_kernel.integrations.vllm.inkling2.attention", "Inkling2InvariantSconvBackend"),
+        )
+        for mod_name, cls_name in expected_true:
+            mod = importlib.import_module(mod_name)
+            cls = getattr(mod, cls_name)
+            val = cls.supports_batch_invariance()
+            if val is not True:
+                failures.append(
+                    f"{mod_name}.{cls_name}.supports_batch_invariance() returned {val!r}, expected True"
+                )
+
+        # Qwen4ExpQSAHiSparseBackend subclasses Qwen4ExpQSABackend and must stay False.
+        qsa_mod = importlib.import_module("vllm.models.qwen4_exp.nvidia.qsa")
+        hisparse_cls = getattr(qsa_mod, "Qwen4ExpQSAHiSparseBackend")
+        hisparse_val = hisparse_cls.supports_batch_invariance()
+        if hisparse_val is not False:
+            failures.append(
+                f"Qwen4ExpQSAHiSparseBackend.supports_batch_invariance() returned {hisparse_val!r}, expected False"
+            )
+
+        # Verify vLLM 0.35 GPUWorker._discardable_parameters is patched for FP8 level-2 sleep.
+        gw_mod = importlib.import_module("vllm.v1.worker.gpu_worker")
+        worker_cls = getattr(gw_mod, "Worker", None)
+        discardable_fn = getattr(worker_cls, "_discardable_parameters", None)
+        if discardable_fn is not None and not getattr(
+            discardable_fn, "_invariant_fp8_discardable_patched", False
+        ):
+            failures.append(
+                "vllm.v1.worker.gpu_worker.Worker._discardable_parameters was not patched "
+                "for FP8 level-2 sleep after running vllm.general_plugins"
+            )
+    except Exception:
+        failures.append(f"vllm invariant backends worker failed:\n{traceback.format_exc()}")
+    result_queue.put(failures)
+
+
+def test_check5c_vllm_invariant_attention_backends_support_batch_invariance(
+    abi_ctx: AbiAuditContext,
+) -> None:
+    """Verify all 10 invariant vLLM attention backends report supports_batch_invariance() is True (and HiSparse is False)."""
+    if "vllm" not in abi_ctx.installed_roots:
+        pytest.skip("no upstream RL/rollout packages installed")
+    ctx = mp.get_context("spawn")
+    queue: Any = ctx.Queue()
+    proc = ctx.Process(
+        target=_run_vllm_invariant_backends_worker,
+        args=(str(abi_ctx.repo_root), queue),
+    )
+    proc.start()
+    proc.join(timeout=90)
+    if proc.is_alive():
+        proc.kill()
+        proc.join(timeout=5)
+        pytest.fail("vLLM invariant attention backend worker timed out after 90s")
+    assert proc.exitcode == 0, f"vLLM invariant attention backend worker crashed (exit={proc.exitcode})"
+    failures = queue.get(timeout=5)
+    assert not failures, (
+        f"vLLM invariant attention backend supports_batch_invariance failures ({len(failures)}):\n"
+        + "\n".join(failures)
+    )

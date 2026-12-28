@@ -1,7 +1,7 @@
 # Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
 # SPDX-License-Identifier: MIT
 
-# Shared VeRL 0.9.1 + 8-GPU FSDP2 baseline for all composable RL recipes.
+# Shared VeRL 0.10.0 + 8-GPU FSDP2 baseline for all composable RL recipes.
 # Engine/operator arm selection lives strictly in configs/rl/arms/*.yaml.
 
 data:
@@ -147,6 +147,7 @@ ray_kwargs:
         PYTHONNOUSERSITE: "1"
         HF_HUB_OFFLINE: "1"
         TRANSFORMERS_OFFLINE: "1"
+        USE_HUB_KERNELS: "NO"
         TOKENIZERS_PARALLELISM: "false"
         OMP_NUM_THREADS: "1"
         XDG_CACHE_HOME: "~/.cache/invariant_kernel/rl_cache"

@@ -188,12 +188,26 @@ def test_compilation_policy_fn_defaults_to_mode3_and_full_and_piecewise(
         )
 
     config = policy_fn({})
+    if config.get("mode") != _REQUIRED_MODE:
+        violations.append(
+            f"{fn_name}({{}}): explicit mode={config.get('mode')!r} "
+            f"!= {_REQUIRED_MODE} (VLLM_COMPILE)"
+        )
     eff_mode = _effective_compile_mode(config)
     if eff_mode != _REQUIRED_MODE:
         violations.append(
             f"{fn_name}({{}}): mode={config.get('mode')!r} "
             f"(effective {eff_mode}) != {_REQUIRED_MODE} (VLLM_COMPILE)"
         )
+    for bad_mode in (0, 1, 2, False, "NONE"):
+        try:
+            policy_fn({"mode": bad_mode})
+        except RuntimeError:
+            pass
+        else:
+            violations.append(
+                f"{fn_name}({{'mode': {bad_mode!r}}}) failed to reject non-mode-3 override"
+            )
 
     backend = config.get("backend")
     if backend != "inductor":
@@ -370,3 +384,67 @@ def test_all_models_registered_across_compilation_yamls_and_bench_profiles() -> 
         "bench_vllm_standalone.VALID_MODEL_PROFILES and PROFILE_DEFAULT_CUDAGRAPH_MODE "
         f"diverge: {sorted(bench_valid)} vs {sorted(bench_cg)}"
     )
+    assert "inkling2" in yaml_models and "inkling2" in fn_models and "inkling2" in bench_valid
+    assert "deepseek_v41" in yaml_models and "deepseek_v41" in fn_models and "deepseek_v41" in bench_valid
+
+
+def test_inkling2_vllm_compile_policy_preserves_splitting_ops() -> None:
+    """Inkling-2 invariant vLLM compilation config enforces mode=3, FULL_AND_PIECEWISE, & splitting ops."""
+    cfg = compilation_mod.inkling2_invariant_compilation_config({})
+    assert _effective_compile_mode(cfg) == _REQUIRED_MODE
+    assert _effective_cudagraph_mode(cfg) == _REQUIRED_CUDAGRAPH_MODE
+    assert cfg.get("backend") == "inductor"
+    splitting = set(cfg.get("splitting_ops") or ())
+    assert "vllm::inkling2_invariant_attention" in splitting
+    assert "vllm::inkling2_invariant_sconv" in splitting
+
+
+def test_deepseek_v41_vllm_compile_policy_preserves_splitting_ops() -> None:
+    """DeepSeek-V4.1 invariant vLLM compilation config enforces mode=3, FULL_AND_PIECEWISE, & splitting ops."""
+    policy_fn = getattr(compilation_mod, "deepseek_v41_invariant_compilation_config", None)
+    assert callable(policy_fn), (
+        "integrations/vllm/compilation.py must export deepseek_v41_invariant_compilation_config"
+    )
+    cfg = policy_fn({})
+    assert _effective_compile_mode(cfg) == _REQUIRED_MODE
+    assert _effective_cudagraph_mode(cfg) == _REQUIRED_CUDAGRAPH_MODE
+    assert cfg.get("backend") == "inductor"
+    splitting = set(cfg.get("splitting_ops") or ())
+    assert "vllm::deepseek_v41_invariant_attention" in splitting
+    assert "vllm::deepseek_v41_invariant_engram_hash" in splitting
+
+
+def test_gemma4_vllm_engine_kwargs_enforces_mode3_and_rejects_mode0() -> None:
+    """Anti-regression (P1-16): Gemma 4 public vllm_engine_kwargs enforces explicit mode=3 and rejects mode=0."""
+    from invariant_kernel.vllm import vllm_engine_kwargs
+
+    default_kw = vllm_engine_kwargs("google/gemma-4-26B-A4B-it", configure_env=False)
+    assert default_kw["compilation_config"]["mode"] == 3
+    assert default_kw["compilation_config"]["cudagraph_mode"] == "FULL_AND_PIECEWISE"
+
+    for bad_mode in (0, 1, 2, False, "NONE"):
+        with pytest.raises(RuntimeError, match="mode=3"):
+            vllm_engine_kwargs(
+                "google/gemma-4-26B-A4B-it",
+                configure_env=False,
+                compilation_config={"mode": bad_mode},
+            )
+
+    with pytest.raises(ValueError, match="Conflicting cudagraph_mode"):
+        vllm_engine_kwargs(
+            "google/gemma-4-26B-A4B-it",
+            configure_env=False,
+            cudagraph_mode="PIECEWISE",
+            compilation_config={"cudagraph_mode": "NONE"},
+        )
+
+    # R3-P1-18: vllm_serve_args rejects --enable-chunked-prefill for Gemma 4.
+    from invariant_kernel.vllm import vllm_serve_args
+
+    for bad_flag in ("--enable-chunked-prefill", "--enable-chunked-prefill=true"):
+        with pytest.raises(ValueError, match="enable_chunked_prefill"):
+            vllm_serve_args(
+                "google/gemma-4-26B-A4B-it",
+                profile="gemma4",
+                extra_argv=[bad_flag],
+            )

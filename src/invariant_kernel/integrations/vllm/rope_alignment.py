@@ -17,8 +17,8 @@ import logging
 from typing import Any
 
 
-_SUPPORTED_VLLM_VERSION = "0.32.0"
-_SUPPORTED_VLLM_VERSIONS = frozenset({"0.32.0"})
+_SUPPORTED_VLLM_VERSION = "0.35.0"
+_SUPPORTED_VLLM_VERSIONS = frozenset({"0.28.0", "0.32.0", "0.35.0rc1", "0.35.0"})
 _ROPE_PATCH_MARKER = "_batch_invariant_training_aligned_inv_freq"
 _LOGGED_PATHS: set[tuple[str, str]] = set()
 

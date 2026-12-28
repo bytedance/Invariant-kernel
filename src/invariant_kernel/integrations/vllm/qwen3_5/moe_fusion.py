@@ -62,10 +62,13 @@ def fuse_qwen35_moe_add_norm(graph):
                 new_left = graph.call_function(view.target, (left, view.args[1]))
                 new_right = graph.call_function(view.target, (right, view.args[1]))
                 new_left.meta = view.meta.copy()
+                new_left.meta.pop("eager_input_vals", None)
                 new_right.meta = view.meta.copy()
+                new_right.meta.pop("eager_input_vals", None)
                 left, right = new_left, new_right
             fused = graph.call_function(fused_op, (left, right, *norm.args[1:]))
             fused.meta = norm.meta.copy()
+            fused.meta.pop("eager_input_vals", None)
         norm.replace_all_uses_with(fused)
         graph.erase_node(norm)
         for view in chain:

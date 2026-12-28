@@ -12,7 +12,10 @@ from __future__ import annotations
 from os import PathLike
 from typing import Any
 
-from .compilation import install_gemma4_inductor_compatibility
+from .compilation import (
+    install_breakable_cudagraph_guard,
+    install_gemma4_inductor_compatibility,
+)
 from .rope_alignment import register_training_aligned_rope
 
 
@@ -55,6 +58,43 @@ GLM5_MODELS = {
     ),
 }
 
+INKLING2_MODELS = {
+    "Inkling2ForConditionalGeneration": (
+        "invariant_kernel.integrations.vllm.inkling2.modeling:"
+        "Inkling2ForConditionalGeneration"
+    ),
+    "Inkling2ForCausalLM": (
+        "invariant_kernel.integrations.vllm.inkling2.modeling:"
+        "Inkling2ForCausalLM"
+    ),
+}
+
+DEEPSEEK_V41_MODELS = {
+    "DeepseekV41ForCausalLM": (
+        "invariant_kernel.integrations.vllm.deepseek_v41.modeling:"
+        "DeepseekV41ForCausalLM"
+    ),
+    "DeepseekV41ForConditionalGeneration": (
+        "invariant_kernel.integrations.vllm.deepseek_v41.modeling:"
+        "DeepseekV41ForConditionalGeneration"
+    ),
+}
+
+def _is_invariant_gemma4_or_qwen35_vllm_config(vllm_config: object) -> bool:
+    model_cfg = getattr(vllm_config, "model_config", None)
+    if model_cfg is None:
+        return False
+    archs = set(getattr(model_cfg, "architectures", None) or ())
+    text_cfg = getattr(model_cfg, "hf_text_config", None)
+    archs.update(getattr(text_cfg, "architectures", None) or ())
+    if archs & (set(MODELS) | set(QWEN35_MODELS)):
+        return True
+    model_type = getattr(text_cfg, "model_type", None) or getattr(
+        getattr(model_cfg, "hf_config", None), "model_type", None
+    )
+    return model_type in ("qwen3_5_moe", "qwen3_5_moe_text", "gemma4", "gemma4_text")
+
+
 def register(*, native_model_provider: bool = False) -> None:
     """Register only the explicitly enabled invariant candidate.
 
@@ -81,6 +121,19 @@ def register(*, native_model_provider: bool = False) -> None:
     # this from the model constructor is too late: Torch has already captured
     # the default HOP fallback decision for the serializable artifact path.
     install_gemma4_inductor_compatibility()
+    # Prevent vLLM >= 0.35 from auto-enabling breakable CUDA graphs and
+    # silently clobbering compilation_config.mode = CompilationMode.NONE on
+    # VLLM_BATCH_INVARIANT=1 BF16 Gemma 4 / Qwen3.5 models.
+    install_breakable_cudagraph_guard(
+        _is_invariant_gemma4_or_qwen35_vllm_config,
+        guard_marker="_gemma4_qwen35_mode3_guard",
+    )
+    from .reload_compat import install_layerwise_reload_clone_guard
+
+    install_layerwise_reload_clone_guard()
+    from .fp8_weights import install_fp8_sleep_discardable_patch
+
+    install_fp8_sleep_discardable_patch()
 
     if native_model_provider:
         from .gemma4.attention_provider import (
@@ -130,10 +183,27 @@ def register(*, native_model_provider: bool = False) -> None:
         from .glm5.config import install_glm5_vllm_config
 
         install_glm5_vllm_config()
+        from .inkling2.config import install_inkling2_vllm_config
+
+        install_inkling2_vllm_config()
+        from .deepseek_v41.config import install_deepseek_v41_vllm_config
+
+        install_deepseek_v41_vllm_config()
     for architecture, model_class in QWEN35_MODELS.items():
         ModelRegistry.register_model(architecture, model_class)
     for architecture, model_class in GLM5_MODELS.items():
         ModelRegistry.register_model(architecture, model_class)
+    for architecture, model_class in INKLING2_MODELS.items():
+        ModelRegistry.register_model(architecture, model_class)
+    for architecture, model_class in DEEPSEEK_V41_MODELS.items():
+        ModelRegistry.register_model(architecture, model_class)
 
 
-__all__ = ["GLM5_MODELS", "MODELS", "QWEN35_MODELS", "register"]
+__all__ = [
+    "DEEPSEEK_V41_MODELS",
+    "GLM5_MODELS",
+    "INKLING2_MODELS",
+    "MODELS",
+    "QWEN35_MODELS",
+    "register",
+]

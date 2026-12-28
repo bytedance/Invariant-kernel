@@ -14,7 +14,7 @@ from torch import nn
 def _promote_weight_to_nonpersistent_buffer(module: nn.Module) -> None:
     """Make an existing identity scale follow module device lifecycle.
 
-    Public vLLM stores ``RMSNorm(has_weight=False).weight`` as a plain
+    Public vLLM 0.28 stores ``RMSNorm(has_weight=False).weight`` as a plain
     tensor.  A plain tensor is absent from both the Parameter inventory and the
     buffer lifecycle, so model device moves and level-2 sleep/wake can leave it
     on the wrong device or restore zeroed storage.  The target checkpoint does

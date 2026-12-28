@@ -753,7 +753,7 @@ def test_04_verl_dropin_rejects_unsupported_gemma4_fp8() -> None:
 
 
 def test_verl_hydra_overrides_compose_and_idempotency_across_all_models() -> None:
-    """`verl_hydra_overrides(m, fp8_w8a8=fp8)` must emit idempotent overrides across all 5 models (BF16 & FP8) and compose + validate cleanly against VeRL 0.9.1 `ppo_trainer` when installed."""
+    """`verl_hydra_overrides(m, fp8_w8a8=fp8)` must emit idempotent overrides across all 7 models (BF16 & FP8) and compose + validate cleanly against VeRL 0.10.0 `ppo_trainer` when installed."""
     from invariant_kernel.vllm import verl_hydra_overrides
 
     with pytest.raises(ValueError, match="(?i)fp8"):
@@ -769,6 +769,10 @@ def test_verl_hydra_overrides_compose_and_idempotency_across_all_models() -> Non
         ("qwen4_35b", True, "veomni", 1),
         ("glm5", False, "veomni", 8),
         ("glm5", True, "veomni", 8),
+        ("inkling2", False, "veomni", 8),
+        ("inkling2", True, "veomni", 8),
+        ("deepseek_v41", False, "veomni", 8),
+        ("deepseek_v41", True, "veomni", 8),
     )
 
     for model, fp8, expected_engine, expected_tp in valid_cases:
@@ -1685,3 +1689,122 @@ def test_examples_zero_sample_pass_labels_and_python_optimize_safety_cpu() -> No
     assert opt_proc.returncode == 0, (
         f"`python -O` runtime verification probe failed:\n{opt_proc.stdout}\n{opt_proc.stderr}"
     )
+
+
+def test_transformers_scoring_dispatch_covers_all_seven_models() -> None:
+    """`invariant_kernel.transformers._SCORING_DISPATCH` must register all 7 supported model profiles."""
+    tf_path = SRC_ROOT / "transformers.py"
+    tree = ast.parse(tf_path.read_text(encoding="utf-8"), filename=str(tf_path))
+
+    assignments: dict[str, ast.expr] = {}
+    for node in tree.body:
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
+            assignments[node.target.id] = node.value
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    assignments[target.id] = node.value
+
+    assert "_SCORING_DISPATCH" in assignments, "Missing `_SCORING_DISPATCH` in `transformers.py`"
+    assert "_PROFILE_FULL_LAYERS" in assignments, "Missing `_PROFILE_FULL_LAYERS` in `transformers.py`"
+
+    dispatch = ast.literal_eval(assignments["_SCORING_DISPATCH"])
+    full_layers = ast.literal_eval(assignments["_PROFILE_FULL_LAYERS"])
+
+    expected_profiles = {
+        "qwen35",
+        "gemma4",
+        "qwen38",
+        "qwen4_35b",
+        "glm5",
+        "inkling2",
+        "deepseek_v41",
+    }
+    assert set(dispatch) == expected_profiles, (
+        f"`_SCORING_DISPATCH` profile mismatch: got {sorted(dispatch)}, expected {sorted(expected_profiles)}"
+    )
+    assert set(dispatch) == set(full_layers), (
+        f"`_SCORING_DISPATCH` ({sorted(dispatch)}) drifted from `_PROFILE_FULL_LAYERS` ({sorted(full_layers)})"
+    )
+    assert dispatch["inkling2"] == ("_inkling2_scoring", "inkling2_scores", True)
+    assert dispatch["deepseek_v41"] == ("_deepseek_v41_scoring", "deepseek_v41_scores", True)
+    for profile, entry in dispatch.items():
+        assert (
+            isinstance(entry, tuple)
+            and len(entry) == 3
+            and isinstance(entry[0], str)
+            and isinstance(entry[1], str)
+            and isinstance(entry[2], bool)
+        ), f"Malformed `_SCORING_DISPATCH[{profile!r}]`: {entry!r}"
+
+
+def test_inkling2_tokenizer_free_checkpoint_defaults_tokenizer_mode_hf_cpu(
+    tmp_path: Path,
+) -> None:
+    """Inkling-2 local checkpoints without a tokenizer default skip_tokenizer_init=True and tokenizer_mode='hf'."""
+    from invariant_kernel.vllm import vllm_engine_kwargs
+
+    ckpt_no_tok = tmp_path / "inkling2_no_tok"
+    ckpt_no_tok.mkdir()
+    (ckpt_no_tok / "config.json").write_text(
+        json.dumps({"model_type": "inkling2", "text_config": {"num_hidden_layers": 2}}),
+        encoding="utf-8",
+    )
+    kw = vllm_engine_kwargs(ckpt_no_tok, configure_env=False)
+    assert kw["skip_tokenizer_init"] is True
+    assert kw["tokenizer_mode"] == "hf"
+
+    # Explicit caller tokenizer_mode override is preserved.
+    kw_override = vllm_engine_kwargs(ckpt_no_tok, configure_env=False, tokenizer_mode="auto")
+    assert kw_override["skip_tokenizer_init"] is True
+    assert kw_override["tokenizer_mode"] == "auto"
+
+    # Checkpoint WITH tokenizer.json does not force skip_tokenizer_init or tokenizer_mode,
+    # unless caller explicitly passes skip_tokenizer_init=True.
+    ckpt_with_tok = tmp_path / "inkling2_with_tok"
+    ckpt_with_tok.mkdir()
+    (ckpt_with_tok / "config.json").write_text(
+        json.dumps({"model_type": "inkling2", "text_config": {"num_hidden_layers": 2}}),
+        encoding="utf-8",
+    )
+    (ckpt_with_tok / "tokenizer.json").write_text("{}", encoding="utf-8")
+    kw_tok = vllm_engine_kwargs(ckpt_with_tok, configure_env=False)
+    assert "skip_tokenizer_init" not in kw_tok
+    assert "tokenizer_mode" not in kw_tok
+
+    kw_explicit_skip = vllm_engine_kwargs(
+        ckpt_with_tok, configure_env=False, skip_tokenizer_init=True
+    )
+    assert kw_explicit_skip["skip_tokenizer_init"] is True
+    assert kw_explicit_skip["tokenizer_mode"] == "hf"
+
+
+def test_deepseek_v41_unconverted_checkpoint_key_detector_cpu() -> None:
+    """Canonical fused HF keys pass cleanly while official w1/w2/w3 and flat/quantized keys are detected."""
+    from invariant_kernel.kernels.deepseek_v41.spec import (
+        find_unconverted_deepseek_v41_checkpoint_keys,
+    )
+
+    canonical_keys = [
+        "model.embed.weight",
+        "lm_head.weight",
+        "model.norm.weight",
+        "model.layers.0.attn.wq_a.weight",
+        "model.layers.0.ffn.experts.gate_up_proj",
+        "model.layers.0.ffn.experts.down_proj",
+        "model.layers.1.engram.embed.weight",
+        "model.layers.1.engram.embed.scale",
+    ]
+    assert find_unconverted_deepseek_v41_checkpoint_keys(canonical_keys) == []
+
+    official_keys = [
+        "embed.weight",
+        "head.weight",
+        "layers.0.attn.wq_a.weight",
+        "layers.0.attn.wq_a.scale",
+        "layers.0.ffn.experts.0.w1.weight",
+        "layers.0.ffn.experts.0.w1.scale",
+        "model.layers.0.ffn.experts.1.w2.weight",
+    ]
+    flagged = find_unconverted_deepseek_v41_checkpoint_keys(official_keys)
+    assert set(flagged) == set(official_keys)

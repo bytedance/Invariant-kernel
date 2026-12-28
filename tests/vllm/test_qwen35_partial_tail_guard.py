@@ -30,16 +30,29 @@ PROMPT = 129
 
 
 def _manager():
+    import inspect
+    import vllm.v1.kv_cache_interface as kvi
+
     pool = BlockPool(num_gpu_blocks=16, enable_caching=True, hash_block_size=UNIT)
-    spec = MambaSpec(
+    mamba_kw = dict(
         block_size=BLOCK,
         shapes=((4, 4), (2, 2), (2, 2)),
         dtypes=(torch.bfloat16, torch.float32, torch.float32),
-        mamba_cache_mode="align",
     )
-    manager = MambaManager(
-        spec, block_pool=pool, enable_caching=True, kv_cache_group_id=0, scheduler_block_size=BLOCK
-    )
+    if "mamba_cache_mode" in inspect.signature(MambaSpec.__init__).parameters:
+        mamba_kw["mamba_cache_mode"] = "align"
+    spec = MambaSpec(**mamba_kw)
+    if hasattr(MambaManager, "layer_config") and hasattr(kvi, "KVCacheGroup"):
+        group = kvi.KVCacheGroup.from_layers(
+            {"gdn": MambaManager.layer_config(spec, enable_prefix_caching=True)}
+        )
+        manager = MambaManager(
+            group, block_pool=pool, enable_caching=True, kv_cache_group_id=0, scheduler_block_size=BLOCK
+        )
+    else:
+        manager = MambaManager(
+            spec, block_pool=pool, enable_caching=True, kv_cache_group_id=0, scheduler_block_size=BLOCK
+        )
     return pool, manager
 
 

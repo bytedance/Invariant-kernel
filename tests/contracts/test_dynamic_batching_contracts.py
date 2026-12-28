@@ -632,8 +632,9 @@ def _run_qwen4_family_unseen_shape_latency_guard(
         torch.cuda.synchronize()
         return (time.perf_counter() - t0) * 1000.0
 
-    # Warm both decode/small-M and large-M regimes
+    # Warm decode/small-M, 75<=rows<=128 warp-MMA tier, and large-M prefill regimes
     _run_qsa(64)
+    _run_qsa(96)
     _run_qsa(512)
     for unseen_rows in (97, 311, 777):
         ms = _run_qsa(unseen_rows)
@@ -936,6 +937,533 @@ def _glm5_unseen_shape_latency_guard() -> None:
     )
 
 
+def _inkling2_ragged_and_mixed_check() -> None:
+    """Verify Inkling-2-Small paged SWA/Full attention + ShortConv match varlen 0-ULP on ragged & mixed batches."""
+    from invariant_kernel.kernels.inkling2.attention import (
+        inkling2_attention_forward_paged,
+        inkling2_attention_forward_varlen,
+    )
+    from invariant_kernel.kernels.inkling2.sconv import (
+        inkling2_static_sconv_paged,
+        inkling2_static_sconv_varlen,
+    )
+    from invariant_kernel.kernels.inkling2.spec import D, REL_EXTENT, W_SWA
+
+    device = torch.device("cuda")
+    torch.manual_seed(202612)
+    hq, hkv = 6, 1  # TP=8 GQA-6 head slice
+    page_size = 64
+
+    def _run_attn_batch(
+        q_lens: list[int],
+        kv_lens: list[int],
+        check_rows: list[int],
+        label: str,
+        *,
+        is_local: bool,
+    ) -> None:
+        num_reqs = len(q_lens)
+        cu_q_list = [0]
+        cu_k_list = [0]
+        for ql, kl in zip(q_lens, kv_lens, strict=True):
+            cu_q_list.append(cu_q_list[-1] + ql)
+            cu_k_list.append(cu_k_list[-1] + kl)
+        total_q = cu_q_list[-1]
+        total_k = cu_k_list[-1]
+
+        q = torch.randn((total_q, hq, D), device=device, dtype=torch.bfloat16) * 0.2
+        k_flat = torch.randn((total_k, hkv, D), device=device, dtype=torch.bfloat16) * 0.2
+        v_flat = torch.randn((total_k, hkv, D), device=device, dtype=torch.bfloat16) * 0.2
+        rel_logits = torch.randn((total_q, hq, REL_EXTENT), device=device, dtype=torch.bfloat16) * 0.05
+        sinks = torch.randn((total_q, hq), device=device, dtype=torch.bfloat16) * 0.1
+        gate = torch.randn((total_q, hq, D), device=device, dtype=torch.bfloat16) * 0.2
+
+        pages_per_req = [(kl + page_size - 1) // page_size for kl in kv_lens]
+        max_blocks = max(pages_per_req)
+        total_pages = sum(pages_per_req)
+        perm = torch.randperm(total_pages, device=device, dtype=torch.int32)
+        block_table = torch.zeros((num_reqs, max_blocks), device=device, dtype=torch.int32)
+        key_cache = torch.zeros((total_pages, page_size, hkv, D), device=device, dtype=torch.bfloat16)
+        value_cache = torch.zeros((total_pages, page_size, hkv, D), device=device, dtype=torch.bfloat16)
+
+        page_cursor = 0
+        for r, (kl, n_p) in enumerate(zip(kv_lens, pages_per_req, strict=True)):
+            req_pages = perm[page_cursor : page_cursor + n_p]
+            page_cursor += n_p
+            block_table[r, :n_p] = req_pages
+            ks, ke = cu_k_list[r], cu_k_list[r + 1]
+            for pos in range(kl):
+                pid = int(req_pages[pos // page_size].item())
+                off = pos % page_size
+                key_cache[pid, off] = k_flat[ks + pos]
+                value_cache[pid, off] = v_flat[ks + pos]
+
+        cu_q = torch.tensor(cu_q_list, device=device, dtype=torch.int32)
+        seqused_k = torch.tensor(kv_lens, device=device, dtype=torch.int32)
+        out_paged = inkling2_attention_forward_paged(
+            q,
+            key_cache,
+            value_cache,
+            rel_logits,
+            sinks,
+            block_table,
+            seqused_k,
+            gate,
+            cu_seqlens_q=cu_q,
+            max_seqlen_q=max(q_lens),
+            is_local=is_local,
+            window_size=W_SWA,
+        )
+        torch.cuda.synchronize()
+
+        for r in check_rows:
+            qs, qe = cu_q_list[r], cu_q_list[r + 1]
+            ks, ke = cu_k_list[r], cu_k_list[r + 1]
+            ql = qe - qs
+            kl = ke - ks
+            cu_q_1 = torch.tensor([0, ql], device=device, dtype=torch.int32)
+            cu_k_1 = torch.tensor([0, kl], device=device, dtype=torch.int32)
+            out_ref = inkling2_attention_forward_varlen(
+                q[qs:qe],
+                k_flat[ks:ke],
+                v_flat[ks:ke],
+                rel_logits[qs:qe],
+                sinks[qs:qe],
+                gate[qs:qe],
+                cu_seqlens_q=cu_q_1,
+                cu_seqlens_k=cu_k_1,
+                max_seqlen_q=ql,
+                is_local=is_local,
+                window_size=W_SWA,
+            )
+            torch.cuda.synchronize()
+            assert torch.equal(
+                out_paged[qs:qe].view(torch.int16), out_ref.view(torch.int16)
+            ), f"Inkling-2 {label} (is_local={is_local}) row {r} paged attention diverged from varlen"
+
+    # 1. Ragged burst (6 unseen uneven prompts) across local SWA and global full attention.
+    ragged_q = [37, 129, 255, 64, 193, 95]
+    for is_local in (True, False):
+        _run_attn_batch(ragged_q, ragged_q, list(range(len(ragged_q))), "ragged burst", is_local=is_local)
+
+    # 2. Mixed dynamic batch (4 prefills + 92 decodes, incl. KV > 1024 crossing SWA & rel horizon).
+    mix_q = [129, 65, 193, 97] + [1] * 92
+    mix_k = [256, 192, 320, 160] + [
+        1153 if i == 91 else (128 + (i % 4) * 192) for i in range(92)
+    ]
+    for is_local in (True, False):
+        _run_attn_batch(mix_q, mix_k, [0, 1, 2, 3, 4, 5, 6, 7, 95], "mixed 4p+92d", is_local=is_local)
+
+    # 3. Ragged burst ShortConv paged vs varlen 0-ULP parity (C=128 = 1 KV head * 128).
+    sconv_block = 16
+    cu_sc = [0]
+    for ql in ragged_q:
+        cu_sc.append(cu_sc[-1] + ql)
+    total_sc = cu_sc[-1]
+    x_sc = torch.randn((total_sc, D), device=device, dtype=torch.bfloat16) * 0.2
+    w_sc = torch.randn((D, 4), device=device, dtype=torch.bfloat16) * 0.1
+    out_sc_varlen = inkling2_static_sconv_varlen(
+        x_sc, w_sc, cu_seqlens=torch.tensor(cu_sc, device=device, dtype=torch.int32)
+    )
+    sc_pages_per_req = [(ql + sconv_block - 1) // sconv_block for ql in ragged_q]
+    sc_total_pages = sum(sc_pages_per_req)
+    sc_bt = torch.zeros((len(ragged_q), max(sc_pages_per_req)), device=device, dtype=torch.int32)
+    sc_cache = torch.zeros((sc_total_pages, 1, sconv_block, D), device=device, dtype=torch.bfloat16)
+    positions_list: list[int] = []
+    seq_idx_list: list[int] = []
+    slot_list: list[int] = []
+    cursor = 0
+    for r, (ql, npg) in enumerate(zip(ragged_q, sc_pages_per_req, strict=True)):
+        for p_i in range(npg):
+            sc_bt[r, p_i] = cursor + p_i
+        for pos in range(ql):
+            positions_list.append(pos)
+            seq_idx_list.append(r)
+            slot_list.append((cursor + pos // sconv_block) * sconv_block + (pos % sconv_block))
+        cursor += npg
+    out_sc_paged = inkling2_static_sconv_paged(
+        x_sc,
+        w_sc,
+        sc_cache,
+        torch.tensor(positions_list, device=device, dtype=torch.int32),
+        sc_bt,
+        torch.tensor(seq_idx_list, device=device, dtype=torch.int32),
+        torch.tensor(slot_list, device=device, dtype=torch.int32),
+        torch.tensor(cu_sc, device=device, dtype=torch.int32),
+        stream_offset=0,
+        stream_width=D,
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(out_sc_paged.view(torch.int16), out_sc_varlen.view(torch.int16)), (
+        "Inkling-2 ragged burst paged ShortConv diverged from varlen"
+    )
+
+
+def _inkling2_unseen_shape_latency_guard() -> None:
+    """Verify stateless Inkling-2 paged attention has no unseen-shape spike & B=96 V=200058 softcap logprobs match 0-ULP."""
+    from invariant_kernel.kernels.common.logprob.sm100_selected import (
+        INKLING2_LOGIT_SOFTCAP,
+        INKLING2_VOCAB_SIZE,
+        launch_sm100_selected_logprobs,
+    )
+    from invariant_kernel.kernels.inkling2.attention import inkling2_attention_forward_paged
+    from invariant_kernel.kernels.inkling2.spec import D, REL_EXTENT, W_SWA
+
+    device = torch.device("cuda")
+    hq, hkv = 6, 1
+    page_size = 64
+    kv_len = 1153
+    n_pages = (kv_len + page_size - 1) // page_size
+    key_cache = torch.randn((n_pages, page_size, hkv, D), device=device, dtype=torch.bfloat16) * 0.2
+    value_cache = torch.randn((n_pages, page_size, hkv, D), device=device, dtype=torch.bfloat16) * 0.2
+    block_table = torch.arange(n_pages, device=device, dtype=torch.int32).unsqueeze(0)
+    seqused_k = torch.tensor([kv_len], device=device, dtype=torch.int32)
+
+    def _run_step(num_rows: int) -> float:
+        q = torch.randn((num_rows, hq, D), device=device, dtype=torch.bfloat16) * 0.2
+        rel = torch.randn((num_rows, hq, REL_EXTENT), device=device, dtype=torch.bfloat16) * 0.05
+        sinks = torch.zeros((num_rows, hq), device=device, dtype=torch.bfloat16)
+        gate = torch.randn((num_rows, hq, D), device=device, dtype=torch.bfloat16) * 0.2
+        cu_q = torch.tensor([0, num_rows], device=device, dtype=torch.int32)
+        torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        for is_local in (True, False):
+            inkling2_attention_forward_paged(
+                q,
+                key_cache,
+                value_cache,
+                rel,
+                sinks,
+                block_table,
+                seqused_k,
+                gate,
+                cu_seqlens_q=cu_q,
+                max_seqlen_q=num_rows,
+                is_local=is_local,
+                window_size=W_SWA,
+            )
+        torch.cuda.synchronize()
+        return (time.perf_counter() - t0) * 1000.0
+
+    # Warm small and large query slabs.
+    _run_step(64)
+    _run_step(512)
+    for unseen_rows in (97, 311, 777):
+        ms = _run_step(unseen_rows)
+        assert ms < 250.0, (
+            f"Inkling-2 paged attention hit unseen-row latency spike ({ms:.1f} ms at rows={unseen_rows})"
+        )
+
+    # High-batch B=96 V=200058 fused FP32 softcap=30.0 0-ULP selected logprobs check.
+    torch.manual_seed(200058)
+    raw_logits = torch.randn((96, INKLING2_VOCAB_SIZE), device=device, dtype=torch.bfloat16)
+    token_ids = torch.randint(0, INKLING2_VOCAB_SIZE, (96,), device=device, dtype=torch.int64)
+    lp_b96 = torch.empty((96,), device=device, dtype=torch.float32)
+    launch_sm100_selected_logprobs(
+        raw_logits,
+        token_ids,
+        lp_b96,
+        num_token_ids=1,
+        max_contiguous_4=True,
+        scalar_topk=True,
+        softcap=INKLING2_LOGIT_SOFTCAP,
+    )
+    lp_b1 = torch.empty((1,), device=device, dtype=torch.float32)
+    launch_sm100_selected_logprobs(
+        raw_logits[95:96],
+        token_ids[95:96],
+        lp_b1,
+        num_token_ids=1,
+        max_contiguous_4=True,
+        scalar_topk=True,
+        softcap=INKLING2_LOGIT_SOFTCAP,
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(lp_b96[95:96].view(torch.int32), lp_b1.view(torch.int32)), (
+        "Inkling-2 B=96 V=200058 softcap=30 selected logprobs diverged from B=1 single-row execution"
+    )
+
+
+def _deepseek_v41_ragged_and_mixed_check() -> None:
+    """Verify DeepSeek-V4.1 SM100 Two-Level Indexer + CSA2 Sparse MQA match 0-ULP on ragged & mixed 4p+92d."""
+    from invariant_kernel.kernels.deepseek_v41 import (
+        DEEPSEEK_V41_FLASH_SPEC,
+        dsv41_indexer_scores_and_topk_contiguous,
+        dsv41_indexer_topk_paged,
+        dsv41_indexer_write_k_cache,
+        dsv41_mqa_write_kv_cache,
+        dsv41_sparse_mqa_forward_contiguous,
+        dsv41_sparse_mqa_forward_paged,
+    )
+
+    device = torch.device("cuda")
+    dtype = torch.bfloat16
+    page_size = 64
+    h_idx = DEEPSEEK_V41_FLASH_SPEC.index_n_heads
+    d_idx = DEEPSEEK_V41_FLASH_SPEC.index_head_dim
+    h_mqa = DEEPSEEK_V41_FLASH_SPEC.num_attention_heads
+    d_mqa = DEEPSEEK_V41_FLASH_SPEC.head_dim
+    top_k = DEEPSEEK_V41_FLASH_SPEC.index_topk
+    idx_scale = DEEPSEEK_V41_FLASH_SPEC.index_softmax_scale
+    mqa_scale = DEEPSEEK_V41_FLASH_SPEC.softmax_scale
+    cand_topk_blocks = 64
+    cand_block_size = DEEPSEEK_V41_FLASH_SPEC.candidate_block_size
+    gen = torch.Generator(device=device).manual_seed(4126)
+
+    def _run_batch(q_lens: list[int], k_lens: list[int], check_rows: list[int], label: str) -> None:
+        num_reqs = len(q_lens)
+        total_q = sum(q_lens)
+        total_k = sum(k_lens)
+        max_pages = max((kl + page_size - 1) // page_size for kl in k_lens)
+        total_pages = sum((kl + page_size - 1) // page_size for kl in k_lens)
+
+        q_idx_l1 = (torch.randn((total_q, h_idx, d_idx), device=device, dtype=torch.float32, generator=gen) * 0.25).to(dtype)
+        w_idx_l1 = torch.randn((total_q, h_idx), device=device, dtype=torch.float32, generator=gen) * 0.1
+        q_idx_l2 = (torch.randn((total_q, h_idx, d_idx), device=device, dtype=torch.float32, generator=gen) * 0.25).to(dtype)
+        w_idx_l2 = torch.randn((total_q, h_idx), device=device, dtype=torch.float32, generator=gen) * 0.1
+        k_idx_flat = (torch.randn((total_k, d_idx), device=device, dtype=torch.float32, generator=gen) * 0.25).to(dtype)
+
+        q_mqa = (torch.randn((total_q, h_mqa, d_mqa), device=device, dtype=torch.float32, generator=gen) * 0.2).to(dtype)
+        kv_flat = (torch.randn((total_k, d_mqa), device=device, dtype=torch.float32, generator=gen) * 0.2).to(dtype)
+        attn_sink = torch.randn((h_mqa,), device=device, dtype=torch.float32, generator=gen) * 0.1
+
+        k_idx_cache = torch.zeros((total_pages, page_size, d_idx), device=device, dtype=dtype)
+        kv_mqa_cache = torch.zeros((total_pages, page_size, d_mqa), device=device, dtype=dtype)
+        block_table = torch.zeros((num_reqs, max_pages), device=device, dtype=torch.int32)
+        perm = torch.randperm(total_pages, device=device, generator=gen)
+
+        cu_q_list = [0]
+        cu_k_list = [0]
+        slot_list: list[int] = []
+        qpos_list: list[int] = []
+        p_cur = 0
+        for r, (ql, kl) in enumerate(zip(q_lens, k_lens, strict=True)):
+            cu_q_list.append(cu_q_list[-1] + ql)
+            cu_k_list.append(cu_k_list[-1] + kl)
+            n_pages = (kl + page_size - 1) // page_size
+            for pi in range(n_pages):
+                pid = int(perm[p_cur].item())
+                p_cur += 1
+                block_table[r, pi] = pid
+                seg_len = min(page_size, kl - pi * page_size)
+                for off in range(seg_len):
+                    slot_list.append(pid * page_size + off)
+            start_pos = kl - ql
+            for off in range(ql):
+                qpos_list.append(start_pos + off)
+
+        slot_mapping = torch.tensor(slot_list, device=device, dtype=torch.int32)
+        dsv41_indexer_write_k_cache(k_idx_flat, k_idx_cache, slot_mapping)
+        dsv41_mqa_write_kv_cache(kv_flat, kv_mqa_cache, slot_mapping)
+
+        cu_q = torch.tensor(cu_q_list, device=device, dtype=torch.int32)
+        seq_lens = torch.tensor(k_lens, device=device, dtype=torch.int32)
+        qpos = torch.tensor(qpos_list, device=device, dtype=torch.int32)
+
+        # Level-1 candidate source + Top-512
+        topk_l1_paged, cand_paged = dsv41_indexer_topk_paged(
+            q_idx_l1,
+            k_idx_cache,
+            w_idx_l1,
+            block_table,
+            seq_lens,
+            q_positions=qpos,
+            top_k=top_k,
+            sm_scale=idx_scale,
+            compress_ratio=1,
+            cu_seqlens_q=cu_q,
+            is_candidate_source=True,
+            candidate_topk_blocks=cand_topk_blocks,
+            candidate_block_size=cand_block_size,
+        )
+        # Level-2 candidate-filtered Top-512
+        topk_l2_paged, _ = dsv41_indexer_topk_paged(
+            q_idx_l2,
+            k_idx_cache,
+            w_idx_l2,
+            block_table,
+            seq_lens,
+            q_positions=qpos,
+            top_k=top_k,
+            sm_scale=idx_scale,
+            compress_ratio=1,
+            cu_seqlens_q=cu_q,
+            candidate_blocks=cand_paged,
+            candidate_block_size=cand_block_size,
+        )
+        # CSA2 Sparse MQA paged forward driven by Level-2 Top-512 indices
+        out_paged = dsv41_sparse_mqa_forward_paged(
+            q_mqa,
+            kv_mqa_cache,
+            block_table,
+            seq_lens,
+            attn_sink,
+            topk_l2_paged,
+            mqa_scale,
+            query_start_loc=cu_q,
+        )
+        torch.cuda.synchronize()
+
+        for r in check_rows:
+            qs, qe = cu_q_list[r], cu_q_list[r + 1]
+            ks, ke = cu_k_list[r], cu_k_list[r + 1]
+            _, topk_l1_ref, cand_ref = dsv41_indexer_scores_and_topk_contiguous(
+                q_idx_l1[qs:qe],
+                k_idx_flat[ks:ke],
+                w_idx_l1[qs:qe],
+                top_k=top_k,
+                sm_scale=idx_scale,
+                compress_ratio=1,
+                q_positions=qpos[qs:qe],
+                return_scores=False,
+                is_candidate_source=True,
+                candidate_topk_blocks=cand_topk_blocks,
+                candidate_block_size=cand_block_size,
+            )
+            _, topk_l2_ref, _ = dsv41_indexer_scores_and_topk_contiguous(
+                q_idx_l2[qs:qe],
+                k_idx_flat[ks:ke],
+                w_idx_l2[qs:qe],
+                top_k=top_k,
+                sm_scale=idx_scale,
+                compress_ratio=1,
+                q_positions=qpos[qs:qe],
+                return_scores=False,
+                candidate_blocks=cand_ref,
+                candidate_block_size=cand_block_size,
+            )
+            out_ref = dsv41_sparse_mqa_forward_contiguous(
+                q_mqa[qs:qe],
+                kv_flat[ks:ke],
+                attn_sink,
+                topk_l2_ref,
+                mqa_scale,
+            )
+            torch.cuda.synchronize()
+            assert torch.equal(topk_l1_paged[qs:qe], topk_l1_ref), (
+                f"DeepSeek-V4.1 {label} row {r} paged Level-1 indexer diverged from contiguous"
+            )
+            assert torch.equal(topk_l2_paged[qs:qe], topk_l2_ref), (
+                f"DeepSeek-V4.1 {label} row {r} paged Level-2 indexer diverged from contiguous"
+            )
+            assert torch.equal(
+                out_paged[qs:qe].view(torch.int16), out_ref.view(torch.int16)
+            ), f"DeepSeek-V4.1 {label} row {r} paged CSA2 Sparse MQA diverged from contiguous"
+
+    # 1. Ragged burst (6 unseen uneven prompts)
+    ragged_q = [37, 129, 255, 64, 193, 95]
+    _run_batch(ragged_q, ragged_q, list(range(len(ragged_q))), "ragged burst")
+
+    # 2. Mixed dynamic batch (4 prefills + 92 decodes, incl. KV > 512 exercising Radix Top-512 & L2 candidates)
+    mix_q = [129, 65, 193, 97] + [1] * 92
+    mix_k = [256, 192, 640, 160] + [
+        1057 if i == 91 else (128 + (i % 4) * 160) for i in range(92)
+    ]
+    _run_batch(mix_q, mix_k, [0, 1, 2, 3, 4, 5, 6, 7, 95], "mixed 4p+92d")
+
+
+def _deepseek_v41_unseen_shape_latency_guard() -> None:
+    """Verify stateless DeepSeek-V4.1 Indexer + CSA2 MQA have no unseen-shape spike & B=96 V=129280 logprobs match 0-ULP."""
+    from invariant_kernel.kernels.common.logprob.sm100_selected import (
+        launch_sm100_selected_logprobs,
+    )
+    from invariant_kernel.kernels.deepseek_v41 import (
+        DEEPSEEK_V41_FLASH_SPEC,
+        dsv41_indexer_topk_paged,
+        dsv41_sparse_mqa_forward_paged,
+    )
+
+    device = torch.device("cuda")
+    page_size = 64
+    kv_len = 1057
+    n_pages = (kv_len + page_size - 1) // page_size
+    k_idx_cache = torch.randn(
+        (n_pages, page_size, DEEPSEEK_V41_FLASH_SPEC.index_head_dim),
+        device=device,
+        dtype=torch.bfloat16,
+    ) * 0.2
+    kv_mqa_cache = torch.randn(
+        (n_pages, page_size, DEEPSEEK_V41_FLASH_SPEC.head_dim),
+        device=device,
+        dtype=torch.bfloat16,
+    ) * 0.2
+    attn_sink = torch.zeros(
+        (DEEPSEEK_V41_FLASH_SPEC.num_attention_heads,), device=device, dtype=torch.float32
+    )
+    block_table = torch.arange(n_pages, device=device, dtype=torch.int32).unsqueeze(0)
+    seq_lens = torch.tensor([kv_len], device=device, dtype=torch.int32)
+
+    def _run_step(num_rows: int) -> float:
+        q_idx = torch.randn(
+            (num_rows, DEEPSEEK_V41_FLASH_SPEC.index_n_heads, DEEPSEEK_V41_FLASH_SPEC.index_head_dim),
+            device=device,
+            dtype=torch.bfloat16,
+        ) * 0.2
+        w_idx = torch.randn(
+            (num_rows, DEEPSEEK_V41_FLASH_SPEC.index_n_heads), device=device, dtype=torch.float32
+        ) * 0.1
+        q_mqa = torch.randn(
+            (num_rows, DEEPSEEK_V41_FLASH_SPEC.num_attention_heads, DEEPSEEK_V41_FLASH_SPEC.head_dim),
+            device=device,
+            dtype=torch.bfloat16,
+        ) * 0.2
+        cu_q = torch.tensor([0, num_rows], device=device, dtype=torch.int32)
+        qpos = torch.arange(kv_len - num_rows, kv_len, device=device, dtype=torch.int32)
+        torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        topk, _ = dsv41_indexer_topk_paged(
+            q_idx,
+            k_idx_cache,
+            w_idx,
+            block_table,
+            seq_lens,
+            q_positions=qpos,
+            top_k=DEEPSEEK_V41_FLASH_SPEC.index_topk,
+            sm_scale=DEEPSEEK_V41_FLASH_SPEC.index_softmax_scale,
+            compress_ratio=1,
+            cu_seqlens_q=cu_q,
+        )
+        dsv41_sparse_mqa_forward_paged(
+            q_mqa,
+            kv_mqa_cache,
+            block_table,
+            seq_lens,
+            attn_sink,
+            topk,
+            DEEPSEEK_V41_FLASH_SPEC.softmax_scale,
+            query_start_loc=cu_q,
+        )
+        torch.cuda.synchronize()
+        return (time.perf_counter() - t0) * 1000.0
+
+    # Warm small and large query slabs
+    _run_step(64)
+    _run_step(512)
+    for unseen_rows in (97, 311, 777):
+        ms = _run_step(unseen_rows)
+        assert ms < 250.0, (
+            f"DeepSeek-V4.1 Indexer+CSA2-MQA hit unseen-row latency spike ({ms:.1f} ms at rows={unseen_rows})"
+        )
+
+    # High-batch B=96 V=129280 0-ULP selected logprobs batch-invariance check
+    torch.manual_seed(129280)
+    vocab_size = DEEPSEEK_V41_FLASH_SPEC.vocab_size
+    logits = torch.randn((96, vocab_size), device=device, dtype=torch.bfloat16)
+    token_ids = torch.randint(0, vocab_size, (96,), device=device, dtype=torch.int64)
+    lp_b96 = torch.empty((96,), device=device, dtype=torch.float32)
+    launch_sm100_selected_logprobs(
+        logits, token_ids, lp_b96, num_token_ids=1, max_contiguous_4=True, scalar_topk=True
+    )
+    lp_b1 = torch.empty((1,), device=device, dtype=torch.float32)
+    launch_sm100_selected_logprobs(
+        logits[95:96], token_ids[95:96], lp_b1, num_token_ids=1, max_contiguous_4=True, scalar_topk=True
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(lp_b96[95:96].view(torch.int32), lp_b1.view(torch.int32)), (
+        "DeepSeek-V4.1 B=96 V=129280 selected logprobs diverged from B=1 single-row execution"
+    )
+
+
 DYNAMIC_BATCHING_MODEL_SPECS: tuple[DynamicBatchingModelSpec, ...] = (
     DynamicBatchingModelSpec(
         name="qwen35",
@@ -987,6 +1515,28 @@ DYNAMIC_BATCHING_MODEL_SPECS: tuple[DynamicBatchingModelSpec, ...] = (
         forbid_shape_plan_cache=True,
         run_ragged_and_mixed=_glm5_ragged_and_mixed_check,
         run_unseen_shape_latency_guard=_glm5_unseen_shape_latency_guard,
+    ),
+    DynamicBatchingModelSpec(
+        name="inkling2",
+        backend_files=("integrations/vllm/inkling2/attention.py",),
+        forbid_shape_plan_cache=True,
+        run_ragged_and_mixed=_inkling2_ragged_and_mixed_check,
+        run_unseen_shape_latency_guard=_inkling2_unseen_shape_latency_guard,
+    ),
+    DynamicBatchingModelSpec(
+        name="deepseek_v41",
+        backend_files=(
+            "kernels/deepseek_v41/sparse_mqa.py",
+            "kernels/deepseek_v41/indexer.py",
+            *(
+                ("integrations/vllm/deepseek_v41/attention.py",)
+                if (SRC_ROOT / "integrations/vllm/deepseek_v41/attention.py").is_file()
+                else ()
+            ),
+        ),
+        forbid_shape_plan_cache=True,
+        run_ragged_and_mixed=_deepseek_v41_ragged_and_mixed_check,
+        run_unseen_shape_latency_guard=_deepseek_v41_unseen_shape_latency_guard,
     ),
 )
 

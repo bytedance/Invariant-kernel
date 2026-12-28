@@ -155,7 +155,7 @@ def _patch_verl_vllm_qwen35_invariant_runtime() -> None:
                 ),
                 # The bounded RL gate consumes the same real multimodal route
                 # admitted by the model handoff.  The earlier text-only VeRL
-                # scaffold must not silently discard multimodal RL images.
+                # scaffold must not silently discard MMFineReason images.
                 "language_model_only": False,
                 "compilation_config": qwen35_invariant_compilation_config(
                     requested,

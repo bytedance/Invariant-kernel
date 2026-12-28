@@ -57,7 +57,7 @@ def split_nhd_kv_cache(
     kv_cache: torch.Tensor,
     head_size: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Expose vLLM packed NHD KV storage as zero-copy ``[block, slot, head, dim]`` views."""
+    """Expose vLLM 0.28 packed NHD KV storage as zero-copy ``[block, slot, head, dim]`` views."""
     return kv_cache.transpose(1, 2).split(head_size, dim=-1)
 
 

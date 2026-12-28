@@ -313,11 +313,21 @@ def validate_gemma4_batch_invariant_support(
 ) -> None:
     """Validate the exact Gemma 4 26B-A4B rollout support envelope."""
 
+    num_hidden_layers = getattr(config, "num_hidden_layers", None)
+    raw_layer_types = tuple(getattr(config, "layer_types", ()))
+    # Mirror Qwen3.8's shallow-tiny contract (`vllm/qwen3_8/gdn.py`): allow ONLY
+    # the exact 2-layer (1 sliding + 1 full) tiny-lifecycle topology alongside
+    # production 30L (25 sliding + 5 global), keeping every other geometry and
+    # arithmetic gate 100% strict.
+    is_shallow_tiny = (
+        num_hidden_layers == 2
+        and raw_layer_types == ("sliding_attention", "full_attention")
+    )
+
     expected_scalars = {
         "hidden_size": 2816,
         "intermediate_size": 2112,
         "moe_intermediate_size": 704,
-        "num_hidden_layers": 30,
         "num_attention_heads": 16,
         "num_experts": 128,
         "top_k_experts": 8,
@@ -333,6 +343,8 @@ def validate_gemma4_batch_invariant_support(
         if getattr(config, name, 0 if name == "num_kv_shared_layers" else None)
         != expected
     ]
+    if not is_shallow_tiny and num_hidden_layers != 30:
+        mismatches.append(f"num_hidden_layers={num_hidden_layers!r}, expected 30")
 
     if _resolved_layer_values(config, "head_dim") != {256, 512}:
         mismatches.append("resolved head_dim values must be exactly {256, 512}")
@@ -346,11 +358,15 @@ def validate_gemma4_batch_invariant_support(
         mismatches.append("enable_moe_block must be true")
     if getattr(config, "hidden_activation", None) != "gelu_pytorch_tanh":
         mismatches.append("hidden_activation must be gelu_pytorch_tanh")
-    expected_layer_types = tuple(
-        "full_attention" if (layer_idx + 1) % 6 == 0 else "sliding_attention"
-        for layer_idx in range(30)
+    expected_layer_types = (
+        ("sliding_attention", "full_attention")
+        if is_shallow_tiny
+        else tuple(
+            "full_attention" if (layer_idx + 1) % 6 == 0 else "sliding_attention"
+            for layer_idx in range(30)
+        )
     )
-    if tuple(getattr(config, "layer_types", ())) != expected_layer_types:
+    if raw_layer_types != expected_layer_types:
         mismatches.append(
             "layer_types must contain the target 25 sliding and 5 global layers"
         )

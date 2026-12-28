@@ -87,4 +87,5 @@ ray_kwargs:
       env_vars:
         VLLM_BATCH_INVARIANT: "1"
         VLLM_PLUGINS: "invariant_kernel"
+        VLLM_USE_BREAKABLE_CUDAGRAPH: "0"
         VERL_USE_EXTERNAL_MODULES: "invariant_kernel.integrations.veomni.verl_qwen3_5"

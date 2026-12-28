@@ -38,19 +38,29 @@ class Qwen35FA4PagedAttention:
         self.device, self.page_size = device, page_size
         self.config = Config(region_size=QWEN35_ATTENTION_REGION)
         self.use_cuda_graph = use_cuda_graph
-        self.workspace = (
-            workspace
-            if workspace is not None
-            else torch.empty(
-                workspace_bytes or qwen35_attention_workspace_bytes(),
-                dtype=torch.uint8,
-                device=device,
-            )
-        )
         self.graph_batch = max_num_tokens if use_cuda_graph else None
         if use_cuda_graph and (not max_num_tokens or not kv_capacity or kv_capacity % 64):
             raise ValueError("FA4 Graph requires a fixed batch and page-aligned capacity")
         self.graph_pages = kv_capacity // 64 if use_cuda_graph else None
+        if workspace is not None:
+            self.workspace = workspace
+        else:
+            resolved_ws_bytes = workspace_bytes
+            if resolved_ws_bytes is None:
+                if max_num_tokens and kv_capacity:
+                    resolved_ws_bytes = qwen35_attention_workspace_bytes(
+                        batch=int(max_num_tokens),
+                        kv_capacity=int(kv_capacity),
+                        region_size=self.config.region_size,
+                        device=device,
+                    )
+                else:
+                    resolved_ws_bytes = qwen35_attention_workspace_bytes(device=device)
+            self.workspace = torch.empty(
+                resolved_ws_bytes,
+                dtype=torch.uint8,
+                device=device,
+            )
         self._planned = False
         self._metadata = None
         # Dynamic grow-only backing storage (unused for CUDA Graph fixed buffers).

@@ -261,7 +261,7 @@ class Gemma4ProcessingInfo(BaseProcessingInfo):
         # Upper bound: the pooler outputs max_soft_tokens slots per image.
         # After padding is stripped the actual count is ≤ this value, but
         # vLLM needs the max for memory planning.
-        tokens_per_image = config.vision_config.default_output_length
+        tokens_per_image = getattr(config.vision_config, "default_output_length", 280)
         merged_kwargs = self.ctx.get_merged_mm_kwargs({})
         val, _ = _get_max_soft_tokens(merged_kwargs)
         if isinstance(val, int) and val in _SUPPORTED_SOFT_TOKENS:
@@ -310,7 +310,7 @@ class Gemma4ProcessingInfo(BaseProcessingInfo):
         pooling_kernel_size = vision_cfg.pooling_kernel_size
 
         if max_soft_tokens is None:
-            max_soft_tokens = vision_cfg.default_output_length
+            max_soft_tokens = getattr(vision_cfg, "default_output_length", 280)
 
         unit = patch_size * pooling_kernel_size
         max_patches = max_soft_tokens * pooling_kernel_size**2
@@ -623,8 +623,6 @@ class Gemma4MultiModalProcessor(BaseMultiModalProcessor[Gemma4ProcessingInfo]):
             video_timestamps_per_video: list[list[float]] = []
             video_frame_counts: list[int] = []
 
-            video_replacements: list[str] = []
-
             for item in videos:
                 video_array, metadata = item
 
@@ -680,31 +678,11 @@ class Gemma4MultiModalProcessor(BaseMultiModalProcessor[Gemma4ProcessingInfo]):
                 video_timestamps_per_video.append(timestamps)
                 video_frame_counts.append(len(frames))
 
-                # Build expanded replacement text for this video.
-                ts_strs = [f"{int(s // 60):02d}:{int(s % 60):02d}" for s in timestamps]
-                replacement = " ".join(
-                    f"{t} {processor.boi_token}"
-                    f"{processor.video_token * n}"
-                    f"{processor.eoi_token}"
-                    for t, n in zip(ts_strs, num_soft_per_frame)
-                )
-                video_replacements.append(replacement)
-
-            # Replace all <|video|> placeholders at once. We split on
-            # video_token to get N+1 parts, then interleave with the
-            # N replacement strings. This avoids the iterative
-            # split-replace bug where replacement text (which itself
-            # contains <|video|> tokens) collides with later splits.
-            vt = processor.video_token
-            parts = prompt_text.split(vt, len(video_replacements))
-
-            # NOTE: len(parts) <= len(video_replacements) + 1
-            parts_with_repl: list[str] = []
-            for part, repl in zip(parts, video_replacements):
-                parts_with_repl.extend([part, repl])
-            parts_with_repl.extend(parts[len(video_replacements) :])
-
-            prompt_text = "".join(parts_with_repl)
+            # Videos were processed above, so drop their placeholders from the text
+            # before invoking the HF processor (transformers >= 5.27 validates that
+            # `<|video|>` placeholders in `text` match passed `videos`).
+            mm_counts = {**mm_items.get_all_counts(), "video": 0}
+            prompt_text = self._get_hf_mm_text(mm_counts)
 
             video_outputs = {
                 "pixel_values_videos": torch.cat(all_video_pixel_values, dim=0),
@@ -748,12 +726,15 @@ class Gemma4MultiModalProcessor(BaseMultiModalProcessor[Gemma4ProcessingInfo]):
         if val is not None and is_top_level_max_soft_tokens:
             patched_mm_kwargs["max_soft_tokens"] = val
 
-        processed_outputs = _call_hf_processor_preserving_float32(
-            self.info.ctx,
-            self.info.get_hf_processor(**patched_mm_kwargs),
-            dict(text=prompt_text, **hf_data),
-            patched_mm_kwargs,
-        )
+        if hf_data:
+            processed_outputs = _call_hf_processor_preserving_float32(
+                self.info.ctx,
+                self.info.get_hf_processor(**patched_mm_kwargs),
+                dict(text=prompt_text, **hf_data),
+                patched_mm_kwargs,
+            )
+        else:
+            processed_outputs = BatchFeature()
 
         # HF uses 'image_position_ids'; vLLM uses 'pixel_position_ids'.
         # Remap here to keep a single translation point.
@@ -1005,7 +986,7 @@ class Gemma4ForConditionalGeneration(
     SupportsLoRA,
     SupportsEagle3,
 ):
-    # vLLM reads this model-level contract before truncating multimodal
+    # vLLM 0.28 reads this model-level contract before truncating multimodal
     # document ranges to the SWA window. The invariant SWA backend performs
     # the row-local clamp itself, so the runner must retain the full range.
     mm_prefix_clamp_sliding_window: bool = True
@@ -1721,7 +1702,11 @@ class Gemma4ForConditionalGeneration(
         # while preserving upstream _check_skipped_aliases validation on initial
         # single-call checkpoint loads.
         prior_loaded: set[str] = getattr(self, "_loaded_tied_canonicals", set())
-        if prior_loaded and loader.aliased_params:
+        if (
+            prior_loaded
+            and loader.aliased_params
+            and hasattr(loader, "_check_skipped_aliases")
+        ):
             original_check = loader._check_skipped_aliases
 
             def _check_with_prior(autoloaded_weights: set[str]) -> None:

@@ -128,7 +128,7 @@ def test_gemma4_full_builder_real_vllm032_common_attention_metadata(
     monkeypatch.setattr(current_platform, "is_device_capability", lambda _cap: False)
 
     vllm_config = _make_vllm_config(num_heads_q=16, num_heads_kv=2, head_size=512, max_model_len=512)
-    kv_spec = SimpleNamespace(block_size=32)
+    kv_spec = SimpleNamespace(block_size=32, num_kv_heads=2, head_size=512)
     builder = BatchInvariantAttentionMetadataBuilder(
         kv_spec, ["model.layers.5.self_attn.attn"], vllm_config, torch.device("cpu")
     )
@@ -236,7 +236,7 @@ def test_gemma4_swa_builder_real_vllm032_common_attention_metadata(
     monkeypatch.setattr(current_platform, "is_device_capability", lambda _cap: False)
 
     vllm_config = _make_vllm_config(num_heads_q=16, num_heads_kv=8, head_size=256, max_model_len=512)
-    kv_spec = SimpleNamespace(block_size=16)
+    kv_spec = SimpleNamespace(block_size=16, num_kv_heads=8, head_size=256)
     builder = BatchInvariantSwaMetadataBuilder(
         kv_spec, ["model.layers.0.self_attn.attn"], vllm_config, torch.device("cpu")
     )

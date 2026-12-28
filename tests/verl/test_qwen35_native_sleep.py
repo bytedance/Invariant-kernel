@@ -22,6 +22,8 @@ def test_native_policy_and_encoder_reset(old_wrapper, adapter, mtp, level):
     class Server:
         _sleep_hybrid = native
         _resolve_sleep_level = server_module.vLLMHttpServer._resolve_sleep_level
+        _engine_sleep = server_module.vLLMHttpServer._engine_sleep
+        _get_engine_kwargs_key = server_module.vLLMHttpServer._get_engine_kwargs_key
 
     if old_wrapper:
         async def obsolete(self):
@@ -37,8 +39,14 @@ def test_native_policy_and_encoder_reset(old_wrapper, adapter, mtp, level):
     # A prior test can install the Q38 worker's model-aware wrapper. Real VeRL
     # servers always carry this config; include it so the same fixture also
     # checks that an installed Q38 wrapper delegates the Q35 policy unchanged.
-    server.model_config = SimpleNamespace(hf_config=SimpleNamespace(model_type="qwen3_5"))
-    server.config = SimpleNamespace(mtp=SimpleNamespace(enable=mtp, enable_rollout=mtp))
+    server.model_config = SimpleNamespace(
+        hf_config=SimpleNamespace(model_type="qwen3_5"),
+        lora={},
+    )
+    server.config = SimpleNamespace(
+        mtp=SimpleNamespace(enable=mtp, enable_rollout=mtp),
+        external_kv_cache_invalidation="reset",
+    )
     server.lora_as_adapter = adapter
     server.engine = SimpleNamespace(sleep=AsyncMock(), reset_encoder_cache=AsyncMock())
     asyncio.run(server._sleep_hybrid())

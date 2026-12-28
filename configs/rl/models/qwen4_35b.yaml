@@ -41,6 +41,13 @@ actor_rollout_ref:
           cudagraph_mode: FULL_AND_PIECEWISE
           cudagraph_capture_sizes: [1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 256, 512, 768, 1024, 1536, 2048]
 
+ray_kwargs:
+  ray_init:
+    runtime_env:
+      env_vars:
+        # verl>=0.10 defaults VLLM_RELOAD_MODE=direct, which vllm>=0.35 rejects when cpu_offload_gb > 0.
+        VLLM_RELOAD_MODE: "auto"
+
 _arm_overrides:
   native_veomni:
     actor_rollout_ref:

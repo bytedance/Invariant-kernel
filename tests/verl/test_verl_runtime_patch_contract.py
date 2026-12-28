@@ -158,3 +158,34 @@ def test_qwen35_external_lib_import_applies_runtime_patch(monkeypatch) -> None:
     assert calls == ["applied"]
     assert module.apply_qwen35_verl_patches is apply_qwen35_verl_patches
     monkeypatch.delitem(sys.modules, external_lib)
+
+
+def test_gemma4_vllm_hf_overrides_matches_verl_0_10_dict_return(monkeypatch) -> None:
+    vllm_async_server = pytest.importorskip("verl.workers.rollout.vllm_rollout.vllm_async_server")
+    from types import SimpleNamespace
+    from invariant_kernel.integrations.verl.gemma4.patches.vllm import (
+        _patch_verl_vllm_gemma4_hf_overrides,
+    )
+
+    server_cls = vllm_async_server.vLLMHttpServer
+    monkeypatch.setattr(server_cls, "_apply_quantization", server_cls._apply_quantization)
+    _patch_verl_vllm_gemma4_hf_overrides()
+
+    srv = object.__new__(server_cls)
+    srv.config = SimpleNamespace(quantization=SimpleNamespace(enabled=False))
+    srv.model_config = SimpleNamespace(
+        hf_config=SimpleNamespace(
+            model_type="gemma4",
+            architectures=["Gemma4ForConditionalGenerationWithSparseSFTLoss"],
+        )
+    )
+    overrides = srv._apply_quantization()
+    assert isinstance(overrides, dict)
+    assert overrides["architectures"] == ["Gemma4ForConditionalGeneration"]
+
+    other = object.__new__(server_cls)
+    other.config = SimpleNamespace(quantization=SimpleNamespace(enabled=False))
+    other.model_config = SimpleNamespace(
+        hf_config=SimpleNamespace(model_type="qwen3_5_moe", architectures=["Qwen3_5MoeForConditionalGeneration"])
+    )
+    assert other._apply_quantization() == {}

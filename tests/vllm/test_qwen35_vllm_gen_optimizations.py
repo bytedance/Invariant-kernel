@@ -14,6 +14,7 @@ import torch
 from _shared.numerics import diff_bits as _diff_bits
 from _shared.cuda import require_sm100
 
+@pytest.mark.stack
 def test_qwen35_builder_uses_seq_lens_cpu_upper_bound_without_cpu_sync(monkeypatch) -> None:
     pytest.importorskip("vllm")
     from invariant_kernel.integrations.vllm.backends import qwen35 as q35_backend
@@ -98,6 +99,79 @@ def test_qwen35_builder_uses_seq_lens_cpu_upper_bound_without_cpu_sync(monkeypat
     assert torch.equal(recorded[1], torch.tensor([17, 19], dtype=torch.int32))
 
 
+def test_qwen35_attention_workspace_formula_scales_for_b512_long_context_cpu() -> None:
+    """Dependency-free CPU check: B=512 at 256K exceeds the 3 GiB default workspace cap."""
+    from invariant_kernel.kernels.qwen35.attention import (
+        QWEN35_ATTENTION_WORKSPACE_BYTES,
+        qwen35_attention_workspace_bytes,
+    )
+
+    ws_b512_256k = qwen35_attention_workspace_bytes(batch=512, kv_capacity=262144)
+    assert ws_b512_256k == 4_311_744_512
+    assert ws_b512_256k > QWEN35_ATTENTION_WORKSPACE_BYTES
+
+
+@pytest.mark.stack
+def test_qwen35_attention_workspace_scales_dynamically_for_b512_long_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """B=384/512 at long max_model_len dynamically sizes workspace strictly from max_num_seqs & kv_capacity."""
+    pytest.importorskip("vllm")
+    from invariant_kernel.integrations.vllm.backends import qwen35 as q35_backend
+    from invariant_kernel.integrations.vllm.backends._triton_base import (
+        BatchInvariantTritonMetadataBuilder,
+    )
+    from invariant_kernel.integrations.vllm.backends.qwen35_fa4 import (
+        Qwen35FA4PagedAttention,
+    )
+    from invariant_kernel.kernels.qwen35.attention import (
+        QWEN35_ATTENTION_WORKSPACE_BYTES,
+        qwen35_attention_workspace_bytes,
+    )
+
+    ws_b512_256k = qwen35_attention_workspace_bytes(batch=512, kv_capacity=262144)
+    assert ws_b512_256k == 4_311_744_512
+    assert ws_b512_256k > QWEN35_ATTENTION_WORKSPACE_BYTES
+
+    # Qwen35AttentionMetadataBuilder sizes workspace directly from max_num_seqs & kv_capacity,
+    # regardless of larger prefill capture_sizes, smaller capture_sizes, or missing compilation_config.
+    for comp_cfg in (
+        SimpleNamespace(cudagraph_capture_sizes=[1, 64, 256, 384, 512, 1024, 2048]),
+        SimpleNamespace(cudagraph_capture_sizes=[1, 2]),
+        None,
+    ):
+        fake_vllm_cfg = SimpleNamespace(
+            scheduler_config=SimpleNamespace(max_num_seqs=512, max_num_batched_tokens=16384),
+            model_config=SimpleNamespace(max_model_len=262144),
+            compilation_config=comp_cfg,
+        )
+
+        def _fake_super_init(self, *args, _cfg=fake_vllm_cfg, **kwargs):
+            del args, kwargs
+            self.block_size = 64
+            self.device = torch.device("meta")
+            self.vllm_config = _cfg
+
+        monkeypatch.setattr(BatchInvariantTritonMetadataBuilder, "__init__", _fake_super_init)
+        builder = q35_backend.Qwen35AttentionMetadataBuilder()
+        assert builder.kv_capacity == 262144
+        assert builder.workspace_bytes == ws_b512_256k
+        assert builder.workspace.numel() == ws_b512_256k
+
+    # Direct Qwen35FA4PagedAttention graph construction without pre-allocated workspace also auto-sizes.
+    graph_fe = Qwen35FA4PagedAttention(
+        torch.device("meta"),
+        64,
+        use_cuda_graph=True,
+        max_num_tokens=512,
+        kv_capacity=262144,
+    )
+    assert graph_fe.workspace.numel() == ws_b512_256k
+
+
+@pytest.mark.gpu
+@pytest.mark.sm100
+@pytest.mark.stack
 @pytest.mark.parametrize("prefill_pos", ["first", "middle"])
 def test_qwen35_fa4_mixed_prefill_decode_zero_ulp(prefill_pos: str) -> None:
     require_sm100("Qwen3.5 vLLM gen GPU tests require SM100/B200")
@@ -222,6 +296,9 @@ def test_qwen35_v1_sampler_graph_retired_and_v2_wrapper_idempotent() -> None:
     assert base_sampler.use_flashinfer is False
 
 
+@pytest.mark.gpu
+@pytest.mark.sm100
+@pytest.mark.stack
 def test_qwen35_sampler_b96_and_b100_v2_zero_ulp() -> None:
     require_sm100("Qwen3.5 vLLM gen GPU tests require SM100/B200")
     pytest.importorskip("vllm")

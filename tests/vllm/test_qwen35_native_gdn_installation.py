@@ -84,6 +84,8 @@ def runner_fixture(monkeypatch):
     monkeypatch.setattr(native, "_installed", False)
     monkeypatch.setattr(native, "_sampler_enabled", True)
     monkeypatch.setattr(runtime, "lift_gdn_batch_invariance_veto", lambda: None)
+    monkeypatch.setattr(native, "lift_gdn_batch_invariance_veto", lambda: None)
+    monkeypatch.setattr(native, "pin_gdn_v2_kernels", lambda: None)
     monkeypatch.setattr(gdn_batch_invariant, "pin_fla_autotune_configs", lambda: None)
     monkeypatch.setattr(gdn_batch_invariant, "pin_gdn_rmsnorm_rows_per_block", lambda: None)
     monkeypatch.delenv("VLLM_USE_V2_MODEL_RUNNER", raising=False)

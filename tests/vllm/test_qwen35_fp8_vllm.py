@@ -134,7 +134,7 @@ def test_qwen35_fp8_moe_add_norm_fx_fusion_cpu() -> None:
         fuse_qwen35_moe_add_norm,
     )
 
-    def _build_fx_graph(*, extra_sum_consumer: bool) -> torch.fx.Graph:
+    def _build_fx_graph(*, extra_sum_consumer: bool, with_view: bool = False) -> torch.fx.Graph:
         g = torch.fx.Graph()
         x = g.placeholder("x")
         residual = g.placeholder("residual")
@@ -147,13 +147,22 @@ def test_qwen35_fp8_moe_add_norm_fx_fusion_cpu() -> None:
         left = g.call_function(operator.getitem, (parts, 0))
         right = g.call_function(operator.getitem, (parts, 1))
         summed = g.call_function(torch.ops.aten.add.Tensor, (left, right))
+        norm_in = summed
+        bf16_meta = torch.empty((8, 2048), dtype=torch.bfloat16, device="meta")
+        if with_view:
+            view_node = g.call_function(torch.ops.aten.view.default, (summed, [8, 2048]))
+            view_node.meta["val"] = bf16_meta
+            view_node.meta["eager_input_vals"] = ((bf16_meta, [8, 2048]), {})
+            norm_in = view_node
         norm = g.call_function(
             torch.ops.vllm.qwen35_invariant_add_norm.default,
-            (summed, residual, norm_w, 1e-6),
+            (norm_in, residual, norm_w, 1e-6),
         )
-        bf16_meta = torch.empty((8, 2048), dtype=torch.bfloat16, device="meta")
         for n in (left, right, summed, norm):
             n.meta["val"] = bf16_meta
+        # Torch 2.14 Inductor checks eager_input_vals against the op schema; stale 4-arg
+        # metadata on the 5-arg fused op crashes normalize_function if not stripped.
+        norm.meta["eager_input_vals"] = ((bf16_meta, bf16_meta, bf16_meta, 1e-6), {})
         if extra_sum_consumer:
             g.output((norm, summed))
         else:
@@ -161,7 +170,7 @@ def test_qwen35_fp8_moe_add_norm_fx_fusion_cpu() -> None:
         return g
 
     before = counters["qwen35_moe_fusion"]["add_norm"]
-    g_fuse = _build_fx_graph(extra_sum_consumer=False)
+    g_fuse = _build_fx_graph(extra_sum_consumer=False, with_view=True)
     fuse_qwen35_moe_add_norm(g_fuse)
     assert counters["qwen35_moe_fusion"]["add_norm"] == before + 1
     targets = [n.target for n in g_fuse.nodes if n.op == "call_function"]
@@ -178,6 +187,17 @@ def test_qwen35_fp8_moe_add_norm_fx_fusion_cpu() -> None:
     assert fused_node.args[2].name == "residual"
     assert fused_node.args[3].name == "norm_w"
     assert fused_node.args[4] == 1e-6
+    assert "eager_input_vals" not in fused_node.meta
+    assert "val" in fused_node.meta
+    view_nodes = [
+        n
+        for n in g_fuse.nodes
+        if n.op == "call_function" and n.target == torch.ops.aten.view.default
+    ]
+    assert len(view_nodes) == 2
+    for vn in view_nodes:
+        assert "eager_input_vals" not in vn.meta
+        assert "val" in vn.meta
 
     # Extra consumer on the sum node must inhibit fusion cleanly.
     g_keep = _build_fx_graph(extra_sum_consumer=True)
@@ -584,7 +604,9 @@ def test_qwen35_fp8_gdn_inherits_sm100_compact_two_payload_spec(
         parallel_config=SimpleNamespace(tensor_parallel_size=1),
         model_config=SimpleNamespace(hf_text_config=hf_text, dtype=torch.bfloat16),
         cache_config=SimpleNamespace(
-            mamba_cache_dtype="auto", mamba_ssm_cache_dtype="float32"
+            mamba_cache_dtype="auto",
+            mamba_ssm_cache_dtype="float32",
+            use_replayssm=False,
         ),
         speculative_config=None,
         device_config=SimpleNamespace(device=torch.device("cpu")),
@@ -946,7 +968,9 @@ def test_sm100_compact_two_payload_causal_wy_zero_ulp_cow_and_cudagraph() -> Non
     gdn.activation = "silu"
     gdn.model_config = SimpleNamespace(dtype=torch.bfloat16)
     gdn.cache_config = SimpleNamespace(
-        mamba_cache_dtype="auto", mamba_ssm_cache_dtype="float32"
+        mamba_cache_dtype="auto",
+        mamba_ssm_cache_dtype="float32",
+        use_replayssm=False,
     )
     gdn.A_log = nn.Parameter(torch.randn(hv, device=dev, dtype=torch.float32) * 0.25 - 1.5)
     gdn.dt_bias = nn.Parameter(torch.randn(hv, device=dev, dtype=torch.float32) * 0.25)
@@ -964,13 +988,17 @@ def test_sm100_compact_two_payload_causal_wy_zero_ulp_cow_and_cudagraph() -> Non
     gdn.bind_kv_cache(raw_kv)
     assert len(gdn.kv_cache) == 2
 
-    spec = MambaSpec(
+    import inspect
+
+    mamba_kw = dict(
         shapes=shapes,
         dtypes=dtypes,
         block_size=block_size,
         mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
-        mamba_cache_mode="align",
     )
+    if "mamba_cache_mode" in inspect.signature(MambaSpec.__init__).parameters:
+        mamba_kw["mamba_cache_mode"] = "align"
+    spec = MambaSpec(**mamba_kw)
     runner = SimpleNamespace(
         scheduler_config=SimpleNamespace(max_num_seqs=4),
         compilation_config=SimpleNamespace(static_forward_context={"gdn0": gdn}),

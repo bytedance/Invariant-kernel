@@ -25,7 +25,7 @@ from vllm.v1.attention.backend import (
 )
 from vllm.v1.attention.backends.triton_attn import TritonAttentionMetadata
 
-from ....kernels.gemma4.attention_config import GEMMA4_FULL_ATTENTION_REGION_SIZE
+from ....attention_config import GEMMA4_FULL_ATTENTION_REGION_SIZE
 from .gemma4_fa4 import Gemma4FA4PagedAttention
 from ._triton_base import (
     BatchInvariantTritonBackend,

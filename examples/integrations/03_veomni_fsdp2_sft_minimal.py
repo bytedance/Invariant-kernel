@@ -102,7 +102,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--tiny-spec",
         type=str,
         default="qwen35",
-        choices=("qwen35", "qwen4_35b", "qwen38", "glm5"),
+        choices=("qwen35", "qwen4_35b", "qwen38", "glm5", "inkling2", "deepseek_v41"),
     )
     parser.add_argument("--fp8", action="store_true", help="Enable opt-in SM100 FP8 W8A8 forward.")
     parser.add_argument("--ep-size", type=int, default=1, help="Expert Parallel group size.")
@@ -122,7 +122,7 @@ def main(argv: list[str] | None = None) -> None:
         raise ValueError(f"--lr must be finite and > 0.0, got {args.lr!r}")
     if not args.tiny_random and resolve_model_profile(args.model) == "gemma4":
         raise ValueError(
-            "Gemma 4 is not supported by pinned VeOmni 0.1.12 (no 'gemma4' foundation-model "
+            "Gemma 4 is not supported by pinned VeOmni 0.1.15 (no 'gemma4' foundation-model "
             "loader in veomni.models). Use invariant_kernel.transformers "
             "(AutoInvariantModelForConditionalGeneration / apply_invariant_kernel_to_gemma4) "
             "with PyTorch FSDP2 instead."

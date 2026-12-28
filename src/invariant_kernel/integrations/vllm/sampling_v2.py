@@ -32,7 +32,10 @@ wired, preventing silent fallback to upstream non-0-ULP kernels.
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import wraps
+import threading
 from types import MethodType
 from typing import Any
 
@@ -315,6 +318,75 @@ def _install_exact_temperature(base_sampler: Any) -> None:
     sampling_states._invariant_exact_temp_installed = True
 
 
+_WARMUP_SCOPE_STATE = threading.local()
+
+
+@contextmanager
+def _vllm_sampler_warmup_scope():
+    """Mark thread-local vLLM startup warmup where ``SamplingParams.for_sampler_warmup()`` runs.
+
+    ``vllm>=0.35`` sets ``prompt_logprobs=1`` inside ``SamplingParams.for_sampler_warmup()``
+    for ``GPUModelRunner._dummy_sampler_run`` and ``vllm.v1.worker.gpu.warmup._warmup_kernels``.
+    Scoping bypass strictly to those two startup-only warmup entry points lets models without
+    ``wrap_v2_prompt_logprobs_worker()`` complete profiling/warmup while keeping all real
+    requests strictly fail-closed.
+    """
+    depth = int(getattr(_WARMUP_SCOPE_STATE, "depth", 0))
+    _WARMUP_SCOPE_STATE.depth = depth + 1
+    try:
+        yield
+    finally:
+        _WARMUP_SCOPE_STATE.depth = depth
+
+
+def _in_vllm_sampler_warmup() -> bool:
+    return int(getattr(_WARMUP_SCOPE_STATE, "depth", 0)) > 0
+
+
+def _install_vllm_warmup_guard() -> None:
+    """Idempotently wrap vLLM V2 startup warmup hooks with ``_vllm_sampler_warmup_scope``."""
+    try:
+        from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+    except Exception:
+        GPUModelRunner = None
+
+    if GPUModelRunner is not None:
+        orig_dummy = getattr(GPUModelRunner, "_dummy_sampler_run", None)
+        if orig_dummy is not None and not getattr(
+            orig_dummy, "_batch_invariant_warmup_guarded", False
+        ):
+            @wraps(orig_dummy)
+            def _guarded_dummy_sampler_run(self: Any, *args: Any, **kwargs: Any) -> Any:
+                with _vllm_sampler_warmup_scope():
+                    return orig_dummy(self, *args, **kwargs)
+
+            _guarded_dummy_sampler_run._batch_invariant_warmup_guarded = True  # type: ignore[attr-defined]
+            GPUModelRunner._dummy_sampler_run = _guarded_dummy_sampler_run  # type: ignore[method-assign]
+
+    try:
+        from vllm.v1.worker.gpu import warmup as gpu_warmup
+    except Exception:
+        gpu_warmup = None
+
+    if gpu_warmup is not None:
+        for fn_name in (
+            "_warmup_kernels",
+            "run_mixed_prefill_decode_warmup",
+            "run_kv_cache_sizing_warmup",
+        ):
+            orig_warmup = getattr(gpu_warmup, fn_name, None)
+            if orig_warmup is not None and not getattr(
+                orig_warmup, "_batch_invariant_warmup_guarded", False
+            ):
+                @wraps(orig_warmup)
+                def _guarded_warmup(*args: Any, _orig: Any = orig_warmup, **kwargs: Any) -> Any:
+                    with _vllm_sampler_warmup_scope():
+                        return _orig(*args, **kwargs)
+
+                _guarded_warmup._batch_invariant_warmup_guarded = True  # type: ignore[attr-defined]
+                setattr(gpu_warmup, fn_name, _guarded_warmup)
+
+
 class InvariantV2Sampler:
     """Shared vLLM V2 sampler wrapper preserving 0-ULP logprobs & temperature.
 
@@ -336,6 +408,7 @@ class InvariantV2Sampler:
         if hasattr(base_sampler, "use_flashinfer"):
             base_sampler.use_flashinfer = False
         _install_exact_temperature(base_sampler)
+        _install_vllm_warmup_guard()
 
     @property
     def config(self) -> InvariantV2SamplerConfig:
@@ -356,7 +429,11 @@ class InvariantV2Sampler:
         wants_prompt_tid = (
             getattr(sampling_params, "prompt_logprob_token_ids", None) is not None
         )
-        if (wants_prompt_lp or wants_prompt_tid) and not self._prompt_logprobs_wired:
+        if (
+            (wants_prompt_lp or wants_prompt_tid)
+            and not self._prompt_logprobs_wired
+            and not _in_vllm_sampler_warmup()
+        ):
             raise RuntimeError(
                 f"vLLM V2 prompt_logprobs / prompt_logprob_token_ids is rejected for "
                 f"{self._config.model_name} because upstream PromptLogprobsWorker uses a "
@@ -711,6 +788,100 @@ def wrap_v2_prompt_logprobs_worker(
     return wrapped
 
 
+def warmup_v2_selected_logprobs(
+    device: Any,
+    *,
+    vocab_size: int,
+    sampler_config: InvariantV2SamplerConfig,
+    dtypes: tuple[torch.dtype, ...] = (torch.bfloat16, torch.float32),
+) -> None:
+    """Eagerly JIT-compile SM100 selected-logprob kernels using unpooled temporary buffers.
+
+    Uses ``workspace=None`` so no persistent GPU allocations are captured inside
+    vLLM's ``CuMemAllocator(tag='weights')`` scope during ``load_model``.
+    """
+    from invariant_kernel.kernels.common.arch import is_sm100
+    from invariant_kernel.kernels.common.logprob.sm100_selected import (
+        launch_sm100_selected_logprobs,
+    )
+
+    if device is None:
+        return
+    dev = torch.device(device)
+    if dev.type != "cuda" or not torch.cuda.is_available() or not is_sm100(dev):
+        return
+
+    with torch.no_grad():
+        ids_1 = torch.zeros((16,), dtype=torch.int64, device=dev)
+        out_1 = torch.empty((16,), dtype=torch.float32, device=dev)
+        ids_2 = torch.zeros((16, 2), dtype=torch.int64, device=dev)
+        out_2 = torch.empty((16, 2), dtype=torch.float32, device=dev)
+        for dtype in dtypes:
+            logits_buf = torch.zeros((16, int(vocab_size)), dtype=dtype, device=dev)
+            for rows in (1, 2, 16):
+                launch_sm100_selected_logprobs(
+                    logits_buf[:rows],
+                    ids_1[:rows],
+                    out_1[:rows],
+                    num_token_ids=1,
+                    max_contiguous_4=sampler_config.max_contiguous_4,
+                    scalar_topk=sampler_config.scalar_topk_when_single,
+                    workspace=None,
+                )
+                launch_sm100_selected_logprobs(
+                    logits_buf[:rows],
+                    ids_2[:rows],
+                    out_2[:rows],
+                    num_token_ids=2,
+                    max_contiguous_4=sampler_config.max_contiguous_4,
+                    scalar_topk=False,
+                    workspace=None,
+                )
+            del logits_buf
+        del ids_1, out_1, ids_2, out_2
+
+
+def cleanup_v2_worker_before_sleep(
+    worker: Any,
+    *,
+    level: int = 1,
+    call_model_hook: bool = True,
+) -> None:
+    """Snapshot frozen model weights (when present) and clear eager sampler/FP8 scratch before sleep."""
+    runner = getattr(worker, "model_runner", None)
+    if call_model_hook and runner is not None:
+        model = getattr(runner, "model", None)
+        if model is not None and hasattr(model, "on_before_sleep"):
+            model.on_before_sleep(level=int(level))
+
+    if runner is not None:
+        sampler = getattr(runner, "sampler", None)
+        if sampler is not None and hasattr(sampler, "clear_workspace"):
+            sampler.clear_workspace()
+        prompt_worker = getattr(runner, "prompt_logprobs_worker", None)
+        if prompt_worker is not None and hasattr(prompt_worker, "clear_workspace"):
+            prompt_worker.clear_workspace()
+
+    try:
+        from invariant_kernel.kernels.common.fp8.quant import clear_fp8_stream_scratch
+
+        clear_fp8_stream_scratch()
+    except Exception:
+        pass
+
+
+def restore_v2_worker_after_wake_up(
+    worker: Any,
+    *,
+    tags: list[str] | None = None,
+) -> None:
+    """Restore frozen model weights in place after vLLM ``wake_up()``."""
+    runner = getattr(worker, "model_runner", None)
+    model = None if runner is None else getattr(runner, "model", None)
+    if model is not None and hasattr(model, "on_after_wake_up"):
+        model.on_after_wake_up(tags=tags)
+
+
 __all__ = [
     "GEMMA4_SUPPRESSED_TOKEN_IDS",
     "GEMMA4_V2_SAMPLER_CONFIG",
@@ -724,9 +895,12 @@ __all__ = [
     "QWEN4_35B_V2_SAMPLER_CONFIG",
     "QWEN_V2_VOCAB_SIZE",
     "apply_exact_temperature",
+    "cleanup_v2_worker_before_sleep",
     "compute_invariant_v2_token_logprobs",
     "compute_invariant_v2_topk_scores",
     "get_v2_sampler_config",
+    "restore_v2_worker_after_wake_up",
+    "warmup_v2_selected_logprobs",
     "wrap_v2_prompt_logprobs_worker",
     "wrap_v2_sampler",
 ]

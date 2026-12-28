@@ -42,7 +42,7 @@ def gdn_alias_active() -> bool:
     return True
 
 
-def materialized_prefix_page_plan(layer_prefix: str):
+def _materialized_prefix_page_plan(layer_prefix: str):
     """Return this layer's current prefill page plan, if materialized prefill is active."""
     return lookup_gdn_group_plan(
         _DRIVER_MATERIALIZED_PAGES,
@@ -50,6 +50,11 @@ def materialized_prefix_page_plan(layer_prefix: str):
         layer_prefix,
         error_context="[qwen35-gdn] materialized prefix page plan",
     )
+
+
+def materialized_prefix_page_plan(layer_prefix: str):
+    """Public accessor for this layer's current prefill page plan."""
+    return _materialized_prefix_page_plan(layer_prefix)
 
 
 def _step_cpu(md, n_dec: int, n_pre: int) -> dict:
@@ -318,19 +323,25 @@ def install_gdn_engine_patch(*, force: bool = False) -> bool:
         self,
         config,
         vllm_config,
-        prefix="",
-        gqa_interleaved_layout=False,
-        reduce_results=True,
+        *args,
+        **kwargs,
     ):
         assert_v2_model_runner(vllm_config, owner="Qwen3.5/Qwen3.8 GDN")
+        # vllm>=0.35 overlap_ba_proj=True spawns an aux CUDA stream ("for callers outside
+        # torch.compile"), making Inductor artifacts unserializable under VLLM_COMPILE mode=3.
+        if "overlap_ba_proj" in kwargs:
+            kwargs["overlap_ba_proj"] = False
+        if len(args) >= 4:
+            args = (*args[:3], False, *args[4:])
         _orig_init(
             self,
             config,
             vllm_config,
-            prefix,
-            gqa_interleaved_layout,
-            reduce_results,
+            *args,
+            **kwargs,
         )
+        if getattr(self, "_ba_stream", None) is not None:
+            self._ba_stream = None
         self._isoexec_max_num_seqs = vllm_config.scheduler_config.max_num_seqs
 
     QwenGatedDeltaNetAttention.__init__ = _init

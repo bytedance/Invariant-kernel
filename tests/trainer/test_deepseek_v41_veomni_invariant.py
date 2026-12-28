@@ -3047,3 +3047,142 @@ def test_cpu_dsv41_logits_to_keep_int_and_tensor_indices(
     assert idx_multi.shape == (2, 2, 64)
     assert torch.equal(idx_multi, full[:, [0, 2], :])
 
+
+def test_cpu_dsv41_public_loader_converts_official_checkpoint_and_fails_closed(
+    tmp_path: Path,
+) -> None:
+    """Public loader seamlessly converts official w1/w2/w3 checkpoints and fails closed when unsupported."""
+    from invariant_kernel.transformers import AutoInvariantModelForCausalLM
+
+    cfg = DeepseekV41Config(
+        text_config=DeepseekV41TextConfig(
+            vocab_size=64,
+            hidden_size=64,
+            moe_intermediate_size=64,
+            shared_expert_intermediate_size=64,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=1,
+            head_dim=128,
+            qk_rope_head_dim=64,
+            q_lora_rank=64,
+            o_lora_rank=64,
+            o_groups=2,
+            swiglu_limit=10.0,
+            rms_norm_eps=1e-20,
+            n_routed_experts=4,
+            n_shared_experts=1,
+            num_experts_per_tok=2,
+            routed_scaling_factor=1.5,
+            sliding_window=8,
+            compress_ratios=[0, 0],
+            kv_source_layer_ids=[],
+            index_source_layer_ids=[],
+            hc_mult=4,
+            hc_sinkhorn_iters=4,
+            hc_eps=1e-6,
+            engram_layer_ids=[1],
+            engram_num_embeddings=[460],
+            engram_max_ngram_size=4,
+            engram_vocab_size=16,
+            engram_n_heads=4,
+            engram_head_dim=64,
+            engram_pad_token_id=2,
+            engram_compressed_vocab_size=64,
+            vision_enabled=False,
+        ),
+        vision_config=None,
+    )
+    ref_model = _init_deterministic_tiny_model(cfg, seed=77, device=torch.device("cpu"))
+
+    # 1. Build an official-format unconverted checkpoint (flat keys, FP8 dense, MXFP4 split w1/w2/w3, mtp.*).
+    official_dir = tmp_path / "official_dsv41"
+    official_dir.mkdir()
+    cfg.save_pretrained(official_dir)
+
+    raw_tensors: dict[str, torch.Tensor] = {}
+    expected_deq: dict[str, torch.Tensor] = {}
+    for fqn, tensor in ref_model.state_dict().items():
+        if fqn.endswith(".ffn.experts.gate_up_proj"):
+            layer_prefix = revert_deepseek_v41_checkpoint_key(fqn).removesuffix(".experts.gate_up_proj")
+            num_e, two_i, _ = tensor.shape
+            inter = two_i // 2
+            deq_g_list, deq_u_list = [], []
+            for e in range(num_e):
+                q_g, s_g = quantize_dsv41_mxfp4_blockwise(tensor[e, :inter], block=32)
+                q_u, s_u = quantize_dsv41_mxfp4_blockwise(tensor[e, inter:], block=32)
+                raw_tensors[f"{layer_prefix}.experts.{e}.w1.weight"] = q_g
+                raw_tensors[f"{layer_prefix}.experts.{e}.w1.scale"] = s_g
+                raw_tensors[f"{layer_prefix}.experts.{e}.w3.weight"] = q_u
+                raw_tensors[f"{layer_prefix}.experts.{e}.w3.scale"] = s_u
+                deq_g_list.append(dequantize_dsv41_mxfp4_blockwise(q_g, s_g))
+                deq_u_list.append(dequantize_dsv41_mxfp4_blockwise(q_u, s_u))
+            expected_deq[fqn] = torch.cat(
+                [torch.stack(deq_g_list, dim=0), torch.stack(deq_u_list, dim=0)], dim=1
+            )
+        elif fqn.endswith(".ffn.experts.down_proj"):
+            layer_prefix = revert_deepseek_v41_checkpoint_key(fqn).removesuffix(".experts.down_proj")
+            num_e = tensor.shape[0]
+            deq_d_list = []
+            for e in range(num_e):
+                q_d, s_d = quantize_dsv41_mxfp4_blockwise(tensor[e], block=32)
+                raw_tensors[f"{layer_prefix}.experts.{e}.w2.weight"] = q_d
+                raw_tensors[f"{layer_prefix}.experts.{e}.w2.scale"] = s_d
+                deq_d_list.append(dequantize_dsv41_mxfp4_blockwise(q_d, s_d))
+            expected_deq[fqn] = torch.stack(deq_d_list, dim=0)
+        elif fqn == "model.layers.0.attn.wq_a.weight":
+            q_w, s_w = quantize_dsv41_fp8_blockwise(tensor, block=(32, 32))
+            raw_tensors["layers.0.attn.wq_a.weight"] = q_w
+            raw_tensors["layers.0.attn.wq_a.scale"] = s_w
+            expected_deq[fqn] = dequantize_dsv41_fp8_blockwise(q_w, s_w)
+        else:
+            raw_tensors[revert_deepseek_v41_checkpoint_key(fqn)] = tensor.detach().cpu().contiguous()
+    raw_tensors["mtp.0.norm.weight"] = torch.ones((64,), dtype=torch.bfloat16)
+    save_file(raw_tensors, str(official_dir / "model.safetensors"))
+
+    # 1a. Direct DeepseekV41ForCausalLM.from_pretrained must fail closed on unconverted official format.
+    with pytest.raises(ValueError, match="unconverted official DeepSeek-V4.1 checkpoint"):
+        DeepseekV41ForCausalLM.from_pretrained(official_dir)
+
+    # 1b. Public AutoInvariantModelForCausalLM.from_pretrained seamlessly converts and loads exact weights.
+    loaded = AutoInvariantModelForCausalLM.from_pretrained(
+        official_dir, dtype=torch.bfloat16, strict=False, tp_size=1
+    )
+    loaded_sd = loaded.state_dict()
+    for fqn, exp_tensor in expected_deq.items():
+        assert torch.equal(loaded_sd[fqn], exp_tensor), f"Mismatch on converted tensor {fqn}"
+    assert torch.equal(loaded_sd["model.embed.weight"], ref_model.state_dict()["model.embed.weight"])
+    assert torch.equal(loaded_sd["lm_head.weight"], ref_model.state_dict()["lm_head.weight"])
+    assert loaded_sd["model.layers.0.ffn.gate.weight"].dtype == torch.float32
+    assert loaded_sd["model.layers.1.engram.embed.weight"].dtype == torch.float8_e4m3fn
+
+    # 1c. Unsupported HF dispatch option on unconverted checkpoint must fail closed with ValueError.
+    with pytest.raises(ValueError, match="Unconverted official DeepSeek-V4.1 checkpoint"):
+        AutoInvariantModelForCausalLM.from_pretrained(
+            official_dir, dtype=torch.bfloat16, strict=False, device_map="auto"
+        )
+
+    # 1d. Incomplete unconverted checkpoint (missing expert w2) must fail closed with ValueError.
+    incomplete_dir = tmp_path / "official_dsv41_incomplete"
+    incomplete_dir.mkdir()
+    cfg.save_pretrained(incomplete_dir)
+    broken_tensors = {
+        k: v for k, v in raw_tensors.items() if not k.startswith("layers.0.ffn.experts.3.w2.")
+    }
+    save_file(broken_tensors, str(incomplete_dir / "model.safetensors"))
+    with pytest.raises(ValueError, match="DeepSeek-V4.1"):
+        AutoInvariantModelForCausalLM.from_pretrained(
+            incomplete_dir, dtype=torch.bfloat16, strict=False, tp_size=1
+        )
+
+    # 2. Canonical pre-converted HF checkpoint loads cleanly via both direct and public loaders.
+    converted_dir = tmp_path / "converted_dsv41"
+    loaded.save_pretrained(converted_dir)
+    direct_loaded = DeepseekV41ForCausalLM.from_pretrained(converted_dir, dtype=torch.bfloat16)
+    assert torch.equal(
+        direct_loaded.state_dict()["model.layers.0.ffn.experts.gate_up_proj"],
+        loaded_sd["model.layers.0.ffn.experts.gate_up_proj"],
+    )
+
+
+

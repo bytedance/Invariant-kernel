@@ -398,7 +398,6 @@ def test_glm5_dual_2d_and_3d_weight_loading_and_backends(
     monkeypatch, fp8_w8a8: bool
 ) -> None:
     """Verify 2D per-expert vs 3D fused loading, IndexShare, FP32 router/weights_proj, & KV specs."""
-    import vllm.envs as envs
     from vllm.v1.attention.backend import AttentionCGSupport
     from vllm.v1.kv_cache_interface import MLAAttentionSpec, SparseCacheRole
 
@@ -409,7 +408,7 @@ def test_glm5_dual_2d_and_3d_weight_loading_and_backends(
     )
     from invariant_kernel.integrations.vllm.glm5.modeling import GlmMoeDsaForCausalLM
 
-    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
 
     from vllm.config.compilation import CompilationMode
 
@@ -539,10 +538,9 @@ def test_glm5_install_vllm_config_preserves_stock_class() -> None:
 
 def test_glm5_validate_contract_rejects_non_bfloat16_kv(monkeypatch) -> None:
     """Model constructor contract fails closed on every unsupported GLM-5 rollout config."""
-    import vllm.envs as envs
     from vllm.config.compilation import CompilationMode
 
-    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
     hf_cfg = _make_synthetic_hf_config()
 
     # Valid baseline passes after verify_and_update_config.
@@ -919,10 +917,10 @@ def test_glm5_model_defers_tp_comm_init_and_refreshes_rope_in_load_weights() -> 
                     names.add(node.func.attr)
         return names
 
-    assert "init_glm5_tp_comm" not in _called_names(methods["__init__"]), (
-        "init_glm5_tp_comm must not be called in __init__ (CuMemAllocator weights pool is unmapped on sleep(2))"
+    assert "init_model_tp_comm" not in _called_names(methods["__init__"]), (
+        "init_model_tp_comm must not be called in __init__ (CuMemAllocator weights pool is unmapped on sleep(2))"
     )
-    assert "init_glm5_tp_comm" in _called_names(methods["forward"])
+    assert "init_model_tp_comm" in _called_names(methods["forward"])
     assert "refresh_rope_cache" in _called_names(methods["load_weights"])
 
 
@@ -949,9 +947,8 @@ def test_glm5_canonical_bf16_tree_reduce_cpu(num_leaves: int) -> None:
 
 
 def test_glm5_comm_reuses_symm_p2p_and_copy_comm_and_fails_closed(monkeypatch) -> None:
-    """Verify comm.py reuses existing SymmP2P/copy comms and fails closed on non-0-ULP paths."""
+    """Verify symm_p2p.py reuses existing SymmP2P/copy comms and fails closed on non-0-ULP paths."""
     from invariant_kernel.integrations.vllm import copy_all_gather, symm_p2p
-    from invariant_kernel.integrations.vllm.glm5 import comm as glm5_comm
     from invariant_kernel.integrations.vllm.glm5 import moe as glm5_moe
 
     # 1. Reuse existing CudaCommunicator._symm_p2p and pynccl copy_comm without reallocating.
@@ -986,18 +983,18 @@ def test_glm5_comm_reuses_symm_p2p_and_copy_comm_and_fails_closed(monkeypatch) -
     fake_tp_group = _FakeTPGroup()
 
     monkeypatch.setattr(
-        glm5_comm,
+        symm_p2p,
         "create_copy_nccl_comm",
         lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should reuse existing copy comm")),
     )
     aborted: list[object] = []
     monkeypatch.setattr(
-        glm5_comm,
+        symm_p2p,
         "abort_copy_nccl_comm",
         lambda _p, c: aborted.append(c),
     )
 
-    state = glm5_comm._Glm5TPCommState(fake_tp_group, 4)
+    state = symm_p2p.ModelTPCommState(fake_tp_group, 4)
     assert state.symm_ar is reused_symm
     assert state._owns_symm_ar is False
     assert state.copy_comm is sentinel_copy_comm
@@ -1007,14 +1004,14 @@ def test_glm5_comm_reuses_symm_p2p_and_copy_comm_and_fails_closed(monkeypatch) -
     assert closed_reused == []
     assert aborted == []
 
-    # 2. glm5_tp_all_reduce_symm fails closed instead of falling back to NCCL.
+    # 2. model_tp_all_reduce_symm fails closed instead of falling back to NCCL.
     cpu_t = torch.ones((2, 16), dtype=torch.bfloat16)
-    assert glm5_comm.glm5_tp_all_reduce_symm(cpu_t, 1) is cpu_t
-    assert glm5_comm.glm5_tp_all_reduce_symm(cpu_t[:0], 4).shape == (0, 16)
+    assert symm_p2p.model_tp_all_reduce_symm(cpu_t, 1, model_label="GLM-5.3") is cpu_t
+    assert symm_p2p.model_tp_all_reduce_symm(cpu_t[:0], 4, model_label="GLM-5.3").shape == (0, 16)
     with pytest.raises(RuntimeError, match="tp_size"):
-        glm5_comm.glm5_tp_all_reduce_symm(cpu_t, 3)
+        symm_p2p.model_tp_all_reduce_symm(cpu_t, 3, model_label="GLM-5.3")
     with pytest.raises(RuntimeError, match="CUDA tensor"):
-        glm5_comm.glm5_tp_all_reduce_symm(cpu_t, 4)
+        symm_p2p.model_tp_all_reduce_symm(cpu_t, 4, model_label="GLM-5.3")
 
     class _FakeCudaTensor(torch.Tensor):
         @property
@@ -1022,21 +1019,21 @@ def test_glm5_comm_reuses_symm_p2p_and_copy_comm_and_fails_closed(monkeypatch) -
             return True
 
     fake_cuda = torch.ones((2, 16), dtype=torch.bfloat16).as_subclass(_FakeCudaTensor)
-    monkeypatch.setattr(glm5_comm, "_get_active_comm_state", lambda _tp: None)
+    monkeypatch.setattr(symm_p2p, "_get_active_model_tp_comm_state", lambda _tp: None)
     with pytest.raises(RuntimeError, match="unavailable"):
-        glm5_comm.glm5_tp_all_reduce_symm(fake_cuda, 4)
+        symm_p2p.model_tp_all_reduce_symm(fake_cuda, 4, model_label="GLM-5.3")
 
     disabled_state = SimpleNamespace(symm_ar=SimpleNamespace(disabled=True))
-    monkeypatch.setattr(glm5_comm, "_get_active_comm_state", lambda _tp: disabled_state)
+    monkeypatch.setattr(symm_p2p, "_get_active_model_tp_comm_state", lambda _tp: disabled_state)
     with pytest.raises(RuntimeError, match="unavailable"):
-        glm5_comm.glm5_tp_all_reduce_symm(fake_cuda, 4)
+        symm_p2p.model_tp_all_reduce_symm(fake_cuda, 4, model_label="GLM-5.3")
 
     rejected_state = SimpleNamespace(
         symm_ar=SimpleNamespace(disabled=False, should_custom_ar=lambda _t: False)
     )
-    monkeypatch.setattr(glm5_comm, "_get_active_comm_state", lambda _tp: rejected_state)
+    monkeypatch.setattr(symm_p2p, "_get_active_model_tp_comm_state", lambda _tp: rejected_state)
     with pytest.raises(RuntimeError, match="rejected"):
-        glm5_comm.glm5_tp_all_reduce_symm(fake_cuda, 4)
+        symm_p2p.model_tp_all_reduce_symm(fake_cuda, 4, model_label="GLM-5.3")
 
     ar_seen: list[torch.Tensor] = []
     ok_state = SimpleNamespace(
@@ -1046,8 +1043,8 @@ def test_glm5_comm_reuses_symm_p2p_and_copy_comm_and_fails_closed(monkeypatch) -
             all_reduce=lambda t: ar_seen.append(t) or (t * 2),
         )
     )
-    monkeypatch.setattr(glm5_comm, "_get_active_comm_state", lambda _tp: ok_state)
-    out = glm5_comm.glm5_tp_all_reduce_symm(fake_cuda, 4)
+    monkeypatch.setattr(symm_p2p, "_get_active_model_tp_comm_state", lambda _tp: ok_state)
+    out = symm_p2p.model_tp_all_reduce_symm(fake_cuda, 4, model_label="GLM-5.3")
     assert len(ar_seen) == 1
     assert torch.equal(out, fake_cuda * 2)
 
@@ -1262,8 +1259,6 @@ def test_glm5_operators_fake_tensor_tracing_and_dead_surface_removed() -> None:
 def test_glm5_readiness_guards_aux_streams_and_sleep_cleanup(monkeypatch) -> None:
     """Verify _kv_b_ready/_moe_runtime_ready guards, aux-stream threshold, copy_all_gather, and sleep cleanup."""
     from vllm.config.compilation import CompilationMode
-    import vllm.envs as envs
-
     from invariant_kernel.integrations.vllm import (
         copy_all_gather,
         moe_streams,
@@ -1273,7 +1268,7 @@ def test_glm5_readiness_guards_aux_streams_and_sleep_cleanup(monkeypatch) -> Non
     from invariant_kernel.integrations.vllm.glm5.modeling import GlmMoeDsaForCausalLM
     from invariant_kernel.kernels.common.fp8 import quant as fp8_quant
 
-    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
     hf_cfg = _make_synthetic_hf_config(num_hidden_layers=2)
     vcfg = _make_fake_vllm_config(
         hf_cfg, enforce_eager=True, compilation_mode=CompilationMode.NONE
@@ -1332,8 +1327,8 @@ def test_glm5_readiness_guards_aux_streams_and_sleep_cleanup(monkeypatch) -> Non
     assert scratch_cleared == [True]
 
     # moe_streams.resolve_aux_stream uses VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD (default 256).
-    monkeypatch.setattr(envs, "VLLM_DISABLE_SHARED_EXPERTS_STREAM", False)
-    monkeypatch.setattr(envs, "VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD", 256)
+    monkeypatch.setenv("VLLM_DISABLE_SHARED_EXPERTS_STREAM", "0")
+    monkeypatch.setenv("VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD", "256")
     import vllm.utils.torch_utils as vllm_tu
 
     fake_stream = SimpleNamespace(device=torch.device("cpu"))
@@ -1365,3 +1360,441 @@ def test_glm5_readiness_guards_aux_streams_and_sleep_cleanup(monkeypatch) -> Non
             torch.empty((3,), dtype=torch.bfloat16),
             torch.empty((2,), dtype=torch.bfloat16),
         )
+
+
+def _tensor_storage_ptr(tensor: torch.Tensor) -> int:
+    return int(tensor.untyped_storage().data_ptr())
+
+
+@pytest.mark.stack
+def test_vllm35_real_discardable_allocations_all_five_fp8_models_and_plugins(
+    monkeypatch,
+) -> None:
+    """End-to-end CPU check against real vLLM 0.35.0 GPUWorker & discardable_allocations."""
+    import vllm.envs as vllm_envs
+    import vllm.v1.worker.gpu_worker as gw_mod
+    from vllm.device_allocator import discardable_allocations
+    from vllm.v1.worker.gpu_worker import Worker as RealGPUWorker
+
+    from invariant_kernel.integrations.vllm.fp8_weights import (
+        _GPU_WORKER_DISCARDABLE_PATCH_MARKER,
+        collect_discardable_weight_storage_ptrs,
+        install_fp8_sleep_discardable_patch,
+        patch_vllm_gpu_worker_discardable_parameters,
+    )
+    from invariant_kernel.integrations.vllm.glm5.attention import Glm5InvariantAttention
+    from invariant_kernel.integrations.vllm.glm5.moe import (
+        Glm5InvariantExperts,
+        Glm5InvariantLinear,
+        Glm5InvariantMLP,
+        Glm5InvariantTopkRouter,
+    )
+    from invariant_kernel.integrations.vllm.inkling2.attention import (
+        Inkling2InvariantAttention,
+        Inkling2InvariantConvState,
+    )
+    from invariant_kernel.integrations.vllm.inkling2.moe import (
+        Inkling2InvariantExperts,
+        Inkling2InvariantRouter,
+    )
+    from invariant_kernel.integrations.vllm.inkling2.vision import (
+        Inkling2InvariantVisionEncoder,
+    )
+    from invariant_kernel.integrations.vllm.qwen3_5.modeling import (
+        _InvariantFullAttention as Qwen35InvariantFullAttention,
+        _InvariantGDN as Qwen35InvariantGDN,
+        _InvariantLinear as Qwen35InvariantLinear,
+        _InvariantMoE as Qwen35InvariantMoE,
+    )
+    from invariant_kernel.integrations.vllm.qwen3_8 import tp as q38_tp
+    from invariant_kernel.integrations.vllm.qwen3_8.fp8 import (
+        convert_linear_to_fp8,
+        convert_qwen38_routed_experts_to_fp8,
+    )
+
+    # 1. Verify BOTH vLLM plugin families install the patch strictly when VLLM_BATCH_INVARIANT=1.
+    for target in ("plugin", "qwen38_tp"):
+        class _ProbeWorker(RealGPUWorker):
+            pass
+
+        stock_orig = getattr(
+            RealGPUWorker._discardable_parameters,
+            "__wrapped__",
+            RealGPUWorker._discardable_parameters,
+        )
+        _ProbeWorker._discardable_parameters = stock_orig  # type: ignore[method-assign]
+        monkeypatch.setattr(gw_mod, "Worker", _ProbeWorker)
+
+        monkeypatch.setenv("VLLM_BATCH_INVARIANT", "0")
+        vllm_envs.__dict__.pop("VLLM_BATCH_INVARIANT", None)
+        if target == "plugin":
+            plugin.register()
+        else:
+            q38_tp.register()
+        assert not getattr(
+            _ProbeWorker._discardable_parameters,
+            _GPU_WORKER_DISCARDABLE_PATCH_MARKER,
+            False,
+        )
+
+        monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+        vllm_envs.__dict__.pop("VLLM_BATCH_INVARIANT", None)
+        if target == "plugin":
+            plugin.register(native_model_provider=True)
+        else:
+            q38_tp.register()
+        assert getattr(
+            _ProbeWorker._discardable_parameters,
+            _GPU_WORKER_DISCARDABLE_PATCH_MARKER,
+            False,
+        )
+        vllm_envs.__dict__.pop("VLLM_BATCH_INVARIANT", None)
+
+    monkeypatch.undo()
+    assert install_fp8_sleep_discardable_patch() is True
+    assert install_fp8_sleep_discardable_patch() is True
+    assert patch_vllm_gpu_worker_discardable_parameters(RealGPUWorker) is True
+
+    worker = RealGPUWorker.__new__(RealGPUWorker)
+    worker.model_config = SimpleNamespace(sleep_preserve_parameter_names=[])
+    worker.get_draft_model = lambda: None  # type: ignore[method-assign]
+    stock_fn = getattr(
+        RealGPUWorker._discardable_parameters,
+        "__wrapped__",
+        RealGPUWorker._discardable_parameters,
+    )
+
+    # 2. GLM-5.3 real modules + real vLLM 0.35 discardable_allocations slab check
+    glm_cfg = SimpleNamespace(
+        hidden_size=128,
+        num_attention_heads=2,
+        q_lora_rank=128,
+        kv_lora_rank=64,
+        qk_nope_head_dim=64,
+        qk_rope_head_dim=32,
+        v_head_dim=64,
+        index_n_heads=2,
+        index_head_dim=32,
+        index_topk=16,
+    )
+    glm_vcfg = SimpleNamespace(
+        compilation_config=SimpleNamespace(static_forward_context={}),
+        cache_config=SimpleNamespace(block_size=16),
+    )
+
+    class _Glm5Mini(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.self_attn = Glm5InvariantAttention(
+                glm_cfg,
+                glm_vcfg,
+                layer_idx=0,
+                has_indexer=False,
+                fp8_w8a8=True,
+                fp8_use_ue8m0=False,
+                prefix="layers.0.self_attn",
+            )
+            self.mlp = Glm5InvariantMLP(128, 128, fp8_w8a8=True, fp8_use_ue8m0=False)
+            self.gate = Glm5InvariantTopkRouter(
+                128,
+                4,
+                top_k=2,
+                n_group=1,
+                topk_group=1,
+                routed_scaling_factor=1.0,
+                norm_topk_prob=True,
+            )
+            self.experts = Glm5InvariantExperts(4, 128, 128, fp8_w8a8=True, fp8_use_ue8m0=False)
+            self.register_buffer("_rope_cos_sin_cache", torch.ones(64, 32), persistent=False)
+
+    glm_model = _Glm5Mini()
+    segments = [
+        {
+            "address": 0x1000,
+            "blocks": [{"state": "active_allocated", "address": _tensor_storage_ptr(glm_model.experts._w13_fp8)}],
+        },
+        {
+            "address": 0x2000,
+            "blocks": [{"state": "active_allocated", "address": _tensor_storage_ptr(glm_model.experts._w2_fp8)}],
+        },
+        {
+            "address": 0x3000,
+            "blocks": [
+                {"state": "active_allocated", "address": _tensor_storage_ptr(glm_model.self_attn.kv_b_proj.weight)},
+                {"state": "active_allocated", "address": _tensor_storage_ptr(glm_model.self_attn._w_uk)},
+                {"state": "active_allocated", "address": _tensor_storage_ptr(glm_model.self_attn._w_uv)},
+                {"state": "active_allocated", "address": _tensor_storage_ptr(glm_model.experts._w13_scale)},
+                {"state": "active_allocated", "address": _tensor_storage_ptr(glm_model.experts._w2_scale)},
+                {"state": "active_allocated", "address": _tensor_storage_ptr(glm_model.self_attn.q_a_proj._fp8_weight)},
+                {"state": "active_allocated", "address": _tensor_storage_ptr(glm_model.self_attn.q_a_proj._fp8_scale)},
+                {"state": "active_allocated", "address": _tensor_storage_ptr(glm_model.self_attn.q_b_proj._fp8_weight)},
+                {"state": "active_allocated", "address": _tensor_storage_ptr(glm_model.self_attn.q_b_proj._fp8_scale)},
+                {"state": "active_allocated", "address": _tensor_storage_ptr(glm_model.self_attn.o_proj._fp8_weight)},
+                {"state": "active_allocated", "address": _tensor_storage_ptr(glm_model.self_attn.o_proj._fp8_scale)},
+                {"state": "active_allocated", "address": _tensor_storage_ptr(glm_model.mlp._gate_up_fp8)},
+                {"state": "active_allocated", "address": _tensor_storage_ptr(glm_model.mlp._gate_up_scale)},
+                {"state": "active_allocated", "address": _tensor_storage_ptr(glm_model.mlp.down_proj._fp8_weight)},
+                {"state": "active_allocated", "address": _tensor_storage_ptr(glm_model.mlp.down_proj._fp8_scale)},
+                {"state": "inactive", "address": 0xDEAD},
+            ],
+        },
+        {
+            "address": 0x4000,
+            "blocks": [
+                {"state": "active_allocated", "address": _tensor_storage_ptr(glm_model.gate.weight)},
+                {"state": "active_allocated", "address": _tensor_storage_ptr(glm_model.gate.e_score_correction_bias)},
+            ],
+        },
+        {
+            "address": 0x5000,
+            "blocks": [{"state": "active_allocated", "address": _tensor_storage_ptr(glm_model._rope_cos_sin_cache)}],
+        },
+    ]
+
+    class _FakePool:
+        def snapshot(self):
+            return segments
+
+    pools = {"weights": [(_FakePool(), None)]}
+    assert discardable_allocations(pools, stock_fn(worker, glm_model)) == set()
+    glm_ptrs = worker._discardable_parameters(glm_model)
+    assert discardable_allocations(pools, glm_ptrs) == {0x1000, 0x2000, 0x3000}
+    assert _tensor_storage_ptr(glm_model.gate.e_score_correction_bias) not in glm_ptrs
+    assert _tensor_storage_ptr(glm_model._rope_cos_sin_cache) not in glm_ptrs
+
+    # Preserving kv_b_proj.weight also preserves derived _w_uk/_w_uv.
+    worker.model_config = SimpleNamespace(sleep_preserve_parameter_names=["*kv_b_proj.weight"])
+    glm_ptrs_kept_kvb = worker._discardable_parameters(glm_model)
+    assert _tensor_storage_ptr(glm_model.self_attn._w_uk) not in glm_ptrs_kept_kvb
+    assert _tensor_storage_ptr(glm_model.self_attn._w_uv) not in glm_ptrs_kept_kvb
+    assert _tensor_storage_ptr(glm_model.experts._w13_fp8) in glm_ptrs_kept_kvb
+
+    # 3. Inkling-2-Small FP8 experts + attention derived buffer + frozen ViT preservation
+    ink_cfg = SimpleNamespace(
+        hidden_size=128,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=32,
+        d_rel=16,
+        sliding_window_size=64,
+        rel_extent=64,
+        rms_norm_eps=1e-6,
+        sconv_kernel_size=4,
+    )
+    ink_vcfg = SimpleNamespace(
+        compilation_config=SimpleNamespace(static_forward_context={}),
+        cache_config=SimpleNamespace(block_size=16),
+    )
+
+    class _MiniInkling2(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            vision_cfg = SimpleNamespace(
+                hidden_size=64,
+                num_hidden_layers=1,
+                num_attention_heads=4,
+                native_patch_size=20,
+                adapter_merge_size=2,
+                posemb_grid_size=4,
+                layer_norm_eps=1e-5,
+                intermediate_size=128,
+                projection_hidden_dim=64,
+                projector_bias=False,
+            )
+            self.visual = Inkling2InvariantVisionEncoder(vision_cfg, text_hidden_size=128)
+            conv_state = Inkling2InvariantConvState(
+                num_kv_heads=2,
+                head_dim=32,
+                hidden_size=128,
+                kernel_size=4,
+                tp_size=1,
+                vllm_config=ink_vcfg,
+                prefix="layers.0.conv_state",
+                replicate_hidden=True,
+            )
+            self.attn = Inkling2InvariantAttention(
+                ink_cfg,
+                ink_vcfg,
+                layer_idx=0,
+                is_local=True,
+                conv_state=conv_state,
+                prefix="layers.0.attn",
+            )
+            self.gate = Inkling2InvariantRouter(128, 4, top_k=2)
+            self.experts = Inkling2InvariantExperts(4, 128, 128, fp8_w8a8=True, fp8_use_ue8m0=False)
+
+    ink_model = _MiniInkling2()
+    worker.model_config = SimpleNamespace(sleep_preserve_parameter_names=["visual.*"])
+    ink_ptrs = worker._discardable_parameters(ink_model)
+    for t in (
+        ink_model.experts._w13_fp8,
+        ink_model.experts._w13_scale,
+        ink_model.experts._w2_fp8,
+        ink_model.experts._w2_scale,
+        ink_model.attn.rel_logits_proj,
+        ink_model.attn._rel_logits_proj_t,
+        ink_model.gate.weight,
+        ink_model.gate.bias,
+    ):
+        assert t is not None and _tensor_storage_ptr(t) in ink_ptrs
+    for _, vp in ink_model.visual.named_parameters():
+        assert _tensor_storage_ptr(vp) not in ink_ptrs
+
+    # 4. Qwen3.5 FP8 linear + MoE + FullAttention (_qkv_fp8/scale, inv_freq excluded)
+    #    + GDN derived _in_proj_qkvzba_weight
+    worker.model_config = SimpleNamespace(sleep_preserve_parameter_names=[])
+    q35_lin = Qwen35InvariantLinear(128, 128, fp8_w8a8=True, fp8_use_ue8m0=False)
+    q35_vcfg = SimpleNamespace(
+        additional_config={"qwen35_fp8_w8a8": True, "qwen35_fp8_use_ue8m0": False},
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=64),
+        compilation_config=SimpleNamespace(
+            cudagraph_capture_sizes=[64],
+            static_forward_context={},
+        ),
+        cache_config=SimpleNamespace(
+            block_size=128,
+            cache_dtype="bfloat16",
+            sliding_window=None,
+            calculate_kv_scales=False,
+        ),
+    )
+    q35_moe = Qwen35InvariantMoE(q35_vcfg)
+
+    import invariant_kernel.integrations.vllm.qwen3_5.modeling as q35_mod
+
+    monkeypatch.setattr(q35_mod, "Attention", lambda *a, **kw: torch.nn.Module())
+    q35_hf_cfg = SimpleNamespace(
+        head_dim=256,
+        rms_norm_eps=1e-6,
+        rope_parameters={"partial_rotary_factor": 0.25, "rope_type": "default", "rope_theta": 10000000.0},
+    )
+    q35_full_attn = Qwen35InvariantFullAttention(
+        q35_hf_cfg, q35_vcfg, prefix="model.layers.3.self_attn"
+    )
+
+    from vllm.platforms import current_platform as _vllm_platform
+
+    def _fake_gdn_super_init(self, *args, **kwargs):
+        del args, kwargs
+        torch.nn.Module.__init__(self)
+        self.in_proj_qkvz = None
+        self.in_proj_ba = None
+        self.out_proj = None
+        self.norm = None
+
+    monkeypatch.setattr(q35_mod.QwenGatedDeltaNetAttention, "__init__", _fake_gdn_super_init)
+    monkeypatch.setattr(_vllm_platform, "current_device", lambda: torch.device("cpu"))
+    q35_gdn = Qwen35InvariantGDN(
+        q35_hf_cfg, q35_vcfg, prefix="model.layers.0.linear_attn"
+    )
+
+    q35_bundle = torch.nn.ModuleList([q35_lin, q35_moe, q35_full_attn, q35_gdn])
+    q35_ptrs = worker._discardable_parameters(q35_bundle)
+    for t in (
+        q35_lin._fp8_weight,
+        q35_lin._fp8_scale,
+        q35_moe._w13_fp8,
+        q35_moe._w13_scale,
+        q35_moe._w2_fp8,
+        q35_moe._w2_scale,
+        q35_moe._sgu_fp8,
+        q35_moe._sgu_scale,
+        q35_moe._sd_fp8,
+        q35_moe._sd_scale,
+        q35_full_attn._qkv_fp8,
+        q35_full_attn._qkv_scale,
+        q35_full_attn.o_proj._fp8_weight,
+        q35_full_attn.o_proj._fp8_scale,
+        q35_gdn._in_proj_qkvzba_weight,
+    ):
+        assert t is not None and _tensor_storage_ptr(t) in q35_ptrs
+    assert _tensor_storage_ptr(q35_full_attn.inv_freq) not in q35_ptrs
+
+    worker.model_config = SimpleNamespace(sleep_preserve_parameter_names=["*in_proj_b.weight"])
+    q35_ptrs_kept_gdn = worker._discardable_parameters(q35_bundle)
+    assert _tensor_storage_ptr(q35_gdn.in_proj_b.weight) not in q35_ptrs_kept_gdn
+    assert _tensor_storage_ptr(q35_gdn._in_proj_qkvzba_weight) not in q35_ptrs_kept_gdn
+    assert _tensor_storage_ptr(q35_full_attn._qkv_fp8) in q35_ptrs_kept_gdn
+    worker.model_config = SimpleNamespace(sleep_preserve_parameter_names=[])
+
+    # 5 & 6. Qwen3.8 / Qwen4-35B FP8 RoutedExperts + FP8 Linear (with 0-element placeholders)
+    from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
+    from vllm.model_executor.model_loader.reload.layerwise import (
+        finalize_layerwise_reload,
+        initialize_layerwise_reload,
+        record_metadata_for_reloading,
+    )
+
+    class _DummyQuantMethod(QuantizeMethodBase):
+        def create_weights(self, layer, *args, **kwargs):
+            return None
+
+        def apply(self, layer, *args, **kwargs):
+            return None
+
+        def process_weights_after_loading(self, layer):
+            return None
+
+    q38_experts = torch.nn.Module()
+    q38_experts.quant_method = _DummyQuantMethod()
+    convert_qwen38_routed_experts_to_fp8(
+        q38_experts,
+        owner=0,
+        local_experts=2,
+        use_ue8m0=False,
+        global_experts=2,
+        hidden_size=128,
+        intermediate_size=128,
+        device=torch.device("cpu"),
+    )
+    q38_lin = torch.nn.Module()
+    q38_lin.quant_method = _DummyQuantMethod()
+    q38_lin.weight = torch.nn.Parameter(
+        torch.empty((128, 128), dtype=torch.bfloat16), requires_grad=False
+    )
+    convert_linear_to_fp8(q38_lin, use_ue8m0=False, device=torch.device("cpu"))
+
+    q38_wrapper = torch.nn.Module()
+    q38_wrapper.moe_runner = torch.nn.Module()
+    q38_wrapper.moe_runner.routed_experts = q38_experts
+    q38_wrapper.proj = q38_lin
+
+    q38_ptrs = worker._discardable_parameters(q38_wrapper)
+    for t in (
+        q38_experts._w13_fp8,
+        q38_experts._w13_scale,
+        q38_experts._w2_fp8,
+        q38_experts._w2_scale,
+        q38_lin._fp8_weight,
+        q38_lin._fp8_scale,
+    ):
+        assert _tensor_storage_ptr(t) in q38_ptrs
+    assert 0 not in collect_discardable_weight_storage_ptrs(q38_wrapper)
+
+    worker.model_config = SimpleNamespace(sleep_preserve_parameter_names=["*.w13_weight"])
+    q38_ptrs_w13_kept = worker._discardable_parameters(q38_wrapper)
+    assert _tensor_storage_ptr(q38_experts._w13_fp8) not in q38_ptrs_w13_kept
+    assert _tensor_storage_ptr(q38_experts._w13_scale) not in q38_ptrs_w13_kept
+    assert _tensor_storage_ptr(q38_experts._w2_fp8) in q38_ptrs_w13_kept
+    assert _tensor_storage_ptr(q38_experts._w2_scale) in q38_ptrs_w13_kept
+    assert _tensor_storage_ptr(q38_lin._fp8_weight) in q38_ptrs_w13_kept
+
+    record_metadata_for_reloading(q38_wrapper)
+    q38_experts.process_weights_after_loading()
+    q38_lin.process_weights_after_loading()
+    assert q38_experts._fp8_ready is True and q38_lin._fp8_ready is True
+
+    initialize_layerwise_reload(q38_wrapper)
+    list(
+        q38_experts.load_weights(
+            [
+                ("gate_up_proj", torch.randn((2, 256, 128), dtype=torch.bfloat16)),
+                ("down_proj", torch.randn((2, 128, 128), dtype=torch.bfloat16)),
+            ]
+        )
+    )
+    q38_lin.weight_loader(q38_lin.weight, torch.randn((128, 128), dtype=torch.bfloat16))
+    assert q38_experts._fp8_ready is False and q38_lin._fp8_ready is False
+
+    finalize_layerwise_reload(q38_wrapper, SimpleNamespace())
+    assert q38_experts._fp8_ready is True and q38_lin._fp8_ready is True

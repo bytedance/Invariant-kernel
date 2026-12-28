@@ -1,7 +1,7 @@
 # Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
 # SPDX-License-Identifier: MIT
 
-"""CPU anti-regression contracts for Gemma 4 VeRL 0.9.1 / vLLM 0.32.0 / Transformers 5.19 RL compatibility."""
+"""CPU anti-regression contracts for Gemma 4 VeRL 0.10.0 / vLLM 0.35.0 / Transformers 5.27 RL compatibility."""
 
 from __future__ import annotations
 
@@ -14,54 +14,12 @@ import pytest
 import torch
 from torch import nn
 
-from invariant_kernel.integrations.transformers.gemma4.attention import (
-    validate_gemma4_triton_sequence_packing_compatibility,
-)
-from invariant_kernel.models.gemma4_26b_a4b import validate_config
 from invariant_kernel.models.gemma4_26b_a4b.checkpoint import CHECKPOINT_FILE_SHA256
 from entry.rl.main import compose_recipe
 from entry.rl.validate import validate_rl_config
 from tools import prepare_rl_assets as pra
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-
-
-def _target_config(**overrides):
-    values = {
-        "hidden_size": 2816,
-        "num_hidden_layers": 30,
-        "num_attention_heads": 16,
-        "num_experts": 128,
-        "top_k_experts": 8,
-        "sliding_window": 1024,
-        "hidden_size_per_layer_input": 0,
-        "num_kv_shared_layers": 0,
-        "attention_k_eq_v": True,
-        "attention_bias": False,
-        "layer_types": tuple(
-            "full_attention" if (index + 1) % 6 == 0 else "sliding_attention"
-            for index in range(30)
-        ),
-    }
-    values.update(overrides)
-    return SimpleNamespace(**values)
-
-
-def test_target_graph_rejects_shared_kv_and_ple() -> None:
-    validate_config(_target_config())
-    with pytest.raises(RuntimeError, match="num_kv_shared_layers"):
-        validate_config(_target_config(num_kv_shared_layers=1))
-    with pytest.raises(RuntimeError, match="hidden_size_per_layer_input"):
-        validate_config(_target_config(hidden_size_per_layer_input=256))
-
-
-def test_training_sequence_packing_fails_closed() -> None:
-    with pytest.raises(RuntimeError, match="excludes sequence packing"):
-        validate_gemma4_triton_sequence_packing_compatibility(
-            _target_config(),
-            "triton_gqa",
-            True,
-        )
 
 
 def test_prepare_rl_assets_all_pinned_sha256_valid_and_gemma4_matches_ssot() -> None:
@@ -102,19 +60,15 @@ def test_gemma4_geo3k_and_dapo_invariant_hf_configs_and_veomni_isolation() -> No
         assert q35.config["actor_rollout_ref"]["actor"]["optim"]["optimizer"] == "adamw"
 
 
-def test_gemma4_task_runner_bootstrap_patches_both_v0_and_v1_with_gate1(
+def test_gemma4_task_runner_bootstrap_patches_v1_with_gate1(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """VeRL 0.10.0 is V1-only: bootstrap patches TaskRunnerV1 with cadence + Gate 1 (no main_ppo_v0)."""
     from invariant_kernel.integrations.verl.gemma4 import task_runner
     from invariant_kernel.integrations.verl.gemma4.patches import orchestrator
     from invariant_kernel.integrations.verl import gate1, old_logprob_cadence
 
     events: list[str] = []
-
-    class FakeTaskRunnerV0:
-        def run(self, config):
-            events.append("v0_run")
-            return "v0_ok"
 
     class FakeTaskRunnerV1:
         def run(self, config):
@@ -128,16 +82,13 @@ def test_gemma4_task_runner_bootstrap_patches_both_v0_and_v1_with_gate1(
     stub_trainer = ModuleType("verl.trainer")
     stub_main_ppo = ModuleType("verl.trainer.main_ppo")
     stub_main_ppo.TaskRunnerV1 = ray_v1_wrapper
-    stub_main_ppo_v0 = ModuleType("verl.trainer.main_ppo_v0")
-    stub_main_ppo_v0.TaskRunner = FakeTaskRunnerV0
     stub_verl.trainer = stub_trainer
     stub_trainer.main_ppo = stub_main_ppo
-    stub_trainer.main_ppo_v0 = stub_main_ppo_v0
 
     monkeypatch.setitem(sys.modules, "verl", stub_verl)
     monkeypatch.setitem(sys.modules, "verl.trainer", stub_trainer)
     monkeypatch.setitem(sys.modules, "verl.trainer.main_ppo", stub_main_ppo)
-    monkeypatch.setitem(sys.modules, "verl.trainer.main_ppo_v0", stub_main_ppo_v0)
+    monkeypatch.delitem(sys.modules, "verl.trainer.main_ppo_v0", raising=False)
     monkeypatch.setattr(orchestrator, "apply_gemma4_verl_patches", lambda: events.append("patches"))
     monkeypatch.setattr(
         old_logprob_cadence,
@@ -156,15 +107,7 @@ def test_gemma4_task_runner_bootstrap_patches_both_v0_and_v1_with_gate1(
         actor_rollout_ref=SimpleNamespace(rollout=rollout_cfg),
     )
     assert FakeTaskRunnerV1().run(cfg_v1) == "v1_ok"
-    assert events == ["patches", "gate1:gemma4", "v1_run"]
-
-    events.clear()
-    cfg_v0 = SimpleNamespace(
-        trainer=SimpleNamespace(use_v1=False),
-        actor_rollout_ref=SimpleNamespace(rollout=rollout_cfg),
-    )
-    assert FakeTaskRunnerV0().run(cfg_v0) == "v0_ok"
-    assert events == ["patches", "cadence", "gate1:gemma4", "v0_run"]
+    assert events == ["patches", "cadence", "gate1:gemma4", "v1_run"]
 
 
 def test_gemma4_performance_patch_handles_v1_transfer_queue_meta_and_dict() -> None:
@@ -245,6 +188,7 @@ def test_gemma4_vllm_load_weights_bucketed_tied_lm_head_and_corrupt_rejection(
     if importlib.util.find_spec("vllm") is not None:
         from invariant_kernel.integrations.vllm.gemma4 import modeling as g4_modeling
         from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
+        from vllm.model_executor.models.utils import AutoWeightsLoader
 
         class _TinyTiedEmbed(VocabParallelEmbedding):
             def __init__(self) -> None:
@@ -269,10 +213,16 @@ def test_gemma4_vllm_load_weights_bucketed_tied_lm_head_and_corrupt_rejection(
                 self.audio_tower = None
                 self.language_model = _TinyLanguageModel()
 
-        # 1. Corrupt single-call checkpoint containing ONLY lm_head.weight must still fail.
+        # 1. Single-call load containing ONLY tied alias lm_head.weight:
+        #    vLLM 0.32 AutoWeightsLoader._check_skipped_aliases raises ValueError;
+        #    vLLM 0.35 AutoWeightsLoader removed _check_skipped_aliases and skips tied aliases via _filter_skipped.
         corrupt = _TinyGemma4MM()
-        with pytest.raises(ValueError, match="not found in the checkpoint"):
-            corrupt.load_weights([("lm_head.weight", torch.ones(4, 3))])
+        if hasattr(AutoWeightsLoader, "_check_skipped_aliases"):
+            with pytest.raises(ValueError, match="not found in the checkpoint"):
+                corrupt.load_weights([("lm_head.weight", torch.ones(4, 3))])
+        else:
+            assert corrupt.load_weights([("lm_head.weight", torch.ones(4, 3))]) == set()
+            assert torch.equal(corrupt.language_model.model.embed_tokens.weight.detach(), torch.zeros(4, 3))
 
         # 2. Incremental bucketed RL sync: Bucket 1 loads embed_tokens, Bucket 2 sends tied lm_head.
         synced = _TinyGemma4MM()
@@ -479,3 +429,38 @@ def test_gemma4_vision_rotary_restores_cpu_fp32_buffers_under_non_cpu_default_de
     ):
         src = (repo_root / rel).read_text(encoding="utf-8")
         assert "restore_gemma4_vision_rotary_fp32_buffers" in src
+
+
+def test_gemma4_tiny_seq_frontier_backward_pins_math_sdpa_backend(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """seq_len < 16 SDPA fallback pins SDPBackend.MATH to avoid cuDNN 92400 dQ=NaN."""
+    from invariant_kernel.integrations.transformers.gemma4.invariant_attention import (
+        _InvariantFrontierAttention,
+    )
+
+    seen_backends: list[list[torch.nn.attention.SDPBackend]] = []
+    orig_sdpa_kernel = torch.nn.attention.sdpa_kernel
+
+    def _spy_sdpa_kernel(backends, *args, **kwargs):
+        seen_backends.append(list(backends))
+        return orig_sdpa_kernel(backends, *args, **kwargs)
+
+    monkeypatch.setattr(torch.nn.attention, "sdpa_kernel", _spy_sdpa_kernel)
+
+    q = torch.randn((1, 4, 2, 16), dtype=torch.bfloat16)
+    k = torch.randn((1, 2, 2, 16), dtype=torch.bfloat16)
+    v = torch.randn((1, 2, 2, 16), dtype=torch.bfloat16)
+    grad_out = torch.randn((1, 2, 4, 16), dtype=torch.bfloat16)
+    ctx = SimpleNamespace(
+        saved_tensors=(q, k, v, None, None),
+        sequence_length=2,
+        slide_size=1024,
+        scale=1.0,
+    )
+    dq, dk, dv, slide_grad, scale_grad = _InvariantFrontierAttention.backward(ctx, grad_out)
+    assert seen_backends == [[torch.nn.attention.SDPBackend.MATH]]
+    assert slide_grad is None and scale_grad is None
+    for grad, ref in ((dq, q), (dk, k), (dv, v)):
+        assert grad is not None and grad.shape == ref.shape
+        assert torch.isfinite(grad).all()

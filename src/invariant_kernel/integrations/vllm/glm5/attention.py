@@ -52,6 +52,7 @@ from vllm.v1.kv_cache_interface import (
     get_kv_quant_mode,
 )
 
+from ..fp8_weights import register_discardable_weight_attrs
 from .config import compute_glm5_mla_scale
 from .moe import Glm5InvariantLinear
 from .operators import (
@@ -249,6 +250,15 @@ class Glm5InvariantIndexerKCache(nn.Module, AttentionLayerBase):
             cache_role=SparseCacheRole.INDEXER,
         )
 
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> Any:
+        from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+
+        spec = self.get_kv_cache_spec(vllm_config)
+        layer_config = getattr(FullAttentionManager, "layer_config", None)
+        if callable(layer_config):
+            return layer_config(spec)
+        return spec
+
     def get_attn_backend(self) -> type[AttentionBackend]:
         return Glm5InvariantIndexerBackend
 
@@ -345,6 +355,15 @@ class Glm5InvariantMLACache(nn.Module, AttentionLayerBase):
             cache_role=SparseCacheRole.SPARSE,
             is_index_group_leader=False,
         )
+
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> Any:
+        from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+
+        spec = self.get_kv_cache_spec(vllm_config)
+        layer_config = getattr(FullAttentionManager, "layer_config", None)
+        if callable(layer_config):
+            return layer_config(spec)
+        return spec
 
     def get_attn_backend(self) -> type[AttentionBackend]:
         return Glm5InvariantSparseMLABackend
@@ -596,6 +615,11 @@ class Glm5InvariantAttention(nn.Module):
                 dtype=torch.bfloat16,
             ),
             persistent=False,
+        )
+        register_discardable_weight_attrs(
+            self,
+            ("_w_uk", "_w_uv"),
+            depends_on_params=("kv_b_proj.weight",),
         )
         self._kv_b_ready = False
 

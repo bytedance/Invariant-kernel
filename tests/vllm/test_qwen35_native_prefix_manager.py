@@ -3,7 +3,7 @@
 
 """Native vLLM CPU manager regressions, not a GPU runner/model gate.
 
-Requires the native partial-prefix API (pinned vLLM 0.32.0). Cache
+Requires the native partial-prefix API (pinned vLLM 0.28.0/2cf0a). Cache
 allocation, hashing, reference counts, lookup and COW decisions execute the
 unmodified engine. The native copy helper executes on CPU tensors; this does
 not establish GPU DMA, CUDA Graph, or runner lifecycle correctness.
@@ -19,12 +19,15 @@ from vllm.config import CacheConfig
 if "prefix_match_unit" not in CacheConfig.__dataclass_fields__:
     pytest.skip("requires native vLLM partial-prefix API", allow_module_level=True)
 
+import inspect
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec, MambaSpec
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
+import vllm.v1.kv_cache_interface as kvi
+from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
 from vllm.v1.request import Request
 from vllm.v1.worker.utils import copy_kv_cache_blocks_inplace
 
@@ -68,14 +71,32 @@ def make_manager(unit, *, compact_two_payload=False):
         if compact_two_payload
         else (torch.bfloat16, torch.float32, torch.float32)
     )
-    config = KVCacheConfig(num_blocks=128, kv_cache_tensors=[],
-        kv_cache_groups=[
-            KVCacheGroupSpec(["attention"], FullAttentionSpec(
-                block_size=physical, num_kv_heads=2, head_size=256, dtype=torch.bfloat16)),
-            KVCacheGroupSpec(["gdn"], MambaSpec(
-                block_size=physical, shapes=shapes,
-                dtypes=dtypes, mamba_cache_mode="align")),
-        ])
+    attn_spec_cls = getattr(kvi, "FullAttentionSpec", None) or kvi.AttentionSpec
+    attn_spec = attn_spec_cls(
+        block_size=physical, num_kv_heads=2, head_size=256, dtype=torch.bfloat16
+    )
+    mamba_kw = dict(block_size=physical, shapes=shapes, dtypes=dtypes)
+    if "mamba_cache_mode" in inspect.signature(MambaSpec.__init__).parameters:
+        mamba_kw["mamba_cache_mode"] = "align"
+    mamba_spec = MambaSpec(**mamba_kw)
+    group_spec_cls = getattr(kvi, "KVCacheGroupSpec", None)
+    if group_spec_cls is not None:
+        kv_cache_groups = [
+            group_spec_cls(["attention"], attn_spec),
+            group_spec_cls(["gdn"], mamba_spec),
+        ]
+    else:
+        kv_cache_groups = [
+            kvi.KVCacheGroup.from_layers(
+                {"attention": FullAttentionManager.layer_config(attn_spec)}
+            ),
+            kvi.KVCacheGroup.from_layers(
+                {"gdn": MambaManager.layer_config(mamba_spec, enable_prefix_caching=True)}
+            ),
+        ]
+    config = KVCacheConfig(
+        num_blocks=128, kv_cache_tensors=[], kv_cache_groups=kv_cache_groups
+    )
     manager = KVCacheManager(config, max_model_len=16384, scheduler_block_size=physical,
                              hash_block_size=unit, enable_caching=True)
     assert manager.coordinator.enable_partial_hash_hits
@@ -85,7 +106,7 @@ def make_manager(unit, *, compact_two_payload=False):
         max_num_scheduled_tokens=8192, use_eagle=False, use_eagle_block_drop=False,
         mamba_has_prefill_checkpoint_blocks=False, mamba_partial_cache_hit=True,
         mamba_shared_prefix_checkpoint=False, mamba_prefill_checkpoint_alignment=None,
-        hash_block_size=unit,
+        hash_block_size=unit, num_hash_lookahead_tokens=0,
     )
     # One packed CPU page image with distinct conv/(running/)entry payloads.
     pages = torch.full((128, 128), -97.0)
@@ -100,7 +121,8 @@ def test_options_are_accepted_by_pinned_engine_args(unit):
     args = EngineArgs(enable_chunked_prefill=True, **options)
     assert args.prefix_match_unit == unit
     assert args.block_size == unit
-    assert args.mamba_cache_mode == "align"
+    if hasattr(args, "mamba_cache_mode"):
+        assert args.mamba_cache_mode == "align"
 
 
 def request(rid, length, unit, salt=None):

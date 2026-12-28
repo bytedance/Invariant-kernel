@@ -82,6 +82,8 @@ def test_init_rl_node_help_exposes_canonical_flags() -> None:
         "native_veomni_tis",
         "native_veomni_sc",
         "mmr1_rl",
+        "inkling2",
+        "deepseek_v41",
     ):
         assert flag in res.stdout, f"Missing {flag} in --help output"
 
@@ -97,6 +99,10 @@ def test_init_rl_node_help_exposes_canonical_flags() -> None:
         ("qwen38", "geo3k", "configs/rl/recipes/qwen38_geo3k_8gpu.yaml", "Qwen3.8-Flash-Next", "invariant_veomni"),
         ("qwen4_35b", "geo3k", "configs/rl/recipes/qwen4_35b_geo3k.yaml", "Qwen4-35B-A3B", "invariant_veomni"),
         ("glm5", "dapo17k", "configs/rl/recipes/glm5_dapo.yaml", "GLM-5.3-BF16", "invariant_veomni"),
+        ("inkling2", "geo3k", "configs/rl/recipes/inkling2_small_geo3k_fp8_32gpu.yaml", "Inkling-2-Small-MXFP8", "invariant_veomni_fp8"),
+        ("inkling2", "dapo17k", "configs/rl/recipes/inkling2_small_dapo_fp8_32gpu.yaml", "Inkling-2-Small-MXFP8", "invariant_veomni_fp8"),
+        ("deepseek_v41", "geo3k", "configs/rl/recipes/deepseek_v41_geo3k_fp8_32gpu.yaml", "DeepSeek-V4.1-Flash-1214", "invariant_veomni_fp8"),
+        ("deepseek_v41", "dapo17k", "configs/rl/recipes/deepseek_v41_dapo_fp8_32gpu.yaml", "DeepSeek-V4.1-Flash-1214", "invariant_veomni_fp8"),
     ],
 )
 def test_init_rl_node_dry_run_all_models_non_mutating(
@@ -146,7 +152,7 @@ def test_init_rl_node_dry_run_all_models_non_mutating(
 
     assert "Step 3/4 (precompile)" in out
     assert "cute_aot" in out and "ray_tmp" in out and "gemma4_fa4_phase" in out
-    if model in {"qwen35", "gemma4", "glm5"}:
+    if model in {"qwen35", "gemma4", "glm5", "inkling2", "deepseek_v41"}:
         assert f"precompile_kernels.py --model {model}" in out
 
     assert "Step 4/4 (verify)" in out
@@ -190,11 +196,18 @@ def test_init_rl_node_checks_real_vllm_patch_markers_not_version_prefix_alone() 
     for marker in (
         "standalone-cache-scope-v2",
         "FXGraphCacheMiss",
+        '@PluggableLayer.register("gemma4_decoder_layer")',
+        '@PluggableLayer.register("gemma4_conditional_generation")',
         "preserve_float32_fields",
         "is_exact_gemma4_candidate_active",
-        "_compute_processed_logprobs",
+        "verified (6/6)",
     ):
         assert marker in text, f"Missing patched vLLM seam marker {marker!r} in tools/init_rl_node.sh"
+    for retired in (
+        "vllm/v1/sample/ops/topk_topp_sampler.py",
+        "vllm/v1/sample/sampler.py",
+    ):
+        assert retired not in text, f"Retired vLLM 0.32 patch marker {retired!r} still in tools/init_rl_node.sh"
     assert "verify_patched_vllm_and_packages" in text
 
 
@@ -312,6 +325,22 @@ def test_prepare_rl_assets_qwen38_preset_matches_verifier() -> None:
     assert gemma_preset.expected_model_type == "gemma4"
     assert gemma_preset.expected_architectures == ("Gemma4ForConditionalGeneration",)
 
+    assert "inkling2" in pra.MODEL_PRESETS
+    ink_preset = pra.MODEL_PRESETS["inkling2"]
+    assert ink_preset.repo_id == "thinkingmachines/Inkling-2-Small-MXFP8"
+    assert ink_preset.default_dir_name == "Inkling-2-Small-MXFP8"
+    assert ink_preset.expected_model_type == "inkling2"
+    assert ink_preset.expected_architectures == ("Inkling2ForConditionalGeneration",)
+
+    assert "deepseek_v41" in pra.MODEL_PRESETS
+    dsv_preset = pra.MODEL_PRESETS["deepseek_v41"]
+    assert dsv_preset.repo_id == "deepseek-ai/DeepSeek-V4.1-Flash-1214"
+    assert dsv_preset.default_dir_name == "DeepSeek-V4.1-Flash-1214"
+    assert dsv_preset.default_revision == "1589ebaad349c28fa53ee02584ff0b48c1728522"
+    assert dsv_preset.expected_model_type == "deepseek_v41"
+    assert dsv_preset.expected_architectures == ("DeepseekV41ForCausalLM",)
+    assert dsv_preset.expected_weight_shards == 48
+
 
 def test_bootstrap_docs_links_and_commands_valid() -> None:
     errors: list[str] = []
@@ -388,7 +417,11 @@ def test_init_rl_node_dry_run_shows_parallel_phases_and_step1_fetches(tmp_path: 
 
     assert "Parallel Phase A: Step 1 (env) || Step 2 (assets)" in out
     assert "Step 1 parallel fetches: uv sync || vllm wheel prefetch || fla git clone/fetch" in out
-    assert "curl --fail --location" in out
+    assert (
+        "curl --fail --location" in out
+        or "vLLM pinned to git source in uv.lock" in out
+        or "auto-enabling --vllm-source-build" in out
+    )
     assert "git clone --filter=blob:none" in out
     assert "Parallel Phase B (after Phase A barrier): Step 3 (precompile) || Step 4 (verify)" in out
 
@@ -453,6 +486,54 @@ def test_init_rl_node_gpus_sharding_and_auto_detection(tmp_path: Path) -> None:
         ("3", "attention"),
         ("4", "swa"),
         ("5", "head"),
+    ]
+
+    res_i2 = _run_init(
+        "--model",
+        "inkling2",
+        "--step",
+        "precompile",
+        "--gpus",
+        "0,1,2,3,4,5,6,7",
+        "--venv",
+        str(tmp_path / "venv"),
+        "--cache-root",
+        str(tmp_path / "cache"),
+        "--dry-run",
+    )
+    assert res_i2.returncode == 0, res_i2.stderr
+    assert _extract_precompile_shards(res_i2.stdout) == [
+        ("0", "linear"),
+        ("1", "moe"),
+        ("2", "norm_attn_res"),
+        ("3", "sconv"),
+        ("4", "attention"),
+        ("5", "vision"),
+        ("6", "logprob"),
+    ]
+
+    res_dsv = _run_init(
+        "--model",
+        "deepseek_v41",
+        "--step",
+        "precompile",
+        "--gpus",
+        "0,1,2,3,4,5,6,7",
+        "--venv",
+        str(tmp_path / "venv"),
+        "--cache-root",
+        str(tmp_path / "cache"),
+        "--dry-run",
+    )
+    assert res_dsv.returncode == 0, res_dsv.stderr
+    assert _extract_precompile_shards(res_dsv.stdout) == [
+        ("0", "linear"),
+        ("1", "moe"),
+        ("2", "norm_rope_router"),
+        ("3", "sparse_mqa"),
+        ("4", "indexer"),
+        ("5", "mhc_engram_vision"),
+        ("6", "logprob"),
     ]
 
     # 3. Legacy --gpu ID overrides --gpus to a single GPU.
@@ -614,8 +695,6 @@ def test_init_rl_node_checks_transferqueue_and_liger_kernel_and_gib_hints(tmp_pa
         "vllm/model_executor/models/gemma4.py": '@PluggableLayer.register("gemma4_decoder_layer")',
         "vllm/model_executor/models/gemma4_mm.py": '@PluggableLayer.register("gemma4_conditional_generation")',
         "vllm/multimodal/processing/context.py": "preserve_float32_fields",
-        "vllm/v1/sample/ops/topk_topp_sampler.py": "_compute_processed_logprobs",
-        "vllm/v1/sample/sampler.py": "is_exact_gemma4_candidate_active",
         "vllm/v1/worker/gpu/sample/logprob.py": "is_exact_gemma4_candidate_active",
     }
     for rel, marker in seam_markers.items():
@@ -632,7 +711,7 @@ def test_init_rl_node_checks_transferqueue_and_liger_kernel_and_gib_hints(tmp_pa
         "versions = {\n"
         "    'torch': '2.13.0', 'transformers': '5.19.0', 'vllm': '0.32.0+batchinvariant1.precompiled',\n"
         "    'verl': '0.9.1', 'veomni': '0.1.12', 'TransferQueue': '0.1.12', 'liger-kernel': '0.8.5',\n"
-        "    'deep-gemm': '2.6.1+local', 'invariant-kernel': '0.1.0a0',\n"
+        "    'deep-gemm': '2.6.1+local', 'invariant-kernel': '0.2.0',\n"
         "}\n"
         "def _ver(name):\n"
         "    if name in missing or name not in versions:\n"
@@ -678,6 +757,7 @@ def test_init_rl_node_checks_transferqueue_and_liger_kernel_and_gib_hints(tmp_pa
 
     ok_res = _run_verify("")
     assert ok_res.returncode == 0, f"Expected pass when all pkgs present:\n{ok_res.stdout}\n{ok_res.stderr}"
+    assert "vllm patched compatibility seams verified (6/6)" in ok_res.stdout
     assert "TransferQueue==0.1.12" in ok_res.stdout
     assert "liger-kernel==0.8.5" in ok_res.stdout
 
@@ -855,6 +935,50 @@ def test_init_rl_node_print_launch_commands_nccl_prefix_gating(tmp_path: Path) -
     assert "--arm invariant_veomni_fp8" in res_glm5.stdout
     assert "--arm native_veomni_tis" in res_glm5.stdout
 
+    res_i2 = _run_init(
+        "--model",
+        "inkling2",
+        "--dataset",
+        "geo3k",
+        "--step",
+        "verify",
+        "--venv",
+        str(tmp_path / "venv_inkling2"),
+        "--cache-root",
+        str(tmp_path / "cache_inkling2"),
+        "--dry-run",
+    )
+    assert res_i2.returncode == 0, res_i2.stderr
+    assert "4x8 B200 Ray cluster" in res_i2.stdout
+    assert "NCCL_NET=Socket" not in res_i2.stdout
+    assert "NCCL_IB_DISABLE=1" not in res_i2.stdout
+    assert res_i2.stdout.count("  RAY_TMPDIR=") == 3
+    assert "--arm native_veomni" in res_i2.stdout
+    assert "--arm invariant_veomni_fp8" in res_i2.stdout
+    assert "--arm native_veomni_tis" in res_i2.stdout
+
+    res_dsv = _run_init(
+        "--model",
+        "deepseek_v41",
+        "--dataset",
+        "dapo17k",
+        "--step",
+        "verify",
+        "--venv",
+        str(tmp_path / "venv_dsv"),
+        "--cache-root",
+        str(tmp_path / "cache_dsv"),
+        "--dry-run",
+    )
+    assert res_dsv.returncode == 0, res_dsv.stderr
+    assert "4x8 B200 Ray cluster" in res_dsv.stdout
+    assert "NCCL_NET=Socket" not in res_dsv.stdout
+    assert "NCCL_IB_DISABLE=1" not in res_dsv.stdout
+    assert res_dsv.stdout.count("  RAY_TMPDIR=") == 3
+    assert "--arm native_veomni" in res_dsv.stdout
+    assert "--arm invariant_veomni_fp8" in res_dsv.stdout
+    assert "--arm native_veomni_tis" in res_dsv.stdout
+
 
 def test_init_rl_node_mmr1_alias_normalizes_and_requires_input_check(tmp_path: Path) -> None:
     res_dry = _run_init(
@@ -954,6 +1078,8 @@ def test_init_rl_node_assets_runner_probes_pil_and_adds_with_pillow(tmp_path: Pa
         ("gemma4", "mmr1_rl", "configs/rl/recipes/gemma4_geo3k.yaml"),
         ("qwen38", "mmr1_rl", "configs/rl/recipes/qwen38_geo3k_8gpu.yaml"),
         ("qwen38", "dapo17k", "configs/rl/recipes/qwen38_geo3k_8gpu.yaml"),
+        ("inkling2", "mmr1_rl", "configs/rl/recipes/inkling2_small_geo3k_fp8_32gpu.yaml"),
+        ("deepseek_v41", "mmr1_rl", "configs/rl/recipes/deepseek_v41_geo3k_fp8_32gpu.yaml"),
     ],
 )
 def test_init_rl_node_recipe_dataset_override_sets_input_check_val_files(
@@ -1018,3 +1144,172 @@ def test_init_rl_node_model_symlink_dry_run_and_validation(tmp_path: Path) -> No
     assert "--symlink" in res.stdout
     assert "--offline" in res.stdout
     assert str(src_dir) in res.stdout
+
+    src_i2 = tmp_path / "local_inkling2"
+    res_i2 = _run_init(
+        "--model",
+        "inkling2",
+        "--dataset",
+        "geo3k",
+        "--step",
+        "assets",
+        "--model-local-source",
+        str(src_i2),
+        "--model-symlink",
+        "--models-root",
+        str(tmp_path / "models"),
+        "--datasets-root",
+        str(tmp_path / "datasets"),
+        "--dry-run",
+    )
+    assert res_i2.returncode == 0, res_i2.stderr
+    assert "prepare_rl_assets.py model inkling2" in res_i2.stdout
+    assert "--symlink" in res_i2.stdout
+    assert "--offline" in res_i2.stdout
+    assert str(src_i2) in res_i2.stdout
+
+    src_dsv = tmp_path / "local_dsv41"
+    res_dsv = _run_init(
+        "--model",
+        "deepseek_v41",
+        "--dataset",
+        "dapo17k",
+        "--step",
+        "assets",
+        "--model-local-source",
+        str(src_dsv),
+        "--model-symlink",
+        "--models-root",
+        str(tmp_path / "models"),
+        "--datasets-root",
+        str(tmp_path / "datasets"),
+        "--dry-run",
+    )
+    assert res_dsv.returncode == 0, res_dsv.stderr
+    assert "prepare_rl_assets.py model deepseek_v41" in res_dsv.stdout
+    assert "--symlink" in res_dsv.stdout
+    assert "--offline" in res_dsv.stdout
+    assert str(src_dsv) in res_dsv.stdout
+    assert not (tmp_path / "models").exists()
+
+
+def test_init_rl_node_r580_ptx92_auto_enables_vllm_source_build(tmp_path: Path) -> None:
+    """R580 (< 590) / CUDA < 13.2 drivers must auto-enable --vllm-source-build; R590+ / CUDA 13.2+ keeps wheel path."""
+    # 1. R580 driver (580.173.02 / CUDA 13.1) -> auto-enables --vllm-source-build!
+    r580_bin = tmp_path / "r580_bin"
+    r580_bin.mkdir()
+    r580_smi = r580_bin / "nvidia-smi"
+    r580_smi.write_text(
+        "#!/usr/bin/env bash\n"
+        "if [[ \"${1:-}\" == \"--query-gpu=driver_version\" ]]; then\n"
+        "  printf '580.173.02\\n'\n"
+        "else\n"
+        "  printf '| NVIDIA-SMI 580.173.02    Driver Version: 580.173.02    CUDA Version: 13.1 |\\n'\n"
+        "fi\n",
+        encoding="utf-8",
+    )
+    r580_smi.chmod(0o755)
+    res_r580 = _run_init(
+        "--model",
+        "deepseek_v41",
+        "--step",
+        "env",
+        "--venv",
+        str(tmp_path / "venv_r580"),
+        "--cache-root",
+        str(tmp_path / "cache_r580"),
+        "--dry-run",
+        extra_env={"PATH": f"{r580_bin}:{os.environ.get('PATH', '')}"},
+    )
+    assert res_r580.returncode == 0, f"R580 env dry-run failed:\n{res_r580.stdout}\n{res_r580.stderr}"
+    assert "auto-enabling --vllm-source-build" in res_r580.stdout
+    assert "580.173.02" in res_r580.stdout
+    assert "--no-install-package vllm" in res_r580.stdout
+    assert "vLLM source build mode enabled" in res_r580.stdout
+    assert "--vllm-base-wheel" not in res_r580.stdout
+    assert "curl --fail --location" not in res_r580.stdout
+
+    # 2. CUDA < 13.2 header fallback (when --query-gpu=driver_version is empty) -> auto-enables!
+    cu131_bin = tmp_path / "cu131_bin"
+    cu131_bin.mkdir()
+    cu131_smi = cu131_bin / "nvidia-smi"
+    cu131_smi.write_text(
+        "#!/usr/bin/env bash\n"
+        "if [[ \"${1:-}\" == \"--query-gpu=driver_version\" ]]; then\n"
+        "  exit 1\n"
+        "else\n"
+        "  printf '| NVIDIA-SMI 585.00    Driver Version: 585.00    CUDA Version: 13.1 |\\n'\n"
+        "fi\n",
+        encoding="utf-8",
+    )
+    cu131_smi.chmod(0o755)
+    res_cu131 = _run_init(
+        "--model",
+        "qwen35",
+        "--step",
+        "env",
+        "--venv",
+        str(tmp_path / "venv_cu131"),
+        "--cache-root",
+        str(tmp_path / "cache_cu131"),
+        "--dry-run",
+        extra_env={"PATH": f"{cu131_bin}:{os.environ.get('PATH', '')}"},
+    )
+    assert res_cu131.returncode == 0, res_cu131.stderr
+    assert "auto-enabling --vllm-source-build" in res_cu131.stdout
+    assert "CUDA 13.1" in res_cu131.stdout
+    assert "--no-install-package vllm" in res_cu131.stdout
+
+    # 3. R590+ driver (590.48.01 / CUDA 13.2) -> preserves fast PyPI base wheel path!
+    r590_bin = tmp_path / "r590_bin"
+    r590_bin.mkdir()
+    r590_smi = r590_bin / "nvidia-smi"
+    r590_smi.write_text(
+        "#!/usr/bin/env bash\n"
+        "if [[ \"${1:-}\" == \"--query-gpu=driver_version\" ]]; then\n"
+        "  printf '590.48.01\\n'\n"
+        "else\n"
+        "  printf '| NVIDIA-SMI 590.48.01    Driver Version: 590.48.01    CUDA Version: 13.2 |\\n'\n"
+        "fi\n",
+        encoding="utf-8",
+    )
+    r590_smi.chmod(0o755)
+    res_r590 = _run_init(
+        "--model",
+        "deepseek_v41",
+        "--step",
+        "env",
+        "--venv",
+        str(tmp_path / "venv_r590"),
+        "--cache-root",
+        str(tmp_path / "cache_r590"),
+        "--dry-run",
+        extra_env={"PATH": f"{r590_bin}:{os.environ.get('PATH', '')}"},
+    )
+    assert res_r590.returncode == 0, res_r590.stderr
+    assert "auto-enabling --vllm-source-build" not in res_r590.stdout
+    assert "--no-install-package vllm" not in res_r590.stdout
+    assert (
+        "curl --fail --location" in res_r590.stdout
+        or "vLLM pinned to git source in uv.lock" in res_r590.stdout
+    )
+
+    # 4. Explicit --vllm-base-wheel on R580 is respected (never overridden by auto-guard).
+    custom_whl = tmp_path / "vllm-0.35.0+cu131.whl"
+    res_explicit_whl = _run_init(
+        "--model",
+        "qwen35",
+        "--step",
+        "env",
+        "--vllm-base-wheel",
+        str(custom_whl),
+        "--venv",
+        str(tmp_path / "venv_whl"),
+        "--cache-root",
+        str(tmp_path / "cache_whl"),
+        "--dry-run",
+        extra_env={"PATH": f"{r580_bin}:{os.environ.get('PATH', '')}"},
+    )
+    assert res_explicit_whl.returncode == 0, res_explicit_whl.stderr
+    assert "auto-enabling --vllm-source-build" not in res_explicit_whl.stdout
+    assert f"--vllm-base-wheel {custom_whl}" in res_explicit_whl.stdout

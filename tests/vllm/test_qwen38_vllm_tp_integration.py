@@ -322,12 +322,115 @@ def test_qwen38_plugin_installs_shared_symm_p2p(monkeypatch):
             qwen38_tp.register()
 
 
+def test_qwen38_tp_plugin_propagates_transitive_import_failures_and_explicit_selection(
+    monkeypatch,
+):
+    """Anti-regression (P1-18): tp.py never swallows transitive import errors or explicit missing plugin."""
+    import builtins
+
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    monkeypatch.delenv("VLLM_CUSTOM_ALLREDUCE_ALGO", raising=False)
+    monkeypatch.delenv("VLLM_PLUGINS", raising=False)
+
+    # 1. Explicit VLLM_PLUGINS=invariant_kernel_qwen38 raises when qwen4_exp is absent.
+    monkeypatch.setattr(qwen38_tp, "_has_qwen38_vllm_model", lambda: False)
+    qwen38_tp.register()  # Inert when not explicitly requested
+    monkeypatch.setenv("VLLM_PLUGINS", "invariant_kernel_qwen38")
+    with pytest.raises(ModuleNotFoundError, match="qwen4_exp"):
+        qwen38_tp.register()
+
+    # 2. Transitive ModuleNotFoundError in bridge or rope alignment must re-raise.
+    monkeypatch.delenv("VLLM_PLUGINS", raising=False)
+    monkeypatch.setattr(qwen38_tp, "_has_qwen38_vllm_model", lambda: True)
+    monkeypatch.setattr(
+        "invariant_kernel.integrations.vllm.qwen3_8.qwen4_moe_bridge.install_vllm_qwen4_moe_bridge",
+        lambda: (_ for _ in ()).throw(
+            ModuleNotFoundError("No module named 'broken_bridge_dep'", name="broken_bridge_dep")
+        ),
+    )
+    with pytest.raises(ModuleNotFoundError, match="broken_bridge_dep"):
+        qwen38_tp.register()
+
+    monkeypatch.setattr(
+        "invariant_kernel.integrations.vllm.qwen3_8.qwen4_moe_bridge.install_vllm_qwen4_moe_bridge",
+        lambda: True,
+    )
+    monkeypatch.setattr(
+        "invariant_kernel.integrations.vllm.rope_alignment.register_training_aligned_rope",
+        lambda: (_ for _ in ()).throw(
+            ModuleNotFoundError("No module named 'broken_rope_dep'", name="broken_rope_dep")
+        ),
+    )
+    with pytest.raises(ModuleNotFoundError, match="broken_rope_dep"):
+        qwen38_tp.register()
+
+    # 3. Non-vllm-namespace ModuleNotFoundError (e.g. 'vllm_broken') in all_gather / symm_p2p re-raises.
+    monkeypatch.setattr(
+        "invariant_kernel.integrations.vllm.rope_alignment.register_training_aligned_rope",
+        lambda: {},
+    )
+    monkeypatch.setattr(
+        "invariant_kernel.integrations.vllm.qwen3_8.all_gather.install_qwen38_all_gather",
+        lambda: (_ for _ in ()).throw(
+            ModuleNotFoundError("No module named 'vllm_broken'", name="vllm_broken")
+        ),
+    )
+    with pytest.raises(ModuleNotFoundError, match="vllm_broken"):
+        qwen38_tp.register()
+
+    # 4. install_qwen38_torch_compile_vllm re-raises transitive missing dep & symbol ImportError.
+    from types import ModuleType
+
+    monkeypatch.setattr(qwen38_tp, "_TORCH_COMPILE_INSTALLED", False)
+    fake_decorators = ModuleType("vllm.compilation.decorators")
+    fake_decorators.TorchCompileWithNoGuardsWrapper = type("TorchCompileWithNoGuardsWrapper", (), {})
+    fake_decorators.support_torch_compile = lambda **_kw: (lambda cls: cls)
+    monkeypatch.setitem(sys.modules, "vllm", sys.modules.get("vllm") or ModuleType("vllm"))
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.compilation",
+        sys.modules.get("vllm.compilation") or ModuleType("vllm.compilation"),
+    )
+    monkeypatch.setitem(sys.modules, "vllm.compilation.decorators", fake_decorators)
+    real_import = builtins.__import__
+
+    def _fail_transitive_compile(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "vllm.models.qwen4_exp.nvidia.model":
+            raise ModuleNotFoundError("No module named 'broken_compile_dep'", name="broken_compile_dep")
+        return real_import(name, globals, locals, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", _fail_transitive_compile)
+    with pytest.raises(ModuleNotFoundError, match="broken_compile_dep"):
+        qwen38_tp.install_qwen38_torch_compile_vllm()
+
+    def _fail_symbol_compile(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "vllm.models.qwen4_exp.nvidia.model":
+            raise ImportError("cannot import name 'Qwen4ExpModel'")
+        return real_import(name, globals, locals, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", _fail_symbol_compile)
+    with pytest.raises(ImportError, match="Qwen4ExpModel"):
+        qwen38_tp.install_qwen38_torch_compile_vllm()
+
+
 def test_qwen38_moe_and_rl_contract_reject_retired_tbik_tree(monkeypatch, tmp_path):
     from types import ModuleType
     from invariant_kernel.integrations.verl.qwen3_8 import rl_contract
     from invariant_kernel.integrations.vllm.qwen3_8 import moe_complete
 
     base_env = dict(rl_contract.REQUIRED_ENV)
+    base_env.update(
+        {
+            k: "fixture"
+            for k in (
+                "BATCH_INVARIANT_QWEN35_FLA_SOURCE",
+                "BATCH_INVARIANT_RUNTIME_MANIFEST",
+                "BATCH_INVARIANT_QWEN38_RL_CONTRACT",
+                "BATCH_INVARIANT_QWEN38_RL_CONTRACT_SHA256",
+                "BATCH_INVARIANT_QWEN38_RL_REPORT_DIR",
+            )
+        }
+    )
     for ok_algo in (None, "", "symm_p2p", "1stage"):
         env = dict(base_env)
         if ok_algo is not None:
@@ -698,19 +801,17 @@ def test_qwen38_mode3_opaque_custom_ops_meta_contracts():
     )
     assert tuple(gdn_out.shape) == (8, 12, 128)
 
-    # Register vLLM-namespace splitting ops and verify their schemas exist when vLLM is installed.
-    import importlib.util
-
-    if importlib.util.find_spec("vllm") is not None:
-        q38_ple._ensure_v32_ple_custom_ops()
-        q38_qsa._install_v32_qsa_splitting_op()
-        for op_name in (
-            "qwen38_qsa_run",
-            "qwen38_ple_start_prefetch",
-            "qwen38_ple_embedding",
-            "qwen38_ple_short_conv",
-        ):
-            assert hasattr(torch.ops.vllm, op_name), f"missing vllm::{op_name}"
+    # Register vLLM-namespace splitting ops and verify their schemas exist.
+    pytest.importorskip("vllm")
+    assert q38_ple._ensure_v32_ple_custom_ops() is True
+    assert q38_qsa._install_v32_qsa_splitting_op() is True
+    for op_name in (
+        "qwen38_qsa_run",
+        "qwen38_ple_start_prefetch",
+        "qwen38_ple_embedding",
+        "qwen38_ple_short_conv",
+    ):
+        assert hasattr(torch.ops.vllm, op_name), f"missing vllm::{op_name}"
 
 
 def test_qwen38_torch_compile_install_decorates_model_and_guards_breakable_cg():
@@ -1030,3 +1131,126 @@ assert patched_state.offsets.tolist() == [-2, -1], patched_state.offsets.tolist(
 assert discarded_weight[0].item() != 7.0
 """
     subprocess.run([sys.executable, "-c", code], check=True)
+
+
+def test_r2_p1_13_tp_register_does_not_swallow_hook_failures_or_set_installed_prematurely(
+    monkeypatch,
+):
+    """R2-P1-13 (tp.py): mandatory hook failures raise under strict/explicit selection and never set _INSTALLED."""
+    from types import ModuleType
+
+    # 1. install_qwen38_torch_compile_vllm leaves _TORCH_COMPILE_INSTALLED=False when decoration or guard fails.
+    monkeypatch.setattr(qwen38_tp, "_TORCH_COMPILE_INSTALLED", False)
+    fake_wrapper = type("TorchCompileWithNoGuardsWrapper", (), {})
+    fake_model_cls = type("Qwen4ExpModel", (), {})
+    fake_decorators = ModuleType("vllm.compilation.decorators")
+    fake_decorators.TorchCompileWithNoGuardsWrapper = fake_wrapper
+    # No-op decorator that fails to add TorchCompileWithNoGuardsWrapper to __bases__.
+    fake_decorators.support_torch_compile = lambda **_kw: (lambda cls: cls)
+    fake_model_mod = ModuleType("vllm.models.qwen4_exp.nvidia.model")
+    fake_model_mod.Qwen4ExpModel = fake_model_cls
+
+    monkeypatch.setitem(sys.modules, "vllm.compilation.decorators", fake_decorators)
+    monkeypatch.setitem(sys.modules, "vllm.models.qwen4_exp.nvidia.model", fake_model_mod)
+    monkeypatch.setattr(
+        "invariant_kernel.integrations.vllm.compilation.install_gemma4_inductor_compatibility",
+        lambda: {"installed": True},
+    )
+    monkeypatch.setattr(
+        "invariant_kernel.integrations.vllm.compilation.install_breakable_cudagraph_guard",
+        lambda *_a, **_kw: True,
+    )
+    assert qwen38_tp.install_qwen38_torch_compile_vllm() is False
+    assert qwen38_tp._TORCH_COMPILE_INSTALLED is False
+
+    # Even when decoration succeeds, failing breakable cudagraph guard keeps _TORCH_COMPILE_INSTALLED=False.
+    fake_decorated_cls = type("Qwen4ExpModel", (fake_wrapper,), {})
+    fake_decorators.support_torch_compile = lambda **_kw: (lambda _cls: fake_decorated_cls)
+    monkeypatch.setattr(
+        "invariant_kernel.integrations.vllm.compilation.install_breakable_cudagraph_guard",
+        lambda *_a, **_kw: False,
+    )
+    assert qwen38_tp.install_qwen38_torch_compile_vllm() is False
+    assert qwen38_tp._TORCH_COMPILE_INSTALLED is False
+
+    # 2. Under explicit VLLM_PLUGINS=invariant_kernel_qwen38, register() never swallows vllm.*
+    #    import errors or False installer returns, and sets _INSTALLED=True ONLY when all hooks succeed.
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    monkeypatch.setenv("VLLM_PLUGINS", "invariant_kernel_qwen38")
+    monkeypatch.delenv("VLLM_CUSTOM_ALLREDUCE_ALGO", raising=False)
+    monkeypatch.setattr(qwen38_tp, "_has_qwen38_vllm_model", lambda: True)
+    monkeypatch.setattr(qwen38_tp, "_vllm_installed", lambda: True)
+
+    def _wire_all_ok():
+        monkeypatch.setattr(qwen38_tp, "_INSTALLED", False)
+        monkeypatch.setattr(
+            "invariant_kernel.integrations.vllm.qwen3_8.qwen4_moe_bridge.install_vllm_qwen4_moe_bridge",
+            lambda: True,
+        )
+        monkeypatch.setattr(
+            "invariant_kernel.integrations.vllm.rope_alignment.register_training_aligned_rope",
+            lambda: {},
+        )
+        monkeypatch.setattr(
+            "invariant_kernel.integrations.vllm.qwen3_8.all_gather.install_qwen38_all_gather",
+            lambda: None,
+        )
+        monkeypatch.setattr(
+            "invariant_kernel.integrations.vllm.symm_p2p.install_symm_p2p_vllm",
+            lambda: None,
+        )
+        monkeypatch.setattr(
+            "invariant_kernel.integrations.vllm.qwen3_8.linear_configs.install_qwen38_linear_configs_vllm",
+            lambda: {"shape_count": 12},
+        )
+        monkeypatch.setattr(
+            "invariant_kernel.integrations.vllm.qwen3_8.gr.install_qwen38_gr_vllm",
+            lambda: True,
+        )
+        monkeypatch.setattr(
+            "invariant_kernel.integrations.vllm.qwen3_8.ple.install_qwen38_ple_norm_vllm",
+            lambda: True,
+        )
+        monkeypatch.setattr(qwen38_tp, "install_qwen38_torch_compile_vllm", lambda: True)
+        monkeypatch.setattr(
+            "invariant_kernel.integrations.vllm.reload_compat.install_layerwise_reload_clone_guard",
+            lambda: True,
+        )
+        monkeypatch.setattr(
+            "invariant_kernel.integrations.vllm.fp8_weights.install_fp8_sleep_discardable_patch",
+            lambda: True,
+        )
+
+    # 2a. Missing vllm.* inside all_gather / symm_p2p raises when plugin is explicitly selected.
+    for target_attr in (
+        "invariant_kernel.integrations.vllm.qwen3_8.all_gather.install_qwen38_all_gather",
+        "invariant_kernel.integrations.vllm.symm_p2p.install_symm_p2p_vllm",
+    ):
+        _wire_all_ok()
+        monkeypatch.setattr(
+            target_attr,
+            lambda: (_ for _ in ()).throw(
+                ModuleNotFoundError("No module named 'vllm.distributed.broken'", name="vllm.distributed.broken")
+            ),
+        )
+        with pytest.raises(ModuleNotFoundError, match="vllm.distributed.broken"):
+            qwen38_tp.register()
+        assert qwen38_tp._INSTALLED is False
+
+    # 2b. False return from bridge, torch_compile, reload_compat, or fp8_weights raises and keeps _INSTALLED=False.
+    for target_attr, msg in (
+        ("invariant_kernel.integrations.vllm.qwen3_8.qwen4_moe_bridge.install_vllm_qwen4_moe_bridge", "bridge"),
+        ("invariant_kernel.integrations.vllm.qwen3_8.tp.install_qwen38_torch_compile_vllm", "torch-compile"),
+        ("invariant_kernel.integrations.vllm.reload_compat.install_layerwise_reload_clone_guard", "layerwise reload"),
+        ("invariant_kernel.integrations.vllm.fp8_weights.install_fp8_sleep_discardable_patch", "FP8 level-2 sleep"),
+    ):
+        _wire_all_ok()
+        monkeypatch.setattr(target_attr, lambda: False)
+        with pytest.raises(RuntimeError, match=msg):
+            qwen38_tp.register()
+        assert qwen38_tp._INSTALLED is False
+
+    # 2c. Full success sets _INSTALLED=True.
+    _wire_all_ok()
+    qwen38_tp.register()
+    assert qwen38_tp._INSTALLED is True

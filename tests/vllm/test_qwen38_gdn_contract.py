@@ -597,21 +597,16 @@ def test_qwen38_prefix_cache_v32_short_conv_dispatch_materializes_boundary(monke
     ple_mod = ModuleType("vllm.models.qwen4_exp.nvidia.ple_layer")
     ple_mod.Qwen4ExpPLELayer = FakePLELayer
 
-    for name in (
-        "vllm",
-        "vllm.models",
-        "vllm.models.qwen4_exp",
-        "vllm.models.qwen4_exp.nvidia",
+    for name, mod in (
+        ("vllm", ModuleType("vllm")),
+        ("vllm.models", ModuleType("vllm.models")),
+        ("vllm.models.qwen4_exp", ModuleType("vllm.models.qwen4_exp")),
+        ("vllm.models.qwen4_exp.nvidia", ModuleType("vllm.models.qwen4_exp.nvidia")),
+        (model_mod.__name__, model_mod),
+        (ple_mod.__name__, ple_mod),
     ):
-        mod = ModuleType(name)
-        mod.__path__ = []
         monkeypatch.setitem(sys.modules, name, mod)
-    monkeypatch.setitem(sys.modules, model_mod.__name__, model_mod)
-    monkeypatch.setitem(sys.modules, ple_mod.__name__, ple_mod)
     monkeypatch.setitem(sys.modules, shared_mod.__name__, shared_mod)
-    import invariant_kernel.integrations.vllm.qwen3_5 as q35_pkg
-
-    monkeypatch.setattr(q35_pkg, "prefix_cache", shared_mod, raising=False)
     monkeypatch.setattr(pc, "_INSTALLED", False)
     monkeypatch.setattr(pc, "_PLE_PLANS", {})
 

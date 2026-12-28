@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import ast
+import re
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -25,7 +26,7 @@ MM_MODEL_PATH = VLLM_INTEGRATION / "gemma4/modeling.py"
 TRITON_BASE_BACKEND_PATH = VLLM_INTEGRATION / "backends/_triton_base.py"
 FULL_BACKEND_PATH = VLLM_INTEGRATION / "backends/full.py"
 SWA_BACKEND_PATH = VLLM_INTEGRATION / "backends/swa.py"
-ATTENTION_CONFIG_PATH = ROOT / "src/invariant_kernel/kernels/gemma4/attention_config.py"
+ATTENTION_CONFIG_PATH = ROOT / "src/invariant_kernel/attention_config.py"
 NATIVE_ATTENTION_PROVIDER_PATH = (
     VLLM_INTEGRATION / "gemma4/attention_provider.py"
 )
@@ -93,9 +94,64 @@ def test_candidate_activation_requires_invariant_and_exact_config(monkeypatch) -
     assert contract.is_exact_gemma4_candidate_active()
 
 
+def test_gemma4_shallow_tiny_2layer_contract_is_strictly_bounded(monkeypatch) -> None:
+    monkeypatch.setattr(contract, "_exact_gemma4_candidate_active", False)
+
+    # Exact 2L (1 sliding + 1 full) shallow-tiny layout activates cleanly.
+    tiny_ok = _exact_text_config()
+    tiny_ok.num_hidden_layers = 2
+    tiny_ok.layer_types = ["sliding_attention", "full_attention"]
+    _activate(tiny_ok)
+    assert contract.is_exact_gemma4_candidate_active()
+
+    # Wrong 2L layer_types (no global or reversed order) must fail closed.
+    for bad_types in (
+        ["sliding_attention", "sliding_attention"],
+        ["full_attention", "sliding_attention"],
+    ):
+        monkeypatch.setattr(contract, "_exact_gemma4_candidate_active", False)
+        bad_2l = _exact_text_config()
+        bad_2l.num_hidden_layers = 2
+        bad_2l.layer_types = bad_types
+        with pytest.raises(RuntimeError, match="num_hidden_layers=2, expected 30"):
+            _activate(bad_2l)
+        assert not contract.is_exact_gemma4_candidate_active()
+
+    # Non-2 / non-30 layer counts (e.g. 4L) must fail closed.
+    monkeypatch.setattr(contract, "_exact_gemma4_candidate_active", False)
+    bad_4l = _exact_text_config()
+    bad_4l.num_hidden_layers = 4
+    bad_4l.layer_types = ["sliding_attention", "sliding_attention", "sliding_attention", "full_attention"]
+    with pytest.raises(RuntimeError, match="num_hidden_layers=4, expected 30"):
+        _activate(bad_4l)
+    assert not contract.is_exact_gemma4_candidate_active()
+
+    # Untied 2L must still fail closed.
+    monkeypatch.setattr(contract, "_exact_gemma4_candidate_active", False)
+    untied_2l = _exact_text_config()
+    untied_2l.num_hidden_layers = 2
+    untied_2l.layer_types = ["sliding_attention", "full_attention"]
+    untied_2l.tie_word_embeddings = False
+    with pytest.raises(RuntimeError, match="tie_word_embeddings=False, expected True"):
+        _activate(untied_2l)
+    assert not contract.is_exact_gemma4_candidate_active()
+
+
 @pytest.mark.parametrize(
     "invariant_enabled, expected",
-    [(False, []), (True, [*plugin.MODELS, *plugin.QWEN35_MODELS, *plugin.GLM5_MODELS])],
+    [
+        (False, []),
+        (
+            True,
+            [
+                *plugin.MODELS,
+                *plugin.QWEN35_MODELS,
+                *plugin.GLM5_MODELS,
+                *plugin.INKLING2_MODELS,
+                *plugin.DEEPSEEK_V41_MODELS,
+            ],
+        ),
+    ],
 )
 def test_plugin_discovery_does_not_override_default_models(
     monkeypatch,
@@ -271,6 +327,16 @@ def test_vllm_compile_cache_seam_deduplicates_only_identical_aot_keys() -> None:
 
 def test_vllm_compile_cache_seam_initializes_libdevice_before_cold_load() -> None:
     patch_source = VLLM_PATCH_PATH.read_text()
+    added_lines = [
+        line[1:]
+        for line in patch_source.splitlines()
+        if line.startswith("+") and not line.startswith("+++")
+    ]
+    added_norm = re.sub(
+        r"\s+\)",
+        ")",
+        re.sub(r"\(\s+", "(", " ".join(" ".join(added_lines).split())),
+    )
 
     config_apply = (
         'set_inductor_config(dict(additional_inductor_config), compile_range)'
@@ -279,13 +345,13 @@ def test_vllm_compile_cache_seam_initializes_libdevice_before_cold_load() -> Non
         'compiled_graph = self.load(graph, example_inputs, graph_index, '
         'compile_range)'
     )
-    assert config_apply in patch_source
-    assert 'set_functorch_config()' in patch_source
-    assert patch_source.index(config_apply) < patch_source.index(cache_load)
+    assert config_apply in added_norm
+    assert 'set_functorch_config(' in added_norm
+    assert added_norm.index(config_apply) < added_norm.index(cache_load)
 
     initializer = '_set_triton_libdevice_path_impl()'
-    assert initializer in patch_source
-    assert patch_source.index(initializer) < patch_source.index(
+    assert initializer in added_norm
+    assert added_norm.index(initializer) < added_norm.index(
         cache_load
     )
     assert 'except FXGraphCacheMiss:' in patch_source

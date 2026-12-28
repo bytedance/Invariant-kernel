@@ -74,7 +74,7 @@ def test_real_verl_dense_output_callback_masks_actor_ref_and_entropy(monkeypatch
     proc = SimpleNamespace(image_token_id=248056, video_token_id=248057)
     engine = SimpleNamespace(
         model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type='qwen3_5_moe'), tokenizer=tokenizer, processor=proc),
-        engine_config=SimpleNamespace(entropy_checkpointing=True))
+        engine_config=SimpleNamespace(batch_invariant=False, entropy_checkpointing=True))
     x = torch.randn(1, 3, 248320, requires_grad=True)
     labels = torch.tensor([10, 11, 12])
     micro = {'input_ids': torch.nested.nested_tensor([labels], layout=torch.jagged),

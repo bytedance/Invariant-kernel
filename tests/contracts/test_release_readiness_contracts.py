@@ -16,7 +16,7 @@ Covers four release-readiness pillars without duplicating checks already owned b
    manifest integrity + optional SHA-256 verification, GitHub Actions workflow path
    resolution, and CPU composition/validation of every RL recipe.
 4. Architecture & release currency: cross-model subpackage isolation DAG,
-   5-model parity matrix, ``experiments/`` Markdown relative links/anchors, and strict
+   7-model parity matrix, ``experiments/`` Markdown relative links/anchors, and strict
    ``tests/expected_skips.txt`` hygiene.
 """
 
@@ -924,8 +924,10 @@ def _find_workflow_missing_paths(
 # ---------------------------------------------------------------------------
 
 _ISOLATED_FAMILIES: dict[str, str] = {
+    "deepseek_v41": "deepseek_v41",
     "gemma4": "gemma4",
     "glm5": "glm5",
+    "inkling2": "inkling2",
     "qwen35": "qwen35",
     "qwen3_5": "qwen35",
     "qwen38": "qwen38",
@@ -938,7 +940,7 @@ _ISOLATION_INTEGRATION_STACKS: frozenset[str] = frozenset(
 
 
 def _match_isolated_family(token: str) -> str | None:
-    """Map a package/module segment to one of the 4 isolated model families, or None."""
+    """Map a package/module segment to one of the 6 isolated model families, or None."""
     if token in _ISOLATED_FAMILIES:
         return _ISOLATED_FAMILIES[token]
     if token.startswith("verl_"):
@@ -1057,8 +1059,8 @@ def _find_cross_model_import_violations(module_sources: Mapping[str, str]) -> li
     return sorted(set(violations))
 
 
-_EXPECTED_FIVE_MODELS: frozenset[str] = frozenset(
-    {"gemma4", "qwen35", "qwen38", "qwen4_35b", "glm5"}
+_EXPECTED_SEVEN_MODELS: frozenset[str] = frozenset(
+    {"gemma4", "qwen35", "qwen38", "qwen4_35b", "glm5", "inkling2", "deepseek_v41"}
 )
 _EXPECTED_BENCHMARK_DOCS: frozenset[str] = frozenset(
     {"kernel.md", "inference.md", "sft.md", "rl.md"}
@@ -1619,7 +1621,9 @@ def test_all_rl_recipes_validate_on_cpu() -> None:
         stem = recipe_path.stem
         if first_non_gemma_recipe is None and not stem.startswith("gemma4"):
             first_non_gemma_recipe = recipe_path
-        if first_hf_capable_recipe is None and not stem.startswith(("glm5", "qwen4_35b")):
+        if first_hf_capable_recipe is None and not stem.startswith(
+            ("glm5", "qwen4_35b", "inkling2", "deepseek_v41")
+        ):
             first_hf_capable_recipe = recipe_path
 
         try:
@@ -1673,7 +1677,7 @@ def test_all_rl_recipes_validate_on_cpu() -> None:
 
 
 def test_model_subpackage_isolation_dag() -> None:
-    """No cross-model imports across {gemma4, glm5, qwen35/qwen3_5, qwen38/qwen3_8} except qwen3_8->qwen3_5 public reuse in transformers/vllm."""
+    """No cross-model imports across {deepseek_v41, gemma4, glm5, inkling2, qwen35/qwen3_5, qwen38/qwen3_8} except qwen3_8->qwen3_5 public reuse in transformers/vllm."""
     syn_violations = _find_cross_model_import_violations(
         {
             "src/invariant_kernel/kernels/glm5/bad.py": (
@@ -1706,8 +1710,8 @@ def test_model_subpackage_isolation_dag() -> None:
     )
 
 
-def test_five_model_matrix_parity_across_repo() -> None:
-    """Exact 5-model parity across configs/rl/models/, campaigns/, and docs/benchmarks/<model>/{kernel,inference,sft,rl}.md."""
+def test_seven_model_matrix_parity_across_repo() -> None:
+    """Exact 7-model parity across configs/rl/models/, campaigns/, and docs/benchmarks/<model>/{kernel,inference,sft,rl}.md."""
     tracked = _tracked_rel_set()
 
     rl_models = {
@@ -1725,22 +1729,32 @@ def test_five_model_matrix_parity_across_repo() -> None:
     benchmark_dirs = {
         rel.split("/", 3)[2]
         for rel in tracked
-        if rel.startswith("docs/benchmarks/") and rel.count("/") >= 3
+        if rel.startswith("docs/benchmarks/") and rel.count("/") >= 3 and rel.endswith(".md")
+    }
+    history_models = {
+        PurePosixPath(rel).stem
+        for rel in tracked
+        if rel.startswith("docs/benchmarks/history/")
+        and rel.endswith(".jsonl")
+        and rel.count("/") == 3
     }
 
-    assert rl_models == _EXPECTED_FIVE_MODELS, (
-        f"configs/rl/models/*.yaml mismatch: got {sorted(rl_models)}, expected {sorted(_EXPECTED_FIVE_MODELS)}"
+    assert rl_models == _EXPECTED_SEVEN_MODELS, (
+        f"configs/rl/models/*.yaml mismatch: got {sorted(rl_models)}, expected {sorted(_EXPECTED_SEVEN_MODELS)}"
     )
-    assert campaign_models == _EXPECTED_FIVE_MODELS, (
+    assert campaign_models == _EXPECTED_SEVEN_MODELS, (
         f"tools/kernel_benchmark/campaigns/*.toml mismatch: "
-        f"got {sorted(campaign_models)}, expected {sorted(_EXPECTED_FIVE_MODELS)}"
+        f"got {sorted(campaign_models)}, expected {sorted(_EXPECTED_SEVEN_MODELS)}"
     )
-    assert benchmark_dirs == _EXPECTED_FIVE_MODELS, (
-        f"docs/benchmarks/<model>/ mismatch: got {sorted(benchmark_dirs)}, expected {sorted(_EXPECTED_FIVE_MODELS)}"
+    assert benchmark_dirs == _EXPECTED_SEVEN_MODELS, (
+        f"docs/benchmarks/<model>/ mismatch: got {sorted(benchmark_dirs)}, expected {sorted(_EXPECTED_SEVEN_MODELS)}"
+    )
+    assert history_models == _EXPECTED_SEVEN_MODELS, (
+        f"docs/benchmarks/history/*.jsonl mismatch: got {sorted(history_models)}, expected {sorted(_EXPECTED_SEVEN_MODELS)}"
     )
 
     doc_errors: list[str] = []
-    for model in sorted(_EXPECTED_FIVE_MODELS):
+    for model in sorted(_EXPECTED_SEVEN_MODELS):
         prefix = f"docs/benchmarks/{model}/"
         found_docs = {
             PurePosixPath(rel).name
@@ -1756,7 +1770,7 @@ def test_five_model_matrix_parity_across_repo() -> None:
             if not read_text_cached(doc_path).strip():
                 doc_errors.append(f"{prefix}{doc_name}: benchmark doc is empty")
 
-    assert not doc_errors, "Five-model benchmark doc parity failure(s):\n" + "\n".join(
+    assert not doc_errors, "Seven-model benchmark doc parity failure(s):\n" + "\n".join(
         f"  - {e}" for e in doc_errors
     )
 

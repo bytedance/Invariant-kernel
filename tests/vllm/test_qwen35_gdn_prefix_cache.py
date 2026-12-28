@@ -269,17 +269,22 @@ def test_materialized_hybrid_lookup_uses_64_token_hash_unit(monkeypatch) -> None
     from invariant_kernel.integrations.vllm.qwen3_5.prefix_cache import (
         _enable_materialized_fine_grained_hits,
     )
-    from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
+    import inspect
+    import vllm.v1.kv_cache_interface as kvi
+    from vllm.v1.kv_cache_interface import MambaSpec
 
+    attn_spec_cls = getattr(kvi, "FullAttentionSpec", None) or kvi.AttentionSpec
     monkeypatch.setattr(qwen35_prefix_cache, "_MATERIALIZED_PREFILL_ENABLED", True)
 
-    mamba = MambaSpec(
+    mamba_kw = dict(
         shapes=((1,), (1,), (1,)),
         dtypes=(torch.bfloat16, torch.float32, torch.float32),
         block_size=64,
-        mamba_cache_mode="align",
     )
-    attention = FullAttentionSpec(
+    if "mamba_cache_mode" in inspect.signature(MambaSpec.__init__).parameters:
+        mamba_kw["mamba_cache_mode"] = "align"
+    mamba = MambaSpec(**mamba_kw)
+    attention = attn_spec_cls(
         block_size=2112,
         num_kv_heads=2,
         head_size=256,
@@ -339,9 +344,9 @@ def test_shared_v2_mamba_state_spec_pair_and_materialized_plan_lookup(monkeypatc
     plan = (torch.tensor([1], dtype=torch.int32), torch.tensor([2], dtype=torch.int32))
     monkeypatch.setattr(runtime, "_GDN_GROUP_BY_PREFIX", {"model.layers.0.linear_attn": 0})
     monkeypatch.setattr(runtime, "_DRIVER_MATERIALIZED_PAGES", {0: plan})
-    assert runtime.materialized_prefix_page_plan("model.layers.0.linear_attn") is plan
+    assert runtime._materialized_prefix_page_plan("model.layers.0.linear_attn") is plan
     with pytest.raises(RuntimeError, match="no raw cache group"):
-        runtime.materialized_prefix_page_plan("model.layers.99.linear_attn")
+        runtime._materialized_prefix_page_plan("model.layers.99.linear_attn")
 
 
 def test_recurrent_wrapper_dispatch_preserves_materialized_page_plan(

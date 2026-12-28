@@ -38,6 +38,15 @@ Covers (strictly on CPU, zero GPU usage, zero skips):
 6. ``provenance/license_headers.toml`` & ``tools/apply_license_headers.py``:
    - Digest parity for recorded license texts and ``SOURCE_UPSTREAM`` linkage.
    - Local MIT license marker support in ``header_errors``.
+7. ``kernels/common/fp8/backward.py``:
+   - ``_call_dg_gemm_with_pdl`` forwards ``compiled_dims`` cleanly and all 3
+     ``sm100_fp8_wgrad`` ``fp8_gemm_nt`` branches pass ``compiled_dims="mn"``
+     so dynamic packed ``K = M_pad`` never triggers mid-run DeepGEMM JIT stalls.
+8. ``kernels/common/moe/ep_all2all.py``:
+   - ``_p2p_stream_forward_waves`` must size ``max_sorted_out_rows`` tightly to
+     ``_fp8_padded_rows_bound(max_recv_slot_buf, local_experts, fp8_align)``
+     (never snapping non-persistent per-layer pools upward to ``wave_cap_rows``,
+     which traps unreleasable multi-GiB allocator fragments near B200 HBM ceiling).
 """
 
 from __future__ import annotations
@@ -670,3 +679,183 @@ def test_provenance_license_headers_toml_digests_and_mit_marker(tmp_path: Path, 
     monkeypatch.setitem(lh.SOURCE_UPSTREAM, "pkg/derived.py", local_mit)
     header = lh.build_header("modified", local_mit, "#", modified_date="2026-11-22")
     assert lh.header_errors(target, header + "pass\n") == []
+
+
+# ---------------------------------------------------------------------------
+# 7. sm100_fp8_wgrad: compiled_dims="mn" forwarded across all 3 branches
+# ---------------------------------------------------------------------------
+
+
+def test_sm100_fp8_wgrad_forwards_compiled_dims_mn_all_branches_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every fp8_gemm_nt call in sm100_fp8_wgrad must pass compiled_dims='mn' (dynamic K=M_pad)."""
+    import ast
+    from invariant_kernel.kernels.common.fp8 import backward as fp8_bwd
+
+    # 1. Direct _call_dg_gemm_with_pdl forwarding (with and without PDL toggle, and compiled_dims=None).
+    pdl_state = [False]
+    pdl_history: list[bool] = []
+    direct_calls: list[dict[str, Any]] = []
+
+    def _get_pdl() -> bool:
+        return pdl_state[0]
+
+    def _set_pdl(val: bool) -> None:
+        pdl_state[0] = bool(val)
+        pdl_history.append(bool(val))
+
+    def _record_gemm(a, b, d, **kwargs) -> None:
+        direct_calls.append({"a": a, "b": b, "d": d, "kwargs": dict(kwargs), "pdl": pdl_state[0]})
+
+    dummy_a = (torch.zeros((64, 128), dtype=torch.uint8), torch.zeros((64, 1), dtype=torch.int32))
+    dummy_b = (torch.zeros((64, 128), dtype=torch.uint8), torch.zeros((64, 1), dtype=torch.int32))
+    dummy_d = torch.zeros((64, 64), dtype=torch.bfloat16)
+
+    fp8_bwd._call_dg_gemm_with_pdl(
+        _record_gemm, _get_pdl, _set_pdl, dummy_a, dummy_b, dummy_d,
+        recipe=(1, 1, 128), compiled_dims="mn", enable_pdl=True,
+    )
+    fp8_bwd._call_dg_gemm_with_pdl(
+        _record_gemm, _get_pdl, _set_pdl, dummy_a, dummy_b, dummy_d,
+        recipe=(1, 1, 128), compiled_dims="mn", enable_pdl=False,
+    )
+    fp8_bwd._call_dg_gemm_with_pdl(
+        _record_gemm, None, None, dummy_a, dummy_b, dummy_d,
+        recipe=(1, 1, 128), compiled_dims=None, enable_pdl=False,
+    )
+    assert direct_calls[0]["kwargs"] == {"recipe": (1, 1, 128), "compiled_dims": "mn"}
+    assert direct_calls[0]["pdl"] is True
+    assert pdl_history == [True, False]
+    assert pdl_state[0] is False
+    assert direct_calls[1]["kwargs"] == {"recipe": (1, 1, 128), "compiled_dims": "mn"}
+    assert direct_calls[1]["pdl"] is False
+    assert direct_calls[2]["kwargs"] == {"recipe": (1, 1, 128)}
+    assert "compiled_dims" not in direct_calls[2]["kwargs"]
+
+    # 2. Runtime execution of all 3 sm100_fp8_wgrad branches on CPU via stubbed DeepGEMM ops:
+    #    (a) dw_accum=None, (b) contiguous BF16 dw_accum, (c) non-contiguous BF16 dw_accum.
+    class _FakeCudaCpuTensor(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+    gemm_nt_calls: list[dict[str, Any]] = []
+
+    def _stub_fp8_gemm_nt(a, b, d, **kwargs) -> None:
+        gemm_nt_calls.append({"a_shape": tuple(a[0].shape), "b_shape": tuple(b[0].shape), "d": d, "kwargs": dict(kwargs)})
+        d.fill_(1.0)
+
+    monkeypatch.setattr(fp8_bwd, "_is_sm100_cached", lambda dev: True)
+    monkeypatch.setattr(
+        fp8_bwd,
+        "_get_fp8_bwd_deepgemm_ops",
+        lambda: (_stub_fp8_gemm_nt, None, None, _get_pdl, _set_pdl),
+    )
+
+    m, n, k, m_pad = 128, 64, 64, 128
+    grad_out = torch.zeros((m, n), dtype=torch.bfloat16).as_subclass(_FakeCudaCpuTensor)
+    x = torch.zeros((m, k), dtype=torch.bfloat16).as_subclass(_FakeCudaCpuTensor)
+    prequant_dy = (torch.zeros((n, m_pad), dtype=torch.uint8), torch.zeros((n, 1), dtype=torch.int32))
+    prequant_x = (torch.zeros((k, m_pad), dtype=torch.uint8), torch.zeros((k, 1), dtype=torch.int32))
+
+    # Branch (a): dw_accum=None
+    out_none = fp8_bwd.sm100_fp8_wgrad(
+        grad_out, x, dw_accum=None, prequant_dy_t=prequant_dy, prequant_x_t=prequant_x, force_fp8=True
+    )
+    assert out_none.shape == (n, k)
+
+    # Branch (b): contiguous BF16 dw_accum (in-place c=dw_accum)
+    dw_contig = torch.zeros((n, k), dtype=torch.bfloat16)
+    out_contig = fp8_bwd.sm100_fp8_wgrad(
+        grad_out, x, dw_accum=dw_contig, prequant_dy_t=prequant_dy, prequant_x_t=prequant_x, force_fp8=True
+    )
+    assert out_contig is dw_contig
+
+    # Branch (c): non-contiguous BF16 dw_accum (tmp buffer + add_)
+    dw_noncontig = torch.zeros((k, n), dtype=torch.bfloat16).t()
+    assert not dw_noncontig.is_contiguous()
+    out_noncontig = fp8_bwd.sm100_fp8_wgrad(
+        grad_out, x, dw_accum=dw_noncontig, prequant_dy_t=prequant_dy, prequant_x_t=prequant_x, force_fp8=True
+    )
+    assert out_noncontig is dw_noncontig
+    assert float(dw_noncontig[0, 0].item()) == 1.0
+
+    assert len(gemm_nt_calls) == 3
+    for idx, call in enumerate(gemm_nt_calls):
+        assert call["kwargs"].get("compiled_dims") == "mn", f"Branch {idx} missing compiled_dims='mn': {call['kwargs']}"
+        assert call["kwargs"].get("recipe") == (1, 1, fp8_bwd.FP8_BLOCK_SIZE)
+    assert "c" not in gemm_nt_calls[0]["kwargs"]
+    assert gemm_nt_calls[1]["kwargs"].get("c") is dw_contig
+    assert "c" not in gemm_nt_calls[2]["kwargs"]
+
+    # 3. Static AST guard: every _call_dg_gemm_with_pdl call inside sm100_fp8_wgrad passes compiled_dims="mn".
+    src_path = REPO_ROOT / "src" / "invariant_kernel" / "kernels" / "common" / "fp8" / "backward.py"
+    tree = ast.parse(src_path.read_text(encoding="utf-8"))
+    wgrad_fn = next(
+        n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "sm100_fp8_wgrad"
+    )
+    dg_calls = [
+        node for node in ast.walk(wgrad_fn)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "_call_dg_gemm_with_pdl"
+    ]
+    assert len(dg_calls) >= 3
+    for call in dg_calls:
+        kw = {k.arg: k.value for k in call.keywords if k.arg is not None}
+        assert "compiled_dims" in kw, f"sm100_fp8_wgrad:{call.lineno} missing compiled_dims='mn'"
+        assert isinstance(kw["compiled_dims"], ast.Constant) and kw["compiled_dims"].value == "mn"
+
+
+# ---------------------------------------------------------------------------
+# 8. ep_all2all: never over-allocate non-persistent sorted_out_pool to wave_cap
+# ---------------------------------------------------------------------------
+
+
+def test_p2p_stream_forward_waves_does_not_inflate_sorted_out_pool_rows_cpu() -> None:
+    """Non-persistent sorted_out_pool / a1_pool must not snap upward to wave_cap_rows."""
+    import ast
+    from invariant_kernel.kernels.common.moe import ep_all2all
+
+    assert not hasattr(ep_all2all, "_stabilize_sorted_out_pool_rows")
+    src_path = REPO_ROOT / "src" / "invariant_kernel" / "kernels" / "common" / "moe" / "ep_all2all.py"
+    tree = ast.parse(src_path.read_text(encoding="utf-8"))
+    fwd_waves_fn = next(
+        n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "_p2p_stream_forward_waves"
+    )
+    called = {
+        node.func.id
+        for node in ast.walk(fwd_waves_fn)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+    }
+    assert "_stabilize_sorted_out_pool_rows" not in called
+    assert "_fp8_padded_rows_bound" in called
+
+    # Backward recompute (recompute_skip_output=True, eff_fc1_save_mode!=1, 2*inter<=hidden)
+    # and single-slot multi-wave forward/recompute (use_pingpong_sorted_out=False,
+    # wait_before_w2_ev!=None) must reuse sorted_out_pool_box for gate_up across waves
+    # instead of allocating fresh un-pooled ~10.1 GiB gate_up + ~2.5 GiB a2_fp8 per wave.
+    src_text = src_path.read_text(encoding="utf-8")
+    assert "or (fp8_w8a8 and eff_fc1_save_mode != 1 and 2 * inter <= hidden)" in src_text
+    assert "((not skip_w2) or (sorted_out_buf is not None or sorted_out_pool_box is not None))" in src_text
+    assert "if alias_gu_in_out2 and wait_before_w2_ev is not None:" in src_text
+    # Ensure wait_before_w2_ev is awaited strictly BEFORE GEMM1 (dg_grouped_gemm) writes gate_up
+    # into the aliased sorted_out_pool_box, while alias_a1_gu_in_out2 still requires
+    # wait_before_w2_ev is None (since Step 1 writes a1_fp8 into out2).
+    fn_src = ast.get_source_segment(
+        src_text,
+        next(
+            n for n in ast.walk(tree)
+            if isinstance(n, ast.FunctionDef) and n.name == "_stream_local_moe_forward_sorted"
+        ),
+    )
+    assert fn_src is not None
+    wait_pos = fn_src.index("if alias_gu_in_out2 and wait_before_w2_ev is not None:")
+    gemm1_pos = fn_src.index("# 2. GEMM1:")
+    assert wait_pos < gemm1_pos
+    a1_alias_block = fn_src[fn_src.index("alias_a1_gu_in_out2 ="):fn_src.index("alias_gu_in_out2 =")]
+    assert "wait_before_w2_ev is None" in a1_alias_block
+    gu_alias_block = fn_src[fn_src.index("alias_gu_in_out2 ="):fn_src.index("if alias_a1_gu_in_out2:")]
+    assert "sorted_out_buf is not None" in gu_alias_block
+    assert "sorted_out_pool_box is not None" in gu_alias_block

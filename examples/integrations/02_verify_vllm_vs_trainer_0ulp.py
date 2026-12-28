@@ -51,7 +51,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def _maybe_disable_compile_cache_for_stock_vllm() -> None:
-    """Disable vLLM's outer AOT compile cache only on unpatched stock ``vllm==0.32.0``."""
+    """Disable vLLM's outer AOT compile cache only on unpatched stock ``vllm==0.35.0``."""
     try:
         vllm_ver = importlib.metadata.version("vllm")
     except importlib.metadata.PackageNotFoundError:
@@ -217,7 +217,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--tiny-spec",
         type=str,
         default="qwen35",
-        choices=("qwen35", "qwen4_35b", "qwen38", "glm5"),
+        choices=("qwen35", "qwen4_35b", "qwen38", "glm5", "inkling2", "deepseek_v41"),
     )
     parser.add_argument("--fp8", action="store_true", help="Enable opt-in SM100 FP8 W8A8 forward.")
     parser.add_argument("--prompt-len", type=int, default=65, help="+1 irregular prompt length.")

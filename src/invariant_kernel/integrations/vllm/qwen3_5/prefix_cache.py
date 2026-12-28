@@ -53,13 +53,21 @@ def _is_qwen35_candidate(vllm_config) -> bool:
     return getattr(text, "model_type", None) == "qwen3_5_moe_text"
 
 
+def _cache_mamba_mode(cache) -> str:
+    return getattr(
+        cache,
+        "mamba_cache_mode",
+        "align" if getattr(cache, "enable_prefix_caching", False) else "none",
+    )
+
+
 def _materialized_prefill_requested(vllm_config) -> bool:
     """Resolve the mode from config without relying on validator side effects."""
 
     return bool(
         _is_qwen35_candidate(vllm_config)
         and vllm_config.cache_config.enable_prefix_caching
-        and vllm_config.cache_config.mamba_cache_mode == "align"
+        and _cache_mamba_mode(vllm_config.cache_config) == "align"
         and not vllm_config.scheduler_config.enable_chunked_prefill
     )
 
@@ -78,7 +86,7 @@ def _restore_materialized_mamba_boundary(vllm_config) -> None:
     if not (_is_qwen35_candidate(vllm_config) and materialized_prefill_enabled()):
         return
     cache = vllm_config.cache_config
-    if cache.mamba_cache_mode != "align":
+    if _cache_mamba_mode(cache) != "align":
         return
     cache.mamba_block_size = GDN_CHUNK_SIZE
 
@@ -97,12 +105,25 @@ def _enable_materialized_fine_grained_hits(coordinator) -> None:
     from vllm.v1.kv_cache_interface import MambaSpec
 
     groups = coordinator.kv_cache_config.kv_cache_groups
-    has_aligned_mamba = any(
-        isinstance(group.kv_cache_spec, MambaSpec)
-        and group.kv_cache_spec.mamba_cache_mode == "align"
-        and group.kv_cache_spec.block_size == coordinator.hash_block_size
-        for group in groups
-    )
+
+    def _is_aligned_mamba_group(group) -> bool:
+        spec = getattr(group, "kv_cache_spec", None)
+        if spec is None:
+            specs = getattr(group, "kv_cache_specs", None)
+            spec = next(iter(specs.values()), None) if specs else None
+        if not isinstance(spec, MambaSpec):
+            return False
+        if hasattr(spec, "mamba_cache_mode"):
+            aligned = spec.mamba_cache_mode == "align"
+        else:
+            params = getattr(getattr(group, "manager_config", None), "params", None)
+            if params is not None and hasattr(params, "enable_prefix_caching"):
+                aligned = bool(params.enable_prefix_caching)
+            else:
+                aligned = True
+        return aligned and spec.block_size == coordinator.hash_block_size
+
+    has_aligned_mamba = any(_is_aligned_mamba_group(group) for group in groups)
     has_larger_group = any(
         manager.block_size > coordinator.hash_block_size
         for manager in coordinator.single_type_managers
@@ -155,7 +176,7 @@ def install_qwen35_materialized_prefix_cache() -> None:
                 scheduler.enable_chunked_prefill = False
         resolved = bool(
             materialized
-            and cache.mamba_cache_mode == "align"
+            and _cache_mamba_mode(cache) == "align"
             and cache.enable_prefix_caching
         )
         set_materialized_prefill(resolved)
@@ -201,20 +222,21 @@ def install_qwen35_materialized_prefix_cache() -> None:
 
     Scheduler.__init__ = _scheduler_init
 
-    original_max_memory = MambaSpec.max_memory_usage_bytes
+    if hasattr(MambaSpec, "max_memory_usage_bytes"):
+        original_max_memory = MambaSpec.max_memory_usage_bytes
 
-    def _max_memory_usage_bytes(self, vllm_config) -> int:
-        if (
-            _is_qwen35_candidate(vllm_config)
-            and materialized_prefill_enabled()
-            and vllm_config.cache_config.mamba_cache_mode == "align"
-        ):
-            # A cold prefill needs boundary+current.  A prefix-hit continuation
-            # briefly also owns its source until native pre-copy completes.
-            return self.page_size_bytes * (3 + self.num_speculative_blocks)
-        return original_max_memory(self, vllm_config)
+        def _max_memory_usage_bytes(self, vllm_config) -> int:
+            if (
+                _is_qwen35_candidate(vllm_config)
+                and materialized_prefill_enabled()
+                and _cache_mamba_mode(vllm_config.cache_config) == "align"
+            ):
+                # A cold prefill needs boundary+current.  A prefix-hit continuation
+                # briefly also owns its source until native pre-copy completes.
+                return self.page_size_bytes * (3 + self.num_speculative_blocks)
+            return original_max_memory(self, vllm_config)
 
-    MambaSpec.max_memory_usage_bytes = _max_memory_usage_bytes
+        MambaSpec.max_memory_usage_bytes = _max_memory_usage_bytes
 
     original_num_blocks = MambaManager.get_num_blocks_to_allocate
 
@@ -242,9 +264,14 @@ def install_qwen35_materialized_prefix_cache() -> None:
             apply_admission_cap=apply_admission_cap,
             **kwargs,
         )
+        mode = getattr(
+            self,
+            "mamba_cache_mode",
+            "align" if getattr(self, "prefix_caching", False) else "none",
+        )
         if (
             not materialized_prefill_enabled()
-            or self.mamba_cache_mode != "align"
+            or mode != "align"
             or request_id in self._allocated_block_reqs
             or self.num_speculative_blocks != 0
             or request_id in self._partial_hit_reqs
@@ -285,9 +312,14 @@ def install_qwen35_materialized_prefix_cache() -> None:
     def _allocate_new_blocks(
         self, request_id, num_tokens, num_tokens_main_model, *args, **kwargs
     ):
+        mode = getattr(
+            self,
+            "mamba_cache_mode",
+            "align" if getattr(self, "prefix_caching", False) else "none",
+        )
         if (
             not materialized_prefill_enabled()
-            or self.mamba_cache_mode != "align"
+            or mode != "align"
             or request_id in self._allocated_block_reqs
             or self.num_speculative_blocks != 0
             or request_id in self._partial_hit_reqs

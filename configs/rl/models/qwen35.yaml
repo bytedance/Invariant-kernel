@@ -28,7 +28,6 @@ _arm_overrides:
         engine_kwargs:
           vllm:
             block_size: 128
-            mamba_cache_mode: align
             mamba_ssm_cache_dtype: float32
             prefix_match_unit: 128
   invariant_veomni_fp8:
@@ -55,7 +54,6 @@ _arm_overrides:
         engine_kwargs:
           vllm:
             block_size: 128
-            mamba_cache_mode: align
             mamba_ssm_cache_dtype: float32
             prefix_match_unit: 128
     ray_kwargs:

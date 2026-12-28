@@ -65,3 +65,4 @@ ray_kwargs:
       env_vars:
         VLLM_BATCH_INVARIANT: "1"
         VLLM_PLUGINS: "invariant_kernel"
+        VLLM_USE_BREAKABLE_CUDAGRAPH: "0"

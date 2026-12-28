@@ -18,11 +18,17 @@ import pytest
 import torch
 
 from invariant_kernel.integrations.verl.gate1 import (
+    DEFAULT_TERMINAL_RECEIPT_FILENAME,
     GATE1_MODELS,
     Gate1Model,
     _write_gate1_artifact,
+    default_terminal_receipt_path,
+    extract_gate1_config_kwargs,
+    get_rl_gate1_trajectory_state,
     install_rl_gate1_capture,
     resolve_model,
+    validate_rl_terminal_receipt,
+    write_rl_terminal_receipt,
 )
 
 
@@ -63,8 +69,14 @@ def debug_metrics(monkeypatch):
 @pytest.fixture
 def armed(debug_metrics, tmp_path):
     """A stubbed VeRL debug_metrics module paired with a fresh artifact path."""
+    from invariant_kernel.kernels.common.degradation import reset_degradations
+
+    reset_degradations()
     output = tmp_path / "step0-rollout-vs-old-logprob.json"
-    return debug_metrics, output
+    try:
+        yield debug_metrics, output
+    finally:
+        reset_degradations()
 
 
 def test_identical_bytes_pass_and_write_the_three_raw_sidecars(tmp_path):
@@ -193,9 +205,17 @@ def test_resolve_model_accepts_slugs_and_rejects_anything_else():
     assert resolve_model("qwen38") is GATE1_MODELS["qwen38"]
     assert resolve_model("gemma4").name == "Gemma 4"
     assert resolve_model("glm5").name == "GLM-5.3"
+    assert resolve_model("inkling2") is GATE1_MODELS["inkling2"]
+    assert resolve_model("inkling2").name == "Inkling-2-Small"
+    assert resolve_model("deepseek_v41") is GATE1_MODELS["deepseek_v41"]
+    assert resolve_model("deepseek_v41").name == "DeepSeek-V4.1-Flash"
+    assert resolve_model("qwen4_35b") is GATE1_MODELS["qwen4_35b"]
     custom = Gate1Model("custom", "Custom")
     assert resolve_model(custom) is custom
-    with pytest.raises(ValueError, match="unknown RL Gate 1 model 'nope'; known models: gemma4, glm5, qwen35, qwen38"):
+    with pytest.raises(
+        ValueError,
+        match="unknown RL Gate 1 model 'nope'; known models: deepseek_v41, gemma4, glm5, inkling2, qwen35, qwen38, qwen4_35b",
+    ):
         resolve_model("nope")
 
 
@@ -555,3 +575,509 @@ def test_multi_step_cadence_reuse_and_missing_key_edge_cases_with_gate1(armed, c
         with pytest.raises(RuntimeError, match=f"needs batch key {missing_key!r}"):
             debug_metrics.calculate_debug_metrics(incomplete)
     assert output.read_bytes() == step0_bytes
+
+
+def test_step0_artifact_is_marked_non_terminal_and_rejected_by_terminal_validator(armed):
+    debug_metrics, output = armed
+    install_rl_gate1_capture(
+        "qwen35",
+        artifact_path=output,
+        run_id="run-step0-only",
+        target_steps=20,
+        checkpoint_id="ckpt-sha-abc",
+    )
+    debug_metrics.calculate_debug_metrics(_data())
+
+    step0 = json.loads(output.read_text(encoding="utf-8"))
+    assert step0["evidence_scope"] == "step0_only"
+    assert step0["is_terminal_receipt"] is False
+    assert step0["gate1_step"] == 0
+    assert step0["run_id"] == "run-step0-only"
+
+    # Step-0 Gate 1 artifact alone MUST NEVER certify a completed RL run.
+    ok, errors = validate_rl_terminal_receipt(
+        output,
+        expected_model="qwen35",
+        expected_target_steps=20,
+        expected_checkpoint_id="ckpt-sha-abc",
+    )
+    assert not ok
+    assert any("not a terminal RL receipt" in e for e in errors)
+
+
+def test_terminal_receipt_binds_run_and_validates_complete_vs_incomplete_or_mismatched_runs(armed):
+    debug_metrics, output = armed
+    term_path = default_terminal_receipt_path(output)
+    assert term_path.name == DEFAULT_TERMINAL_RECEIPT_FILENAME
+
+    install_rl_gate1_capture(
+        "qwen35",
+        artifact_path=output,
+        setting="reference_recipe",
+        run_id="run-001",
+        target_steps=3,
+        checkpoint_id="qwen35-official-sha256",
+    )
+    for step in range(3):
+        lp = ROLLOUT - (0.125 * step)
+        debug_metrics.calculate_debug_metrics(_data(rollout=lp, actor=lp.clone()))
+
+    live_state = get_rl_gate1_trajectory_state()
+    assert live_state is not None
+    assert live_state["run_id"] == "run-001"
+    assert live_state["evaluated_steps"] == 3
+    assert live_state["passed_steps"] == 3
+    assert live_state["trajectory_diff_max"] == 0.0
+    assert live_state["trajectory_mismatch_steps"] == []
+
+    # 1. Completed run with explicit worker telemetry produces a qualifying terminal receipt.
+    receipt = write_rl_terminal_receipt(
+        term_path,
+        "qwen35",
+        terminal_status="completed",
+        completed_steps=3,
+        exit_code=0,
+        degradations=[],
+        allocator_oom_retries=0,
+    )
+    assert receipt["is_terminal_receipt"] is True
+    assert receipt["evidence_scope"] == "terminal_run"
+    assert receipt["run_id"] == "run-001"
+    assert receipt["checkpoint_id"] == "qwen35-official-sha256"
+    assert receipt["setting"] == "reference_recipe"
+    assert receipt["gate1_step"] == 0
+    assert receipt["step0_gate1_passed"] is True
+    assert receipt["gate1_artifact_sha256"] == hashlib.sha256(output.read_bytes()).hexdigest()
+    assert receipt["completed_steps"] == 3
+    assert receipt["target_steps"] == 3
+    assert receipt["steps_complete"] is True
+    assert receipt["independent_evaluated_steps"] == 3
+    assert receipt["cadence_reused_steps"] == 0
+    assert receipt["trajectory_diff_max"] == 0.0
+    assert receipt["trajectory_mismatch_steps"] == []
+    assert receipt["trajectory_zero_ulp_ok"] is True
+    assert receipt["telemetry_scope"] == "worker_aggregated"
+    assert receipt["allocator_telemetry_available"] is True
+    assert receipt["allocator_oom_retries"] == 0
+    assert receipt["terminal_ok"] is True
+    assert receipt["qualification_ready"] is True
+
+    ok, errors = validate_rl_terminal_receipt(
+        term_path,
+        expected_model="qwen35",
+        expected_target_steps=3,
+        expected_checkpoint_id="qwen35-official-sha256",
+        expected_run_id="run-001",
+    )
+    assert ok, errors
+
+    # 1b. Without explicit worker allocator telemetry on an uninitialized CPU driver,
+    #     receipt marks telemetry_scope="driver_process", allocator_oom_retries=None,
+    #     allocator_telemetry_available=False, and qualification_ready=False.
+    cpu_driver_path = output.parent / "cpu_driver_terminal.json"
+    cpu_driver_rec = write_rl_terminal_receipt(
+        cpu_driver_path,
+        "qwen35",
+        terminal_status="completed",
+        completed_steps=3,
+        exit_code=0,
+    )
+    assert cpu_driver_rec["telemetry_scope"] == "driver_process"
+    assert cpu_driver_rec["allocator_telemetry_available"] is False
+    assert cpu_driver_rec["allocator_oom_retries"] is None
+    assert cpu_driver_rec["terminal_ok"] is True
+    assert cpu_driver_rec["trajectory_zero_ulp_ok"] is True
+    assert cpu_driver_rec["qualification_ready"] is False
+    ok_cpu, errs_cpu = validate_rl_terminal_receipt(
+        cpu_driver_path,
+        expected_model="qwen35",
+        expected_target_steps=3,
+        expected_checkpoint_id="qwen35-official-sha256",
+        expected_run_id="run-001",
+    )
+    assert not ok_cpu
+    assert any("allocator_telemetry_available" in e or "allocator_oom_retries" in e for e in errs_cpu)
+
+    # 2. Interrupted / incomplete run (1/20 steps after Step-0 passed) fails validation.
+    interrupted_path = output.parent / "interrupted_terminal.json"
+    interrupted = write_rl_terminal_receipt(
+        interrupted_path,
+        "qwen35",
+        terminal_status="interrupted",
+        completed_steps=1,
+        target_steps=20,
+        exit_code=130,
+        gate1_artifact_path=output,
+    )
+    assert interrupted["steps_complete"] is False
+    assert interrupted["terminal_ok"] is False
+    assert interrupted["qualification_ready"] is False
+    ok_int, errs_int = validate_rl_terminal_receipt(interrupted_path, expected_target_steps=20)
+    assert not ok_int
+    assert any("incomplete RL run" in e for e in errs_int)
+    assert any("terminal_status" in e for e in errs_int)
+
+    # 3. Nonzero or nonfinite trajectory_diff_max (even after Step-0 passed) fails validation.
+    for bad_diff in (1.0, float("nan"), float("inf")):
+        bad_diff_path = output.parent / f"bad_diff_{bad_diff}.json"
+        bad_rec = write_rl_terminal_receipt(
+            bad_diff_path,
+            "qwen35",
+            terminal_status="completed",
+            completed_steps=3,
+            target_steps=3,
+            exit_code=0,
+            trajectory_diff_max=bad_diff,
+        )
+        assert bad_rec["trajectory_zero_ulp_ok"] is False
+        assert bad_rec["qualification_ready"] is False
+        ok_bad, errs_bad = validate_rl_terminal_receipt(bad_diff_path, expected_target_steps=3)
+        assert not ok_bad
+        assert any("trajectory_diff_max" in e or "nonfinite" in e for e in errs_bad)
+
+    # 4. Mid-trajectory bitwise mismatch writes a failed terminal receipt when configured.
+    mismatch_art = output.parent / "step_mismatch_gate1.json"
+    mismatch_term = output.parent / "step_mismatch_terminal.json"
+    install_rl_gate1_capture(
+        "qwen35",
+        artifact_path=mismatch_art,
+        run_id="run-mismatch",
+        target_steps=5,
+        checkpoint_id="ckpt-2",
+        terminal_receipt_path=mismatch_term,
+    )
+    debug_metrics.calculate_debug_metrics(_data())
+    bad_actor = ROLLOUT.clone()
+    bad_actor[0, 0] = torch.nextafter(bad_actor[0, 0], torch.tensor(0.0))
+    with pytest.raises(RuntimeError, match="RL Gate 1 failed on step 1"):
+        debug_metrics.calculate_debug_metrics(_data(actor=bad_actor))
+
+    assert mismatch_term.is_file()
+    failed_term = json.loads(mismatch_term.read_text(encoding="utf-8"))
+    assert failed_term["run_id"] == "run-mismatch"
+    assert failed_term["terminal_status"] == "failed"
+    assert failed_term["exit_code"] == 1
+    assert failed_term["completed_steps"] == 1
+    assert failed_term["target_steps"] == 5
+    assert failed_term["trajectory_mismatch_steps"] == [1]
+    assert failed_term["trajectory_diff_max"] > 0.0
+    assert failed_term["trajectory_zero_ulp_ok"] is False
+    assert failed_term["qualification_ready"] is False
+    ok_fail, _ = validate_rl_terminal_receipt(mismatch_term, expected_target_steps=5)
+    assert not ok_fail
+
+    # 5. extract_gate1_config_kwargs forwards optional terminal-receipt metadata cleanly.
+    cfg = {
+        "_invariant_gate1": {
+            "artifact_path": str(output),
+            "setting": "reference_recipe",
+            "run_id": "run-xyz",
+            "target_steps": 10,
+            "checkpoint_id": "ckpt-xyz",
+            "terminal_receipt_path": str(term_path),
+        }
+    }
+    extracted = extract_gate1_config_kwargs(cfg, pop=True)
+    assert extracted == {
+        "artifact_path": str(output),
+        "setting": "reference_recipe",
+        "run_id": "run-xyz",
+        "target_steps": 10,
+        "checkpoint_id": "ckpt-xyz",
+        "terminal_receipt_path": str(term_path),
+    }
+    assert "_invariant_gate1" not in cfg
+
+
+def test_run_with_rl_terminal_receipt_success_failure_and_partial_eval_fail_closed(armed):
+    """P0 + R2-P0-2: run_with_rl_terminal_receipt writes completed/failed receipts and rejects partial eval."""
+    from invariant_kernel.integrations.verl.gate1 import run_with_rl_terminal_receipt
+
+    debug_metrics, output = armed
+    term_path = default_terminal_receipt_path(output)
+    install_rl_gate1_capture(
+        "qwen35",
+        artifact_path=output,
+        run_id="run-helper-ok",
+        target_steps=3,
+        checkpoint_id="ckpt-helper",
+    )
+
+    def _run_ok() -> str:
+        for step in range(3):
+            lp = ROLLOUT - (0.125 * step)
+            debug_metrics.calculate_debug_metrics(_data(rollout=lp, actor=lp.clone()))
+        return "done"
+
+    assert (
+        run_with_rl_terminal_receipt(
+            "qwen35", _run_ok, degradations=[], allocator_oom_retries=0
+        )
+        == "done"
+    )
+    assert term_path.is_file()
+    rec = json.loads(term_path.read_text(encoding="utf-8"))
+    assert rec["terminal_status"] == "completed"
+    assert rec["exit_code"] == 0
+    assert rec["completed_steps"] == 3
+    assert rec["evaluated_steps"] == 3
+    assert rec["independent_evaluated_steps"] == 3
+    assert rec["cadence_reused_steps"] == 0
+    assert rec["total_valid_tokens"] == 18
+    assert rec["telemetry_scope"] == "worker_aggregated"
+    assert rec["allocator_telemetry_available"] is True
+    assert rec["degradations"] == []
+    assert rec["allocator_oom_retries"] == 0
+    assert rec["qualification_ready"] is True
+    ok, errs = validate_rl_terminal_receipt(
+        term_path, expected_model="qwen35", expected_target_steps=3
+    )
+    assert ok, errs
+
+    # Uninitialized CPU driver without explicit worker allocator stats reports None / unavailable.
+    cpu_art = output.parent / "cpu_driver_gate1.json"
+    install_rl_gate1_capture(
+        "qwen35",
+        artifact_path=cpu_art,
+        run_id="run-helper-cpu-driver",
+        target_steps=3,
+        checkpoint_id="ckpt-helper",
+    )
+    assert run_with_rl_terminal_receipt("qwen35", _run_ok) == "done"
+    cpu_rec = json.loads(default_terminal_receipt_path(cpu_art).read_text(encoding="utf-8"))
+    assert cpu_rec["telemetry_scope"] == "driver_process"
+    assert cpu_rec["allocator_telemetry_available"] is False
+    assert cpu_rec["allocator_oom_retries"] is None
+    assert cpu_rec["qualification_ready"] is False
+
+    # R2-P0-2: Receipt claiming completed_steps=3 with only 1 evaluated step must fail validation.
+    partial_path = output.parent / "partial_eval_receipt.json"
+    partial_rec = dict(rec, evaluated_steps=1, passed_steps=1)
+    partial_path.write_text(json.dumps(partial_rec), encoding="utf-8")
+    ok_part, errs_part = validate_rl_terminal_receipt(
+        partial_path, expected_model="qwen35", expected_target_steps=3
+    )
+    assert not ok_part
+    assert any("evaluated_steps" in e for e in errs_part)
+
+    # Unhandled exception writes terminal_status="failed" receipt and re-raises.
+    fail_art = output.parent / "fail_helper_gate1.json"
+    fail_term = default_terminal_receipt_path(fail_art)
+    install_rl_gate1_capture(
+        "qwen35",
+        artifact_path=fail_art,
+        run_id="run-helper-fail",
+        target_steps=3,
+        checkpoint_id="ckpt-helper",
+    )
+
+    def _run_boom() -> None:
+        debug_metrics.calculate_debug_metrics(_data())
+        raise ValueError("simulated training crash")
+
+    with pytest.raises(ValueError, match="simulated training crash"):
+        run_with_rl_terminal_receipt("qwen35", _run_boom)
+    assert fail_term.is_file()
+    fail_rec = json.loads(fail_term.read_text(encoding="utf-8"))
+    assert fail_rec["terminal_status"] == "failed"
+    assert fail_rec["exit_code"] == 1
+    assert fail_rec["completed_steps"] == 1
+    assert fail_rec["qualification_ready"] is False
+    assert "simulated training crash" in str(fail_rec["error"])
+
+
+def test_terminal_receipt_isolates_preexisting_degradations_and_flags_in_run_degradations(armed):
+    """Pre-existing process degradations must not pollute a new RL run, while in-run degradations fail qualification."""
+    from invariant_kernel.integrations.verl.gate1 import run_with_rl_terminal_receipt
+    from invariant_kernel.kernels.common.degradation import record_degradation
+
+    debug_metrics, output = armed
+    # 1. Emit a process-global degradation BEFORE installing Gate 1 capture for the run.
+    record_degradation(
+        category="pre_run",
+        code="stale_probe",
+        bucket="init",
+        message="pre-existing degradation before RL run",
+    )
+
+    install_rl_gate1_capture(
+        "qwen35",
+        artifact_path=output,
+        run_id="run-clean-after-stale",
+        target_steps=2,
+        checkpoint_id="ckpt-clean",
+    )
+
+    def _run_clean() -> None:
+        for step in range(2):
+            lp = ROLLOUT - (0.125 * step)
+            debug_metrics.calculate_debug_metrics(_data(rollout=lp, actor=lp.clone()))
+
+    run_with_rl_terminal_receipt("qwen35", _run_clean, allocator_oom_retries=0)
+    clean_rec = json.loads(default_terminal_receipt_path(output).read_text(encoding="utf-8"))
+    assert clean_rec["degradations"] == []
+    assert clean_rec["allocator_telemetry_available"] is True
+    assert clean_rec["qualification_ready"] is True
+
+    # 2. Emit both a new degradation and a repeat of the pre-existing key DURING a new run.
+    deg_art = output.parent / "in_run_deg_gate1.json"
+    install_rl_gate1_capture(
+        "qwen35",
+        artifact_path=deg_art,
+        run_id="run-in-run-deg",
+        target_steps=2,
+        checkpoint_id="ckpt-deg",
+    )
+
+    def _run_with_deg() -> None:
+        debug_metrics.calculate_debug_metrics(_data(meta_info={"global_steps": 0}))
+        record_degradation(
+            category="in_run",
+            code="fallback_hit",
+            bucket="step1",
+            message="degradation triggered during RL run",
+        )
+        record_degradation(
+            category="pre_run",
+            code="stale_probe",
+            bucket="init",
+            message="same key triggered again during RL run",
+        )
+        debug_metrics.calculate_debug_metrics(_data(meta_info={"global_steps": 1}))
+
+    run_with_rl_terminal_receipt("qwen35", _run_with_deg, allocator_oom_retries=0)
+    deg_rec = json.loads(default_terminal_receipt_path(deg_art).read_text(encoding="utf-8"))
+    by_code = {(d["category"], d["code"], d["bucket"]): d["count"] for d in deg_rec["degradations"]}
+    assert by_code == {
+        ("in_run", "fallback_hit", "step1"): 1,
+        ("pre_run", "stale_probe", "init"): 1,
+    }
+    assert deg_rec["qualification_ready"] is False
+
+
+def test_r3_p1_1_rerun_in_same_dir_with_fresh_run_id_replaces_stale_step0_and_resets_tracker(armed):
+    """R3-P1-1: Rerunning RL into the same dir with a fresh run_id cleans stale Step-0 and resets tracker."""
+    from invariant_kernel.integrations.verl.gate1 import run_with_rl_terminal_receipt
+
+    debug_metrics, output = armed
+    term_path = default_terminal_receipt_path(output)
+
+    install_rl_gate1_capture(
+        "qwen35",
+        artifact_path=output,
+        run_id="run-first",
+        target_steps=2,
+        checkpoint_id="ckpt-1",
+    )
+    run_with_rl_terminal_receipt(
+        "qwen35",
+        lambda: [debug_metrics.calculate_debug_metrics(_data()) for _ in range(2)],
+        allocator_oom_retries=0,
+    )
+    first_step0 = json.loads(output.read_text(encoding="utf-8"))
+    first_term = json.loads(term_path.read_text(encoding="utf-8"))
+    assert first_step0["run_id"] == "run-first"
+    assert first_term["run_id"] == "run-first"
+
+    # Second run into the SAME artifact_path with a fresh run_id must replace stale Step-0
+    # and start fresh tracker counts so run_id and SHA-256 stay coherent.
+    install_rl_gate1_capture(
+        "qwen35",
+        artifact_path=output,
+        run_id="run-second",
+        target_steps=2,
+        checkpoint_id="ckpt-1",
+    )
+    assert not output.exists()
+    run_with_rl_terminal_receipt(
+        "qwen35",
+        lambda: [debug_metrics.calculate_debug_metrics(_data()) for _ in range(2)],
+        allocator_oom_retries=0,
+    )
+    second_step0 = json.loads(output.read_text(encoding="utf-8"))
+    second_term = json.loads(term_path.read_text(encoding="utf-8"))
+    assert second_step0["run_id"] == "run-second"
+    assert second_term["run_id"] == "run-second"
+    assert second_term["evaluated_steps"] == 2
+    assert second_term["independent_evaluated_steps"] == 2
+    assert second_term["cadence_reused_steps"] == 0
+    assert second_term["qualification_ready"] is True
+    ok, errs = validate_rl_terminal_receipt(
+        term_path, expected_model="qwen35", expected_target_steps=2, expected_run_id="run-second"
+    )
+    assert ok, errs
+
+
+def test_cleanup_stale_run_gate1_files_never_deletes_external_raw_paths(armed, tmp_path):
+    """Stale cleanup derives local sidecar paths from output and never unlinks external raw paths."""
+    debug_metrics, _ = armed
+    orig_dir = tmp_path / "orig_exp"
+    orig_dir.mkdir()
+    orig_art = orig_dir / "gate1.json"
+    _write_gate1_artifact(_data(), orig_art, resolve_model("qwen35"), run_id="run-orig")
+    orig_payload = json.loads(orig_art.read_text(encoding="utf-8"))
+    orig_sidecars = [orig_dir / orig_payload["raw"][k]["path"] for k in orig_payload["raw"]]
+    assert all(p.is_file() for p in orig_sidecars)
+
+    # Copy gate1.json into a new directory whose JSON `raw` field still references orig_dir's files,
+    # alongside its own local sidecar copies.
+    copied_dir = tmp_path / "copied_exp"
+    copied_dir.mkdir()
+    copied_art = copied_dir / "gate1.json"
+    copied_art.write_text(orig_art.read_text(encoding="utf-8"), encoding="utf-8")
+    copied_local_rollout = copied_dir / "gate1.rollout.f32le.bin"
+    copied_local_rollout.write_bytes(b"stale-local-copy")
+
+    install_rl_gate1_capture("qwen35", artifact_path=copied_art, run_id="run-fresh")
+
+    assert not copied_art.exists()
+    assert not copied_local_rollout.exists()
+    # Original experiment's artifact and raw sidecars must remain completely untouched.
+    assert orig_art.is_file()
+    assert all(p.is_file() for p in orig_sidecars)
+
+
+def test_gate1_distinguishes_cadence_reused_vs_independent_evaluated_steps(armed):
+    """Gate 1 tracks cadence_reused_steps vs independent_evaluated_steps in tracker & terminal receipt."""
+    from invariant_kernel.integrations.verl.gate1 import run_with_rl_terminal_receipt
+
+    debug_metrics, output = armed
+    term_path = default_terminal_receipt_path(output)
+    install_rl_gate1_capture(
+        "gemma4",
+        artifact_path=output,
+        run_id="run-gemma4-cadence",
+        target_steps=20,
+        checkpoint_id="gemma4-ckpt",
+    )
+
+    def _run_20_cadence_steps() -> None:
+        for step in range(1, 21):
+            recomputed = 1 if (step == 1 or step % 10 == 0) else 0
+            lp = ROLLOUT - (0.01 * step)
+            debug_metrics.calculate_debug_metrics(
+                _data(
+                    rollout=lp,
+                    actor=lp.clone(),
+                    meta_info={"global_steps": step, "old_log_prob_recomputed": recomputed},
+                )
+            )
+
+    run_with_rl_terminal_receipt(
+        "gemma4", _run_20_cadence_steps, degradations=[], allocator_oom_retries=0
+    )
+    state = get_rl_gate1_trajectory_state()
+    assert state is not None
+    assert state["evaluated_steps"] == 20
+    assert state["independent_evaluated_steps"] == 3
+    assert state["cadence_reused_steps"] == 17
+
+    receipt = json.loads(term_path.read_text(encoding="utf-8"))
+    assert receipt["evaluated_steps"] == 20
+    assert receipt["independent_evaluated_steps"] == 3
+    assert receipt["cadence_reused_steps"] == 17
+    assert receipt["qualification_ready"] is True
+    ok, errs = validate_rl_terminal_receipt(
+        term_path, expected_model="gemma4", expected_target_steps=20
+    )
+    assert ok, errs

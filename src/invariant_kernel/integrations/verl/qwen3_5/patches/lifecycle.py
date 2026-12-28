@@ -3,8 +3,8 @@
 
 """Qwen3.5 actor placement around colocated vLLM weight publication.
 
-This is the public, Qwen-scoped extraction of the multimodal RL
-preflight-offload seam.  It changes only VeRL's placement order:
+This is the public, Qwen-scoped extraction of the preflight-offload seam.  It
+changes only VeRL's placement order:
 the actor model, gradients, and optimizer state move to CPU before vLLM remaps
 sleeping weight and KV-cache storage, then return to CUDA after publication.
 Model arithmetic is unchanged.
@@ -327,7 +327,7 @@ def _patch_bound_role_method(parent_cls: Any, key: str, role_cls: Any) -> bool:
 
 def _patch_colocated_worker_bootstrap() -> None:
     from verl.single_controller.ray import base as ray_base
-    from verl.trainer.ppo import ray_trainer
+    from verl.trainer.ppo.v1 import trainer_base as v1_trainer_base
 
     current_bind = ray_base._bind_workers_method_to_parent
     if not getattr(current_bind, "_qwen35_preflight_bind_patched", False):
@@ -360,7 +360,7 @@ def _patch_colocated_worker_bootstrap() -> None:
     _wrapped_create._qwen35_preflight_bootstrap_patched = True
     _wrapped_create._original_create = current_create
     ray_base.create_colocated_worker_cls = _wrapped_create
-    ray_trainer.create_colocated_worker_cls = _wrapped_create
+    v1_trainer_base.create_colocated_worker_cls = _wrapped_create
 
 
 def patch_verl_qwen35_preflight_actor_offload() -> None:

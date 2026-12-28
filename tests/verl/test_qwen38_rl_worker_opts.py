@@ -86,11 +86,10 @@ setup_worker(); setup_worker()
 assert not {'torch', 'vllm', 'verl', 'transformers', 'ray'}.intersection(sys.modules)
 """
     src_dir = str(Path(__file__).resolve().parents[2] / "src")
-    existing_pp = os.environ.get("PYTHONPATH")
-    env = {
-        **os.environ,
-        "PYTHONPATH": f"{src_dir}{os.pathsep}{existing_pp}" if existing_pp else src_dir,
-    }
+    env = dict(os.environ)
+    env["PYTHONPATH"] = (
+        f"{src_dir}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else src_dir
+    )
     subprocess.run([sys.executable, "-c", code], check=True, env=env)
 
 
@@ -509,6 +508,72 @@ def test_final_only_abort_all_requests_does_not_stall_admitting() -> None:
         assert dict(srv_b.engine.output_processor.external_req_ids) == {}
 
     asyncio.run(_run_scenarios())
+
+
+def test_final_only_abort_all_requests_abort_only_preserves_admission_state() -> None:
+    """VeRL 0.10.0 abort_all_requests(..., abort_only=True) must not pause admission or clear _resume_event."""
+    fake_mod = ModuleType("verl.workers.rollout.vllm_rollout.vllm_async_server")
+    fake_mod.build_cli_args_from_config = lambda cfg: []
+
+    class _AbortOnlyServer:
+        def __init__(self) -> None:
+            self.node_rank = 0
+            self.model_config = SimpleNamespace(
+                hf_config=SimpleNamespace(model_type="qwen4_exp")
+            )
+            self._submission_paused = False
+            self._rejecting = False
+            self._resume_event = asyncio.Event()
+            self._resume_event.set()
+            self._admitting = 1
+            self._q38_final_only_admitted_ids = {"req_inflight"}
+            self.calls: list[tuple[tuple, dict]] = []
+
+        async def generate(self, *args, **kwargs):
+            return (args, kwargs)
+
+        async def _park_until_admitted(self, *args, **kwargs):
+            return None
+
+        async def abort_all_requests(
+            self,
+            reset_prefix_cache: bool = True,
+            reject_request: bool = False,
+            abort_only: bool = False,
+        ):
+            self.calls.append(((reset_prefix_cache, reject_request, abort_only), {}))
+            if abort_only:
+                return {"aborted_count": 1, "request_ids": ["req_inflight"]}
+            self._submission_paused = True
+            self._rejecting = reject_request
+            self._resume_event.clear()
+            return {"aborted_count": 1, "request_ids": ["req_inflight"]}
+
+    fake_mod.vLLMHttpServer = _AbortOnlyServer
+    q38_worker._patch(fake_mod)
+
+    async def _run() -> None:
+        # Keyword form: abort_only=True must bypass pause/reject mutation.
+        srv_kw = _AbortOnlyServer()
+        out_kw = await srv_kw.abort_all_requests(
+            reset_prefix_cache=True, reject_request=True, abort_only=True
+        )
+        assert out_kw == {"aborted_count": 1, "request_ids": ["req_inflight"]}
+        assert srv_kw._submission_paused is False
+        assert srv_kw._rejecting is False
+        assert srv_kw._resume_event.is_set() is True
+        assert srv_kw.calls == [((True, True, True), {})]
+
+        # Positional form: args[2] == True must also bypass pause/reject mutation.
+        srv_pos = _AbortOnlyServer()
+        out_pos = await srv_pos.abort_all_requests(False, True, True)
+        assert out_pos == {"aborted_count": 1, "request_ids": ["req_inflight"]}
+        assert srv_pos._submission_paused is False
+        assert srv_pos._rejecting is False
+        assert srv_pos._resume_event.is_set() is True
+        assert srv_pos.calls == [((False, True, True), {})]
+
+    asyncio.run(_run())
 
 
 def test_qwen38_yaml_max_num_seqs_128_and_fp8_arm_isolation() -> None:

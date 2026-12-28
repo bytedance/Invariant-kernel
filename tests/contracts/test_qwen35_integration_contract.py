@@ -222,7 +222,8 @@ def test_qwen35_verl_masks_rollout_logits_and_keeps_weight_loader(
     )
     extension = SimpleNamespace(
         _iter_all_models_with_config=lambda: iter(((model, config),)),
-        _iter_all_models=lambda: iter((model,))
+        _iter_all_models=lambda: iter((model,)),
+        _nvfp4_per_token_config=None,
     )
     patched_models = []
     monkeypatch.setattr(

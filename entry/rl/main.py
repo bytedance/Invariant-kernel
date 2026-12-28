@@ -363,11 +363,15 @@ def _anchor_repo_relative_path_value(value: Any, repo_root: Path = REPO_ROOT) ->
 def _anchor_repo_relative_config_paths(cfg: dict[str, Any], repo_root: Path = REPO_ROOT) -> None:
     """Resolve repo-relative `./` paths in model, dataset, and checkpoint output config fields."""
     for dotted_key in _REPO_ANCHORED_CONFIG_KEYS:
-        found, current = _lookup_dotted(cfg, dotted_key)
-        if found and current is not None:
-            anchored = _anchor_repo_relative_path_value(current, repo_root=repo_root)
-            if anchored != current:
-                set_dotted(cfg, dotted_key, anchored)
+        parts = dotted_key.split(".")
+        cursor: Any = cfg
+        for part in parts[:-1]:
+            if not isinstance(cursor, dict) or part not in cursor:
+                cursor = None
+                break
+            cursor = cursor[part]
+        if isinstance(cursor, dict) and parts[-1] in cursor:
+            cursor[parts[-1]] = _anchor_repo_relative_path_value(cursor[parts[-1]], repo_root=repo_root)
 
 
 def _collect_layer_chain(
@@ -483,7 +487,12 @@ def compose_recipe(
     # Apply explicit CLI overrides.
     recorded_overrides: dict[str, Any] = {"arm": arm}
     if model_path is not None:
-        val = str(_anchor_repo_relative_path_value(str(model_path), repo_root=REPO_ROOT))
+        raw_model = str(model_path)
+        val = (
+            _anchor_repo_relative_path_value(raw_model, repo_root=REPO_ROOT)
+            if "${" in raw_model
+            else str(_normalize_local_cli_path(raw_model, repo_root=REPO_ROOT))
+        )
         set_dotted(merged, "actor_rollout_ref.model.path", val)
         recorded_overrides["model_path"] = val
     if data_dir is not None:
@@ -552,6 +561,19 @@ def compose_recipe(
         default_local_dir=resolved_cfg.get("trainer", {}).get("default_local_dir"),
     )
     set_dotted(resolved_cfg, f"{_RAY_ENV_VARS_PREFIX}VERL_FILE_LOGGER_ROOT", safe_file_logger_root)
+    raw_cpu_offload_gb = (
+        resolved_cfg.get("actor_rollout_ref", {})
+        .get("rollout", {})
+        .get("engine_kwargs", {})
+        .get("vllm", {})
+        .get("cpu_offload_gb", 0)
+    )
+    try:
+        cpu_offload_gb = float(raw_cpu_offload_gb or 0)
+    except (TypeError, ValueError):
+        cpu_offload_gb = 0.0
+    if cpu_offload_gb > 0.0 and "VLLM_RELOAD_MODE" not in coerced_env:
+        set_dotted(resolved_cfg, f"{_RAY_ENV_VARS_PREFIX}VLLM_RELOAD_MODE", "auto")
     _coerce_ray_env_vars(resolved_cfg)
     resolved_yaml = yaml.safe_dump(resolved_cfg, sort_keys=False)
     resolved_sha = sha256_bytes(resolved_yaml.encode("utf-8"))
@@ -885,7 +907,7 @@ def _dispatch_to_verl(
     gate1_artifact: str | Path | None = None,
     gate1_setting: str | None = None,
 ) -> None:
-    """Merge resolved config onto VeRL 0.9.1 ppo_trainer defaults and launch PPO."""
+    """Merge resolved config onto VeRL 0.10.0 ppo_trainer defaults and launch PPO."""
     _assert_package_from_repo(REPO_ROOT)
     from hydra import compose as hydra_compose, initialize_config_dir
     from hydra.core.global_hydra import GlobalHydra
@@ -946,6 +968,18 @@ def _dispatch_to_verl(
         )
         env_map["VERL_FILE_LOGGER_ROOT"] = safe_logger_root
         merged_env_vars["VERL_FILE_LOGGER_ROOT"] = safe_logger_root
+        # verl>=0.10 unconditionally sets VLLM_RELOAD_MODE=direct, which vllm>=0.35 rejects
+        # whenever cpu_offload_gb > 0. Default to "auto" when weight offloading is enabled.
+        raw_cpu_offload_gb = OmegaConf.select(
+            merged, "actor_rollout_ref.rollout.engine_kwargs.vllm.cpu_offload_gb", default=0
+        )
+        try:
+            cpu_offload_gb = float(raw_cpu_offload_gb or 0)
+        except (TypeError, ValueError):
+            cpu_offload_gb = 0.0
+        if cpu_offload_gb > 0.0 and "VLLM_RELOAD_MODE" not in env_map:
+            env_map["VLLM_RELOAD_MODE"] = "auto"
+            merged_env_vars["VLLM_RELOAD_MODE"] = "auto"
         for key, val in env_map.items():
             os.environ[key] = val
 
@@ -957,7 +991,25 @@ def _dispatch_to_verl(
 
     gate1_kw: dict[str, Any] = {}
     if gate1_artifact is not None:
-        gate1_kw["artifact_path"] = str(_normalize_local_cli_path(gate1_artifact, repo_root=REPO_ROOT))
+        from invariant_kernel.integrations.verl.gate1 import (
+            default_terminal_receipt_path,
+        )
+
+        norm_artifact = _normalize_local_cli_path(gate1_artifact, repo_root=REPO_ROOT)
+        gate1_kw["artifact_path"] = str(norm_artifact)
+        gate1_kw["terminal_receipt_path"] = str(default_terminal_receipt_path(norm_artifact))
+        gate1_kw["run_id"] = uuid4().hex
+        raw_target_steps = OmegaConf.select(merged, "trainer.total_training_steps", default=None)
+        if raw_target_steps is not None:
+            try:
+                parsed_target_steps = int(raw_target_steps)
+            except (TypeError, ValueError):
+                parsed_target_steps = 0
+            if parsed_target_steps > 0:
+                gate1_kw["target_steps"] = parsed_target_steps
+        raw_ckpt_path = OmegaConf.select(merged, "actor_rollout_ref.model.path", default=None)
+        if raw_ckpt_path is not None and str(raw_ckpt_path).strip():
+            gate1_kw["checkpoint_id"] = Path(str(raw_ckpt_path).strip()).name
     if gate1_setting is not None:
         gate1_kw["setting"] = str(gate1_setting)
     if gate1_kw:
@@ -972,7 +1024,7 @@ def _dispatch_to_verl(
         OmegaConf.select(merged, "trainer.use_v1", default=False)
     ):
         raise RuntimeError(
-            f"Arm {composed.arm!r} requires VeRL 0.9.1 V1 (trainer.use_v1=true); "
+            f"Arm {composed.arm!r} requires VeRL 0.10.0 V1 (trainer.use_v1=true); "
             "legacy V0 TaskRunner fallback is disabled."
         )
     if composed.arm in {"invariant_veomni", "invariant_veomni_fp8"}:
@@ -1034,6 +1086,50 @@ def _dispatch_to_verl(
             apply_glm5_veomni_verl_patches(fp8_w8a8=use_fp8)
             install_rl_gate1_capture("glm5", **gate1_kw)
             task_runner_class = Glm5VeOmniInvariantTaskRunner
+        elif external_lib in {
+            "invariant_kernel.integrations.veomni.verl_inkling2",
+            "invariant_kernel.integrations.veomni.verl_inkling2_fp8",
+        }:
+            from invariant_kernel.integrations.veomni.inkling2 import (
+                apply_inkling2_veomni_verl_patches,
+            )
+            from invariant_kernel.integrations.veomni.main_ppo import (
+                Inkling2VeOmniInvariantTaskRunner,
+            )
+
+            use_fp8 = (
+                composed.arm == "invariant_veomni_fp8"
+                or external_lib == "invariant_kernel.integrations.veomni.verl_inkling2_fp8"
+            )
+            apply_inkling2_veomni_verl_patches(fp8_w8a8=use_fp8)
+            install_rl_gate1_capture("inkling2", **gate1_kw)
+            task_runner_class = Inkling2VeOmniInvariantTaskRunner
+        elif external_lib in {
+            "invariant_kernel.integrations.veomni.verl_deepseek_v41",
+            "invariant_kernel.integrations.veomni.verl_deepseek_v41_fp8",
+        }:
+            from invariant_kernel.integrations.veomni.deepseek_v41 import (
+                apply_deepseek_v41_veomni_verl_patches,
+            )
+            from invariant_kernel.integrations.veomni.main_ppo import (
+                DeepseekV41VeOmniInvariantTaskRunner,
+            )
+            from invariant_kernel.integrations.verl.deepseek_v41 import (
+                validate_and_propagate_deepseek_v41_rollout_config,
+            )
+            from invariant_kernel.integrations.verl.vllm_compat import (
+                install_verl_vllm_deepseek_v41_compatibility,
+            )
+
+            use_fp8 = (
+                composed.arm == "invariant_veomni_fp8"
+                or external_lib == "invariant_kernel.integrations.veomni.verl_deepseek_v41_fp8"
+            )
+            validate_and_propagate_deepseek_v41_rollout_config(merged)
+            install_verl_vllm_deepseek_v41_compatibility(fp8_w8a8=use_fp8)
+            apply_deepseek_v41_veomni_verl_patches(fp8_w8a8=use_fp8)
+            install_rl_gate1_capture("deepseek_v41", **gate1_kw)
+            task_runner_class = DeepseekV41VeOmniInvariantTaskRunner
         else:
             from invariant_kernel.integrations.veomni.main_ppo import (
                 Qwen35VeOmniInvariantTaskRunner,
@@ -1142,7 +1238,7 @@ def run_launch(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python3 -m entry.rl.main",
-        description="Compose, validate, and launch composable VeRL 0.9.1 RL experiments.",
+        description="Compose, validate, and launch composable VeRL 0.10.0 RL experiments.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -1161,7 +1257,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_compose.add_argument(
         "--check-verl-schema",
         action="store_true",
-        help="Also validate against installed VeRL 0.9.1 native config dataclasses.",
+        help="Also validate against installed VeRL 0.10.0 native config dataclasses.",
     )
     p_compose.set_defaults(func=run_compose)
 
@@ -1175,7 +1271,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_validate.add_argument(
         "--check-verl-schema",
         action="store_true",
-        help="Also validate against installed VeRL 0.9.1 native config dataclasses.",
+        help="Also validate against installed VeRL 0.10.0 native config dataclasses.",
     )
     p_validate.add_argument(
         "--diff-against",
@@ -1185,7 +1281,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_validate.set_defaults(func=run_validate)
 
-    p_launch = sub.add_parser("launch", help="Validate, record provenance receipt, and launch VeRL 0.9.1.")
+    p_launch = sub.add_parser("launch", help="Validate, record provenance receipt, and launch VeRL 0.10.0.")
     add_common_args(p_launch)
     p_launch.add_argument(
         "--dry-run",

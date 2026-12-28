@@ -53,7 +53,7 @@ def test_gemma4_full_builder_never_launches_token_to_request_triton_kernel(
         speculative_config=None,
     )
     builder = BatchInvariantAttentionMetadataBuilder(
-        SimpleNamespace(block_size=32),
+        SimpleNamespace(block_size=32, num_kv_heads=2, head_size=512),
         ["model.layers.5.self_attn.attn"],
         vllm_config,
         torch.device("cpu"),

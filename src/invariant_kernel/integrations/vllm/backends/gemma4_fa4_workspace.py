@@ -32,7 +32,7 @@ def plan_gemma4_fa4_workspace(
 ) -> Gemma4FA4WorkspaceSpec:
     """Size a nonmoving arena for every permitted native decode request bucket.
 
-    vLLM's CudagraphDispatcher clamps padded request counts to max_num_seqs.
+    vLLM 0.28's CudagraphDispatcher clamps padded request counts to max_num_seqs.
     Its capture sizes count tokens, so a large prefill capture size must not be
     interpreted as that many active one-token decode requests. Eager decode also
     reaches max_num_seqs even when no full CUDA Graph buckets are configured.

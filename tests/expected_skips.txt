@@ -7,23 +7,53 @@
 # Recorded from a clean CPU-only '.[test]' environment (plus intentional GLM-5.3
 # SM100/checkpoint skips). Edit surgically only when a new pair is intended.
 tests/contracts/test_build_tiny_checkpoint.py	could not import 'transformers': No module named 'transformers'
+tests/contracts/test_build_tiny_checkpoint.py	optional dependency 'tokenizers' is not installed
 tests/contracts/test_dynamic_batching_contracts.py	Dynamic-batching GPU contracts require SM100/B200
+tests/contracts/test_gradient_checkpointing_contracts.py	optional dependency 'PIL' is not installed
+tests/contracts/test_gradient_checkpointing_contracts.py	optional dependency 'tokenizers' is not installed
+tests/contracts/test_gradient_checkpointing_contracts.py	optional dependency 'transformers' is not installed
+tests/contracts/test_gradient_checkpointing_contracts.py	optional dependency 'verl' is not installed
+tests/contracts/test_gradient_checkpointing_contracts.py	optional dependency 'vllm' is not installed
 tests/contracts/test_hotpath_hygiene_contracts.py	Hotpath GPU hygiene contracts require SM100/B200
+tests/contracts/test_inkling2_wave1_guardrails.py	optional dependency 'transformers' is not installed
+tests/contracts/test_inkling2_wave2_otf_wiring_contracts.py	could not import 'vllm': No module named 'vllm'
+tests/contracts/test_inkling2_wave2_otf_wiring_contracts.py	optional dependency 'vllm' is not installed
 tests/contracts/test_kernel_realism_contracts.py	optional dependency 'veomni' is not installed
+tests/contracts/test_no_silent_perf_cliffs.py	optional dependency 'transformers' is not installed
 tests/contracts/test_plus1_eligibility_contracts.py	SM100/B200 CUDA required
 tests/contracts/test_plus1_eligibility_contracts.py	optional dependency 'cutlass' is not installed
 tests/contracts/test_qwen35_integration_contract.py	could not import 'transformers': No module named 'transformers'
 tests/contracts/test_qwen35_integration_contract.py	could not import 'verl': No module named 'verl'
 tests/contracts/test_qwen35_integration_contract.py	could not import 'vllm': No module named 'vllm'
 tests/contracts/test_review_anti_regression_contracts.py	could not import 'vllm': No module named 'vllm'
+tests/contracts/test_review_anti_regression_contracts.py	optional dependency 'veomni' is not installed
 tests/contracts/test_review_anti_regression_contracts.py	optional dependency 'vllm' is not installed
+tests/contracts/test_run_release_qualification.py	could not import 'transformers': No module named 'transformers'
 tests/contracts/test_sm100_kernel_hygiene_contracts.py	optional dependency 'cutlass' is not installed
 tests/contracts/test_sm100_optimization_guards.py	optional dependency 'cutlass' is not installed
 tests/contracts/test_sm100_optimization_guards.py	optional dependency 'flash_attn' is not installed
 tests/contracts/test_upstream_abi_contracts.py	no upstream RL/rollout packages installed
+tests/contracts/test_veomni_labels_ce_and_shallow_contracts.py	could not import 'transformers': No module named 'transformers'
+tests/contracts/test_veomni_labels_ce_and_shallow_contracts.py	could not import 'veomni': No module named 'veomni'
+tests/contracts/test_veomni_labels_ce_and_shallow_contracts.py	optional dependency 'transformers' is not installed
 tests/contracts/test_wrapper_320k_capacity_contracts.py	optional dependency 'cutlass' is not installed
+tests/kernels/test_cliff_kernels_0ulp.py	SM100 CUDA required
 tests/kernels/test_controlled_linear_providers.py	optional dependency 'vllm' is not installed
+tests/kernels/test_deepseek_v41_indexer.py	Need >= 2 SM100 GPUs for real multi-GPU TP=2 P2P test
+tests/kernels/test_deepseek_v41_indexer.py	SM100/B200 CUDA required
+tests/kernels/test_deepseek_v41_indexer.py	VeOmni kv_round reference unavailable
+tests/kernels/test_deepseek_v41_l2_mhc_shared.py	SM100 CUDA required
+tests/kernels/test_deepseek_v41_l2_mhc_shared.py	optional dependency 'transformers' is not installed
+tests/kernels/test_deepseek_v41_l2_mqa_rope.py	SM100 CUDA required
+tests/kernels/test_deepseek_v41_mhc_engram_vision.py	CUDA required
+tests/kernels/test_deepseek_v41_mhc_engram_vision.py	optional dependency 'tokenizers' is not installed
+tests/kernels/test_deepseek_v41_moe_router.py	SM100 CUDA required
+tests/kernels/test_deepseek_v41_router_tp_parity.py	SM100 CUDA required
+tests/kernels/test_deepseek_v41_sparse_mqa.py	CUDA required
+tests/kernels/test_deepseek_v41_sparse_mqa.py	SM100 CUDA required
 tests/kernels/test_ep_all2all_0ulp.py	SM100 multi-GPU B200 and QuACK required
+tests/kernels/test_fp8_backward_sm100.py	SM100 CUDA required
+tests/kernels/test_fp8_moe_backward_sm100.py	SM100 CUDA required
 tests/kernels/test_fp8_w8a8_sm100.py	SM100 CUDA required
 tests/kernels/test_fp8_w8a8_sm100.py	optional dependency 'vllm' is not installed
 tests/kernels/test_gdn_causal_conv1d_sm100.py	CUDA unavailable
@@ -40,6 +70,13 @@ tests/kernels/test_glm5_indexer.py	SM100/B200 CUDA required
 tests/kernels/test_glm5_router_rope.py	CUDA unavailable
 tests/kernels/test_glm5_sparse_mla.py	CUDA required
 tests/kernels/test_indirect_index_bounds.py	CUDA required
+tests/kernels/test_inkling2_attention.py	SM100 CUDA required
+tests/kernels/test_inkling2_attention.py	optional dependency 'vllm' is not installed
+tests/kernels/test_inkling2_moe_head.py	SM100 CUDA required
+tests/kernels/test_inkling2_moe_head.py	optional dependency 'cutlass' is not installed
+tests/kernels/test_inkling2_sconv_attnres.py	CUDA unavailable
+tests/kernels/test_inkling2_vision.py	CUDA unavailable
+tests/kernels/test_inkling2_vision.py	optional dependency 'PIL' is not installed
 tests/kernels/test_kernel_benchmark.py	liger_kernel is not installed in this interpreter
 tests/kernels/test_kernel_benchmark.py	sonicmoe is not installed in this interpreter
 tests/kernels/test_kernel_benchmark_leaves.py	could not import 'flash_attn.cute.interface': No module named 'flash_attn'
@@ -66,16 +103,20 @@ tests/kernels/test_qwen4_35b_qsa.py	optional dependency 'cutlass' is not install
 tests/kernels/test_sm100_moe_routing.py	optional dependency 'cutlass' is not installed
 tests/kernels/test_sm100_rms_norm_shared.py	liger_kernel is not installed in this interpreter
 tests/kernels/test_sm100_rms_norm_shared.py	requires B200/SM100
-tests/kernels/test_sm100_selected_aux.py	SM100 CUDA required
+tests/kernels/test_sm100_rms_norm_width128_0ulp.py	SM100 CUDA required
 tests/kernels/test_sm100_selected_stride_contract.py	SM100 CUDA required
 tests/kernels/test_sm100_swiglu_moe.py	SM100 and QuACK required
 tests/kernels/test_tp_tree_0ulp.py	SM100 CUDA required
 tests/trainer/test_bench_veomni_train_standalone.py	could not import 'pyarrow.parquet': No module named 'pyarrow'
 tests/trainer/test_bench_veomni_train_standalone.py	optional dependency 'transformers' is not installed
 tests/trainer/test_bench_veomni_train_standalone.py	optional dependency 'veomni' is not installed
+tests/trainer/test_deepseek_v41_fp8_ep.py	SM100 CUDA required
+tests/trainer/test_deepseek_v41_fp8_ep.py	optional dependency 'transformers' is not installed
+tests/trainer/test_deepseek_v41_veomni_invariant.py	SM100 CUDA required
+tests/trainer/test_deepseek_v41_veomni_invariant.py	optional dependency 'transformers' is not installed
+tests/trainer/test_fsdp2_cpu_offload_opt.py	optional dependency 'transformers' is not installed
 tests/trainer/test_fsdp2_cpu_offload_opt.py	optional dependency 'veomni' is not installed
 tests/trainer/test_fsdp2_cpu_offload_opt.py	optional dependency 'verl' is not installed
-tests/trainer/test_fused_head_aux_metrics.py	fused-head auxiliary metrics require SM100/B200 CUDA
 tests/trainer/test_gemma4_chunked_output.py	optional dependency 'verl' is not installed
 tests/trainer/test_gemma4_direct_rope_integration.py	optional dependency 'transformers' is not installed
 tests/trainer/test_gemma4_fused_head.py	B200 CUDA required
@@ -86,10 +127,21 @@ tests/trainer/test_gemma4_pooler_output_tuple_abi.py	transformers Gemma4Model un
 tests/trainer/test_gemma4_rms_backward.py	requires assigned B200
 tests/trainer/test_gemma4_vision_fa4.py	optional dependency 'transformers' is not installed
 tests/trainer/test_gemma4_vision_worker_integration.py	optional dependency 'transformers' is not installed
+tests/trainer/test_glm5_fp8_ep.py	SM100 CUDA required
+tests/trainer/test_glm5_fsdp_fp8_allgather.py	optional dependency 'transformers' is not installed
 tests/trainer/test_glm5_veomni_invariant.py	SM100 CUDA required
 tests/trainer/test_glm5_veomni_invariant.py	could not import 'veomni': No module named 'veomni'
 tests/trainer/test_glm5_veomni_invariant.py	could not import 'verl': No module named 'verl'
+tests/trainer/test_inkling2_integrations.py	optional dependency 'transformers' is not installed
+tests/trainer/test_inkling2_veomni_invariant.py	could not import 'verl.utils.tokenizer.tokenizer': No module named 'verl'
+tests/trainer/test_inkling2_veomni_invariant.py	could not import 'verl.workers.engine.veomni.transformer_impl': No module named 'verl'
+tests/trainer/test_inkling2_veomni_invariant.py	optional dependency 'transformers' is not installed
+tests/trainer/test_inkling2_veomni_invariant.py	transformers.models.inkling2 not installed in this environment
+tests/trainer/test_inkling2_veomni_loading.py	optional dependency 'transformers' is not installed
+tests/trainer/test_inkling2_veomni_loading.py	transformers.models.inkling2 is not installed in this environment
 tests/trainer/test_model_plus1_pdf_smoke.py	SM100/B200 CUDA required
+tests/trainer/test_partial_activation_offload.py	optional dependency 'transformers' is not installed
+tests/trainer/test_partial_activation_offload.py	optional dependency 'veomni' is not installed
 tests/trainer/test_qwen35_chunked_output.py	could not import 'verl': No module named 'verl'
 tests/trainer/test_qwen35_forward_rows.py	optional dependency 'cloudpickle' is not installed
 tests/trainer/test_qwen35_fp8_integration.py	SM100 CUDA required
@@ -107,16 +159,29 @@ tests/trainer/test_qwen38_memory_reductions.py	could not import 'transformers.mo
 tests/trainer/test_qwen38_precision.py	optional dependency 'verl' is not installed
 tests/trainer/test_qwen38_qsa_saved_route.py	could not import 'transformers.models.qwen4_exp.modeling_qwen4_exp': No module named 'transformers'
 tests/trainer/test_qwen38_qsa_training.py	optional dependency 'transformers' is not installed
+tests/trainer/test_qwen38_veomni_ep.py	optional dependency 'veomni' is not installed
 tests/trainer/test_qwen38_veomni_ep.py	optional dependency 'verl' is not installed
 tests/trainer/test_qwen38_vision_patch.py	requires B200/SM100
 tests/trainer/test_qwen_moe_default_backward.py	could not import 'transformers': No module named 'transformers'
+tests/trainer/test_veomni_fair_warm.py	optional dependency 'veomni' is not installed
+tests/trainer/test_veomni_host_memory_and_vit_fa4.py	optional dependency 'transformers' is not installed
+tests/trainer/test_veomni_offload_and_sync.py	could not import 'veomni.distributed.torch_parallelize': No module named 'veomni'
 tests/trainer/test_veomni_offload_and_sync.py	optional dependency 'tensordict' is not installed
+tests/trainer/test_veomni_offload_and_sync.py	optional dependency 'veomni' is not installed
 tests/trainer/test_veomni_qwen35_integration.py	Qwen3.5 VeOmni GPU verification requires SM100/B200 CUDA
+tests/trainer/test_veomni_qwen35_integration.py	optional dependency 'cutlass' is not installed
 tests/trainer/test_veomni_qwen38_adapter.py	Qwen3.8 VeOmni GPU verification requires SM100/B200 CUDA
 tests/trainer/test_veomni_qwen38_adapter.py	could not import 'veomni': No module named 'veomni'
 tests/trainer/test_veomni_qwen38_adapter.py	could not import 'verl': No module named 'verl'
 tests/trainer/test_veomni_qwen38_adapter.py	optional dependency 'transformers' is not installed
 tests/trainer/test_veomni_qwen38_adapter.py	optional dependency 'veomni' is not installed
+tests/verl/test_deepseek_v41_cross_stack_0ulp.py	2 SM100 GPUs required for TP=2+EP=2 parity
+tests/verl/test_deepseek_v41_cross_stack_0ulp.py	DeepSeek-V4.1 tokenizer.json required for real-vocab cross-stack Engram test
+tests/verl/test_deepseek_v41_cross_stack_0ulp.py	SM100 CUDA required
+tests/verl/test_deepseek_v41_cross_stack_0ulp.py	optional dependency 'transformers' is not installed
+tests/verl/test_deepseek_v41_verl_compat.py	optional dependency 'PIL' is not installed
+tests/verl/test_deepseek_v41_verl_preflight.py	optional dependency 'PIL' is not installed
+tests/verl/test_e2e_tiny_model_lifecycle.py	gemma4 upstream model classes are not available
 tests/verl/test_eval_checkpoint.py	optional dependency 'PIL' is not installed
 tests/verl/test_eval_checkpoint.py	optional dependency 'mathruler' is not installed
 tests/verl/test_eval_checkpoint.py	optional dependency 'pyarrow' is not installed
@@ -129,6 +194,7 @@ tests/verl/test_qwen35_activation_offload_head.py	FSDP2 toy needs CUDA
 tests/verl/test_qwen35_native_sleep.py	could not import 'verl.workers.rollout.vllm_rollout.vllm_async_server': No module named 'verl'
 tests/verl/test_qwen35_publication.py	could not import 'verl.workers.engine.fsdp.transformer_impl': No module named 'verl'
 tests/verl/test_qwen35_rl_output_policy.py	could not import 'verl': No module named 'verl'
+tests/verl/test_qwen35_visual_merger_freeze.py	optional dependency 'veomni' is not installed
 tests/verl/test_qwen38_old_logprob_entropy.py	could not import 'verl': No module named 'verl'
 tests/verl/test_qwen38_publication_lifecycle.py	optional dependency 'verl' is not installed
 tests/verl/test_qwen38_rl_wiring.py	could not import 'verl': No module named 'verl'
@@ -136,11 +202,20 @@ tests/verl/test_qwen38_rl_worker_opts.py	could not import 'verl': No module name
 tests/verl/test_qwen38_rl_worker_opts.py	could not import 'vllm': No module named 'vllm'
 tests/verl/test_qwen4_35b_rl_contracts.py	optional dependency 'veomni' is not installed
 tests/verl/test_qwen4_35b_rl_contracts.py	optional dependency 'verl' is not installed
+tests/verl/test_rl_entry_and_configs.py	optional dependency 'omegaconf' is not installed
 tests/verl/test_rl_entry_and_configs.py	optional dependency 'verl' is not installed
 tests/verl/test_score_centering.py	could not import 'verl': No module named 'verl'
 tests/verl/test_score_centering.py	could not import 'vllm': No module named 'vllm'
+tests/verl/test_score_centering.py	verl not installed
+tests/verl/test_score_centering.py	verl/veomni not installed
+tests/verl/test_score_centering.py	verl/vllm not installed
+tests/verl/test_score_centering.py	vllm not installed
 tests/verl/test_verl_runtime_patch_contract.py	could not import 'verl.workers.rollout.llm_server': No module named 'verl'
+tests/verl/test_verl_runtime_patch_contract.py	could not import 'verl.workers.rollout.vllm_rollout.vllm_async_server': No module named 'verl'
 tests/verl/test_verl_runtime_patch_contract.py	optional dependency 'omegaconf' is not installed
+tests/vllm/test_deepseek_v41_vllm_invariant.py	2 SM100 GPUs required for TP=2+EP=2 parity
+tests/vllm/test_deepseek_v41_vllm_invariant.py	SM100 CUDA required
+tests/vllm/test_deepseek_v41_vllm_invariant.py	optional dependency 'vllm' is not installed
 tests/vllm/test_gemma4_attention_optimization_routes.py	optional dependency 'vllm' is not installed
 tests/vllm/test_gemma4_attention_optimization_workspace.py	optional dependency 'vllm' is not installed
 tests/vllm/test_gemma4_swa_sm100_war_regression.py	could not import 'vllm': No module named 'vllm'
@@ -152,6 +227,7 @@ tests/vllm/test_glm5_tiny_smoke.py	SM100 CUDA required
 tests/vllm/test_glm5_tiny_smoke.py	optional dependency 'vllm' is not installed
 tests/vllm/test_glm5_vllm_invariant.py	SM100 CUDA required
 tests/vllm/test_glm5_vllm_invariant.py	optional dependency 'vllm' is not installed
+tests/vllm/test_inkling2_vllm_invariant.py	optional dependency 'PIL' is not installed
 tests/vllm/test_qwen35_fp8_vllm.py	SM100 CUDA required
 tests/vllm/test_qwen35_fp8_vllm.py	could not import 'vllm': No module named 'vllm'
 tests/vllm/test_qwen35_gdn_prefix_cache.py	could not import 'vllm': No module named 'vllm'
@@ -172,11 +248,14 @@ tests/vllm/test_qwen38_fp8_vllm.py	optional dependency 'vllm' is not installed
 tests/vllm/test_qwen38_gdn_contract.py	optional dependency 'cutlass' is not installed
 tests/vllm/test_qwen38_gdn_contract.py	optional dependency 'vllm' is not installed
 tests/vllm/test_qwen38_vllm_tp_integration.py	SM100 CUDA required
+tests/vllm/test_qwen38_vllm_tp_integration.py	could not import 'vllm': No module named 'vllm'
 tests/vllm/test_qwen38_vllm_tp_integration.py	optional dependency 'vllm' is not installed
 tests/vllm/test_qwen4_35b_bridge.py	could not import 'transformers': No module named 'transformers'
 tests/vllm/test_qwen4_35b_bridge.py	could not import 'veomni': No module named 'veomni'
 tests/vllm/test_qwen4_35b_bridge.py	could not import 'verl': No module named 'verl'
 tests/vllm/test_qwen4_35b_bridge.py	could not import 'vllm': No module named 'vllm'
 tests/vllm/test_qwen4_35b_mm_1604x440_0ulp.py	SM100 CUDA required
+tests/vllm/test_qwen4_native_paged_gdn_contract.py	could not import 'vllm': No module named 'vllm'
+tests/vllm/test_qwen4_native_paged_gdn_contract.py	optional dependency 'cutlass' is not installed
 tests/vllm/test_rollout_sampling.py	optional dependency 'omegaconf' is not installed
 tests/vllm/test_vllm_compilation_policy.py	optional dependency 'vllm' is not installed

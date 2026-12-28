@@ -12,14 +12,291 @@ sleep/wake transitions.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Iterable, Sequence
+from fnmatch import fnmatchcase
+from functools import wraps
 import math
 import types
+from typing import Any
 
 import torch
 from torch import nn
 
 _FP8_APPLY_WRAPPED_ATTR = "_batch_invariant_fp8_apply_wrapped"
+_DISCARDABLE_WEIGHT_ATTRS_KEY = "_invariant_discardable_weight_attrs"
+_DISCARDABLE_DERIVED_ATTRS_KEY = "_invariant_discardable_derived_attrs"
+_GPU_WORKER_DISCARDABLE_PATCH_MARKER = "_invariant_fp8_discardable_patched"
+
+
+def register_discardable_weight_attrs(
+    module: nn.Module,
+    attrs: Iterable[str],
+    *,
+    depends_on_params: Iterable[str] = (),
+) -> None:
+    """Declare live tensor attribute names on ``module`` that level-2 sleep may discard.
+
+    Registered attributes are resolved dynamically via ``getattr(module, attr, None)``
+    at ``sleep(level=2)`` time so relocations (e.g. ``move_fp8_buffers`` / ``_apply``)
+    never leave stale storage pointers.
+
+    - When ``depends_on_params`` is empty (direct FP8 weight/scale buffers rewritten
+      in place by ``load_weights`` / ``update_weights``), their live storage addresses
+      are discarded unless matched by ``sleep_preserve_parameter_names``.
+    - When ``depends_on_params`` is non-empty (derived execution buffers recomputed
+      from source ``nn.Parameter``s on reload, such as absorbed MLA projections or
+      packed BF16 GDN projections), they are discarded only when none of the listed
+      source parameters are preserved by ``sleep_preserve_parameter_names`` and every
+      present source parameter is itself in the worker's discardable set.
+    """
+    attr_tuple = tuple(dict.fromkeys(str(a) for a in attrs if a))
+    if not attr_tuple:
+        return
+    deps = tuple(dict.fromkeys(str(p) for p in depends_on_params if p))
+    if not deps:
+        existing: tuple[str, ...] = getattr(module, _DISCARDABLE_WEIGHT_ATTRS_KEY, ())
+        merged = tuple(dict.fromkeys((*existing, *attr_tuple)))
+        setattr(module, _DISCARDABLE_WEIGHT_ATTRS_KEY, merged)
+        return
+
+    existing_derived: tuple[tuple[str, tuple[str, ...]], ...] = getattr(
+        module, _DISCARDABLE_DERIVED_ATTRS_KEY, ()
+    )
+    by_attr: dict[str, tuple[str, ...]] = dict(existing_derived)
+    for attr in attr_tuple:
+        prev = by_attr.get(attr, ())
+        by_attr[attr] = tuple(dict.fromkeys((*prev, *deps)))
+    setattr(module, _DISCARDABLE_DERIVED_ATTRS_KEY, tuple(by_attr.items()))
+
+
+def _resolve_dotted_param(module: nn.Module, rel_path: str) -> nn.Parameter | None:
+    cur: Any = module
+    for part in rel_path.split("."):
+        cur = getattr(cur, part, None)
+        if cur is None:
+            return None
+    return cur if isinstance(cur, nn.Parameter) else None
+
+
+def _matches_any_pattern(candidates: Iterable[str], patterns: Sequence[str]) -> bool:
+    if not patterns:
+        return False
+    for name in candidates:
+        for pattern in patterns:
+            if fnmatchcase(name, pattern):
+                return True
+    return False
+
+
+def _direct_attr_preserve_candidates(
+    module: nn.Module, full_prefix: str, attr: str
+) -> tuple[str, ...]:
+    qual_attr = f"{full_prefix}.{attr}" if full_prefix else attr
+    rel_aliases: list[str] = []
+    if attr.startswith("_w13_"):
+        rel_aliases.extend(("w13_weight", "gate_up_proj"))
+    elif attr.startswith("_w2_"):
+        rel_aliases.extend(("w2_weight", "down_proj"))
+    elif attr.startswith(("_fp8_", "_w_")):
+        rel_aliases.append("weight")
+    elif attr.startswith("_gate_up_"):
+        rel_aliases.extend(("gate_up_proj", "gate_proj.weight", "up_proj.weight"))
+    elif attr.startswith("_qkv_"):
+        rel_aliases.append("qkv_proj.weight")
+    elif attr.startswith("_sgu_"):
+        rel_aliases.extend(
+            ("shared_expert.gate_proj.weight", "shared_expert.up_proj.weight")
+        )
+    elif attr.startswith("_sd_"):
+        rel_aliases.append("shared_expert.down_proj.weight")
+    else:
+        for pname, param in module._parameters.items():
+            if param is not None and (
+                param.is_meta or param.untyped_storage().nbytes() == 0
+            ):
+                rel_aliases.append(pname)
+        if not rel_aliases:
+            rel_aliases.append("weight")
+    if full_prefix:
+        return (qual_attr, *(f"{full_prefix}.{alias}" for alias in rel_aliases))
+    return (qual_attr, *rel_aliases)
+
+
+def collect_discardable_weight_storage_ptrs(
+    model: nn.Module,
+    *,
+    preserve_patterns: Sequence[str] = (),
+    base_discardable: Collection[int] | None = None,
+    preserved_ptrs: Collection[int] = (),
+    root_prefix: str = "",
+) -> set[int]:
+    """Collect live untyped-storage ``data_ptr()``s of registered discardable weights.
+
+    Traverses ``model.named_modules(remove_duplicate=False)`` dynamically at
+    ``sleep(level=2)`` time so pointers always reflect live storages after
+    ``move_fp8_buffers`` / ``_apply`` / weight reloads. Unregistered buffers
+    (e.g. RoPE caches, ``inv_freq``, ``e_score_correction_bias``, frozen ViT/PLE/Engram
+    state, and constant scalars) are never included.
+    """
+    ptrs: set[int] = set()
+    blocked_ptrs: set[int] = set(int(p) for p in preserved_ptrs)
+    patterns = tuple(preserve_patterns)
+    base_set = None if base_discardable is None else set(base_discardable)
+
+    for mod_name, module in model.named_modules(remove_duplicate=False):
+        direct_attrs: tuple[str, ...] = getattr(
+            module, _DISCARDABLE_WEIGHT_ATTRS_KEY, ()
+        )
+        derived_specs: tuple[tuple[str, tuple[str, ...]], ...] = getattr(
+            module, _DISCARDABLE_DERIVED_ATTRS_KEY, ()
+        )
+        if not direct_attrs and not derived_specs:
+            continue
+
+        if root_prefix and mod_name:
+            full_prefix = f"{root_prefix}.{mod_name}"
+        elif root_prefix:
+            full_prefix = root_prefix
+        else:
+            full_prefix = mod_name
+
+        for attr in direct_attrs:
+            tensor = getattr(module, attr, None)
+            if not isinstance(tensor, torch.Tensor) or tensor.is_meta:
+                continue
+            storage = tensor.untyped_storage()
+            if storage.nbytes() == 0:
+                continue
+            ptr = int(storage.data_ptr())
+            if ptr == 0:
+                continue
+            candidates = _direct_attr_preserve_candidates(module, full_prefix, attr)
+            if ptr in blocked_ptrs or _matches_any_pattern(candidates, patterns):
+                blocked_ptrs.add(ptr)
+                continue
+            ptrs.add(ptr)
+
+        for attr, dep_params in derived_specs:
+            tensor = getattr(module, attr, None)
+            if not isinstance(tensor, torch.Tensor) or tensor.is_meta:
+                continue
+            storage = tensor.untyped_storage()
+            if storage.nbytes() == 0:
+                continue
+            ptr = int(storage.data_ptr())
+            if ptr == 0:
+                continue
+            qual_attr = f"{full_prefix}.{attr}" if full_prefix else attr
+            dep_qual_names = tuple(
+                f"{full_prefix}.{dep}" if full_prefix else dep for dep in dep_params
+            )
+            if ptr in blocked_ptrs or _matches_any_pattern(
+                (qual_attr, *dep_qual_names), patterns
+            ):
+                blocked_ptrs.add(ptr)
+                continue
+            deps_ok = True
+            resolved_any = False
+            for dep in dep_params:
+                param = _resolve_dotted_param(module, dep)
+                if param is None or param.is_meta:
+                    continue
+                p_storage = param.untyped_storage()
+                if p_storage.nbytes() == 0:
+                    continue
+                resolved_any = True
+                p_ptr = int(p_storage.data_ptr())
+                if p_ptr in blocked_ptrs or (
+                    base_set is not None and p_ptr not in base_set
+                ):
+                    deps_ok = False
+                    break
+            if resolved_any and deps_ok:
+                ptrs.add(ptr)
+            else:
+                blocked_ptrs.add(ptr)
+
+    ptrs.difference_update(blocked_ptrs)
+    return ptrs
+
+
+def patch_vllm_gpu_worker_discardable_parameters(worker_cls: type[Any]) -> bool:
+    """Idempotently wrap ``GPUWorker._discardable_parameters`` to include FP8 weights.
+
+    In vLLM >= 0.35, ``CuMemBackend.suspend(discardable)`` only discards a
+    ``"weights"`` slab when every live block's storage address is present in
+    ``discardable``, and stock ``Worker._discardable_parameters(model)`` only
+    collects ``model.named_parameters()``. Single-copy FP8 W8A8 models store
+    their quantized weights and scales as plain tensor attributes, which would
+    otherwise be offloaded to pinned CPU RAM on every ``sleep(level=2)``.
+
+    Preserves the exact instance-method signature and stock behavior for all
+    non-invariant models (which register zero discardable attributes).
+    """
+    orig_discardable = getattr(worker_cls, "_discardable_parameters", None)
+    if orig_discardable is None:
+        return False
+    if getattr(orig_discardable, _GPU_WORKER_DISCARDABLE_PATCH_MARKER, False):
+        return True
+
+    @wraps(orig_discardable)
+    def _discardable_parameters_with_fp8(
+        self: Any, model: nn.Module
+    ) -> set[int]:
+        base_discardable = orig_discardable(self, model)
+        if not isinstance(model, nn.Module):
+            return base_discardable
+
+        model_cfg = getattr(self, "model_config", None)
+        preserve_patterns = tuple(
+            getattr(model_cfg, "sleep_preserve_parameter_names", ()) or ()
+        )
+        preserved_ptrs: set[int] = set()
+        if preserve_patterns:
+            get_sleep_params = getattr(self, "_get_sleep_parameters", None)
+            all_params = (
+                get_sleep_params(model)
+                if callable(get_sleep_params)
+                else dict(model.named_parameters())
+            )
+            for param in all_params.values():
+                if isinstance(param, torch.Tensor) and not param.is_meta:
+                    ptr = int(param.untyped_storage().data_ptr())
+                    if ptr != 0 and ptr not in base_discardable:
+                        preserved_ptrs.add(ptr)
+
+        extra = collect_discardable_weight_storage_ptrs(
+            model,
+            preserve_patterns=preserve_patterns,
+            base_discardable=base_discardable,
+            preserved_ptrs=preserved_ptrs,
+        )
+        get_draft = getattr(self, "get_draft_model", None)
+        draft = get_draft() if callable(get_draft) else None
+        if isinstance(draft, nn.Module):
+            extra |= collect_discardable_weight_storage_ptrs(
+                draft,
+                preserve_patterns=preserve_patterns,
+                base_discardable=base_discardable,
+                preserved_ptrs=preserved_ptrs,
+                root_prefix="draft",
+            )
+        if not extra:
+            return base_discardable
+        return set(base_discardable) | extra
+
+    setattr(_discardable_parameters_with_fp8, _GPU_WORKER_DISCARDABLE_PATCH_MARKER, True)
+    worker_cls._discardable_parameters = _discardable_parameters_with_fp8  # type: ignore[method-assign]
+    return True
+
+
+def install_fp8_sleep_discardable_patch() -> bool:
+    """Install the level-2 sleep discardable-FP8 hook on vLLM's ``GPUWorker`` if available."""
+    try:
+        from vllm.v1.worker.gpu_worker import Worker as GPUWorker
+    except (ImportError, ModuleNotFoundError):
+        return False
+    return patch_vllm_gpu_worker_discardable_parameters(GPUWorker)
 
 
 def alloc_fp8_weight_buffers(
@@ -172,6 +449,10 @@ def move_fp8_buffers(
     )
 
     allocator = alloc_fp8_weight_buffers if alloc_fn is None else alloc_fn
+    register_discardable_weight_attrs(
+        target,
+        (attr for q_attr, s_attr, _ in pairs for attr in (q_attr, s_attr)),
+    )
     for q_attr, s_attr, shape in pairs:
         q = getattr(target, q_attr, None)
         s = getattr(target, s_attr, None)
@@ -240,9 +521,13 @@ def wrap_fp8_module_apply(
 
 __all__ = [
     "alloc_fp8_weight_buffers",
+    "collect_discardable_weight_storage_ptrs",
     "copy_fp8_slice",
     "init_dummy_fp8_buffers",
+    "install_fp8_sleep_discardable_patch",
     "move_fp8_buffers",
+    "patch_vllm_gpu_worker_discardable_parameters",
     "quantize_for_fp8_dst",
+    "register_discardable_weight_attrs",
     "wrap_fp8_module_apply",
 ]

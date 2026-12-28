@@ -110,7 +110,7 @@ def test_actual_verl_output_callback_and_entropy_backward(monkeypatch: pytest.Mo
     install_qwen38_output_policy()
     cfg = SimpleNamespace(hf_config=SimpleNamespace(model_type='qwen4_exp'), tokenizer=range(248077),
                           processor=SimpleNamespace(image_token_id=248056, video_token_id=248057))
-    engine = SimpleNamespace(model_config=cfg, engine_config=SimpleNamespace(entropy_checkpointing=False))
+    engine = SimpleNamespace(model_config=cfg, engine_config=SimpleNamespace(batch_invariant=False, entropy_checkpointing=False))
     x = torch.randn(1, 3, 248320, dtype=torch.bfloat16, requires_grad=True)
     labels = torch.tensor([10, 11, 12])
     micro = {'input_ids': torch.nested.nested_tensor([labels], layout=torch.jagged),
@@ -312,11 +312,16 @@ def test_verify_worker_contract_accepts_symm_p2p_and_rejects_legacy_nvshmem(tmp_
 
 def test_qwen38_dapo_8gpu_recipe_validation_and_models_qwen38_preserved():
     """Single-node 8-GPU Qwen3.8 recipe validates cleanly while leaving 32-GPU models/qwen38.yaml intact."""
+    import importlib.util
     from pathlib import Path
     import yaml
 
     from entry.rl.main import compose_recipe
     from entry.rl.validate import validate_arm_isolation, validate_rl_config
+
+    has_verl_schema = all(
+        importlib.util.find_spec(m) is not None for m in ("verl", "omegaconf", "hydra")
+    )
 
     repo_root = Path(__file__).resolve().parents[2]
     models_qwen38 = yaml.safe_load(
@@ -327,7 +332,6 @@ def test_qwen38_dapo_8gpu_recipe_validation_and_models_qwen38_preserved():
 
     inv = compose_recipe("qwen38_dapo_8gpu", arm="invariant_veomni")
     nat = compose_recipe("qwen38_dapo_8gpu", arm="native_veomni")
-    has_verl_schema = all(importlib.util.find_spec(m) is not None for m in ("verl", "omegaconf", "hydra"))
     rep_inv = validate_rl_config(
         inv.config, arm="invariant_veomni", check_paths=False, check_verl_schema=has_verl_schema
     )
@@ -343,6 +347,7 @@ def test_qwen38_dapo_8gpu_recipe_validation_and_models_qwen38_preserved():
     assert cfg["trainer"]["nnodes"] == 1
     assert cfg["trainer"]["n_gpus_per_node"] == 8
     actor = cfg["actor_rollout_ref"]["actor"]
+    assert actor["ppo_max_token_len_per_gpu"] == 12288
     veomni = actor["veomni"]
     assert veomni["fsdp_size"] == 8
     assert veomni["expert_parallel_size"] == 8

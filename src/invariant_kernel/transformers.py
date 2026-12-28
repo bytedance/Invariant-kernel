@@ -4,19 +4,21 @@
 """Drop-in Hugging Face Transformers loaders, in-place patchers, and 0-ULP log-prob scoring.
 
 Provides two Liger-style entrypoints plus a model-agnostic 0-ULP token
-log-probability scorer across all five qualified model families (``qwen35``,
-``gemma4``, ``qwen38``, ``qwen4_35b``, and ``glm5``):
+log-probability scorer across all seven qualified model families (``qwen35``,
+``gemma4``, ``qwen38``, ``qwen4_35b``, ``glm5``, ``inkling2``, and
+``deepseek_v41``):
 
 1. **1-Line Drop-In Loaders** (:class:`AutoInvariantModelForCausalLM` and
    :class:`AutoInvariantModelForConditionalGeneration`): call
    :func:`prepare_invariant_hf_load` *before* ``from_pretrained`` so FP32
-   ``A_log``, routers, indexer projections, and rotary buffers are never
-   rounded to BF16 during checkpoint loading, then install the complete
-   qualified 0-ULP forward + SM100 backward + chunked LM-head hooks.
+   ``A_log``, routers, ShortConv/AttnRes/mHC params, indexer projections, and
+   rotary buffers are never rounded to BF16 during checkpoint loading, then
+   install the complete qualified 0-ULP forward + SM100 backward + chunked
+   LM-head hooks.
 2. **In-Place Module Patchers** (:func:`apply_invariant_kernel` and per-model
-   ``apply_invariant_kernel_to_{qwen35,gemma4,qwen38,qwen4_35b,glm5}``): patch
-   an existing ``transformers`` or ``veomni`` model instance without mutating
-   any ``nn.Parameter`` names or shapes.
+   ``apply_invariant_kernel_to_{qwen35,gemma4,qwen38,qwen4_35b,glm5,inkling2,deepseek_v41}``):
+   patch an existing ``transformers`` or ``veomni`` model instance without
+   mutating any ``nn.Parameter`` names or shapes.
 3. **Model-Agnostic 0-ULP Token Log-Prob Scorer**
    (:func:`compute_token_logprobs`): routes through the installed bounded-memory
    chunked LM-head hooks (matching vLLM's fixed-split ``selected_logprobs`` and
@@ -45,6 +47,8 @@ _PROFILE_FULL_LAYERS: dict[str, int] = {
     "qwen38": 48,
     "qwen4_35b": 40,
     "glm5": 78,
+    "inkling2": 48,
+    "deepseek_v41": 40,
 }
 
 _SCORING_DISPATCH: dict[str, tuple[str, str, bool]] = {
@@ -53,6 +57,8 @@ _SCORING_DISPATCH: dict[str, tuple[str, str, bool]] = {
     "qwen38": ("_qwen38_scoring", "qwen38_scores", True),
     "qwen4_35b": ("_qwen38_scoring", "qwen38_scores", True),
     "glm5": ("_glm5_scoring", "glm5_scores", True),
+    "inkling2": ("_inkling2_scoring", "inkling2_scores", True),
+    "deepseek_v41": ("_deepseek_v41_scoring", "deepseek_v41_scores", True),
 }
 
 
@@ -183,6 +189,46 @@ def prepare_invariant_hf_load(
             _register_keep_in_fp32_strict(
                 cls,
                 ("e_score_correction_bias", "indexer.weights_proj", "mlp.gate"),
+            )
+    elif resolved == "inkling2":
+        from transformers.models.inkling2.modeling_inkling2 import (
+            Inkling2ForCausalLM,
+            Inkling2ForConditionalGeneration,
+            Inkling2Model,
+            Inkling2PreTrainedModel,
+            Inkling2TextModel,
+        )
+
+        for cls in (
+            Inkling2PreTrainedModel,
+            Inkling2Model,
+            Inkling2TextModel,
+            Inkling2ForCausalLM,
+            Inkling2ForConditionalGeneration,
+        ):
+            _register_keep_in_fp32_strict(
+                cls,
+                (
+                    "e_score_correction_bias",
+                    "mlp.gate.weight",
+                    "post_attention_convolution",
+                    "post_mlp_convolution",
+                    "sconv.conv1d",
+                    "attention_input",
+                    "mlp_input",
+                    "final_input",
+                ),
+            )
+    elif resolved == "deepseek_v41":
+        from invariant_kernel.integrations.transformers.deepseek_v41.modeling import (
+            DeepseekV41ForCausalLM,
+            DeepseekV41Model,
+        )
+
+        for cls in (DeepseekV41Model, DeepseekV41ForCausalLM):
+            _register_keep_in_fp32_strict(
+                cls,
+                ("attn_sink", "hc_", "gate.weight", "gate.bias", "gate.bias_vl"),
             )
     elif resolved == "gemma4":
         from invariant_kernel.integrations.transformers.gemma4.attention import (
@@ -587,6 +633,108 @@ def apply_invariant_kernel_to_glm5(
     return census
 
 
+def apply_invariant_kernel_to_inkling2(
+    model: Any,
+    *,
+    fp8_w8a8: bool = False,
+    strict: bool | None = True,
+    tp_size: int | None = None,
+    install_vision: bool = False,
+) -> dict[str, Any]:
+    """Install the complete 0-ULP Inkling-2 invariant operator bundle onto an HF model."""
+    del install_vision
+    _validate_fp8_flag("inkling2", fp8_w8a8)
+    _assert_before_fsdp(model, "Inkling-2")
+    effective_strict = _resolve_effective_strict(model, profile="inkling2", strict=strict)
+
+    from invariant_kernel.integrations.transformers.inkling2.modeling import (
+        ensure_meta_inkling2_fp32_params,
+        install_inkling2_hf_forward,
+        preserve_inkling2_fp32_params,
+    )
+
+    ensure_meta_inkling2_fp32_params(model)
+    resolved_tp = (
+        resolve_default_tp_size("inkling2", strict=effective_strict)
+        if tp_size is None
+        else int(tp_size)
+    )
+    if isinstance(tp_size, bool) or resolved_tp not in (1, 2, 4, 8):
+        raise ValueError(
+            f"Inkling-2 invariant HF forward requires rollout tp_size in (1, 2, 4, 8), got {tp_size!r}"
+        )
+    tp_leaves = 1 if resolved_tp == 1 else resolved_tp
+    ep_leaves = 0 if resolved_tp == 1 else resolved_tp
+
+    census = dict(
+        install_inkling2_hf_forward(
+            model,
+            strict=effective_strict,
+            fp8_w8a8=fp8_w8a8,
+            tp_tree_leaves=tp_leaves,
+            ep_tree_leaves=ep_leaves,
+        )
+    )
+    preserve_inkling2_fp32_params(model)
+    if hasattr(model, "config"):
+        model.config.use_cache = False
+        if hasattr(model.config, "text_config"):
+            model.config.text_config.use_cache = False
+    model._invariant_kernel_profile = "inkling2"
+    model._invariant_kernel_backend = "transformers"
+    return census
+
+
+def apply_invariant_kernel_to_deepseek_v41(
+    model: Any,
+    *,
+    fp8_w8a8: bool = False,
+    strict: bool | None = True,
+    tp_size: int | None = None,
+    install_vision: bool = False,
+) -> dict[str, Any]:
+    """Install the complete 0-ULP DeepSeek-V4.1 invariant operator bundle onto an HF model."""
+    del install_vision
+    _validate_fp8_flag("deepseek_v41", fp8_w8a8)
+    _assert_before_fsdp(model, "DeepSeek-V4.1")
+    effective_strict = _resolve_effective_strict(model, profile="deepseek_v41", strict=strict)
+
+    from invariant_kernel.integrations.transformers.deepseek_v41.modeling import (
+        ensure_meta_deepseek_v41_fp32_params,
+        install_deepseek_v41_hf_forward,
+        preserve_deepseek_v41_fp32_params,
+    )
+
+    ensure_meta_deepseek_v41_fp32_params(model)
+    resolved_tp = (
+        resolve_default_tp_size("deepseek_v41", strict=effective_strict)
+        if tp_size is None
+        else int(tp_size)
+    )
+    if isinstance(tp_size, bool) or resolved_tp not in (1, 2, 4, 8):
+        raise ValueError(
+            f"DeepSeek-V4.1 invariant HF forward requires rollout tp_size in (1, 2, 4, 8), got {tp_size!r}"
+        )
+    tp_leaves = 1 if resolved_tp == 1 else resolved_tp
+    ep_leaves = 0 if resolved_tp == 1 else resolved_tp
+
+    census = dict(
+        install_deepseek_v41_hf_forward(
+            model,
+            strict=effective_strict,
+            fp8_w8a8=fp8_w8a8,
+            tp_tree_leaves=tp_leaves,
+            ep_tree_leaves=ep_leaves,
+        )
+    )
+    preserve_deepseek_v41_fp32_params(model)
+    if hasattr(model, "config"):
+        model.config.use_cache = False
+    model._invariant_kernel_profile = "deepseek_v41"
+    model._invariant_kernel_backend = "transformers"
+    return census
+
+
 def _detect_model_backend(model: Any, backend: str) -> str:
     if not isinstance(backend, str):
         raise TypeError(f"backend must be a str, got {type(backend).__name__}")
@@ -597,11 +745,15 @@ def _detect_model_backend(model: Any, backend: str) -> str:
         )
     if norm != "auto":
         return norm
+    explicit = getattr(model, "_invariant_kernel_backend", None)
+    if explicit in ("transformers", "veomni"):
+        return explicit
     mod_name = getattr(type(model), "__module__", "") or ""
-    if mod_name.startswith("veomni."):
+    if mod_name.startswith(("veomni.", "invariant_kernel.integrations.veomni.")):
         return "veomni"
     for submod in model.modules():
-        if (getattr(type(submod), "__module__", "") or "").startswith("veomni."):
+        sub_mod_name = getattr(type(submod), "__module__", "") or ""
+        if sub_mod_name.startswith(("veomni.", "invariant_kernel.integrations.veomni.")):
             return "veomni"
     return "transformers"
 
@@ -641,6 +793,8 @@ def apply_invariant_kernel(
         "qwen38": apply_invariant_kernel_to_qwen38,
         "qwen4_35b": apply_invariant_kernel_to_qwen4_35b,
         "glm5": apply_invariant_kernel_to_glm5,
+        "inkling2": apply_invariant_kernel_to_inkling2,
+        "deepseek_v41": apply_invariant_kernel_to_deepseek_v41,
     }
     return dispatch[profile](
         model,
@@ -856,6 +1010,249 @@ def _load_qwen4_sharded_ple_ngram_embeddings(
     return loaded_layers
 
 
+def _resolve_deepseek_v41_safetensors_manifest(
+    path_str: str,
+    *,
+    cache_dir: str | os.PathLike[str] | None = None,
+    revision: str | None = None,
+) -> tuple[dict[str, str], dict[str, Path | None], Path | None]:
+    """Resolve ``(key -> shard_name, shard_name -> shard_path, checkpoint_dir)`` for DeepSeek-V4.1."""
+    raw_path = Path(path_str)
+    local_dir: Path | None = raw_path if raw_path.is_dir() else None
+    index_path = _resolve_checkpoint_file(
+        path_str,
+        "model.safetensors.index.json",
+        local_dir=local_dir,
+        cache_dir=cache_dir,
+        revision=revision,
+    )
+    if index_path is not None:
+        weight_map = json.loads(index_path.read_text(encoding="utf-8")).get("weight_map") or {}
+        key_to_file = {str(k): str(v) for k, v in weight_map.items()}
+        file_to_path: dict[str, Path | None] = {}
+        for fname in set(key_to_file.values()):
+            direct = index_path.parent / fname
+            file_to_path[fname] = (
+                direct
+                if direct.is_file()
+                else _resolve_checkpoint_file(
+                    path_str,
+                    fname,
+                    local_dir=local_dir,
+                    cache_dir=cache_dir,
+                    revision=revision,
+                )
+            )
+        return key_to_file, file_to_path, index_path.parent
+
+    single_path = (
+        raw_path
+        if (raw_path.is_file() and raw_path.suffix == ".safetensors")
+        else _resolve_checkpoint_file(
+            path_str,
+            "model.safetensors",
+            local_dir=local_dir,
+            cache_dir=cache_dir,
+            revision=revision,
+        )
+    )
+    if single_path is not None:
+        from safetensors import safe_open
+
+        with safe_open(single_path, framework="pt", device="cpu") as handle:
+            key_to_file = {str(k): single_path.name for k in handle.keys()}
+        return key_to_file, {single_path.name: single_path}, single_path.parent
+
+    if local_dir is not None:
+        shard_files = sorted(local_dir.glob("*.safetensors"))
+        if shard_files:
+            from safetensors import safe_open
+
+            key_to_file = {}
+            file_to_path = {}
+            for sf in shard_files:
+                file_to_path[sf.name] = sf
+                with safe_open(sf, framework="pt", device="cpu") as handle:
+                    for k in handle.keys():
+                        key_to_file[str(k)] = sf.name
+            return key_to_file, file_to_path, local_dir
+
+    return {}, {}, local_dir
+
+
+def _load_deepseek_v41_hf_model(
+    path_str: str,
+    *,
+    config: Any,
+    dtype: Any,
+    attn_implementation: str,
+    **kwargs: Any,
+) -> Any:
+    """Load a DeepSeek-V4.1 checkpoint into ``DeepseekV41ForCausalLM``, converting official per-expert format."""
+    import torch
+    from invariant_kernel.integrations.transformers.deepseek_v41.modeling import (
+        DeepseekV41ForCausalLM,
+        is_deepseek_v41_fp32_buffer_name,
+        is_deepseek_v41_fp32_param_name,
+        preserve_deepseek_v41_fp32_params,
+    )
+    from invariant_kernel.kernels.deepseek_v41.spec import (
+        find_unconverted_deepseek_v41_checkpoint_keys,
+    )
+
+    key_to_file, file_to_path, resolved_dir = _resolve_deepseek_v41_safetensors_manifest(
+        path_str,
+        cache_dir=kwargs.get("cache_dir"),
+        revision=kwargs.get("revision"),
+    )
+    unconverted_keys = find_unconverted_deepseek_v41_checkpoint_keys(key_to_file.keys())
+    if not unconverted_keys:
+        return DeepseekV41ForCausalLM.from_pretrained(
+            path_str,
+            config=config,
+            dtype=dtype,
+            attn_implementation=attn_implementation,
+            **kwargs,
+        )
+
+    sample_keys = ", ".join(unconverted_keys[:4])
+    unsupported_kw: list[str] = []
+    device_map = kwargs.get("device_map")
+    if device_map not in (None, "cpu"):
+        unsupported_kw.append(f"device_map={device_map!r}")
+    for bad_kw in ("quantization_config", "load_in_4bit", "load_in_8bit", "tp_plan"):
+        if kwargs.get(bad_kw):
+            unsupported_kw.append(f"{bad_kw}={kwargs[bad_kw]!r}")
+    missing_shards = sorted(
+        fname for fname, fpath in file_to_path.items() if fpath is None or not fpath.is_file()
+    )
+    if unsupported_kw or missing_shards or not file_to_path:
+        detail_parts: list[str] = []
+        if unsupported_kw:
+            detail_parts.append(f"unsupported HF loader options: {', '.join(unsupported_kw)}")
+        if missing_shards:
+            detail_parts.append(f"missing safetensors shards: {missing_shards[:4]}")
+        detail = (
+            "; ".join(detail_parts)
+            if detail_parts
+            else "safetensors shards are not locally readable"
+        )
+        raise ValueError(
+            "Unconverted official DeepSeek-V4.1 checkpoint detected "
+            f"(e.g. {sample_keys}), which cannot be loaded directly into "
+            f"DeepseekV41ForCausalLM ({detail}). Load through VeOmni "
+            "(DeepseekV41CheckpointTensorConverter) or convert to canonical fused "
+            "experts.gate_up_proj / experts.down_proj HF format first."
+        )
+
+    from safetensors import safe_open
+    from invariant_kernel.integrations.veomni.deepseek_v41_modeling import (
+        DeepseekV41CheckpointTensorConverter,
+        _collect_engram_slices,
+    )
+
+    config._name_or_path = path_str
+    config._dsv41_source_path = path_str
+    model = DeepseekV41ForCausalLM(config)
+    preserve_deepseek_v41_fp32_params(model)
+    model.to(dtype=dtype)
+
+    tcfg = config.get_text_config() if hasattr(config, "get_text_config") else config
+    num_hidden_layers = int(getattr(tcfg, "num_hidden_layers", 40))
+    num_experts = int(getattr(tcfg, "n_routed_experts", getattr(tcfg, "num_local_experts", 384)))
+    converter = DeepseekV41CheckpointTensorConverter(
+        num_hidden_layers=num_hidden_layers,
+        num_experts=num_experts,
+        target_model_prefix="model.",
+        out_dtype=dtype,
+        engram_slices=_collect_engram_slices(model),
+        weights_dir=str(resolved_dir) if resolved_dir is not None else None,
+    )
+
+    params = dict(model.named_parameters())
+    buffers = dict(model.named_buffers())
+    loaded_keys: set[str] = set()
+
+    def _assign_converted(item: Any) -> None:
+        fqn = str(item.name)
+        tensor = item.tensor
+        target = params.get(fqn)
+        if target is None:
+            target = buffers.get(fqn)
+        if target is None:
+            return
+        if tuple(target.shape) != tuple(tensor.shape):
+            raise ValueError(
+                f"DeepSeek-V4.1 converted tensor {fqn!r} shape {tuple(tensor.shape)} "
+                f"does not match model shape {tuple(target.shape)}"
+            )
+        target_dtype = (
+            torch.float32
+            if (is_deepseek_v41_fp32_param_name(fqn) or is_deepseek_v41_fp32_buffer_name(fqn))
+            else target.dtype
+        )
+        with torch.no_grad():
+            if tensor.dtype == target_dtype:
+                target.copy_(tensor)
+            else:
+                target.copy_(tensor.to(dtype=target_dtype))
+        loaded_keys.add(fqn)
+
+    keys_by_file: dict[str, list[str]] = {}
+    for k, fname in key_to_file.items():
+        keys_by_file.setdefault(fname, []).append(k)
+
+    try:
+        for fname in sorted(keys_by_file):
+            shard_path = file_to_path[fname]
+            assert shard_path is not None
+            with safe_open(shard_path, framework="pt", device="cpu") as handle:
+                for raw_key in keys_by_file[fname]:
+                    if converter.should_skip_without_loading(raw_key):
+                        converter.record_skip_without_loading(raw_key)
+                        continue
+                    converted = converter.convert(raw_key, handle.get_tensor(raw_key))
+                    if converted is not None:
+                        _assign_converted(converted)
+        for final_item in converter.finalize():
+            _assign_converted(final_item)
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError(
+            "Failed to convert unconverted official DeepSeek-V4.1 checkpoint "
+            f"via DeepseekV41CheckpointTensorConverter ({exc}). Load via VeOmni "
+            "or convert to canonical fused HF checkpoint format first."
+        ) from exc
+
+    if (
+        getattr(config, "tie_word_embeddings", False)
+        and "lm_head.weight" not in loaded_keys
+        and "model.embed.weight" in loaded_keys
+    ):
+        model.tie_weights()
+        loaded_keys.add("lm_head.weight")
+
+    required_critical = [
+        name
+        for name in params
+        if (
+            ".experts." in name
+            or name in ("model.embed.weight", "lm_head.weight", "model.norm.weight")
+        )
+    ]
+    missing_critical = sorted(name for name in required_critical if name not in loaded_keys)
+    if missing_critical:
+        raise ValueError(
+            "Unconverted official DeepSeek-V4.1 checkpoint conversion left required "
+            f"parameters unloaded ({missing_critical[:6]}, total={len(missing_critical)}). "
+            "Refusing to return an uninitialized model; use VeOmni or a complete converted checkpoint."
+        )
+    preserve_deepseek_v41_fp32_params(model)
+    model.eval()
+    return model
+
+
 def _load_invariant_hf_model(
     pretrained_model_name_or_path: str | os.PathLike[str],
     *,
@@ -881,12 +1278,22 @@ def _load_invariant_hf_model(
             f"{resolved} invariant HF loading requires dtype in (torch.bfloat16, torch.float32), "
             f"got {dtype!r}"
         )
-    attn_impl = kwargs.pop("attn_implementation", "sdpa")
-    if attn_impl != "sdpa":
-        raise ValueError(
-            f"{resolved} invariant HF loading requires attn_implementation='sdpa' during "
-            f"construction (got {attn_impl!r}); invariant attention owns the arithmetic."
-        )
+    default_attn_impl = "eager" if resolved in ("inkling2", "deepseek_v41") else "sdpa"
+    attn_impl = kwargs.pop("attn_implementation", default_attn_impl)
+    if resolved in ("inkling2", "deepseek_v41"):
+        if attn_impl not in ("eager", "sdpa"):
+            raise ValueError(
+                f"{resolved} invariant HF loading requires attn_implementation in ('eager', 'sdpa') "
+                f"during construction (got {attn_impl!r}); invariant attention owns the arithmetic."
+            )
+        hf_attn_impl = "eager"
+    else:
+        if attn_impl != "sdpa":
+            raise ValueError(
+                f"{resolved} invariant HF loading requires attn_implementation='sdpa' during "
+                f"construction (got {attn_impl!r}); invariant attention owns the arithmetic."
+            )
+        hf_attn_impl = "sdpa"
 
     trust_remote = kwargs.get("trust_remote_code", resolved in ("qwen38", "qwen4_35b", "glm5"))
     cfg = kwargs.pop("config", None)
@@ -896,7 +1303,14 @@ def _load_invariant_hf_model(
             for k in ("cache_dir", "revision", "token", "local_files_only")
             if k in kwargs
         }
-        cfg = AutoConfig.from_pretrained(path_str, trust_remote_code=trust_remote, **cfg_kwargs)
+        if resolved == "deepseek_v41":
+            from invariant_kernel.integrations.transformers.deepseek_v41.modeling import (
+                DeepseekV41Config,
+            )
+
+            cfg = DeepseekV41Config.from_pretrained(path_str, **cfg_kwargs)
+        else:
+            cfg = AutoConfig.from_pretrained(path_str, trust_remote_code=trust_remote, **cfg_kwargs)
 
     effective_strict = _resolve_effective_strict(cfg, profile=resolved, strict=strict)
     effective_vision = bool(multimodal) if install_vision is None else bool(install_vision)
@@ -1047,6 +1461,66 @@ def _load_invariant_hf_model(
             strict=effective_strict,
             tp_size=tp_size,
             install_vision=False,
+        )
+        return model
+
+    if resolved == "inkling2":
+        from transformers.models.inkling2.modeling_inkling2 import (
+            Inkling2ForCausalLM,
+            Inkling2ForConditionalGeneration,
+        )
+
+        cfg.use_cache = False
+        if hasattr(cfg, "text_config"):
+            cfg.text_config.use_cache = False
+        cfg_type = getattr(cfg, "model_type", None)
+        if cfg_type == "inkling2_text":
+            model = Inkling2ForCausalLM.from_pretrained(
+                path_str,
+                config=cfg,
+                dtype=dtype,
+                attn_implementation=hf_attn_impl,
+                **kwargs,
+            )
+            effective_vision = False
+        else:
+            model = Inkling2ForConditionalGeneration.from_pretrained(
+                path_str,
+                config=cfg,
+                dtype=dtype,
+                attn_implementation=hf_attn_impl,
+                **kwargs,
+            )
+        apply_invariant_kernel_to_inkling2(
+            model,
+            fp8_w8a8=fp8_w8a8,
+            strict=effective_strict,
+            tp_size=tp_size,
+            install_vision=effective_vision,
+        )
+        return model
+
+    if resolved == "deepseek_v41":
+        from invariant_kernel.integrations.transformers.deepseek_v41.modeling import (
+            DeepseekV41Config,
+        )
+
+        if not isinstance(cfg, DeepseekV41Config):
+            cfg = DeepseekV41Config.from_pretrained(path_str)
+        cfg.use_cache = False
+        model = _load_deepseek_v41_hf_model(
+            path_str,
+            config=cfg,
+            dtype=dtype,
+            attn_implementation=hf_attn_impl,
+            **kwargs,
+        )
+        apply_invariant_kernel_to_deepseek_v41(
+            model,
+            fp8_w8a8=fp8_w8a8,
+            strict=effective_strict,
+            tp_size=tp_size,
+            install_vision=effective_vision,
         )
         return model
 
@@ -1202,6 +1676,36 @@ def _build_scoring_request(
             temperature_is_one=temperature_is_one,
             fused_aux_metrics=bool(fused_aux_metrics),
         )
+    if profile == "inkling2":
+        from invariant_kernel.integrations.transformers.inkling2.chunked_output import (
+            ScoringRequest as Inkling2ScoringRequest,
+        )
+
+        return Inkling2ScoringRequest(
+            indices=indices,
+            labels=labels,
+            temperatures=temperatures_encoded,
+            vocabulary_mask=resolved_mask,
+            calculate_entropy=bool(calculate_entropy),
+            chunk_size=int(chunk_size),
+            temperature_is_one=temperature_is_one,
+            fused_aux_metrics=bool(fused_aux_metrics),
+        )
+    if profile == "deepseek_v41":
+        from invariant_kernel.integrations.transformers.deepseek_v41.chunked_output import (
+            ScoringRequest as DeepseekV41ScoringRequest,
+        )
+
+        return DeepseekV41ScoringRequest(
+            indices=indices,
+            labels=labels,
+            temperatures=temperatures_encoded,
+            vocabulary_mask=resolved_mask,
+            calculate_entropy=bool(calculate_entropy),
+            chunk_size=int(chunk_size),
+            temperature_is_one=temperature_is_one,
+            fused_aux_metrics=bool(fused_aux_metrics),
+        )
     raise ValueError(f"Unsupported profile {profile!r}")
 
 
@@ -1319,7 +1823,7 @@ def compute_token_logprobs(
         ``log_probs`` (:class:`torch.Tensor`) when ``calculate_entropy=False``,
         or ``(log_probs, entropy)`` when ``calculate_entropy=True``.
 
-    On SM100 (Qwen3.5, Qwen3.8 / Qwen4-35B, GLM-5.3) a request for entropy stays on the fused
+    On SM100 (Qwen3.5, Qwen3.8 / Qwen4-35B, GLM-5.3, DeepSeek-V4.1) a request for entropy stays on the fused
     selected-logprob head: FP32 entropy of the distribution the log-probability uses.
     ``fused_aux_metrics=False`` computes it on the chunked route instead, from BF16-tempered
     logits in BF16; the two agree only to BF16 precision, and the log-probabilities are the
@@ -1560,7 +2064,7 @@ def compute_token_logprobs(
     call_kwargs["position_ids"] = position_ids
     if mask_2d is not None:
         call_kwargs["attention_mask"] = mask_2d
-    elif not is_veomni and profile == "glm5":
+    elif not is_veomni and cu_seqlens is None and profile in ("glm5", "inkling2", "deepseek_v41"):
         call_kwargs.setdefault(
             "attention_mask",
             torch.ones((batch_size, seq_len), dtype=torch.long, device=device),
@@ -1601,8 +2105,10 @@ __all__ = [
     "AutoInvariantModelForConditionalGeneration",
     "VALID_MODEL_PROFILES",
     "apply_invariant_kernel",
+    "apply_invariant_kernel_to_deepseek_v41",
     "apply_invariant_kernel_to_gemma4",
     "apply_invariant_kernel_to_glm5",
+    "apply_invariant_kernel_to_inkling2",
     "apply_invariant_kernel_to_qwen35",
     "apply_invariant_kernel_to_qwen38",
     "apply_invariant_kernel_to_qwen4_35b",

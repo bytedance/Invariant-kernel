@@ -76,7 +76,17 @@ class Qwen35AttentionMetadataBuilder(BatchInvariantTritonMetadataBuilder):
         # Match vLLM FlashInfer's ownership model: wrappers for every captured
         # batch size share one persistent workspace because graphs replay
         # serially.  Per-wrapper metadata/LSE buffers retain stable addresses.
-        self.workspace_bytes = qwen35_attention_workspace_bytes()
+        # Decode CUDA-graph batches are bounded strictly by scheduler
+        # ``max_num_seqs`` (larger ``cudagraph_capture_sizes`` are piecewise
+        # prefill token buckets, and ``build()`` rejects ``num_reqs >
+        # self.max_num_reqs``), so ``self.max_num_reqs`` is the exact decode
+        # upper bound for workspace sizing.
+        self.kv_capacity = self.max_pages_per_req * self.block_size
+        self.workspace_bytes = qwen35_attention_workspace_bytes(
+            batch=self.max_num_reqs,
+            kv_capacity=self.kv_capacity,
+            device=self.device,
+        )
         self.workspace = torch.empty(
             self.workspace_bytes,
             dtype=torch.uint8,
@@ -87,6 +97,7 @@ class Qwen35AttentionMetadataBuilder(BatchInvariantTritonMetadataBuilder):
             self.block_size,
             workspace=self.workspace,
             max_num_tokens=self.max_num_batched_tokens,
+            kv_capacity=self.kv_capacity,
         )
         self.graph_frontends: dict[int, Qwen35PagedAttention] = {}
 
@@ -97,7 +108,7 @@ class Qwen35AttentionMetadataBuilder(BatchInvariantTritonMetadataBuilder):
         frontend = Qwen35PagedAttention(
             self.device, self.block_size, workspace=self.workspace,
             use_cuda_graph=True, max_num_tokens=batch_size,
-            kv_capacity=self.max_pages_per_req * self.block_size,
+            kv_capacity=self.kv_capacity,
         )
         self.graph_frontends[batch_size] = frontend
         record_route_hit(_route_stats, "graph_frontends_created")

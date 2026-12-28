@@ -22,14 +22,14 @@ def _patch_verl_vllm_gemma4_hf_overrides() -> None:
     original_apply_quantization = server_cls._apply_quantization
 
     def _wrapped_apply_quantization(self, *args, **kwargs):
-        quantization, hf_overrides = original_apply_quantization(self, *args, **kwargs)
+        hf_overrides = original_apply_quantization(self, *args, **kwargs)
         hf_config = getattr(getattr(self, "model_config", None), "hf_config", None)
         if _is_gemma4_config(hf_config):
             architectures = getattr(hf_config, "architectures", None) or []
             if any(str(architecture).startswith("Gemma4ForConditionalGenerationWith") for architecture in architectures):
                 hf_overrides = dict(hf_overrides or {})
                 hf_overrides["architectures"] = ["Gemma4ForConditionalGeneration"]
-        return quantization, hf_overrides
+        return hf_overrides
 
     _wrapped_apply_quantization._gemma4_hf_overrides_patched = True
     _wrapped_apply_quantization._original_apply_quantization = original_apply_quantization

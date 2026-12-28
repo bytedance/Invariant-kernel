@@ -4,6 +4,7 @@
 """CPU mapping/lifecycle tests; device arithmetic is tested by the GPU probe."""
 
 from types import SimpleNamespace
+import inspect
 import sys
 
 import pytest
@@ -731,7 +732,9 @@ def test_qwen35_mamba_spec_bind_and_copy_funcs_sm100_vs_non_sm100(monkeypatch):
         parallel_config=SimpleNamespace(tensor_parallel_size=1),
         model_config=SimpleNamespace(hf_text_config=hf_text, dtype=torch.bfloat16),
         cache_config=SimpleNamespace(
-            mamba_cache_dtype="auto", mamba_ssm_cache_dtype="float32"
+            mamba_cache_dtype="auto",
+            mamba_ssm_cache_dtype="float32",
+            use_replayssm=False,
         ),
         speculative_config=None,
         device_config=SimpleNamespace(device=torch.device("cpu")),
@@ -762,13 +765,15 @@ def test_qwen35_mamba_spec_bind_and_copy_funcs_sm100_vs_non_sm100(monkeypatch):
         assert tuple(gdn.get_state_shape()) == shapes
         assert gdn.get_state_dtype() == dtypes
 
-        spec = MambaSpec(
+        mamba_kw = dict(
             shapes=shapes,
             dtypes=dtypes,
             block_size=block_size,
             mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
-            mamba_cache_mode="align",
         )
+        if "mamba_cache_mode" in inspect.signature(MambaSpec.__init__).parameters:
+            mamba_kw["mamba_cache_mode"] = "align"
+        spec = MambaSpec(**mamba_kw)
         validate_mamba_state_copy_funcs(
             {spec: [0]}, {MambaAttentionBackendEnum.GDN_ATTN: copies}
         )
@@ -849,12 +854,14 @@ def test_compact_two_payload_workspace_bind_lifecycle_and_fail_closed(monkeypatc
             torch.full((num_pages, 2, 128, 128), 9.0, dtype=torch.float32),
         ),
     )
-    spec = MambaSpec(
+    mamba_kw = dict(
         shapes=((3, 1024), (2, 128, 128)),
         dtypes=(torch.bfloat16, torch.float32),
         block_size=1152,
-        mamba_cache_mode="align",
     )
+    if "mamba_cache_mode" in inspect.signature(MambaSpec.__init__).parameters:
+        mamba_kw["mamba_cache_mode"] = "align"
+    spec = MambaSpec(**mamba_kw)
     runner = SimpleNamespace(
         scheduler_config=SimpleNamespace(max_num_seqs=cap),
         compilation_config=SimpleNamespace(static_forward_context={"gdn0": layer}),

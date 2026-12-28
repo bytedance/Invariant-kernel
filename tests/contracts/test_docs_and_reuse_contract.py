@@ -141,7 +141,7 @@ FORBIDDEN_NON_IO_ENV_PREFIXES: tuple[str, ...] = (
 )
 ALLOWED_PREFIXED_IO_ENV_VARS: frozenset[str] = frozenset(
     {
-        # Active upstream VeRL 0.9.1 runtime plugin/module hooks & pure-I/O logger root (not retired knobs).
+        # Active upstream VeRL 0.10.0 runtime plugin/module hooks & pure-I/O logger root (not retired knobs).
         "VERL_USE_EXTERNAL_MODULES",
         "VERL_USE_EXTERNAL_PLUGINS",
         "VERL_FILE_LOGGER_ROOT",
@@ -567,7 +567,9 @@ class TestDocsIntegrityContract:
                 errors.append(f"docs/runbooks/{p.name} missing from docs/README.md")
 
         bench_index = _read_text(DOCS_ROOT / "benchmarks" / "README.md")
-        public_bench_models = frozenset({"gemma4", "qwen35", "qwen38", "qwen4_35b", "glm5"})
+        public_bench_models = frozenset(
+            {"gemma4", "qwen35", "qwen38", "qwen4_35b", "glm5", "inkling2", "deepseek_v41"}
+        )
         for p in sorted((DOCS_ROOT / "benchmarks").glob("*/*.md")):
             if p.parent.name not in public_bench_models:
                 continue
@@ -916,7 +918,7 @@ class TestReuseAntiRegressionContract:
 
     def test_verl_qwen38_does_not_import_private_qwen35_symbols(self) -> None:
         """All integrations/{transformers,verl,vllm,veomni}/ model packages must not import private (_) symbols from another model."""
-        models = ("gemma4", "glm5", "qwen3_5", "qwen3_8")
+        models = ("deepseek_v41", "gemma4", "glm5", "inkling2", "qwen3_5", "qwen3_8")
         backends = ("transformers", "verl", "vllm", "veomni")
         violations: list[str] = []
 
@@ -1092,12 +1094,12 @@ class TestReuseAntiRegressionContract:
 
         forbidden = tuple(
             f"invariant_kernel.kernels.{pkg}"
-            for pkg in ("gdn", "gemma4", "glm5", "qwen35", "qwen38")
+            for pkg in ("deepseek_v41", "gdn", "gemma4", "glm5", "inkling2", "qwen35", "qwen38")
         )
         violations = _find_forbidden_imports(common_root, forbidden)
         assert not violations, (
             "Acyclic architecture violation: kernels/common/ must not import from "
-            "kernels.{gdn,gemma4,glm5,qwen35,qwen38}:\n"
+            "kernels.{deepseek_v41,gdn,gemma4,glm5,inkling2,qwen35,qwen38}:\n"
             + "\n".join(f"  - {v}" for v in violations)
         )
 

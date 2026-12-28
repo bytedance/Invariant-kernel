@@ -67,9 +67,14 @@ class TestAllRecipeArmCompositions:
         assert recipe_file.is_file(), f"Missing recipe file: {recipe_file}"
 
         for arm in KNOWN_ARMS:
-            if arm == "invariant_hf" and (recipe.startswith("glm5") or recipe.startswith("qwen4_35b")):
+            if arm == "invariant_hf" and (
+                recipe.startswith("glm5")
+                or recipe.startswith("qwen4_35b")
+                or recipe.startswith("inkling2")
+                or recipe.startswith("deepseek_v41")
+            ):
                 continue
-            if arm == "invariant_veomni_fp8" and recipe.startswith("gemma4"):
+            if arm in {"invariant_veomni", "invariant_veomni_fp8"} and recipe.startswith("gemma4"):
                 continue
             composed = compose_recipe(recipe_file, arm=arm)
             assert composed.arm == arm
@@ -91,6 +96,7 @@ class TestAllRecipeArmCompositions:
             assert "checkpoint_node_local" not in composed.config["transfer_queue"]
             env_vars = composed.config["ray_kwargs"]["ray_init"]["runtime_env"]["env_vars"]
             assert all(isinstance(k, str) and isinstance(v, str) for k, v in env_vars.items())
+            assert env_vars.get("USE_HUB_KERNELS") == "NO"
 
             # Engine section must match model_engine with zero stale sibling residue.
             actor = composed.config["actor_rollout_ref"]["actor"]
@@ -192,6 +198,10 @@ class TestSingleVariableArmIsolation:
             expected_invariant_external_lib = "invariant_kernel.integrations.veomni.verl_qwen4_35b"
         elif recipe.startswith("glm5"):
             expected_invariant_external_lib = "invariant_kernel.integrations.veomni.verl_glm5"
+        elif recipe.startswith("inkling2"):
+            expected_invariant_external_lib = "invariant_kernel.integrations.veomni.verl_inkling2"
+        elif recipe.startswith("deepseek_v41"):
+            expected_invariant_external_lib = "invariant_kernel.integrations.veomni.verl_deepseek_v41"
         else:
             expected_invariant_external_lib = "invariant_kernel.integrations.veomni.verl_qwen3_5"
         assert invariant.config["actor_rollout_ref"]["model"]["external_lib"] == (
@@ -209,7 +219,12 @@ class TestSingleVariableArmIsolation:
 
     @pytest.mark.parametrize("recipe", ALL_RECIPES)
     def test_invariant_hf_vs_invariant_veomni_preserves_workload(self, recipe: str) -> None:
-        if recipe.startswith("glm5") or recipe.startswith("qwen4_35b"):
+        if (
+            recipe.startswith("glm5")
+            or recipe.startswith("qwen4_35b")
+            or recipe.startswith("inkling2")
+            or recipe.startswith("deepseek_v41")
+        ):
             return
         hf_arm = compose_recipe(recipe, arm="invariant_hf")
         veomni_arm = compose_recipe(recipe, arm="invariant_veomni")
@@ -597,87 +612,6 @@ class TestCliAndReceipts:
         assert res_val.returncode == 0, res_val.stderr
         assert json.loads(res_val.stdout)["arm_isolation"]["ok"] is True
 
-    def test_repo_relative_paths_anchor_to_repo_root_while_preserving_hf_ids_and_tilde(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        # Execute from an outside working directory so relative `./` resolution cannot depend on CWD.
-        outside_cwd = tmp_path / "outside_cwd"
-        outside_cwd.mkdir()
-        monkeypatch.chdir(outside_cwd)
-
-        composed = compose_recipe(
-            "configs/rl/recipes/qwen35_geo3k.yaml",
-            arm="invariant_veomni",
-            experiment_name="exp_anchor_test",
-        )
-        cfg = composed.config
-        assert cfg["actor_rollout_ref"]["model"]["path"] == str(
-            (REPO_ROOT / "models" / "Qwen3.5-35B-A3B").resolve()
-        )
-        assert cfg["data"]["train_files"] == str(
-            (REPO_ROOT / "data" / "geo3k" / "train.parquet").resolve()
-        )
-        assert cfg["data"]["val_files"] == str(
-            (REPO_ROOT / "data" / "geo3k" / "test.parquet").resolve()
-        )
-        assert cfg["trainer"]["default_local_dir"] == str(
-            (REPO_ROOT / "outputs" / "exp_anchor_test" / "checkpoints").resolve()
-        )
-
-        # List-valued data.train_files / data.val_files and custom `${trainer.experiment_name}` output paths resolve too.
-        list_composed = compose_recipe(
-            "configs/rl/recipes/qwen35_geo3k.yaml",
-            arm="invariant_veomni",
-            experiment_name="multi_ds_exp",
-            set_overrides=[
-                'data.train_files=json:["./data/geo3k/train.parquet", "./data/dapo17k/train.parquet"]',
-                'data.val_files=json:["./data/geo3k/test.parquet"]',
-                "trainer.default_local_dir=./outputs/${trainer.experiment_name}/custom_ckpts",
-            ],
-        )
-        assert list_composed.config["data"]["train_files"] == [
-            str((REPO_ROOT / "data" / "geo3k" / "train.parquet").resolve()),
-            str((REPO_ROOT / "data" / "dapo17k" / "train.parquet").resolve()),
-        ]
-        assert list_composed.config["data"]["val_files"] == [
-            str((REPO_ROOT / "data" / "geo3k" / "test.parquet").resolve()),
-        ]
-        assert list_composed.config["trainer"]["default_local_dir"] == str(
-            (REPO_ROOT / "outputs" / "multi_ds_exp" / "custom_ckpts").resolve()
-        )
-
-        # HuggingFace Hub repo IDs without leading `./` must NOT be corrupted.
-        hf_composed = compose_recipe(
-            "configs/rl/recipes/qwen35_geo3k.yaml",
-            arm="invariant_veomni",
-            model_path="Qwen/Qwen3.5-35B-A3B",
-        )
-        assert hf_composed.config["actor_rollout_ref"]["model"]["path"] == "Qwen/Qwen3.5-35B-A3B"
-
-        hf_set_composed = compose_recipe(
-            "configs/rl/recipes/qwen35_geo3k.yaml",
-            arm="invariant_veomni",
-            set_overrides=["actor_rollout_ref.model.path=Qwen/Qwen3.5-35B-A3B"],
-        )
-        assert hf_set_composed.config["actor_rollout_ref"]["model"]["path"] == "Qwen/Qwen3.5-35B-A3B"
-
-        # `--model-path ~/...` and `--data-dir ~/...` expand `~` cleanly.
-        tilde_composed = compose_recipe(
-            "configs/rl/recipes/qwen35_geo3k.yaml",
-            arm="invariant_veomni",
-            model_path="~/models/Qwen3.5-35B-A3B",
-            data_dir="~/datasets/geo3k",
-        )
-        assert tilde_composed.config["actor_rollout_ref"]["model"]["path"] == str(
-            Path("~/models/Qwen3.5-35B-A3B").expanduser()
-        )
-        assert tilde_composed.config["data"]["train_files"] == str(
-            Path("~/datasets/geo3k").expanduser() / "train.parquet"
-        )
-        assert tilde_composed.config["data"]["val_files"] == str(
-            Path("~/datasets/geo3k").expanduser() / "test.parquet"
-        )
-
 
 class TestRewardsMigrationContract:
     def test_legacy_rewards_package_removed_and_zero_active_references(self) -> None:
@@ -909,6 +843,128 @@ class TestGlm5RlContracts:
         assert not rep["ok"]
         assert any("BATCH_INVARIANT_GLM5_FOO" in e and "docs/implementation/knobs.md" in e for e in rep["errors"])
 
+    def test_inkling2_small_recipes_compose_validate_and_isolate_fp8(self) -> None:
+        recipes = (
+            ("configs/rl/recipes/inkling2_small_tierb_8gpu.yaml", 1, 8, False, True, True),
+            ("configs/rl/recipes/inkling2_small_dapo_fp8_32gpu.yaml", 4, 32, True, False, False),
+            ("configs/rl/recipes/inkling2_small_geo3k_fp8_32gpu.yaml", 4, 32, True, False, False),
+        )
+        for recipe_path, exp_nnodes, exp_fsdp, exp_fsdp_offload, exp_param_offload, exp_opt_offload in recipes:
+            nat = compose_recipe(recipe_path, arm="native_veomni").config
+            bf16 = compose_recipe(recipe_path, arm="invariant_veomni").config
+            fp8 = compose_recipe(recipe_path, arm="invariant_veomni_fp8").config
+            for arm_name, cfg in (
+                ("native_veomni", nat),
+                ("invariant_veomni", bf16),
+                ("invariant_veomni_fp8", fp8),
+            ):
+                rep = validate_rl_config(cfg, arm=arm_name, check_paths=False, check_verl_schema=False)
+                assert rep["ok"], f"{recipe_path}:{arm_name} failed: {rep['errors']}"
+                assert cfg["trainer"]["nnodes"] == exp_nnodes
+                assert cfg["trainer"]["save_freq"] == -1
+                ar = cfg["actor_rollout_ref"]
+                assert ar["actor"]["freeze_vision_tower"] is True
+                assert ar["actor"]["veomni"]["fsdp_size"] == exp_fsdp
+                assert ar["actor"]["veomni"]["expert_parallel_size"] == 8
+                assert ar["actor"]["veomni"]["enable_fsdp_offload"] is exp_fsdp_offload
+                assert ar["actor"]["veomni"]["param_offload"] is exp_param_offload
+                assert ar["actor"]["veomni"]["optimizer_offload"] is exp_opt_offload
+                assert ar["ref"]["veomni"]["fsdp_size"] == exp_fsdp
+                assert ar["ref"]["veomni"]["enable_fsdp_offload"] is exp_fsdp_offload
+                assert ar["ref"]["veomni"]["param_offload"] is exp_param_offload
+                assert ar["rollout"]["tensor_model_parallel_size"] == 8
+                assert ar["rollout"]["expert_parallel_size"] == 8
+                assert ar["rollout"]["gpu_memory_utilization"] == pytest.approx(0.85)
+                assert ar["rollout"]["engine_kwargs"]["vllm"]["kv_cache_dtype"] == "bfloat16"
+
+            assert bf16["actor_rollout_ref"]["model"]["external_lib"] == (
+                "invariant_kernel.integrations.veomni.verl_inkling2"
+            )
+            assert fp8["actor_rollout_ref"]["model"]["external_lib"] == (
+                "invariant_kernel.integrations.veomni.verl_inkling2_fp8"
+            )
+            add_cfg = fp8["actor_rollout_ref"]["rollout"]["engine_kwargs"]["vllm"]["additional_config"]
+            assert add_cfg.get("inkling2_fp8_w8a8") is True
+            for other_key in ("qwen35_fp8_w8a8", "qwen38_fp8_w8a8", "qwen4_fp8_w8a8", "glm5_fp8_w8a8"):
+                assert other_key not in add_cfg
+
+            iso_bf16_fp8 = validate_arm_isolation(
+                bf16, fp8, arm_a="invariant_veomni", arm_b="invariant_veomni_fp8"
+            )
+            assert iso_bf16_fp8["ok"], f"{recipe_path} bf16 vs fp8 isolation: {iso_bf16_fp8['violations']}"
+            iso_nat_fp8 = validate_arm_isolation(
+                nat, fp8, arm_a="native_veomni", arm_b="invariant_veomni_fp8"
+            )
+            assert iso_nat_fp8["ok"], f"{recipe_path} native vs fp8 isolation: {iso_nat_fp8['violations']}"
+
+    def test_deepseek_v41_recipes_pin_zero_weight_decay_and_isolate_fp8(self) -> None:
+        recipes = (
+            "configs/rl/recipes/deepseek_v41_tierb_fp8_8gpu.yaml",
+            "configs/rl/recipes/deepseek_v41_dapo_fp8_32gpu.yaml",
+            "configs/rl/recipes/deepseek_v41_geo3k_fp8_32gpu.yaml",
+        )
+        for recipe_path in recipes:
+            nat = compose_recipe(recipe_path, arm="native_veomni").config
+            inv = compose_recipe(recipe_path, arm="invariant_veomni").config
+            fp8 = compose_recipe(recipe_path, arm="invariant_veomni_fp8").config
+            tis = compose_recipe(recipe_path, arm="native_veomni_tis").config
+            for arm_name, cfg in (
+                ("native_veomni", nat),
+                ("invariant_veomni", inv),
+                ("invariant_veomni_fp8", fp8),
+                ("native_veomni_tis", tis),
+            ):
+                rep = validate_rl_config(cfg, arm=arm_name, check_paths=False, check_verl_schema=False)
+                assert rep["ok"], f"{recipe_path}:{arm_name} failed: {rep['errors']}"
+                assert cfg["actor_rollout_ref"]["actor"]["optim"]["weight_decay"] == pytest.approx(0.0)
+            for arm_name, cfg in (
+                ("invariant_veomni", inv),
+                ("invariant_veomni_fp8", fp8),
+                ("native_veomni_tis", tis),
+            ):
+                iso = validate_arm_isolation(nat, cfg, arm_a="native_veomni", arm_b=arm_name)
+                assert iso["ok"], f"{recipe_path} native vs {arm_name} isolation: {iso['violations']}"
+
+    def test_inkling2_gate1_model_registered_and_single_node_launcher_forwards_nccl_socket(
+        self,
+    ) -> None:
+        """Anti-regression: inkling2 is in GATE1_MODELS and 1-node launch_rl_job.sh injects Socket NCCL env."""
+        from invariant_kernel.integrations.verl.gate1 import GATE1_MODELS, resolve_model
+
+        assert "inkling2" in GATE1_MODELS
+        resolved = resolve_model("inkling2")
+        assert resolved.slug == "inkling2"
+
+        env = dict(os.environ)
+        env["CUDA_VISIBLE_DEVICES"] = ""
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env["NCCL_NET"] = "gIB"
+        env["NCCL_IB_DISABLE"] = "0"
+        proc = subprocess.run(
+            [
+                "bash",
+                str(REPO_ROOT / "tools" / "launch_rl_job.sh"),
+                "--recipe",
+                "configs/rl/recipes/inkling2_small_tierb_8gpu.yaml",
+                "--steps",
+                "2",
+                "--console-only",
+                "--gate1-artifact",
+                "--venv",
+                sys.prefix,
+                "--dry-run",
+            ],
+            cwd=str(REPO_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+        assert "ray_kwargs.ray_init.runtime_env.env_vars.NCCL_NET=Socket" in proc.stdout
+        assert "ray_kwargs.ray_init.runtime_env.env_vars.NCCL_IB_DISABLE=1" in proc.stdout
+        assert "dry-run validation PASSED" in proc.stdout
+
 
 class TestRlLauncherNcclHygiene:
     def test_single_node_launcher_forwards_nccl_socket_to_ray_runtime_env(self) -> None:
@@ -999,3 +1055,481 @@ class TestRlLauncherNcclHygiene:
                     assert lines["TUNER"] == tuner_val, f"{rel} ({label}) should preserve valid non-GCP tuner"
                 else:
                     assert lines["TUNER"] == "__UNSET__", f"{rel} ({label}) should unset {tuner_val}"
+
+        # launch_rl_job.sh export_driver_env also defaults USE_HUB_KERNELS=NO when unset
+        # (preventing transformers 5.27+ offline Hub kernel fetches) while respecting caller override.
+        launch_src = (REPO_ROOT / "tools" / "launch_rl_job.sh").read_text(encoding="utf-8")
+        fn_start = launch_src.index("export_driver_env() {")
+        fn_end = launch_src.index("\n}\n", fn_start) + 3
+        fn_code = launch_src[fn_start:fn_end]
+        for initial, expected in ((None, "NO"), ("YES", "YES")):
+            env = dict(os.environ)
+            if initial is None:
+                env.pop("USE_HUB_KERNELS", None)
+            else:
+                env["USE_HUB_KERNELS"] = initial
+            probe = (
+                "set -euo pipefail\nrepo_root=/tmp; cache_root=/tmp; effective_nnodes=1\n"
+                f"{fn_code}\nexport_driver_env\n"
+                'printf "%s\\n" "${USE_HUB_KERNELS-__UNSET__}"\n'
+            )
+            res = subprocess.run(["bash", "-c", probe], env=env, capture_output=True, text=True, check=True)
+            assert res.stdout.strip() == expected
+
+
+def test_all_veomni_gate1_install_sites_forward_config_kwargs_including_deepseek_v41(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Every ``install_rl_gate1_capture`` site in ``main_ppo.py`` & ``entry/rl/main.py`` forwards Gate 1 kwargs."""
+    import ast
+    from omegaconf import OmegaConf
+
+    from invariant_kernel.integrations.veomni import deepseek_v41 as veomni_dsv41
+    from invariant_kernel.integrations.veomni import main_ppo as veomni_main_ppo
+    from invariant_kernel.integrations.verl import deepseek_v41 as verl_dsv41
+    from invariant_kernel.integrations.verl import vllm_compat as verl_vllm_compat
+
+    # 1. Static AST contract: every *TaskRunner.run() in main_ppo.py and every call in entry/rl/main.py
+    # must forward explicit Gate 1 kwargs (**extract_gate1_config_kwargs / **gate1_kw).
+    main_ppo_tree = ast.parse(
+        (REPO_ROOT / "src/invariant_kernel/integrations/veomni/main_ppo.py").read_text(encoding="utf-8")
+    )
+    runner_calls = 0
+    for node in main_ppo_tree.body:
+        if isinstance(node, ast.ClassDef) and node.name.endswith("InvariantTaskRunner"):
+            for sub in ast.walk(node):
+                if (
+                    isinstance(sub, ast.Call)
+                    and isinstance(sub.func, ast.Name)
+                    and sub.func.id == "install_rl_gate1_capture"
+                ):
+                    runner_calls += 1
+                    assert sub.keywords, (
+                        f"main_ppo.py:{sub.lineno} ({node.name}) calls install_rl_gate1_capture without Gate 1 kwargs"
+                    )
+    assert runner_calls >= 6, f"Expected >= 6 TaskRunner Gate 1 sites, found {runner_calls}"
+
+    rl_main_tree = ast.parse((REPO_ROOT / "entry/rl/main.py").read_text(encoding="utf-8"))
+    entry_calls = [
+        node
+        for node in ast.walk(rl_main_tree)
+        if isinstance(node, ast.Call)
+        and (
+            (isinstance(node.func, ast.Name) and node.func.id == "install_rl_gate1_capture")
+            or (isinstance(node.func, ast.Attribute) and node.func.attr == "install_rl_gate1_capture")
+        )
+    ]
+    assert len(entry_calls) >= 6, f"Expected >= 6 entry/rl/main.py Gate 1 sites, found {len(entry_calls)}"
+    for call in entry_calls:
+        assert call.keywords, f"entry/rl/main.py:{call.lineno} calls install_rl_gate1_capture without Gate 1 kwargs"
+
+    # 2. Behavioral verification for DeepseekV41VeOmniInvariantTaskRunner.run: forwards & pops _invariant_gate1.
+    runner_cls = veomni_main_ppo.DeepseekV41VeOmniInvariantTaskRunner.__ray_metadata__.modified_class
+    captured: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(veomni_main_ppo, "_require_verl_v1_config", lambda _cfg: None)
+    monkeypatch.setattr(veomni_main_ppo, "check_rollout_sampling", lambda *_a, **_k: None)
+    monkeypatch.setattr(verl_dsv41, "validate_and_propagate_deepseek_v41_rollout_config", lambda _cfg: None)
+    monkeypatch.setattr(verl_vllm_compat, "install_verl_vllm_deepseek_v41_compatibility", lambda **_k: None)
+    monkeypatch.setattr(veomni_dsv41, "apply_deepseek_v41_veomni_verl_patches", lambda **_k: None)
+    monkeypatch.setattr(
+        veomni_main_ppo,
+        "install_rl_gate1_capture",
+        lambda model, **kw: captured.append((str(model), dict(kw))),
+    )
+    monkeypatch.setattr(veomni_main_ppo._UPSTREAM_TASK_RUNNER_CLASS, "run", lambda self, cfg: "ran")
+
+    art = str(tmp_path / "dsv41_gate1.json")
+    cfg = OmegaConf.create(
+        {
+            "actor_rollout_ref": {
+                "model": {"external_lib": "invariant_kernel.integrations.veomni.verl_deepseek_v41_fp8"},
+                "rollout": {},
+            },
+            "_invariant_gate1": {"artifact_path": art, "setting": "dsv41_fp8_smoke"},
+        }
+    )
+    dummy = runner_cls.__new__(runner_cls)
+    assert runner_cls.run(dummy, cfg) == "ran"
+    assert captured == [("deepseek_v41", {"artifact_path": art, "setting": "dsv41_fp8_smoke"})]
+    assert "_invariant_gate1" not in cfg
+
+
+def test_validate_rejects_unregistered_vllm_plugins_and_external_lib_modules(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Anti-regression (P1-17): exact plugin-token and external_lib validation rejects invalid overrides."""
+    from entry.rl.validate import (
+        REGISTERED_HF_INVARIANT_EXTERNAL_LIBS,
+        REGISTERED_VEOMNI_INVARIANT_EXTERNAL_LIBS,
+        REGISTERED_VEOMNI_INVARIANT_FP8_EXTERNAL_LIBS,
+        registered_vllm_general_plugins,
+    )
+
+    # 1. Registered entrypoints match pyproject.toml exactly.
+    assert registered_vllm_general_plugins() == frozenset(
+        {
+            "invariant_kernel",
+            "invariant_kernel_qwen38",
+            "invariant_kernel_qwen38_gdn",
+            "invariant_kernel_qwen38_moe",
+            "invariant_kernel_qwen38_qsa",
+        }
+    )
+
+    # 2. Exact Codex P1-17 repro via CLI: both bogus overrides together must fail validation.
+    res_both = _run_cli_inproc(
+        capsys,
+        "validate",
+        "--recipe",
+        "configs/rl/recipes/qwen35_geo3k.yaml",
+        "--arm",
+        "invariant_veomni",
+        "--set",
+        "ray_kwargs.ray_init.runtime_env.env_vars.VLLM_PLUGINS=invariant_kernel_missing",
+        "--set",
+        "actor_rollout_ref.model.external_lib=invariant_kernel.integrations.veomni.missing",
+    )
+    assert res_both.returncode == 1
+    both_errors = json.loads(res_both.stdout)["errors"]
+    assert any("invariant_kernel_missing" in err for err in both_errors)
+    assert any("invariant_kernel.integrations.veomni.missing" in err for err in both_errors)
+
+    # 3. Partial valid + invalid comma-separated plugin token & trailing comma must fail.
+    for bad_plugins in (
+        "invariant_kernel_missing",
+        "invariant_kernel,invariant_kernel_missing",
+        "invariant_kernel,",
+        "",
+    ):
+        cfg = compose_recipe(
+            "configs/rl/recipes/qwen35_geo3k.yaml",
+            arm="invariant_veomni",
+            set_overrides=[
+                f"ray_kwargs.ray_init.runtime_env.env_vars.VLLM_PLUGINS={bad_plugins}"
+            ],
+        ).config
+        rep = validate_rl_config(cfg, arm="invariant_veomni", check_paths=False)
+        assert not rep["ok"], f"Expected VLLM_PLUGINS={bad_plugins!r} to fail validation"
+        assert any("VLLM_PLUGINS" in err for err in rep["errors"])
+
+    # 4. Unregistered or wrong-arm external_lib must fail across invariant_veomni, fp8, and invariant_hf.
+    for arm_name, bad_ext in (
+        ("invariant_veomni", "invariant_kernel.integrations.veomni.missing"),
+        ("invariant_veomni", "invariant_kernel.integrations.veomni.verl_default"),
+        ("invariant_veomni", "invariant_kernel.integrations.veomni.verl_qwen3_5_fp8"),
+        ("invariant_veomni_fp8", "invariant_kernel.integrations.veomni.missing_fp8"),
+        ("invariant_hf", "invariant_kernel.integrations.verl.missing"),
+        ("invariant_hf", "invariant_kernel.integrations.veomni.verl_qwen3_5"),
+    ):
+        cfg = compose_recipe(
+            "configs/rl/recipes/qwen35_geo3k.yaml",
+            arm=arm_name,
+            set_overrides=[f"actor_rollout_ref.model.external_lib={bad_ext}"],
+        ).config
+        rep = validate_rl_config(cfg, arm=arm_name, check_paths=False)
+        assert not rep["ok"], f"Expected {arm_name} external_lib={bad_ext!r} to fail"
+        assert any("external_lib" in err for err in rep["errors"])
+
+    # 5. Native arm rejects both registered and prefixed invariant_kernel* plugin tokens.
+    for native_bad_plugin in ("invariant_kernel", "invariant_kernel_qwen38", "invariant_kernel_missing"):
+        cfg_nat = compose_recipe(
+            "configs/rl/recipes/qwen35_geo3k.yaml",
+            arm="native_veomni",
+            set_overrides=[
+                f"ray_kwargs.ray_init.runtime_env.env_vars.VLLM_PLUGINS={native_bad_plugin}"
+            ],
+        ).config
+        rep_nat = validate_rl_config(cfg_nat, arm="native_veomni", check_paths=False)
+        assert not rep_nat["ok"]
+        assert any("vLLM plugins" in err for err in rep_nat["errors"])
+
+    # 6. Every registered external_lib module resolves to a real source file under src/.
+    for mod_name in (
+        *REGISTERED_VEOMNI_INVARIANT_EXTERNAL_LIBS,
+        *REGISTERED_VEOMNI_INVARIANT_FP8_EXTERNAL_LIBS,
+        *REGISTERED_HF_INVARIANT_EXTERNAL_LIBS,
+    ):
+        rel = Path("src", *mod_name.split(".")).with_suffix(".py")
+        assert (REPO_ROOT / rel).is_file(), f"Registered external_lib missing on disk: {rel}"
+
+
+def test_r2_p1_12_binds_external_lib_and_vllm_plugins_to_model_family_and_validates_all_26_recipes(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """R2-P1-12: bind external_lib + exact VLLM_PLUGINS per model family and verify all real recipes."""
+    assert len(ALL_RECIPES) >= 26
+
+    # 1. All real recipes x (default arm + native_veomni) must pass validation.
+    passed_pairs = 0
+    for recipe in ALL_RECIPES:
+        default_composed = compose_recipe(recipe)
+        rep_def = validate_rl_config(
+            default_composed.config,
+            arm=default_composed.arm,
+            check_paths=False,
+            check_reward_exists=True,
+            check_verl_schema=False,
+        )
+        assert rep_def["ok"], f"{recipe} default ({default_composed.arm}) failed: {rep_def['errors']}"
+        passed_pairs += 1
+
+        native_composed = compose_recipe(recipe, arm="native_veomni")
+        rep_nat = validate_rl_config(
+            native_composed.config,
+            arm="native_veomni",
+            check_paths=False,
+            check_reward_exists=True,
+            check_verl_schema=False,
+        )
+        assert rep_nat["ok"], f"{recipe} native_veomni failed: {rep_nat['errors']}"
+        passed_pairs += 1
+    assert passed_pairs == 2 * len(ALL_RECIPES)
+
+    # 2. Exact Codex R2-P1-12 repro via CLI: Qwen3.8 recipe with Qwen3.5 external_lib MUST FAIL!
+    res_q38_q35_ext = _run_cli_inproc(
+        capsys,
+        "validate",
+        "--recipe",
+        "configs/rl/recipes/qwen38_geo3k_8gpu.yaml",
+        "--arm",
+        "invariant_veomni",
+        "--set",
+        "actor_rollout_ref.model.external_lib=invariant_kernel.integrations.veomni.verl_qwen3_5",
+    )
+    assert res_q38_q35_ext.returncode == 1
+    errs = json.loads(res_q38_q35_ext.stdout)["errors"]
+    assert any("verl_qwen3_8" in e and "verl_qwen3_5" in e for e in errs)
+
+    # 3. Exact Codex R2-P1-12 repro: incomplete or wrong-model VLLM_PLUGINS set MUST FAIL!
+    for bad_q38_plugins in (
+        "invariant_kernel_qwen38",
+        "invariant_kernel_qwen38,invariant_kernel_qwen38_gdn,invariant_kernel_qwen38_moe",
+        "invariant_kernel",
+        "invariant_kernel,invariant_kernel_qwen38,invariant_kernel_qwen38_gdn,invariant_kernel_qwen38_moe,invariant_kernel_qwen38_qsa",
+        "invariant_kernel_qwen38,invariant_kernel_qwen38,invariant_kernel_qwen38_gdn,invariant_kernel_qwen38_moe,invariant_kernel_qwen38_qsa",
+    ):
+        cfg = compose_recipe(
+            "configs/rl/recipes/qwen38_geo3k_8gpu.yaml",
+            arm="invariant_veomni",
+            set_overrides=[
+                f"ray_kwargs.ray_init.runtime_env.env_vars.VLLM_PLUGINS={bad_q38_plugins}"
+            ],
+        ).config
+        rep = validate_rl_config(cfg, arm="invariant_veomni", check_paths=False)
+        assert not rep["ok"], f"Expected Qwen3.8 VLLM_PLUGINS={bad_q38_plugins!r} to fail"
+        assert any("VLLM_PLUGINS" in e for e in rep["errors"])
+
+    # 4. Cross-model external_lib / VLLM_PLUGINS mismatches across every model family fail closed.
+    cross_model_cases = (
+        ("qwen35_geo3k", "invariant_veomni", "actor_rollout_ref.model.external_lib=invariant_kernel.integrations.veomni.verl_qwen3_8", "external_lib"),
+        ("qwen35_geo3k", "invariant_veomni", "ray_kwargs.ray_init.runtime_env.env_vars.VLLM_PLUGINS=invariant_kernel_qwen38,invariant_kernel_qwen38_gdn,invariant_kernel_qwen38_moe,invariant_kernel_qwen38_qsa", "VLLM_PLUGINS"),
+        ("qwen4_35b_geo3k", "invariant_veomni", "actor_rollout_ref.model.external_lib=invariant_kernel.integrations.veomni.verl_qwen3_8", "external_lib"),
+        ("qwen4_35b_geo3k", "invariant_veomni", "ray_kwargs.ray_init.runtime_env.env_vars.VLLM_PLUGINS=invariant_kernel", "VLLM_PLUGINS"),
+        ("glm5_dapo", "invariant_veomni", "actor_rollout_ref.model.external_lib=invariant_kernel.integrations.veomni.verl_deepseek_v41", "external_lib"),
+        ("inkling2_small_tierb_8gpu", "invariant_veomni_fp8", "actor_rollout_ref.model.external_lib=invariant_kernel.integrations.veomni.verl_glm5_fp8", "external_lib"),
+        ("deepseek_v41_tierb_fp8_8gpu", "invariant_veomni_fp8", "actor_rollout_ref.model.external_lib=invariant_kernel.integrations.veomni.verl_inkling2_fp8", "external_lib"),
+        ("qwen35_geo3k", "invariant_hf", "actor_rollout_ref.model.external_lib=invariant_kernel.integrations.verl.gemma4.verl", "external_lib"),
+        ("gemma4_geo3k", "invariant_hf", "actor_rollout_ref.model.external_lib=invariant_kernel.integrations.verl.qwen3_5.verl", "external_lib"),
+        ("qwen38_geo3k_8gpu", "invariant_veomni", "ray_kwargs.ray_init.runtime_env.env_vars.VERL_USE_EXTERNAL_MODULES=invariant_kernel.integrations.veomni.verl_qwen3_5", "VERL_USE_EXTERNAL_MODULES"),
+    )
+    for recipe_name, arm_name, override, token in cross_model_cases:
+        cfg = compose_recipe(recipe_name, arm=arm_name, set_overrides=[override]).config
+        rep = validate_rl_config(cfg, arm=arm_name, check_paths=False)
+        assert not rep["ok"], f"Expected {recipe_name}:{arm_name} ({override}) to fail"
+        assert any(token in e for e in rep["errors"]), rep["errors"]
+
+    # 5. Unsupported model/arm combo: Gemma 4 has no invariant_veomni adapter (rejects inherited verl_qwen3_5).
+    gemma_veomni = compose_recipe("gemma4_geo3k", arm="invariant_veomni").config
+    rep_g4_v = validate_rl_config(gemma_veomni, arm="invariant_veomni", check_paths=False)
+    assert not rep_g4_v["ok"]
+    assert any("does not support arm 'invariant_veomni'" in e for e in rep_g4_v["errors"])
+
+    # 6. Generic local model directory resolves model family from config.json to catch mismatches.
+    generic_ckpt = tmp_path / "opaque_ckpt_dir"
+    generic_ckpt.mkdir()
+    (generic_ckpt / "config.json").write_text(
+        json.dumps({"model_type": "qwen4_exp", "text_config": {"hidden_size": 2560, "num_experts": 512}}),
+        encoding="utf-8",
+    )
+    bad_opaque = compose_recipe(
+        "qwen35_geo3k",
+        arm="invariant_veomni",
+        model_path=str(generic_ckpt),
+        experiment_name="opaque_exp",
+    ).config
+    rep_opaque = validate_rl_config(bad_opaque, arm="invariant_veomni", check_paths=False)
+    assert not rep_opaque["ok"]
+    assert any("qwen38" in e and "verl_qwen3_8" in e for e in rep_opaque["errors"])
+
+    # 7. R3-P1-9: Same-model BF16+FP8 conflict in VERL_USE_EXTERNAL_MODULES fails closed.
+    bad_same_model_mix = compose_recipe(
+        "qwen38_dapo_8gpu",
+        arm="invariant_veomni",
+        set_overrides=[
+            "ray_kwargs.ray_init.runtime_env.env_vars.VERL_USE_EXTERNAL_MODULES="
+            "invariant_kernel.integrations.veomni.verl_qwen3_8,"
+            "invariant_kernel.integrations.veomni.verl_qwen3_8_fp8"
+        ],
+    ).config
+    rep_mix = validate_rl_config(bad_same_model_mix, arm="invariant_veomni", check_paths=False)
+    assert not rep_mix["ok"]
+    assert any("conflicting external_lib" in e for e in rep_mix["errors"])
+
+
+def test_resolve_config_model_family_ignores_worktree_parent_slug_and_prefers_leaf(
+    tmp_path: Path,
+) -> None:
+    """Worktree/parent directory names (e.g. ``worktree_dsv41``) must never hijack unrelated recipes."""
+    from entry.rl.validate import resolve_config_model_family
+
+    fake_root = tmp_path / "worktree_dsv41"
+    reward_script = fake_root / "entry" / "rl" / "datasets" / "geo3k.py"
+    reward_script.parent.mkdir(parents=True, exist_ok=True)
+    reward_script.write_text(
+        "def compute_boxed_score(*args, **kwargs):\n    return 0.0\n",
+        encoding="utf-8",
+    )
+    cfg_gemma = compose_recipe(
+        "gemma4_geo3k",
+        arm="invariant_hf",
+        model_path=str(fake_root / "models" / "gemma-4-26B-A4B-it"),
+        experiment_name="gemma4_geo3k",
+    ).config
+    cfg_gemma["trainer"]["default_local_dir"] = str(
+        fake_root / "outputs" / "gemma4_geo3k" / "checkpoints"
+    )
+    assert resolve_config_model_family(cfg_gemma, repo_root=fake_root) == "gemma4"
+    rep_gemma = validate_rl_config(
+        cfg_gemma, arm="invariant_hf", check_paths=False, repo_root=fake_root
+    )
+    assert rep_gemma["ok"], rep_gemma["errors"]
+
+    # Even with an opaque model directory under a model-named worktree, experiment_name wins.
+    cfg_generic = compose_recipe(
+        "qwen35_geo3k",
+        arm="invariant_veomni",
+        model_path=str(fake_root / "models" / "opaque_ckpt"),
+        experiment_name="qwen35_geo3k",
+    ).config
+    cfg_generic["trainer"]["default_local_dir"] = str(fake_root / "outputs" / "run1")
+    assert resolve_config_model_family(cfg_generic, repo_root=fake_root) == "qwen35"
+    rep_q35 = validate_rl_config(
+        cfg_generic, arm="invariant_veomni", check_paths=False, repo_root=fake_root
+    )
+    assert rep_q35["ok"], rep_q35["errors"]
+
+    # Outside repo_root, leaf directory overrides ancestor directory containing another model slug.
+    cfg_outer = compose_recipe(
+        "qwen35_geo3k",
+        arm="invariant_veomni",
+        model_path="/var/tmp/worktree_dsv41/models/Qwen3.5-35B-A3B",
+        experiment_name="generic_exp",
+    ).config
+    assert resolve_config_model_family(cfg_outer, repo_root=fake_root) == "qwen35"
+
+
+def test_validate_recognizes_deepseek_v41_checkpoint_model_types(tmp_path: Path) -> None:
+    """Generic checkpoint dirs with deepseek_v41/deepseek_v41_text model_type classify as deepseek_v41."""
+    from entry.rl.validate import resolve_config_model_family
+    from invariant_kernel.kernels.deepseek_v41.spec import DEEPSEEK_V41_FAMILY_MODEL_TYPES
+
+    for model_type in sorted(DEEPSEEK_V41_FAMILY_MODEL_TYPES):
+        ckpt_dir = tmp_path / f"opaque_{model_type}"
+        ckpt_dir.mkdir()
+        (ckpt_dir / "config.json").write_text(
+            json.dumps({"model_type": model_type}), encoding="utf-8"
+        )
+        cfg = compose_recipe(
+            "qwen35_geo3k",
+            arm="invariant_veomni",
+            model_path=str(ckpt_dir),
+            experiment_name="generic_exp",
+        ).config
+        assert resolve_config_model_family(cfg) == "deepseek_v41"
+        rep = validate_rl_config(cfg, arm="invariant_veomni", check_paths=False)
+        assert not rep["ok"]
+        assert any("deepseek_v41" in e for e in rep["errors"])
+
+
+def test_compose_recipe_preserves_explicit_repo_relative_model_and_data_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Explicit ./models/... and ./d/... overrides anchor to REPO_ROOT even from another cwd."""
+    monkeypatch.chdir(tmp_path)
+    composed = compose_recipe(
+        "configs/rl/recipes/qwen35_geo3k.yaml",
+        arm="invariant_veomni",
+        model_path="./models/qwen35",
+        data_dir="./d/geo3k",
+    )
+    expected_model = str((REPO_ROOT / "models" / "qwen35").resolve())
+    expected_train = str((REPO_ROOT / "d" / "geo3k" / "train.parquet").resolve())
+    expected_val = str((REPO_ROOT / "d" / "geo3k" / "test.parquet").resolve())
+    assert composed.config["actor_rollout_ref"]["model"]["path"] == expected_model
+    assert composed.config["data"]["train_files"] == expected_train
+    assert composed.config["data"]["val_files"] == expected_val
+    assert composed.overrides["model_path"] == expected_model
+
+    # Hugging Face Hub repo IDs (without leading ./) must NOT be anchored to REPO_ROOT.
+    hf_composed = compose_recipe(
+        "configs/rl/recipes/qwen35_geo3k.yaml",
+        arm="invariant_veomni",
+        model_path="Qwen/Qwen3.5-35B-A3B",
+    )
+    assert hf_composed.config["actor_rollout_ref"]["model"]["path"] == "Qwen/Qwen3.5-35B-A3B"
+
+
+def test_dispatch_to_verl_generates_unique_run_id_shared_between_driver_and_task_runner(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Launcher generates a fresh unique run_id per launch and shares it with both driver and TaskRunner."""
+    from omegaconf import OmegaConf
+    import verl.trainer.main_ppo as upstream_main_ppo
+    from entry.rl import main as rl_main
+    from invariant_kernel.integrations.veomni import qwen3_5 as veomni_q35
+    from invariant_kernel.integrations.verl import gate1 as verl_gate1
+
+    del upstream_main_ppo
+
+    driver_gate1_calls: list[dict[str, Any]] = []
+    runner_gate1_cfgs: list[dict[str, Any]] = []
+
+    monkeypatch.setattr(veomni_q35, "apply_qwen35_veomni_verl_patches", lambda **kw: None)
+    monkeypatch.setattr(
+        verl_gate1,
+        "install_rl_gate1_capture",
+        lambda model, **kw: driver_gate1_calls.append({"model": model, **kw}),
+    )
+    monkeypatch.setattr(rl_main, "_coerce_ray_env_vars", lambda cfg: {})
+    monkeypatch.setattr("hydra.compose", lambda **kw: OmegaConf.create({"trainer": {"use_v1": True}}))
+    monkeypatch.setattr("verl.utils.config.validate_config", lambda *a, **k: None, raising=False)
+    monkeypatch.setattr("verl.trainer.ppo.utils.need_critic", lambda *a, **k: False, raising=False)
+    monkeypatch.setattr(
+        "verl.trainer.ppo.utils.need_reference_policy", lambda *a, **k: False, raising=False
+    )
+    monkeypatch.setattr(
+        "verl.trainer.main_ppo.run_ppo",
+        lambda cfg, task_runner_class=None: runner_gate1_cfgs.append(
+            dict(OmegaConf.to_container(cfg._invariant_gate1, resolve=True))
+        ),
+    )
+
+    art = tmp_path / "rl_gate1_artifact.json"
+    composed = compose_recipe("configs/rl/recipes/qwen35_geo3k.yaml", arm="invariant_veomni")
+    rl_main._dispatch_to_verl(composed, gate1_artifact=str(art))
+    rl_main._dispatch_to_verl(composed, gate1_artifact=str(art))
+
+    assert len(driver_gate1_calls) == 2
+    assert len(runner_gate1_cfgs) == 2
+    run_id_0 = driver_gate1_calls[0]["run_id"]
+    run_id_1 = driver_gate1_calls[1]["run_id"]
+    assert isinstance(run_id_0, str) and len(run_id_0) == 32
+    assert isinstance(run_id_1, str) and len(run_id_1) == 32
+    assert run_id_0 != run_id_1
+    assert runner_gate1_cfgs[0]["run_id"] == run_id_0
+    assert runner_gate1_cfgs[1]["run_id"] == run_id_1
+

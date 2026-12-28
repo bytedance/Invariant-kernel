@@ -5,12 +5,22 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import contextmanager
 from functools import wraps
+import threading
 from typing import Any
+import weakref
 
 import torch
 import torch.distributed as dist
+
+from invariant_kernel.integrations.vllm.copy_all_gather import (
+    abort_copy_nccl_comm,
+    create_copy_nccl_comm,
+    get_copy_nccl_comm,
+    run_copy_all_gather,
+)
 
 from invariant_kernel.kernels.common.arch import is_sm100
 from invariant_kernel.kernels.common.dist_p2p import (
@@ -557,10 +567,399 @@ def install_symm_p2p_vllm(
     _INSTALLED = True
 
 
+# ---------------------------------------------------------------------------
+# Per-Model Scoped TP/EP SymmP2P Tree AllReduce & 32-CTA Copy-Only AllGather
+# ---------------------------------------------------------------------------
+# Deferred out of ``CuMemAllocator(tag='weights')`` (invoked lazily on first
+# forward, never inside ``__init__``) so ring buffers and 32-CTA copy-only NCCL
+# sub-communicators stay at fixed GPU addresses across CUDA Graph capture and
+# ``sleep(level=2)`` / ``wake_up()`` cycles without mutating process-wide
+# communicators for unrelated models.
+
+
+def canonical_bf16_binary_tree_reduce_local(leaves: torch.Tensor) -> torch.Tensor:
+    """Reduce ``[world_size, ...]`` BF16 leaves in canonical binary-tree order.
+
+    Matches :class:`SymmP2PAllReduce` and ``kernels/common/dist_p2p`` bit-for-bit:
+      - ``world_size == 1``: ``r0``
+      - ``world_size == 2``: ``bf16(r0 + r1)``
+      - ``world_size == 4``: ``bf16(bf16(r0 + r1) + bf16(r2 + r3))``
+      - ``world_size == 8``: ``bf16(bf16(bf16(r0 + r1) + bf16(r2 + r3)) + bf16(bf16(r4 + r5) + bf16(r6 + r7)))``
+    """
+    if leaves.dtype is not torch.bfloat16:
+        raise ValueError(
+            f"canonical_bf16_binary_tree_reduce_local expects torch.bfloat16, got {leaves.dtype}"
+        )
+    world = int(leaves.shape[0])
+    if world not in (1, 2, 4, 8):
+        raise ValueError(
+            f"canonical_bf16_binary_tree_reduce_local requires world_size in (1, 2, 4, 8), got {world}"
+        )
+    if world == 1:
+        return leaves[0]
+
+    if leaves.is_cuda and torch.cuda.is_current_stream_capturing():
+        from invariant_kernel.kernels.common.dist_p2p import (
+            canonical_bf16_tree_reduce as _dist_bf16_tree_reduce,
+        )
+
+        orig_shape = leaves.shape[1:]
+        leaves_3d = leaves.reshape(world, -1, int(orig_shape[-1])).contiguous()
+        out_2d = torch.empty(
+            (int(leaves_3d.shape[1]), int(leaves_3d.shape[2])),
+            dtype=torch.bfloat16,
+            device=leaves.device,
+        )
+        return _dist_bf16_tree_reduce(leaves_3d, output=out_2d).view(orig_shape)
+
+    from invariant_kernel.kernels.common.moe.ep_tree import canonical_bf16_tree_reduce
+
+    return canonical_bf16_tree_reduce([leaves[i] for i in range(world)])
+
+
+def canonical_fp32_binary_tree_reduce_local(leaves: torch.Tensor) -> torch.Tensor:
+    """Reduce ``[world_size, ...]`` FP32 leaves in canonical binary-tree order."""
+    if leaves.dtype is not torch.float32:
+        raise ValueError(
+            f"canonical_fp32_binary_tree_reduce_local expects torch.float32, got {leaves.dtype}"
+        )
+    world = int(leaves.shape[0])
+    if world == 1:
+        return leaves[0]
+    if world == 2:
+        return leaves[0] + leaves[1]
+    if world == 4:
+        return (leaves[0] + leaves[1]) + (leaves[2] + leaves[3])
+    if world == 8:
+        q03 = (leaves[0] + leaves[1]) + (leaves[2] + leaves[3])
+        q47 = (leaves[4] + leaves[5]) + (leaves[6] + leaves[7])
+        return q03 + q47
+    raise ValueError(
+        f"canonical_fp32_binary_tree_reduce_local requires world_size in (1, 2, 4, 8), got {world}"
+    )
+
+
+def _resolve_existing_symm_p2p(dev_comm: Any, world_size: int) -> Any | None:
+    """Reuse an already-initialized enabled ``SymmP2PAllReduce`` on ``dev_comm``."""
+    if dev_comm is None:
+        return None
+    for attr in ("_symm_p2p", "ca_comm"):
+        candidate = getattr(dev_comm, attr, None)
+        if (
+            candidate is not None
+            and isinstance(candidate, SymmP2PAllReduce)
+            and not getattr(candidate, "disabled", False)
+            and int(getattr(candidate, "world_size", 0)) == world_size
+        ):
+            return candidate
+    return None
+
+
+class ModelTPCommState:
+    """Per-TP/EP-group SymmetricMemory P2P AllReduce & 32-CTA copy-only AllGather state."""
+
+    def __init__(self, tp_group: Any, tp_size: int) -> None:
+        self.tp_group_ref = weakref.ref(tp_group)
+        self.world_size = int(tp_size)
+        self.device = getattr(tp_group, "device", None)
+        self.device_group = getattr(tp_group, "device_group", None)
+        self.symm_ar: Any | None = None
+        self._owns_symm_ar: bool = False
+        self.pynccl_comm: Any | None = None
+        self.copy_comm: Any | None = None
+        self._owns_copy_comm: bool = False
+
+        dev_comm = getattr(tp_group, "device_communicator", None)
+        if self.device is None and dev_comm is not None:
+            self.device = getattr(dev_comm, "device", None)
+
+        existing_symm = _resolve_existing_symm_p2p(dev_comm, self.world_size)
+        if existing_symm is not None:
+            self.symm_ar = existing_symm
+            self._owns_symm_ar = False
+        elif (
+            self.world_size in _SUPPORTED_TP_SIZES
+            and self.device_group is not None
+            and self.device is not None
+            and torch.cuda.is_available()
+        ):
+            self.symm_ar = SymmP2PAllReduce(
+                self.device_group,
+                self.device,
+                world_size=self.world_size,
+                tag="vllm_tp",
+            )
+            self._owns_symm_ar = True
+
+        if dev_comm is not None:
+            pynccl = getattr(dev_comm, "pynccl_comm", None)
+            if pynccl is not None:
+                existing_copy = get_copy_nccl_comm(pynccl)
+                if existing_copy is not None:
+                    self.pynccl_comm = pynccl
+                    self.copy_comm = existing_copy
+                    self._owns_copy_comm = False
+                else:
+                    copy_comm = create_copy_nccl_comm(
+                        pynccl,
+                        supported_world_sizes=_SUPPORTED_TP_SIZES,
+                        strict_version=False,
+                    )
+                    if copy_comm is not None:
+                        self.pynccl_comm = pynccl
+                        self.copy_comm = copy_comm
+                        self._owns_copy_comm = True
+
+    def close(self) -> None:
+        symm = self.symm_ar
+        owns_symm = self._owns_symm_ar
+        self.symm_ar = None
+        self._owns_symm_ar = False
+        if symm is not None and owns_symm:
+            symm.close()
+
+        comm = self.copy_comm
+        pynccl = self.pynccl_comm
+        owns_copy = self._owns_copy_comm
+        self.copy_comm = None
+        self.pynccl_comm = None
+        self._owns_copy_comm = False
+        if comm is not None and pynccl is not None and owns_copy:
+            abort_copy_nccl_comm(pynccl, comm)
+
+
+_MODEL_COMM_LOCK = threading.Lock()
+_MODEL_COMM_BY_GROUP_ID: dict[int, ModelTPCommState] = {}
+
+
+def _cleanup_model_tp_comm_state(group_id: int, state: ModelTPCommState) -> None:
+    with _MODEL_COMM_LOCK:
+        if _MODEL_COMM_BY_GROUP_ID.get(group_id) is state:
+            _MODEL_COMM_BY_GROUP_ID.pop(group_id, None)
+    state.close()
+
+
+def _resolve_tp_group() -> Any | None:
+    try:
+        from vllm.distributed import get_tp_group
+    except (ImportError, ModuleNotFoundError):
+        return None
+    try:
+        from vllm.distributed import model_parallel_is_initialized
+    except (ImportError, ModuleNotFoundError):
+        model_parallel_is_initialized = None
+    if callable(model_parallel_is_initialized) and not model_parallel_is_initialized():
+        return None
+    return get_tp_group()
+
+
+def init_model_tp_comm(tp_size: int) -> ModelTPCommState | None:
+    """Lazily initialize scoped TP/EP SymmP2P AllReduce & 32-CTA copy-only AllGather state."""
+    tp_size = int(tp_size)
+    if tp_size not in _SUPPORTED_TP_SIZES:
+        return None
+    if not torch.cuda.is_available() or not dist.is_initialized():
+        return None
+    tp_group = _resolve_tp_group()
+    if tp_group is None or int(getattr(tp_group, "world_size", 1)) != tp_size:
+        return None
+
+    gid = id(tp_group)
+    cached = _MODEL_COMM_BY_GROUP_ID.get(gid)
+    if cached is not None and cached.tp_group_ref() is tp_group:
+        return cached
+
+    with _MODEL_COMM_LOCK:
+        cached = _MODEL_COMM_BY_GROUP_ID.get(gid)
+        if cached is not None and cached.tp_group_ref() is tp_group:
+            return cached
+        state = ModelTPCommState(tp_group, tp_size)
+        _MODEL_COMM_BY_GROUP_ID[gid] = state
+        weakref.finalize(tp_group, _cleanup_model_tp_comm_state, gid, state)
+        return state
+
+
+def reset_model_tp_comm() -> None:
+    """Close and detach all cached scoped TP/EP communicator states."""
+    with _MODEL_COMM_LOCK:
+        states = list(_MODEL_COMM_BY_GROUP_ID.values())
+        _MODEL_COMM_BY_GROUP_ID.clear()
+    for state in states:
+        state.close()
+
+
+def _get_active_model_tp_comm_state(tp_size: int) -> ModelTPCommState | None:
+    tp_size = int(tp_size)
+    if tp_size not in _SUPPORTED_TP_SIZES:
+        return None
+    if not _MODEL_COMM_BY_GROUP_ID:
+        return init_model_tp_comm(tp_size)
+    tp_group = _resolve_tp_group()
+    if tp_group is None:
+        return None
+    gid = id(tp_group)
+    state = _MODEL_COMM_BY_GROUP_ID.get(gid)
+    if state is not None and state.tp_group_ref() is tp_group and state.world_size == tp_size:
+        return state
+    return init_model_tp_comm(tp_size)
+
+
+def model_tp_all_reduce_symm(
+    tensor: torch.Tensor,
+    tp_size: int,
+    *,
+    model_label: str = "vLLM",
+) -> torch.Tensor:
+    """Run canonical SM100 SymmetricMemory P2P binary-tree AllReduce (fail-closed 0-ULP)."""
+    tp_size = int(tp_size)
+    if tp_size <= 1 or tensor.numel() == 0:
+        return tensor
+    if tp_size not in _SUPPORTED_TP_SIZES:
+        raise RuntimeError(
+            f"{model_label} batch-invariant TP AllReduce requires tp_size in "
+            f"{_SUPPORTED_TP_SIZES}, got {tp_size} (refusing non-canonical fallback)."
+        )
+    if not tensor.is_cuda:
+        raise RuntimeError(
+            f"{model_label} batch-invariant TP AllReduce requires a CUDA tensor, "
+            f"got device={tensor.device}"
+        )
+    state = _get_active_model_tp_comm_state(tp_size)
+    symm = None if state is None else state.symm_ar
+    if symm is None or getattr(symm, "disabled", False):
+        raise RuntimeError(
+            f"{model_label} batch-invariant TP={tp_size} SymmP2PAllReduce is unavailable "
+            "or closed (refusing non-canonical NCCL AllReduce fallback)."
+        )
+    if not symm.should_custom_ar(tensor):
+        raise RuntimeError(
+            f"{model_label} batch-invariant TP={tp_size} SymmP2PAllReduce rejected tensor "
+            f"(dtype={tensor.dtype}, device={tensor.device}; refusing non-canonical fallback)."
+        )
+    return symm.all_reduce(tensor)
+
+
+def model_ep_all_reduce_symm(
+    tensor: torch.Tensor,
+    ep_size: int,
+    *,
+    model_label: str = "vLLM",
+) -> torch.Tensor:
+    """Run canonical SM100 SymmetricMemory P2P BF16 binary-tree EP combine reduction."""
+    return model_tp_all_reduce_symm(tensor, ep_size, model_label=model_label)
+
+
+def model_fp32_all_reduce_symm(
+    tensor: torch.Tensor,
+    tp_size: int,
+    *,
+    p2p_fn: Callable[..., torch.Tensor] | None = None,
+    model_label: str = "vLLM",
+) -> torch.Tensor:
+    """Run canonical FP32 binary-tree AllReduce over P2P (or SymmP2P FP32 fallback)."""
+    tp_size = int(tp_size)
+    if tp_size <= 1 or tensor.numel() == 0:
+        return tensor
+    if tensor.dtype is not torch.float32:
+        raise RuntimeError(
+            f"{model_label} FP32 tree AllReduce requires float32, got {tensor.dtype}"
+        )
+    if tp_size not in _SUPPORTED_TP_SIZES:
+        raise RuntimeError(
+            f"{model_label} FP32 tree AllReduce requires tp_size in {_SUPPORTED_TP_SIZES}, got {tp_size}"
+        )
+    if not tensor.is_cuda:
+        raise RuntimeError(
+            f"{model_label} FP32 tree AllReduce requires CUDA tensor, got {tensor.device}"
+        )
+    state = _get_active_model_tp_comm_state(tp_size)
+    if p2p_fn is not None and state is not None and state.device_group is not None:
+        return p2p_fn(tensor, group=state.device_group, tp_size=tp_size)
+    return model_tp_all_reduce_symm(tensor, tp_size, model_label=model_label)
+
+
+def model_tp_all_gather_fast(
+    tensor: torch.Tensor,
+    tp_size: int,
+    dim: int = -1,
+) -> torch.Tensor:
+    """Run 32-CTA copy-only NCCL AllGather (bit-exact, zero arithmetic) when available."""
+    tp_size = int(tp_size)
+    if tp_size <= 1:
+        return tensor
+    if tensor.is_cuda:
+        state = _get_active_model_tp_comm_state(tp_size)
+        if (
+            state is not None
+            and state.copy_comm is not None
+            and state.pynccl_comm is not None
+            and not getattr(state.pynccl_comm, "disabled", False)
+            and tensor.device == state.pynccl_comm.device
+        ):
+            ndim = tensor.ndim
+            norm_dim = dim + ndim if dim < 0 else dim
+            input_size = tuple(tensor.shape)
+            if tensor.numel() == 0:
+                out_shape = (
+                    *input_size[:norm_dim],
+                    input_size[norm_dim] * state.world_size,
+                    *input_size[norm_dim + 1 :],
+                )
+                return torch.empty(out_shape, dtype=tensor.dtype, device=tensor.device)
+
+            inp_c = tensor if tensor.is_contiguous() else tensor.contiguous()
+            gathered = torch.empty(
+                (state.world_size, *input_size),
+                dtype=inp_c.dtype,
+                device=inp_c.device,
+            )
+            run_copy_all_gather(state.pynccl_comm, state.copy_comm, gathered, inp_c)
+            if norm_dim != 0:
+                gathered = gathered.movedim(0, norm_dim)
+            return gathered.reshape(
+                *input_size[:norm_dim],
+                state.world_size * input_size[norm_dim],
+                *input_size[norm_dim + 1 :],
+            )
+
+    from vllm.distributed import tensor_model_parallel_all_gather
+
+    return tensor_model_parallel_all_gather(tensor, dim=dim)
+
+
+def get_tp_rank_and_size(vllm_config: Any = None) -> tuple[int, int]:
+    """Return ``(tp_rank, tp_size)`` safely even when distributed groups are uninitialized."""
+    try:
+        from vllm.distributed import (
+            get_tensor_model_parallel_rank,
+            get_tensor_model_parallel_world_size,
+        )
+
+        tp_size = int(get_tensor_model_parallel_world_size())
+        tp_rank = int(get_tensor_model_parallel_rank()) if tp_size > 1 else 0
+        return tp_rank, tp_size
+    except Exception:
+        if vllm_config is not None:
+            parallel = getattr(vllm_config, "parallel_config", None)
+            if parallel is not None:
+                return 0, max(1, int(getattr(parallel, "tensor_parallel_size", 1)))
+        return 0, 1
+
+
 __all__ = [
+    "ModelTPCommState",
     "SymmP2PAllReduce",
     "can_symm_tp_all_reduce_with_pre_addend",
+    "canonical_bf16_binary_tree_reduce_local",
+    "canonical_fp32_binary_tree_reduce_local",
+    "get_tp_rank_and_size",
+    "init_model_tp_comm",
     "install_symm_p2p_vllm",
+    "model_ep_all_reduce_symm",
+    "model_fp32_all_reduce_symm",
+    "model_tp_all_gather_fast",
+    "model_tp_all_reduce_symm",
+    "reset_model_tp_comm",
     "symm_row_parallel_linear",
     "symm_tp_all_reduce_with_pre_addend",
 ]

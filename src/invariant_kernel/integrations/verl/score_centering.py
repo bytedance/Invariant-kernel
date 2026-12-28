@@ -1,7 +1,7 @@
 # Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
 # SPDX-License-Identifier: MIT
 
-"""Score Centering (Arm 4: ``native_veomni_sc``) for VeRL 0.9.1 + VeOmni + vLLM.
+"""Score Centering (Arm 4: ``native_veomni_sc``) for VeRL 0.10.0 + VeOmni + vLLM.
 
 Implements additive **Score Centering** from Marek & Ryabinin (2026-09),
 *"Score Centering Stabilizes Off-policy Reinforcement Learning"*
@@ -72,13 +72,11 @@ for IcePop):
       \\mathcal{L}_{\\text{SC}, t}
         = -A_t \\bigl(w_t \\log p_\\theta(y_t) - \\text{sc\\_term}_t\\bigr).
 
-VeRL 0.9.1 integration
-----------------------
-Installed ``verl==0.9.1`` does not yet include upstream PR #8010
-(``bypass_pg_sc`` / ``topk_log_probs``). Loading this module via
-``VERL_USE_EXTERNAL_MODULES`` installs strictly config-gated, idempotent hooks
-across the VeRL V1 + VeOmni + vLLM pipeline (100% inert when score centering
-is disabled):
+VeRL 0.10.0 integration
+-----------------------
+Loading this module via ``VERL_USE_EXTERNAL_MODULES`` installs strictly
+config-gated, idempotent hooks across the VeRL V1 + VeOmni + vLLM pipeline
+(100% inert when score centering is disabled):
 
 1. ``vLLMHttpServer.generate`` captures the sampler's top-:math:`K` token IDs
    and log-probabilities into ``TokenOutput.extra_fields``.
@@ -1351,7 +1349,7 @@ def pack_response_topk_to_rmpad(
 
 
 # ---------------------------------------------------------------------------
-# VeRL 0.9.1 Policy Loss registration ("score_centering")
+# VeRL 0.10.0 Policy Loss registration ("score_centering")
 # ---------------------------------------------------------------------------
 
 
@@ -1472,7 +1470,7 @@ def compute_policy_loss_score_centering(
 
 
 # ---------------------------------------------------------------------------
-# Idempotent, config-gated VeRL 0.9.1 + VeOmni + vLLM runtime hooks
+# Idempotent, config-gated VeRL 0.10.0 + VeOmni + vLLM runtime hooks
 # ---------------------------------------------------------------------------
 
 
@@ -1526,6 +1524,14 @@ def _patch_vllm_logprobs_processor() -> bool:
                 ):
                     prompt_tok = tokenizer if getattr(sp, "prompt_logprobs", None) is not None else None
                     proc = orig_from_new_fn(cls, prompt_tok, request)
+                    if getattr(sp, "flat_logprobs", False):
+                        # VeRL 0.10+ requests vLLM's native NumPy FlatLogprobs so
+                        # extract_response_topk_logprobs_with_coverage reads flat
+                        # columns directly; disable sample-logprob detokenization
+                        # even when string stop words force detokenize=True.
+                        if hasattr(proc, "detokenize_sample_logprobs"):
+                            proc.detokenize_sample_logprobs = False
+                        return proc
                     max_tokens = getattr(sp, "max_tokens", None)
                     init_cap = (
                         min(int(max_tokens), 512)
@@ -1572,67 +1578,32 @@ def _patch_vllm_server_topk_capture() -> bool:
     if getattr(orig_generate, "_sc_topk_patched", False):
         return True
 
-    def _ensure_engine_wrapped(server: Any) -> None:
-        engine = getattr(server, "engine", None)
-        if engine is None:
-            return
-        cur_eng_gen = getattr(engine, "generate", None)
-        if cur_eng_gen is None or getattr(cur_eng_gen, "_sc_topk_engine_wrapped", False):
-            return
-
-        pending_topk: dict[str, int] = server.__dict__.setdefault("_sc_pending_topk", {})
-        captured_topk: dict[str, tuple[np.ndarray, np.ndarray]] = server.__dict__.setdefault(
-            "_sc_captured_topk", {}
-        )
-
-        @functools.wraps(cur_eng_gen)
-        async def _wrapped_engine_generate(prompt, sampling_params, request_id, *args, **kwargs):
-            topk = pending_topk.get(request_id)
-            compact_registered = False
-            if topk is not None and getattr(sampling_params, "logprobs", None) is not None:
-                sampling_params.logprobs = topk
-                # VeRL vLLMHttpServer.generate is token-in-token-out and never reads
-                # CompletionOutput.text or Logprob.decoded_token; disable detokenize
-                # whenever no stop strings require incremental text decoding.
-                if not getattr(sampling_params, "stop", None) and hasattr(sampling_params, "detokenize"):
-                    sampling_params.detokenize = False
-                _ACTIVE_COMPACT_TOPK_REQS[request_id] = topk
-                compact_registered = True
-            last_output = None
-            try:
-                async for out in cur_eng_gen(prompt, sampling_params, request_id, *args, **kwargs):
-                    last_output = out
-                    yield out
-            finally:
-                if compact_registered:
-                    _ACTIVE_COMPACT_TOPK_REQS.pop(request_id, None)
-            if topk is not None and last_output is not None and getattr(last_output, "outputs", None):
-                comp = last_output.outputs[0]
-                if getattr(comp, "logprobs", None):
-                    captured_topk[request_id] = extract_vllm_output_topk_logprobs(comp, topk)
-
-        _wrapped_engine_generate._sc_topk_engine_wrapped = True
-        engine.generate = _wrapped_engine_generate
-
     @functools.wraps(orig_generate)
     async def _wrapped_generate(self, prompt_ids, sampling_params, request_id, *args, **kwargs):
         topk = get_score_centering_topk(getattr(self, "config", None))
-        if topk is None or not sampling_params.get("logprobs", False):
+        if (
+            topk is None
+            or not sampling_params.get("logprobs", False)
+            or sampling_params.get("temperature") == 0
+        ):
             return await orig_generate(self, prompt_ids, sampling_params, request_id, *args, **kwargs)
 
-        _ensure_engine_wrapped(self)
-        pending_topk = self.__dict__.setdefault("_sc_pending_topk", {})
-        captured_topk = self.__dict__.setdefault("_sc_captured_topk", {})
-        pending_topk[request_id] = topk
+        sp = dict(sampling_params)
+        sp["topk_log_probs"] = topk
+        _ACTIVE_COMPACT_TOPK_REQS[request_id] = topk
         try:
-            token_output = await orig_generate(self, prompt_ids, sampling_params, request_id, *args, **kwargs)
+            token_output = await orig_generate(self, prompt_ids, sp, request_id, *args, **kwargs)
         finally:
-            pending_topk.pop(request_id, None)
-            captured = captured_topk.pop(request_id, None)
+            _ACTIVE_COMPACT_TOPK_REQS.pop(request_id, None)
 
-        if captured is not None and getattr(token_output, "token_ids", None):
-            token_output.extra_fields["rollout_topk_ids"] = captured[0]
-            token_output.extra_fields["rollout_topk_log_probs"] = captured[1]
+        extra_fields = getattr(token_output, "extra_fields", None)
+        if isinstance(extra_fields, dict):
+            resp_ids = extra_fields.pop("response_topk_ids", None)
+            resp_lps = extra_fields.pop("response_topk_log_probs", None)
+            extra_fields.pop("response_support_complete", None)
+            if resp_ids is not None and resp_lps is not None and getattr(token_output, "token_ids", None):
+                extra_fields["rollout_topk_ids"] = resp_ids
+                extra_fields["rollout_topk_log_probs"] = resp_lps
         return token_output
 
     _wrapped_generate._sc_topk_patched = True
@@ -2125,7 +2096,7 @@ def _rebind_ppo_loss_callers(wrapped_ppo_loss: Any) -> None:
 
 
 def install_score_centering_verl_hooks() -> dict[str, bool]:
-    """Install all idempotent, config-gated Score Centering hooks into VeRL 0.9.1 + VeOmni."""
+    """Install all idempotent, config-gated Score Centering hooks into VeRL 0.10.0 + VeOmni."""
     return {
         "policy_loss_registered": _register_verl_policy_loss(),
         "vllm_logprobs_processor_patched": _patch_vllm_logprobs_processor(),

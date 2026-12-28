@@ -64,7 +64,7 @@ def _install_tests_subdir_namespace_guard() -> None:
 _install_tests_subdir_namespace_guard()
 
 OPTIONAL_RUNTIME_MODULES = frozenset({
-    "verl", "vllm", "veomni", "transformers", "cloudpickle", "omegaconf",
+    "verl", "vllm", "veomni", "transformers", "tokenizers", "cloudpickle", "omegaconf",
     "flash_attn", "flashinfer", "cutlass", "quack", "deep_gemm", "triton",
     "cuda", "PIL", "pyarrow", "tensordict", "transfer_queue", "mathruler", "datasets",
 })

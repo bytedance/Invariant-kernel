@@ -2,7 +2,7 @@
 # Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
 # SPDX-License-Identifier: MIT
 
-# Minimal VeRL 0.9.1 + VeOmni drop-in integration example & recipe validator.
+# Minimal VeRL 0.10.0 + VeOmni drop-in integration example & recipe validator.
 #
 # Usage Mode A — Drop into any existing `verl.trainer.main_ppo` launch script (1 flag expansion):
 #   python3 -m verl.trainer.main_ppo ... $(invariant-vllm verl-args qwen35)
@@ -59,8 +59,8 @@ Existing verl.trainer.main_ppo scripts can also append Hydra overrides directly 
   python3 -m verl.trainer.main_ppo ... $(invariant-vllm verl-args qwen35 [--fp8])
 
 Options:
-  --model <qwen35|gemma4|qwen38|qwen4_35b|glm5>  Model family (default: qwen35)
-  --dataset <geo3k|dapo|mmr1_rl>                 Dataset recipe suffix (default: geo3k, or dapo for glm5)
+  --model <qwen35|gemma4|qwen38|qwen4_35b|glm5|inkling2|deepseek_v41>  Model family (default: qwen35)
+  --dataset <geo3k|dapo|mmr1_rl>                                       Dataset recipe suffix (default: geo3k, or dapo for glm5)
   --fp8                                          Switch arm to invariant_veomni_fp8
   --print-overrides                              Print Hydra overrides (via `invariant-vllm verl-args`) and exit
   --output-dir <dir>                             Output directory for resolved receipt & checkpoints
@@ -136,6 +136,10 @@ fi
 
 if [[ "${model}" == "qwen38" && -f "${repo_root}/configs/rl/recipes/qwen38_${dataset}_8gpu.yaml" ]]; then
   recipe="configs/rl/recipes/qwen38_${dataset}_8gpu.yaml"
+elif [[ "${model}" == "inkling2" && -f "${repo_root}/configs/rl/recipes/inkling2_small_${dataset}_fp8_32gpu.yaml" ]]; then
+  recipe="configs/rl/recipes/inkling2_small_${dataset}_fp8_32gpu.yaml"
+elif [[ "${model}" == "deepseek_v41" && -f "${repo_root}/configs/rl/recipes/deepseek_v41_${dataset}_fp8_32gpu.yaml" ]]; then
+  recipe="configs/rl/recipes/deepseek_v41_${dataset}_fp8_32gpu.yaml"
 else
   recipe="configs/rl/recipes/${model}_${dataset}.yaml"
 fi
@@ -150,7 +154,7 @@ fi
 
 cd "${repo_root}"
 
-echo "=== [1/2] Validating VeRL 0.9.1 recipe (${recipe}, arm=${arm}) ==="
+echo "=== [1/2] Validating VeRL 0.10.0 recipe (${recipe}, arm=${arm}) ==="
 validate_cmd=("${python_bin}" -m entry.rl.main validate --recipe "${recipe}" --arm "${arm}")
 if [[ -n "${diff_base}" ]]; then
   validate_cmd+=(--diff-against "${diff_base}")
@@ -212,7 +216,7 @@ PY
   exit 0
 fi
 
-echo "=== [2/2] Launching VeRL 0.9.1 + VeOmni (${recipe}, arm=${arm}) ==="
+echo "=== [2/2] Launching VeRL 0.10.0 + VeOmni (${recipe}, arm=${arm}) ==="
 exec "${python_bin}" -m entry.rl.main launch \
   --recipe "${recipe}" \
   --arm "${arm}" \

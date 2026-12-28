@@ -189,16 +189,15 @@ def test_cache_env_single_source_of_truth_parity(
     # 2. configs/rl/base.yaml must carry exact key+value parity with resolve_cache_paths().
     base_doc = yaml.safe_load((CONFIGS_RL_ROOT / "base.yaml").read_text(encoding="utf-8"))
     base_env = base_doc["ray_kwargs"]["ray_init"]["runtime_env"]["env_vars"]
-
-    def _norm_cache_val(val: object) -> object:
-        if isinstance(val, str) and val.startswith("~/"):
-            return str(Path(val).expanduser().resolve())
-        return val
-
     base_drift = [
         f"{k}: base.yaml={base_env.get(k)!r} vs canonical={v!r}"
         for k, v in sorted(canonical.items())
-        if _norm_cache_val(base_env.get(k)) != v
+        if (
+            str(Path(base_env[k]).expanduser().resolve())
+            if isinstance(base_env.get(k), str) and base_env[k].startswith("~")
+            else base_env.get(k)
+        )
+        != v
     ]
     assert not base_drift, "Cache env drift between precompile_kernels and configs/rl/base.yaml:\n" + "\n".join(
         base_drift

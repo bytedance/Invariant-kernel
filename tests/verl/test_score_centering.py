@@ -314,8 +314,6 @@ class TestScoreCenteringMath:
         log_p = F.log_softmax(z_train, dim=-1)
         log_q = torch.log(q_probs)
 
-        # If a platform's libm rounds exp(log_q) by 1 ULP, nudge log_q[-1] so 1 - sum(exp(log_q))
-        # deterministically sits 1-2 FP32 ULPs (~1.19e-7) below 1.0 while sum(exp(log_p)) == 1.0.
         while float(1.0 - torch.exp(log_q).sum(dtype=torch.float64)) <= 0.0:
             log_q[-1] = torch.nextafter(log_q[-1], torch.tensor(float("-inf"), dtype=torch.float32))
         while float(1.0 - torch.exp(log_q).sum(dtype=torch.float64)) > 2.5e-7:
@@ -550,9 +548,10 @@ class TestVerlScoreCenteringIntegration:
         assert ro_trunc_ids[0, 0].item() == 999
 
     def test_vllm_async_server_hook_captures_topk_concurrently(self) -> None:
-        pytest.importorskip("verl")
-        pytest.importorskip("vllm")
+        if importlib.util.find_spec("verl") is None or importlib.util.find_spec("vllm") is None:
+            pytest.skip("verl/vllm not installed")
         from verl.workers.rollout.vllm_rollout.vllm_async_server import vLLMHttpServer
+        from vllm.logprobs import FlatLogprobs
         from invariant_kernel.integrations.verl import score_centering as sc_mod
 
         hooks = install_score_centering_verl_hooks()
@@ -562,27 +561,65 @@ class TestVerlScoreCenteringIntegration:
 
         seen_logprobs: dict[str, int | None] = {}
         seen_detokenize: dict[str, bool] = {}
+        seen_flat_logprobs: dict[str, bool] = {}
+
+        class _FakeQueue:
+            def __init__(self, request_id: str, output: Any) -> None:
+                self.request_id = request_id
+                self._output = output
+
+            def get_nowait(self) -> Any:
+                return None
+
+            async def get(self) -> Any:
+                await asyncio.sleep(0.01)
+                return self._output
+
+            def close(self) -> None:
+                pass
 
         class _FakeEngine:
-            async def generate(self, prompt, sampling_params, request_id, lora_request=None, priority=0):
-                del prompt, lora_request, priority
+            model_config = SimpleNamespace(get_vocab_size=lambda: 1000)
+
+            async def add_request(
+                self,
+                request_id,
+                prompt,
+                sampling_params,
+                lora_request=None,
+                priority=0,
+                data_parallel_rank=None,
+            ):
+                del prompt, lora_request, priority, data_parallel_rank
                 seen_logprobs[request_id] = sampling_params.logprobs
                 seen_detokenize[request_id] = sampling_params.detokenize
-                await asyncio.sleep(0.01)
+                seen_flat_logprobs[request_id] = sampling_params.flat_logprobs
                 tok = 10 if request_id == "req-a" else 20
-                lp_map = {
-                    tok: _FakeLogprobEntry(-0.25, rank=1),
-                    tok + 1: _FakeLogprobEntry(-1.50, rank=2),
-                    tok + 2: _FakeLogprobEntry(-2.75, rank=3),
-                    tok + 3: _FakeLogprobEntry(-4.00, rank=4),
-                }
+                k = int(sampling_params.logprobs or 0)
+                flat = FlatLogprobs()
+                if k > 0:
+                    head_ids = [tok + i for i in range(k)]
+                    head_lps = [-0.5 - 1.0 * i for i in range(k)]
+                    tids = np.array([[tok, *head_ids]], dtype=np.int32)
+                    lps = np.array([[head_lps[0], *head_lps]], dtype=np.float32)
+                else:
+                    tids = np.array([[tok]], dtype=np.int32)
+                    lps = np.array([[-0.5]], dtype=np.float32)
+                flat.append_rows(tids, lps, np.array([1], dtype=np.int64))
                 comp = SimpleNamespace(
                     token_ids=[tok],
-                    logprobs=[lp_map],
+                    logprobs=flat,
                     routed_experts=None,
                     finish_reason="stop",
                 )
-                yield SimpleNamespace(outputs=[comp], num_cached_tokens=0, prompt_logprobs=None, metrics=None)
+                req_out = SimpleNamespace(
+                    finished=True,
+                    outputs=[comp],
+                    num_cached_tokens=0,
+                    prompt_logprobs=None,
+                    metrics=None,
+                )
+                return _FakeQueue(request_id, req_out)
 
         def _make_fake_server(custom_cfg: dict | None):
             srv = object.__new__(vLLMHttpServer)
@@ -594,6 +631,8 @@ class TestVerlScoreCenteringIntegration:
                 response_length=16,
                 full_determinism=False,
                 enable_rollout_routing_replay=False,
+                external_kv_cache_invalidation="reset",
+                data_parallel_size=1,
                 mtp=None,
                 custom=custom_cfg,
                 get=lambda k, d=None: (
@@ -629,8 +668,9 @@ class TestVerlScoreCenteringIntegration:
 
         out_a, out_b, out_stop, out_plain = asyncio.run(_run())
         assert seen_logprobs == {"req-a": 3, "req-b": 3, "req-stop": 3, "req-plain": 0}
-        # detokenize disabled only for SC requests without stop strings; untouched otherwise.
-        assert seen_detokenize == {"req-a": False, "req-b": False, "req-stop": True, "req-plain": True}
+        # VeRL 0.10 disables detokenize for all token-in-token-out requests without stop/bad_words.
+        assert seen_detokenize == {"req-a": False, "req-b": False, "req-stop": True, "req-plain": False}
+        assert seen_flat_logprobs == {"req-a": True, "req-b": True, "req-stop": True, "req-plain": True}
         assert not sc_mod._ACTIVE_COMPACT_TOPK_REQS
         assert isinstance(out_a.extra_fields["rollout_topk_ids"], np.ndarray)
         assert out_a.extra_fields["rollout_topk_ids"].dtype == np.int32
@@ -638,11 +678,15 @@ class TestVerlScoreCenteringIntegration:
         assert out_a.extra_fields["rollout_topk_ids"].tolist() == [[10, 11, 12]]
         assert out_b.extra_fields["rollout_topk_ids"].tolist() == [[20, 21, 22]]
         assert out_stop.extra_fields["rollout_topk_ids"].tolist() == [[20, 21, 22]]
+        assert "response_topk_ids" not in out_a.extra_fields
+        assert "response_topk_log_probs" not in out_a.extra_fields
+        assert "response_support_complete" not in out_a.extra_fields
         assert "rollout_topk_ids" not in out_plain.extra_fields
 
     def test_compact_logprobs_processor_exact_parity_with_stock_vllm(self) -> None:
         """Compact NumPy LogprobsProcessor matches stock dict & FlatLogprobs bit-for-bit across edge cases."""
-        pytest.importorskip("vllm")
+        if importlib.util.find_spec("vllm") is None:
+            pytest.skip("vllm not installed")
         from vllm.sampling_params import SamplingParams
         from vllm.v1.engine import EngineCoreOutput, EngineCoreRequest
         from vllm.v1.engine.logprobs import LogprobsProcessor
@@ -759,7 +803,8 @@ class TestVerlScoreCenteringIntegration:
 
     def test_agent_loop_compute_score_strips_and_restores_topk_payload(self) -> None:
         """RewardLoopWorker RPC must not receive giant rollout_topk_* arrays, and they must be restored."""
-        pytest.importorskip("verl")
+        if importlib.util.find_spec("verl") is None:
+            pytest.skip("verl not installed")
         from verl.experimental.agent_loop.agent_loop import AgentLoopMetrics, AgentLoopOutput, AgentLoopWorker
 
         hooks = install_score_centering_verl_hooks()
@@ -806,7 +851,8 @@ class TestVerlScoreCenteringIntegration:
 
     def test_agent_loop_padding_template_and_multimodal_rmpad_pack(self) -> None:
         """Verify AgentLoopOutput -> TransferQueue -> padding template -> 3D mRoPE rmpad scatter."""
-        pytest.importorskip("verl")
+        if importlib.util.find_spec("verl") is None:
+            pytest.skip("verl not installed")
         from verl.experimental.agent_loop.agent_loop import AgentLoopMetrics, AgentLoopOutput
         from verl.trainer.ppo import padding_utils
         from verl.utils import tensordict_utils as tu
@@ -877,8 +923,8 @@ class TestVerlScoreCenteringIntegration:
 
     def test_verl_policy_loss_registration_and_ppo_loss_integration(self) -> None:
         """Registered 'score_centering' policy loss executes inside VeRL ppo_loss with exact grads."""
-        pytest.importorskip("verl")
-        pytest.importorskip("tensordict")
+        if importlib.util.find_spec("verl") is None:
+            pytest.skip("verl not installed")
         from tensordict import TensorDict
         from verl.trainer.config.algorithm import RolloutCorrectionConfig
         from verl.trainer.ppo.core_algos import get_policy_loss_fn
@@ -984,9 +1030,8 @@ class TestVerlScoreCenteringIntegration:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """Full FSDPEngineWithLMHead.forward_step -> VeOmni ForCausalLMLoss -> ppo_loss -> backward."""
-        pytest.importorskip("verl")
-        pytest.importorskip("veomni")
-        pytest.importorskip("tensordict")
+        if importlib.util.find_spec("verl") is None or importlib.util.find_spec("veomni") is None:
+            pytest.skip("verl/veomni not installed")
         import cloudpickle
         from tensordict import TensorDict
         from veomni.models.loss_utils.cross_entropy_loss import ForCausalLMLoss
@@ -1096,6 +1141,7 @@ class TestVerlScoreCenteringIntegration:
         eng.pad_to_length_bucket = 1
         eng._autocast_dtype = torch.float32
         eng.engine_config = SimpleNamespace(
+            batch_invariant=False,
             entropy_checkpointing=False,
             entropy_from_logits_with_chunking=False,
             entropy_from_logits_chunk_size=1024,
@@ -1149,8 +1195,8 @@ class TestVerlScoreCenteringIntegration:
         assert torch.allclose(eng.module.lm_head.grad, d_lm_ref, atol=1e-5)
 
     def test_vllm_cli_accepts_max_logprobs_128(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        pytest.importorskip("verl")
-        pytest.importorskip("vllm")
+        if importlib.util.find_spec("verl") is None or importlib.util.find_spec("vllm") is None:
+            pytest.skip("verl/vllm not installed")
         from verl.workers.rollout.vllm_rollout.utils import build_cli_args_from_config
         from vllm.engine.arg_utils import AsyncEngineArgs
         from vllm.entrypoints.cli.serve import ServeSubcommand

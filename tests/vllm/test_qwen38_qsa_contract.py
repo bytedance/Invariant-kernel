@@ -150,6 +150,7 @@ def test_qwen38_qsa_plugin_is_inert_until_enabled(monkeypatch):
 
 def test_qwen38_qsa_plugin_is_inert_when_qwen4_exp_absent(monkeypatch):
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    monkeypatch.delenv("VLLM_PLUGINS", raising=False)
     for mod_name in [
         name
         for name in sys.modules
@@ -165,6 +166,82 @@ def test_qwen38_qsa_plugin_is_inert_when_qwen4_exp_absent(monkeypatch):
     )
 
     integration.register()
+
+
+def test_qwen38_qsa_plugin_propagates_transitive_import_errors_and_explicit_selection(
+    monkeypatch,
+):
+    """Anti-regression (P1-18): transitive dependency failures and explicit plugin activation fail loudly."""
+    import builtins
+
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    monkeypatch.delenv("VLLM_PLUGINS", raising=False)
+    for mod_name in [
+        name
+        for name in sys.modules
+        if name == "vllm.models.qwen4_exp" or name.startswith("vllm.models.qwen4_exp.")
+    ]:
+        monkeypatch.delitem(sys.modules, mod_name, raising=False)
+    monkeypatch.setitem(sys.modules, "vllm", ModuleType("vllm"))
+    monkeypatch.setitem(sys.modules, "vllm.models", ModuleType("vllm.models"))
+
+    # 1. Explicit VLLM_PLUGINS=invariant_kernel_qwen38_qsa must NOT silently no-op when qwen4_exp is absent.
+    monkeypatch.setenv("VLLM_PLUGINS", "invariant_kernel_qwen38_qsa")
+    with pytest.raises(ModuleNotFoundError, match="qwen4_exp"):
+        integration.register()
+
+    # 2. Transitive ModuleNotFoundError inside qwen4_exp.nvidia.ops.qsa must ALWAYS propagate.
+    monkeypatch.delenv("VLLM_PLUGINS", raising=False)
+    real_import = builtins.__import__
+
+    def _transitive_missing_import(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "vllm.models.qwen4_exp.nvidia.ops.qsa":
+            raise ModuleNotFoundError("No module named 'broken_transitive_dep'", name="broken_transitive_dep")
+        return real_import(name, globals, locals, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", _transitive_missing_import)
+    with pytest.raises(ModuleNotFoundError, match="broken_transitive_dep"):
+        integration.register()
+
+    # 3. Non-ModuleNotFoundError ImportError inside qwen4_exp.nvidia.ops.qsa must propagate.
+    def _broken_symbol_import(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "vllm.models.qwen4_exp.nvidia.ops.qsa":
+            raise ImportError("cannot import name 'qsa_sparse_paged_attention'")
+        return real_import(name, globals, locals, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", _broken_symbol_import)
+    with pytest.raises(ImportError, match="qsa_sparse_paged_attention"):
+        integration.register()
+
+    # 4. Transitive ModuleNotFoundError inside install_vllm_qwen4_moe_bridge must propagate.
+    monkeypatch.setattr(builtins, "__import__", real_import)
+    monkeypatch.setitem(sys.modules, "vllm.models.qwen4_exp", ModuleType("vllm.models.qwen4_exp"))
+    monkeypatch.setitem(
+        sys.modules, "vllm.models.qwen4_exp.nvidia", ModuleType("vllm.models.qwen4_exp.nvidia")
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.models.qwen4_exp.nvidia.model",
+        ModuleType("vllm.models.qwen4_exp.nvidia.model"),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.models.qwen4_exp.nvidia.ops",
+        ModuleType("vllm.models.qwen4_exp.nvidia.ops"),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.models.qwen4_exp.nvidia.ops.qsa",
+        ModuleType("vllm.models.qwen4_exp.nvidia.ops.qsa"),
+    )
+    monkeypatch.setattr(
+        "invariant_kernel.integrations.vllm.qwen3_8.qwen4_moe_bridge.install_vllm_qwen4_moe_bridge",
+        lambda: (_ for _ in ()).throw(
+            ModuleNotFoundError("No module named 'broken_bridge_dep'", name="broken_bridge_dep")
+        ),
+    )
+    with pytest.raises(ModuleNotFoundError, match="broken_bridge_dep"):
+        integration.register()
 
 
 def test_qwen38_qsa_plugin_rejects_ambiguous_enable_value(monkeypatch):
@@ -347,6 +424,9 @@ def test_qwen38_qsa_v32_plugin_installs_indexer_and_attention_and_rejects_fp8(
         def forward(self, *args, **kwargs):
             return None
 
+        def _run_qsa(self, *args, **kwargs):
+            return None
+
     native_owner.Qwen4ExpQSAAttention = FakeQSAAttn
 
     ops = ModuleType("vllm.models.qwen4_exp.nvidia.ops")
@@ -355,7 +435,21 @@ def test_qwen38_qsa_v32_plugin_installs_indexer_and_attention_and_rejects_fp8(
     nvidia = ModuleType("vllm.models.qwen4_exp.nvidia")
     nvidia.ops = ops
     nvidia.qsa = native_owner
+    vllm_utils = ModuleType("vllm.utils")
+    vllm_torch_utils = ModuleType("vllm.utils.torch_utils")
+    registered_ops: list[str] = []
+    fake_vllm_ops = SimpleNamespace()
+
+    def _fake_direct_register_custom_op(*, op_name: str, op_func=None, **_kwargs):
+        registered_ops.append(op_name)
+        setattr(fake_vllm_ops, op_name, op_func)
+
+    vllm_torch_utils.direct_register_custom_op = _fake_direct_register_custom_op
+    vllm_utils.torch_utils = vllm_torch_utils
+    monkeypatch.setattr(integration.torch, "ops", SimpleNamespace(vllm=fake_vllm_ops))
     monkeypatch.setitem(sys.modules, "vllm", ModuleType("vllm"))
+    monkeypatch.setitem(sys.modules, "vllm.utils", vllm_utils)
+    monkeypatch.setitem(sys.modules, "vllm.utils.torch_utils", vllm_torch_utils)
     monkeypatch.setitem(sys.modules, "vllm.models", ModuleType("vllm.models"))
     monkeypatch.setitem(
         sys.modules, "vllm.models.qwen4_exp", ModuleType("vllm.models.qwen4_exp")
@@ -374,6 +468,8 @@ def test_qwen38_qsa_v32_plugin_installs_indexer_and_attention_and_rejects_fp8(
     for attr in (
         "_INSTALLED",
         "_INSTALLED_V32",
+        "_V32_QSA_OP_REGISTERED",
+        "_ORIG_V32_RUN_QSA",
         "_NATIVE_SELECTOR",
         "_STABLE_SELECTOR_IMPL",
         "_NATIVE_ATTENTION",
@@ -389,11 +485,19 @@ def test_qwen38_qsa_v32_plugin_installs_indexer_and_attention_and_rejects_fp8(
         "_NATIVE_DECODE_SELECT",
         "_GUARDED_DECODE_SELECT_IMPL",
     ):
-        monkeypatch.setattr(integration, attr, False if attr.startswith("_INSTALLED") else None)
+        monkeypatch.setattr(
+            integration,
+            attr,
+            False
+            if attr.startswith("_INSTALLED") or attr == "_V32_QSA_OP_REGISTERED"
+            else None,
+        )
     monkeypatch.setattr(qsa_kernel, "_NATIVE_PARTIAL_KERNEL", None)
     monkeypatch.setattr(qsa_kernel, "_NATIVE_MERGE_KERNEL", None)
 
     assert integration.install_qwen38_qsa_candidate() is True
+    assert "qwen38_qsa_run" in registered_ops
+    assert FakeQSAAttn._run_qsa is integration._v32_compiled_run_qsa
     assert native_indexer._topk is integration._v32_stable_topk
     assert native_indexer._prefill_logits is integration._v32_fixed_prefill_logits
     assert native_indexer.qsa_select_paged_decode is integration._v32_guarded_decode_select
@@ -403,7 +507,43 @@ def test_qwen38_qsa_v32_plugin_installs_indexer_and_attention_and_rejects_fp8(
     assert qsa_kernel._NATIVE_MERGE_KERNEL is qsa_kernel._qwen38_qsa_sequential_merge_kernel
     assert integration.install_qwen38_qsa_candidate() is True
 
-    # Tamper detection fails closed.
+    # R2-P1-13: Missing _run_qsa on Qwen4ExpQSAAttention must fail closed instead of marking installed.
+    class FakeBrokenQSAAttn:
+        def forward(self, *args, **kwargs):
+            return None
+
+    native_owner.Qwen4ExpQSAAttention = FakeBrokenQSAAttn
+    native_qsa.qsa_sparse_paged_attention = native_attention
+    native_indexer._topk = native_topk
+    native_indexer._prefill_logits = native_prefill_logits
+    native_indexer.qsa_select_paged_decode = native_decode_select
+    native_indexer.expand_qsa_block_indices = native_expand
+    monkeypatch.setattr(integration, "_INSTALLED", False)
+    monkeypatch.setattr(integration, "_INSTALLED_V32", False)
+    monkeypatch.setattr(integration, "_V32_QSA_OP_REGISTERED", False)
+    monkeypatch.setattr(integration, "_ORIG_V32_RUN_QSA", None)
+    with pytest.raises(RuntimeError, match="failed to register vllm::qwen38_qsa_run"):
+        integration.install_qwen38_qsa_candidate()
+    assert integration._INSTALLED is False
+    assert integration._INSTALLED_V32 is False
+
+    # Restore valid owner for tamper + FP8 checks below.
+    native_owner.Qwen4ExpQSAAttention = FakeQSAAttn
+    native_qsa.qsa_sparse_paged_attention = native_attention
+    native_indexer._topk = native_topk
+    native_indexer._prefill_logits = native_prefill_logits
+    native_indexer.qsa_select_paged_decode = native_decode_select
+    native_indexer.expand_qsa_block_indices = native_expand
+    assert integration.install_qwen38_qsa_candidate() is True
+
+    # Tamper detection fails closed (both indexer binding and R3-P1-10 splitting hook on re-entry).
+    orig_patched_run = FakeQSAAttn._run_qsa
+    FakeQSAAttn._run_qsa = lambda self, *a, **kw: None
+    with pytest.raises(RuntimeError, match="binding changed"):
+        integration.install_qwen38_qsa_candidate()
+    FakeQSAAttn._run_qsa = orig_patched_run
+    assert integration.install_qwen38_qsa_candidate() is True
+
     native_indexer._topk = native_topk
     with pytest.raises(RuntimeError, match="binding changed"):
         integration.install_qwen38_qsa_candidate()

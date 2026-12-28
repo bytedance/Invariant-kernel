@@ -6,14 +6,16 @@
 Eliminates multi-flag ``VLLM_PLUGINS`` / ``--compilation-config`` boilerplate
 while preserving every fail-closed 0-ULP rollout contract (``VLLM_COMPILE
 mode=3``, ``FULL_AND_PIECEWISE`` CUDA Graphs, C=64 aligned hybrid prefix cache,
-PLE CPU offload, and architecture runtime bridges) across all five supported
+PLE CPU offload, and architecture runtime bridges) across all seven supported
 model families:
 
-- ``qwen35``    (``Qwen/Qwen3.5-35B-A3B``)
-- ``gemma4``    (``google/gemma-4-26B-A4B-it``)
-- ``qwen38``    (``Qwen/Qwen3.8-Flash-Next``)
-- ``qwen4_35b`` (``Qwen/Qwen4-35B-A3B``)
-- ``glm5``      (``zai-org/GLM-5.3-BF16``)
+- ``qwen35``       (``Qwen/Qwen3.5-35B-A3B``)
+- ``gemma4``       (``google/gemma-4-26B-A4B-it``)
+- ``qwen38``       (``Qwen/Qwen3.8-Flash-Next``)
+- ``qwen4_35b``    (``Qwen/Qwen4-35B-A3B``)
+- ``glm5``         (``zai-org/GLM-5.3-BF16``)
+- ``inkling2``     (``thinkingmachines/Inkling-2-Small-MXFP8``)
+- ``deepseek_v41`` (``deepseek-ai/DeepSeek-V4.1-Flash-1214``)
 
 Importing this module is pure-Python and zero-CUDA/zero-Torch; ``vllm`` is
 imported only inside :func:`create_vllm_llm` (after environment variables and
@@ -39,6 +41,8 @@ VALID_MODEL_PROFILES: tuple[str, ...] = (
     "qwen38",
     "qwen4_35b",
     "glm5",
+    "inkling2",
+    "deepseek_v41",
 )
 
 _PROFILE_FULL_LAYERS: dict[str, int] = {
@@ -47,6 +51,8 @@ _PROFILE_FULL_LAYERS: dict[str, int] = {
     "qwen38": 48,
     "qwen4_35b": 40,
     "glm5": 78,
+    "inkling2": 48,
+    "deepseek_v41": 40,
 }
 
 _PROFILE_DEFAULT_TP: dict[str, int] = {
@@ -55,6 +61,8 @@ _PROFILE_DEFAULT_TP: dict[str, int] = {
     "qwen38": 4,
     "qwen4_35b": 1,
     "glm5": 8,
+    "inkling2": 8,
+    "deepseek_v41": 8,
 }
 
 _FP8_CONFIG_KEY: dict[str, str] = {
@@ -62,6 +70,8 @@ _FP8_CONFIG_KEY: dict[str, str] = {
     "qwen38": "qwen38_fp8_w8a8",
     "qwen4_35b": "qwen4_fp8_w8a8",
     "glm5": "glm5_fp8_w8a8",
+    "inkling2": "inkling2_fp8_w8a8",
+    "deepseek_v41": "deepseek_v41_fp8_w8a8",
 }
 
 _QWEN4_VLLM_PLUGINS: str = (
@@ -125,6 +135,10 @@ def _profile_from_config_obj(cfg: Any) -> str | None:
     text_model_type = str(_cfg_field(text_cfg, "model_type") or "").lower()
     types = {t for t in (orig_model_type, model_type, text_model_type) if t}
 
+    if "deepseek_v41" in types or "deepseek_v41_text" in types or any("DeepseekV41" in a or "DeepSeekV41" in a for a in archs):
+        return "deepseek_v41"
+    if types & {"inkling2", "inkling2_text"} or any("Inkling2" in a for a in archs):
+        return "inkling2"
     if "glm_moe_dsa" in types or any("GlmMoeDsa" in a for a in archs):
         return "glm5"
     if types & {"gemma4", "gemma4_text"} or any("Gemma4" in a for a in archs):
@@ -206,6 +220,10 @@ def _profile_from_model_name(raw_name: str) -> str | None:
         return None
     if lowered in VALID_MODEL_PROFILES:
         return lowered
+    if any(tok in lowered for tok in ("deepseek_v41", "deepseek-v4.1", "deepseek-v41", "dsv41")):
+        return "deepseek_v41"
+    if any(tok in lowered for tok in ("inkling2", "inkling-2", "inkling_2")):
+        return "inkling2"
     if any(tok in lowered for tok in ("glm5", "glm-5", "glm_5", "glm_moe_dsa")):
         return "glm5"
     if any(tok in lowered for tok in ("gemma4", "gemma-4", "gemma_4")):
@@ -236,7 +254,7 @@ def resolve_model_profile(
         model: Hugging Face repo ID, local checkpoint path, ``config.json``
             mapping, ``PretrainedConfig``, or ``torch.nn.Module``.
         profile: Explicit profile override (``"auto"`` or one of
-            ``("qwen35", "gemma4", "qwen38", "qwen4_35b", "glm5")``).
+            ``("qwen35", "gemma4", "qwen38", "qwen4_35b", "glm5", "inkling2", "deepseek_v41")``).
 
     Returns:
         Canonical profile string in :data:`VALID_MODEL_PROFILES`.
@@ -316,12 +334,15 @@ def vllm_runtime_env(
     resolved = resolve_model_profile(model, profile=profile)
     if resolved in ("qwen38", "qwen4_35b"):
         return {
+            "USE_HUB_KERNELS": "NO",
             "VLLM_BATCH_INVARIANT": "1",
             "VLLM_USE_BREAKABLE_CUDAGRAPH": "0",
             "VLLM_PLUGINS": _QWEN4_VLLM_PLUGINS,
         }
     return {
+        "USE_HUB_KERNELS": "NO",
         "VLLM_BATCH_INVARIANT": "1",
+        "VLLM_USE_BREAKABLE_CUDAGRAPH": "0",
         "VLLM_PLUGINS": "invariant_kernel",
     }
 
@@ -333,8 +354,10 @@ def _compilation_config_for_profile(
     cudagraph_mode: str,
 ) -> dict[str, Any]:
     from invariant_kernel.integrations.vllm.compilation import (
+        deepseek_v41_invariant_compilation_config,
         gemma4_invariant_compilation_config,
         glm5_invariant_compilation_config,
+        inkling2_invariant_compilation_config,
         qwen35_invariant_compilation_config,
         qwen38_invariant_compilation_config,
         qwen4_35b_invariant_compilation_config,
@@ -346,6 +369,8 @@ def _compilation_config_for_profile(
         "qwen38": qwen38_invariant_compilation_config,
         "qwen4_35b": qwen4_35b_invariant_compilation_config,
         "glm5": glm5_invariant_compilation_config,
+        "inkling2": inkling2_invariant_compilation_config,
+        "deepseek_v41": deepseek_v41_invariant_compilation_config,
     }
     return builders[profile](requested, cudagraph_mode=cudagraph_mode)
 
@@ -395,7 +420,7 @@ def resolve_default_tp_size(profile: str, *, strict: bool = True) -> int:
     Shallow local ``--tiny-random`` checkpoints (``not strict``) default to ``TP=1``
     so 1-GPU verification matches rollout and trainer reduction trees identically;
     full checkpoints (``strict=True``) use each profile's production TP degree
-    (``1`` for ``qwen35``/``gemma4``/``qwen4_35b``, ``4`` for ``qwen38``, ``8`` for ``glm5``).
+    (``1`` for ``qwen35``/``gemma4``/``qwen4_35b``, ``4`` for ``qwen38``, ``8`` for ``glm5``/``inkling2``/``deepseek_v41``).
     """
     if profile not in _PROFILE_DEFAULT_TP:
         raise ValueError(
@@ -419,7 +444,7 @@ def _validate_fp8_support(profile: str, fp8_w8a8: bool) -> None:
 def _required_kernel_config(profile: str) -> dict[str, Any]:
     if profile in ("qwen38", "qwen4_35b"):
         return {"moe_backend": "triton"}
-    if profile == "glm5":
+    if profile in ("glm5", "inkling2", "deepseek_v41"):
         return {"enable_flashinfer_autotune": False}
     return {}
 
@@ -539,11 +564,13 @@ def vllm_engine_kwargs(
     _validate_fp8_support(resolved, fp8_w8a8)
 
     caller_overrides = dict(overrides)
-    if caller_overrides.get("enforce_eager") is True:
-        raise ValueError(
-            f"{resolved} invariant rollout requires VLLM_COMPILE (mode=3) with CUDA Graphs "
-            "and rejects enforce_eager=True."
-        )
+    if "enforce_eager" in caller_overrides:
+        raw_eager = caller_overrides["enforce_eager"]
+        if not isinstance(raw_eager, bool) or bool(raw_eager):
+            raise ValueError(
+                f"{resolved} invariant rollout requires VLLM_COMPILE (mode=3) with CUDA Graphs "
+                f"and requires enforce_eager=False (rejecting enforce_eager={raw_eager!r})."
+            )
 
     user_kernel_cfg = caller_overrides.pop("kernel_config", None)
     user_additional = caller_overrides.pop("additional_config", None)
@@ -580,9 +607,23 @@ def vllm_engine_kwargs(
         raise TypeError(
             f"compilation_config override must be a mapping, got {type(requested_comp).__name__}"
         )
+    comp_cg_override = (
+        requested_comp.get("cudagraph_mode")
+        if requested_comp is not None and "cudagraph_mode" in requested_comp
+        else None
+    )
+    if (
+        comp_cg_override is not None
+        and cudagraph_mode != "FULL_AND_PIECEWISE"
+        and str(comp_cg_override) != str(cudagraph_mode)
+    ):
+        raise ValueError(
+            f"Conflicting cudagraph_mode={cudagraph_mode!r} and "
+            f"compilation_config['cudagraph_mode']={comp_cg_override!r}"
+        )
     effective_cg_mode = str(
-        (requested_comp or {}).get("cudagraph_mode", cudagraph_mode)
-        if cudagraph_mode == "FULL_AND_PIECEWISE" and requested_comp is not None
+        comp_cg_override
+        if comp_cg_override is not None and cudagraph_mode == "FULL_AND_PIECEWISE"
         else cudagraph_mode
     )
     comp_input = dict(requested_comp or {})
@@ -604,17 +645,19 @@ def vllm_engine_kwargs(
         kwargs.update(
             {
                 "block_size": 128,
-                "mamba_cache_mode": "align",
                 "mamba_ssm_cache_dtype": "float32",
             }
         )
         if enable_prefix is not False:
             kwargs["prefix_match_unit"] = 128
     elif resolved == "gemma4":
-        if caller_overrides.get("enable_chunked_prefill") is True:
-            raise ValueError(
-                "Gemma 4 invariant rollout requires enable_chunked_prefill=False."
-            )
+        if "enable_chunked_prefill" in caller_overrides:
+            raw_chunked = caller_overrides["enable_chunked_prefill"]
+            if not isinstance(raw_chunked, bool) or bool(raw_chunked):
+                raise ValueError(
+                    "Gemma 4 invariant rollout requires enable_chunked_prefill=False "
+                    f"(got {raw_chunked!r})."
+                )
         kwargs["enable_chunked_prefill"] = False
         max_model_len = int(caller_overrides.get("max_model_len", 8192))
         kwargs["max_model_len"] = max_model_len
@@ -642,11 +685,32 @@ def vllm_engine_kwargs(
         kwargs["kv_cache_dtype"] = "bfloat16"
         if tp_size > 1:
             kwargs["enable_expert_parallel"] = True
+    elif resolved in ("inkling2", "deepseek_v41"):
+        label = "Inkling-2" if resolved == "inkling2" else "DeepSeek-V4.1"
+        if caller_overrides.get("kv_cache_dtype", "bfloat16") != "bfloat16":
+            raise ValueError(
+                f"{label} invariant rollout requires kv_cache_dtype='bfloat16', "
+                f"got {caller_overrides.get('kv_cache_dtype')!r}."
+            )
+        kwargs["kv_cache_dtype"] = "bfloat16"
+        if tp_size > 1:
+            kwargs["enable_expert_parallel"] = True
 
     if ckpt_info.is_local_dir and not ckpt_info.has_tokenizer:
         kwargs.setdefault("skip_tokenizer_init", True)
 
     kwargs.update(caller_overrides)
+    if resolved == "inkling2" and bool(kwargs.get("skip_tokenizer_init", False)):
+        # Upstream vLLM 0.35 InklingRenderer eagerly requires a tokenizer in __init__
+        # and fails when skip_tokenizer_init=True; tokenizer_mode="hf" selects HfRenderer.
+        kwargs.setdefault("tokenizer_mode", "hf")
+    if "enforce_eager" in kwargs and (
+        not isinstance(kwargs["enforce_eager"], bool) or bool(kwargs["enforce_eager"])
+    ):
+        raise ValueError(
+            f"{resolved} invariant rollout requires VLLM_COMPILE (mode=3) with CUDA Graphs "
+            f"and requires enforce_eager=False (rejecting enforce_eager={kwargs['enforce_eager']!r})."
+        )
     if kwargs.get("dtype") != "bfloat16":
         raise ValueError(
             f"{resolved} invariant rollout requires dtype='bfloat16', got {kwargs.get('dtype')!r}."
@@ -656,6 +720,11 @@ def vllm_engine_kwargs(
     if additional_config:
         kwargs["additional_config"] = additional_config
     kwargs["compilation_config"] = compilation_config
+    if kwargs["compilation_config"].get("mode") != 3:
+        raise ValueError(
+            f"{resolved} invariant rollout requires VLLM_COMPILE (mode=3), "
+            f"got compilation_config['mode']={kwargs['compilation_config'].get('mode')!r}."
+        )
     return kwargs
 
 
@@ -769,7 +838,7 @@ def vllm_serve_args(
             f"vllm_serve_args requires model to be a str or PathLike, got {type(model).__name__}"
         )
     extra = list(extra_argv)
-    if _argv_has_flag(extra, "--enforce-eager"):
+    if _argv_has_flag(extra, "--enforce-eager", "--enforce_eager"):
         raise ValueError(
             "Invariant rollout requires VLLM_COMPILE (mode=3) + CUDA Graphs and rejects --enforce-eager."
         )
@@ -816,6 +885,18 @@ def vllm_serve_args(
         probe_overrides["max_num_batched_tokens"] = argv_max_batched
     if _argv_has_flag(extra, "--no-enable-prefix-caching"):
         probe_overrides["enable_prefix_caching"] = False
+    if _argv_has_flag(extra, "--enable-chunked-prefill"):
+        # Parse explicit --enable-chunked-prefill[=val] so Gemma 4 fail-closed policy rejects it.
+        cp_val: Any = True
+        for tok in extra:
+            if tok == "--enable-chunked-prefill":
+                cp_val = True
+            elif tok.startswith("--enable-chunked-prefill="):
+                raw_v = tok.split("=", 1)[1].strip().lower()
+                cp_val = False if raw_v in ("false", "0") else (True if raw_v in ("true", "1") else tok.split("=", 1)[1])
+        probe_overrides["enable_chunked_prefill"] = cp_val
+    elif _argv_has_flag(extra, "--no-enable-chunked-prefill"):
+        probe_overrides["enable_chunked_prefill"] = False
 
     engine_cfg = vllm_engine_kwargs(
         model_str,
@@ -899,6 +980,8 @@ _VERL_VEOMNI_EXT_MOD: dict[str, str] = {
     "qwen38": "invariant_kernel.integrations.veomni.verl_qwen3_8",
     "qwen4_35b": "invariant_kernel.integrations.veomni.verl_qwen4_35b",
     "glm5": "invariant_kernel.integrations.veomni.verl_glm5",
+    "inkling2": "invariant_kernel.integrations.veomni.verl_inkling2",
+    "deepseek_v41": "invariant_kernel.integrations.veomni.verl_deepseek_v41",
 }
 
 
@@ -908,7 +991,7 @@ def verl_hydra_overrides(
     profile: str = "auto",
     fp8_w8a8: bool = False,
 ) -> list[str]:
-    """Return transparent VeRL 0.9.1 Hydra ``key=value`` overrides for 0-ULP on-policy RL.
+    """Return transparent VeRL 0.10.0 Hydra ``key=value`` overrides for 0-ULP on-policy RL.
 
     Designed for direct drop-in with existing ``verl.trainer.main_ppo`` scripts::
 
@@ -916,10 +999,12 @@ def verl_hydra_overrides(
 
     Args:
         model: Canonical profile shortname (``"qwen35"``, ``"gemma4"``, ``"qwen38"``,
-            ``"qwen4_35b"``, ``"glm5"``), Hugging Face model ID, or local checkpoint path.
+            ``"qwen4_35b"``, ``"glm5"``, ``"inkling2"``, ``"deepseek_v41"``),
+            Hugging Face model ID, or local checkpoint path.
         profile: Optional explicit profile override (default ``"auto"``).
-        fp8_w8a8: Enable 0-ULP SM100 FP8 W8A8 rollout + training forward (BF16 KV cache,
-            STE BF16 backward; supported on ``qwen35``, ``qwen38``, ``qwen4_35b``, ``glm5``).
+        fp8_w8a8: Enable 0-ULP SM100 FP8 W8A8 rollout + training forward (BF16 KV cache;
+            supported on ``qwen35``, ``qwen38``, ``qwen4_35b``, ``glm5``, ``inkling2``,
+            ``deepseek_v41``).
 
     Returns:
         Ordered list of Hydra override tokens ready to pass to ``verl.trainer.main_ppo``.
@@ -955,7 +1040,9 @@ def verl_hydra_overrides(
             "actor_rollout_ref.rollout.logprobs_mode=processed_logprobs",
             "actor_rollout_ref.rollout.calculate_log_probs=true",
             "++actor_rollout_ref.rollout.engine_kwargs.vllm.compilation_config.cudagraph_mode=FULL_AND_PIECEWISE",
+            '++ray_kwargs.ray_init.runtime_env.env_vars.USE_HUB_KERNELS="NO"',
             '++ray_kwargs.ray_init.runtime_env.env_vars.VLLM_BATCH_INVARIANT="1"',
+            '++ray_kwargs.ray_init.runtime_env.env_vars.VLLM_USE_BREAKABLE_CUDAGRAPH="0"',
             '++ray_kwargs.ray_init.runtime_env.env_vars.VLLM_PLUGINS="invariant_kernel"',
             f'++ray_kwargs.ray_init.runtime_env.env_vars.VERL_USE_EXTERNAL_MODULES="{ext_mod}"',
         ]
@@ -966,7 +1053,7 @@ def verl_hydra_overrides(
 
     vllm_plugins = _QWEN4_VLLM_PLUGINS if resolved in ("qwen38", "qwen4_35b") else "invariant_kernel"
     default_tp = _PROFILE_DEFAULT_TP[resolved]
-    default_ep = default_tp if resolved in ("qwen38", "glm5") else 1
+    default_ep = default_tp if resolved in ("qwen38", "glm5", "inkling2", "deepseek_v41") else 1
     model_extras: list[str] = [
         f"actor_rollout_ref.rollout.tensor_model_parallel_size={default_tp}",
         f"actor_rollout_ref.rollout.expert_parallel_size={default_ep}",
@@ -976,7 +1063,6 @@ def verl_hydra_overrides(
             [
                 "++actor_rollout_ref.rollout.engine_kwargs.vllm.block_size=128",
                 "++actor_rollout_ref.rollout.engine_kwargs.vllm.prefix_match_unit=128",
-                "++actor_rollout_ref.rollout.engine_kwargs.vllm.mamba_cache_mode=align",
                 "++actor_rollout_ref.rollout.engine_kwargs.vllm.mamba_ssm_cache_dtype=float32",
             ]
         )
@@ -993,7 +1079,7 @@ def verl_hydra_overrides(
                 "++actor_rollout_ref.rollout.engine_kwargs.vllm.kernel_config.moe_backend=triton",
                 "++actor_rollout_ref.rollout.engine_kwargs.vllm.compilation_config.mode=3",
                 "++ray_kwargs.ray_init.runtime_env.worker_process_setup_hook=invariant_kernel.integrations.verl.qwen3_8.worker.setup_worker",
-                '++ray_kwargs.ray_init.runtime_env.env_vars.VLLM_USE_BREAKABLE_CUDAGRAPH="0"',
+                '++ray_kwargs.ray_init.runtime_env.env_vars.VLLM_RELOAD_MODE="auto"',
             ]
         )
     elif resolved == "glm5":
@@ -1007,6 +1093,30 @@ def verl_hydra_overrides(
                 "actor_rollout_ref.actor.veomni.dsa_indexer_implementation=eager",
                 "actor_rollout_ref.ref.veomni.dsa_attention_implementation=eager",
                 "actor_rollout_ref.ref.veomni.dsa_indexer_implementation=eager",
+            ]
+        )
+    elif resolved == "inkling2":
+        model_extras.extend(
+            [
+                "actor_rollout_ref.actor.freeze_vision_tower=true",
+                "++actor_rollout_ref.rollout.engine_kwargs.vllm.kv_cache_dtype=bfloat16",
+                "++actor_rollout_ref.rollout.engine_kwargs.vllm.kernel_config.enable_flashinfer_autotune=false",
+            ]
+        )
+    elif resolved == "deepseek_v41":
+        model_extras.extend(
+            [
+                "actor_rollout_ref.actor.freeze_vision_tower=true",
+                "actor_rollout_ref.actor.optim.weight_decay=0.0",
+                "actor_rollout_ref.rollout.load_format=auto",
+                "++actor_rollout_ref.rollout.engine_kwargs.vllm.kv_cache_dtype=bfloat16",
+                "++actor_rollout_ref.rollout.engine_kwargs.vllm.kernel_config.enable_flashinfer_autotune=false",
+                "++actor_rollout_ref.actor.veomni.dsa_attention_implementation=eager",
+                "++actor_rollout_ref.actor.veomni.dsa_indexer_implementation=eager",
+                "++actor_rollout_ref.actor.veomni.mhc_implementation=eager",
+                "++actor_rollout_ref.ref.veomni.dsa_attention_implementation=eager",
+                "++actor_rollout_ref.ref.veomni.dsa_indexer_implementation=eager",
+                "++actor_rollout_ref.ref.veomni.mhc_implementation=eager",
             ]
         )
 
@@ -1050,7 +1160,9 @@ def verl_hydra_overrides(
         "actor_rollout_ref.rollout.logprobs_mode=processed_logprobs",
         "actor_rollout_ref.rollout.calculate_log_probs=true",
         "++actor_rollout_ref.rollout.engine_kwargs.vllm.compilation_config.cudagraph_mode=FULL_AND_PIECEWISE",
+        '++ray_kwargs.ray_init.runtime_env.env_vars.USE_HUB_KERNELS="NO"',
         '++ray_kwargs.ray_init.runtime_env.env_vars.VLLM_BATCH_INVARIANT="1"',
+        '++ray_kwargs.ray_init.runtime_env.env_vars.VLLM_USE_BREAKABLE_CUDAGRAPH="0"',
         f'++ray_kwargs.ray_init.runtime_env.env_vars.VLLM_PLUGINS="{vllm_plugins}"',
         f'++ray_kwargs.ray_init.runtime_env.env_vars.VERL_USE_EXTERNAL_MODULES="{ext_mod}"',
         *model_extras,
@@ -1108,7 +1220,7 @@ def _build_cli_parser() -> argparse.ArgumentParser:
         "--fp8",
         dest="fp8_w8a8",
         action="store_true",
-        help="Enable 0-ULP SM100 FP8 W8A8 rollout forward (supported on qwen35, qwen38, qwen4_35b, glm5).",
+        help="Enable 0-ULP SM100 FP8 W8A8 rollout forward (supported on qwen35, qwen38, qwen4_35b, glm5, inkling2, deepseek_v41).",
     )
     serve.add_argument(
         "--cudagraph-mode",
@@ -1124,7 +1236,7 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     verl_args = subparsers.add_parser(
         "verl-args",
         allow_abbrev=False,
-        help="Print transparent VeRL 0.9.1 Hydra overrides for 'python3 -m verl.trainer.main_ppo'.",
+        help="Print transparent VeRL 0.10.0 Hydra overrides for 'python3 -m verl.trainer.main_ppo'.",
         description=(
             "Emit model-scoped VeRL + VeOmni + vLLM Hydra overrides so existing "
             "verl.trainer.main_ppo launch scripts require only: $(invariant-vllm verl-args <model>)."
@@ -1133,7 +1245,7 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     verl_args.add_argument(
         "model",
         help=(
-            "Model profile shortname (qwen35, gemma4, qwen38, qwen4_35b, glm5), "
+            "Model profile shortname (qwen35, gemma4, qwen38, qwen4_35b, glm5, inkling2, deepseek_v41), "
             "Hugging Face repo ID, or local checkpoint directory."
         ),
     )
@@ -1147,7 +1259,7 @@ def _build_cli_parser() -> argparse.ArgumentParser:
         "--fp8",
         dest="fp8_w8a8",
         action="store_true",
-        help="Emit 0-ULP SM100 FP8 W8A8 rollout + training overrides (supported on qwen35, qwen38, qwen4_35b, glm5).",
+        help="Emit 0-ULP SM100 FP8 W8A8 rollout + training overrides (supported on qwen35, qwen38, qwen4_35b, glm5, inkling2, deepseek_v41).",
     )
     verl_args.add_argument(
         "--format",

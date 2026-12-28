@@ -11,19 +11,19 @@ Every Python example runs real SM100 (`B200`) device arithmetic, asserts **exact
 
 ## Prerequisites
 
-- **Hardware:** 1× NVIDIA B200 (`SM100`, compute capability `10.0`) for all standalone kernel examples and `--tiny-random` integration examples (`4×–8× B200` for full-checkpoint multi-GPU models such as `Qwen/Qwen3.8-Flash-Next` or `zai-org/GLM-5.3-BF16`). All kernels fail closed (`RuntimeError`) on `< SM100` GPUs rather than silently falling back to non-`0-ULP` paths.
+- **Hardware:** 1× NVIDIA B200 (`SM100`, compute capability `10.0`) for all standalone kernel examples and `--tiny-random` integration examples (`4×–8× B200` for full-checkpoint multi-GPU models such as `Qwen/Qwen3.8-Flash-Next`, `zai-org/GLM-5.3-BF16`, `thinkingmachines/Inkling-2-Small-MXFP8`, or `deepseek-ai/DeepSeek-V4.1-Flash-1214`). All kernels fail closed (`RuntimeError`) on `< SM100` GPUs rather than silently falling back to non-`0-ULP` paths.
 - **Environment:**
   - **Standalone kernels (`examples/kernels/`):** Bootstrap the minimal kernel runtime with `bash tools/init_rl_node.sh --kernels-only` and `source .venv/bin/activate`.
-  - **Framework integrations (`examples/integrations/`):** Bootstrap the full pinned `vLLM 0.32.0` + `Transformers 5.19.0` + `VeOmni 0.1.12` + `VeRL 0.9.1` environment with `bash tools/init_rl_node.sh --model qwen35 --dataset geo3k` (see [`docs/environment.md`](../docs/environment.md)).
+  - **Framework integrations (`examples/integrations/`):** Bootstrap the full pinned `vLLM 0.35.0` + `Transformers 5.27.1` + `VeOmni 0.1.15` + `VeRL 0.10.0` environment with `bash tools/init_rl_node.sh --model qwen35 --dataset geo3k` (see [`docs/environment.md`](../docs/environment.md)).
 
 ---
 
 ## Zero-Download Mode (`--tiny-random`) vs. Official Checkpoints (`--model`)
 
-Downloading a `35B–744B` checkpoint (`70 GB–1.5 TB`) should not be required just to verify `0-ULP` rollout-vs-training parity on a new GPU node:
+Downloading a `35B–749B` checkpoint (`70 GB–1.5 TB`) should not be required just to verify `0-ULP` rollout-vs-training parity on a new GPU node:
 
-- **`--tiny-random` (`0 GB` network download, `< 60s` on 1× B200):** Example scripts accept `--tiny-random` (with optional `--tiny-spec {qwen35,qwen4_35b,qwen38,glm5}`, defaulting to `qwen35`) and invoke `tools/checkpoints/build_tiny_checkpoint.py --from-tiny-spec <spec>` under the hood to materialize a deterministic 4-layer full-width BF16 checkpoint (preserving exact FP32 `A_log` / router parameters) in a temporary directory, running every real SM100 CuTe, FA4, DeepGEMM, and Triton kernel end-to-end.
-- **`--model <hf_id_or_local_dir>`:** Runs the exact same script against an official Hugging Face repository ID or local NVMe snapshot (`Qwen/Qwen3.5-35B-A3B`, `google/gemma-4-26B-A4B-it`, `Qwen/Qwen3.8-Flash-Next`, `Qwen/Qwen4-35B-A3B`, or `zai-org/GLM-5.3-BF16`), with optional `--fp8` where FP8 W8A8 is qualified.
+- **`--tiny-random` (`0 GB` network download, `< 60s` on 1× B200):** Example scripts accept `--tiny-random` (with optional `--tiny-spec {qwen35,qwen4_35b,qwen38,glm5,inkling2,deepseek_v41}`, defaulting to `qwen35`) and invoke `tools/checkpoints/build_tiny_checkpoint.py --from-tiny-spec <spec>` under the hood to materialize a deterministic shallow full-width BF16 checkpoint (preserving exact FP32 `A_log` / ShortConv / AttnRes / mHC / router parameters) in a temporary directory, running every real SM100 CuTe, FA4, DeepGEMM, and Triton kernel end-to-end.
+- **`--model <hf_id_or_local_dir>`:** Runs the exact same script against an official Hugging Face repository ID or local NVMe snapshot (`Qwen/Qwen3.5-35B-A3B`, `google/gemma-4-26B-A4B-it`, `Qwen/Qwen3.8-Flash-Next`, `Qwen/Qwen4-35B-A3B`, `zai-org/GLM-5.3-BF16`, `thinkingmachines/Inkling-2-Small-MXFP8`, or `deepseek-ai/DeepSeek-V4.1-Flash-1214`), with optional `--fp8` where FP8 W8A8 is qualified.
 
 ---
 
@@ -58,7 +58,7 @@ python3 examples/kernels/04_moe_and_chunked_logprobs.py
 | [`integrations/01_vllm_deterministic_serving.py`](integrations/01_vllm_deterministic_serving.py) | `vLLM` (`invariant_kernel.vllm`) | Launches `create_vllm_llm` with `VLLM_COMPILE (mode=3)` + `FULL_AND_PIECEWISE` CUDA Graphs and proves `B=1` solo serving matches `B=16` ragged `+1`-length batching (`65, 129, 257` prompt tokens) with `0` token-ID and `0` FP32 log-prob bit differences (`0-ULP`) |
 | [`integrations/02_verify_vllm_vs_trainer_0ulp.py`](integrations/02_verify_vllm_vs_trainer_0ulp.py) | `vLLM` ↔ `Transformers` / `VeOmni` | **Flagship 1-GPU end-to-end proof:** generates tokens in vLLM (`temperature=1.0, top_p=1.0, top_k=-1`), records IEEE-754 FP32 `processed_logprobs` bits, tears down vLLM, scores the exact sequence via `AutoInvariantModelForCausalLM` (`--backend transformers`) or `apply_invariant_kernel_to_veomni` (`--backend veomni`) + `compute_token_logprobs`, asserts `max_diff == 0.0` (`0-ULP`), and runs `.backward()` |
 | [`integrations/03_veomni_fsdp2_sft_minimal.py`](integrations/03_veomni_fsdp2_sft_minimal.py) | `VeOmni FSDP2` (`invariant_kernel.veomni`) | Minimal `torchrun` FSDP2 (`× EP`) packed-sequence (`cu_seq_lens_q` / `cu_seq_lens_k`) SFT loop using `veomni_eager_ops_config`, `apply_invariant_kernel_to_veomni`, `veomni_fp32_param_context`, `compute_token_logprobs`, and `AdamW` |
-| [`integrations/04_verl_dropin.sh`](integrations/04_verl_dropin.sh) | `VeRL 0.9.1 + VeOmni` (`invariant-vllm verl-args` / `entry.rl.main`) | Emits transparent model-scoped VeRL Hydra flags via `invariant-vllm verl-args <model> [--fp8]` for existing `verl.trainer.main_ppo` scripts, and validates/launches (or dry-runs on CPU with `--dry-run`) `0-ULP` on-policy GRPO/DAPO RL |
+| [`integrations/04_verl_dropin.sh`](integrations/04_verl_dropin.sh) | `VeRL 0.10.0 + VeOmni` (`invariant-vllm verl-args` / `entry.rl.main`) | Emits transparent model-scoped VeRL Hydra flags via `invariant-vllm verl-args <model> [--fp8]` for existing `verl.trainer.main_ppo` scripts, and validates/launches (or dry-runs on CPU with `--dry-run`) `0-ULP` on-policy GRPO/DAPO RL |
 
 Run the zero-download `--tiny-random` integration suite on 1× B200 (plus CPU `--dry-run` for VeRL):
 
@@ -73,7 +73,7 @@ python3 examples/integrations/02_verify_vllm_vs_trainer_0ulp.py --tiny-random --
 # 3. Minimal VeOmni FSDP2 packed-sequence SFT training loop
 torchrun --standalone --nproc_per_node=1 examples/integrations/03_veomni_fsdp2_sft_minimal.py --tiny-random
 
-# 4. VeRL 0.9.1 + VeOmni transparent Hydra overrides & CPU recipe dry-run
+# 4. VeRL 0.10.0 + VeOmni transparent Hydra overrides & CPU recipe dry-run
 invariant-vllm verl-args qwen35
 ./examples/integrations/04_verl_dropin.sh --dry-run
 ```

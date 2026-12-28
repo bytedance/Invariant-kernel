@@ -231,7 +231,7 @@ def _get_attention_shape_for_layer(config, layer_idx: int) -> tuple[int, int, in
 
 
 def _get_gemma4_invariant_attention_backend(*, is_sliding: bool):
-    """Resolve the explicit per-layer backend supported by pinned vLLM 0.32.0."""
+    """Resolve the explicit per-layer backend supported by vLLM 0.28.0."""
     if is_sliding:
         from ..backends.swa import BatchInvariantSwaBackend
 

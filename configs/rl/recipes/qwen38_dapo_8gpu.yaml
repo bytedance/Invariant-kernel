@@ -18,7 +18,9 @@ data:
 actor_rollout_ref:
   actor:
     ppo_mini_batch_size: 16
-    ppo_max_token_len_per_gpu: 16384
+    # Cap at max_model_len (12288 >= 2048+8192) so 8K thinking rollouts keep
+    # +10-12 GiB HBM headroom for EP8 backward sorted_dx under sleeping vLLM.
+    ppo_max_token_len_per_gpu: 12288
     ppo_infer_max_token_len_per_gpu: 32768
     use_kl_loss: false
     kl_loss_coef: 0.0

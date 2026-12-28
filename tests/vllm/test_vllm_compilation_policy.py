@@ -254,13 +254,15 @@ def test_qwen35_compilation_policy_rejects_retired_graph_ablations(graph_mode) -
 @pytest.mark.parametrize(
     "policy_fn",
     [
+        gemma4_invariant_compilation_config,
         qwen35_invariant_compilation_config,
         qwen38_invariant_compilation_config,
         glm5_invariant_compilation_config,
     ],
-    ids=["qwen35", "qwen38", "glm5"],
+    ids=["gemma4", "qwen35", "qwen38", "glm5"],
 )
 def test_qwen_compilation_cannot_disable_inductor(policy_fn) -> None:
+    assert policy_fn({})["mode"] == 3
     with pytest.raises(RuntimeError, match="mode=3"):
         policy_fn({"mode": 0})
 
@@ -464,3 +466,55 @@ def test_aot_cache_miss_artifact_rollback_clears_leaked_entries_and_preserves_hi
             assert cache_info.aot_autograd_artifacts == ["k_shared"]
     finally:
         AOTAutogradCache.try_load = orig_try_load
+
+
+@pytest.mark.parametrize(
+    "model_id",
+    [
+        "Qwen/Qwen3.5-35B-A3B",
+        "google/gemma-4-26B-A4B-it",
+        "Qwen/Qwen3.8-Flash-Next",
+        "Qwen/Qwen4-35B-A3B",
+        "zai-org/GLM-5.3-BF16",
+    ],
+)
+@pytest.mark.parametrize(
+    "bad_eager",
+    [True, 1, "true", "1", "false", 0, None, [1]],
+)
+def test_r2_p1_11_vllm_engine_kwargs_rejects_non_bool_and_truthy_enforce_eager(
+    model_id: str,
+    bad_eager: object,
+) -> None:
+    """R2-P1-11: vllm_engine_kwargs allows only boolean False for enforce_eager (blocking 1/'true'/etc.)."""
+    from invariant_kernel.vllm import vllm_engine_kwargs, vllm_serve_args
+
+    with pytest.raises(ValueError, match="enforce_eager"):
+        vllm_engine_kwargs(model_id, configure_env=False, enforce_eager=bad_eager)
+
+    ok_kw = vllm_engine_kwargs(model_id, configure_env=False, enforce_eager=False)
+    assert ok_kw["enforce_eager"] is False
+    assert ok_kw["compilation_config"]["mode"] == 3
+
+    for bad_flag in ("--enforce-eager", "--enforce-eager=1", "--enforce_eager"):
+        with pytest.raises(ValueError, match="--enforce-eager"):
+            vllm_serve_args(model_id, extra_argv=[bad_flag])
+
+
+def test_r2_p1_11_gemma4_rejects_non_bool_truthy_enable_chunked_prefill() -> None:
+    """R2-P1-11 companion: Gemma 4 rejects non-boolean / truthy enable_chunked_prefill overrides."""
+    from invariant_kernel.vllm import vllm_engine_kwargs
+
+    for bad_chunked in (True, 1, "true", 0):
+        with pytest.raises(ValueError, match="enable_chunked_prefill"):
+            vllm_engine_kwargs(
+                "google/gemma-4-26B-A4B-it",
+                configure_env=False,
+                enable_chunked_prefill=bad_chunked,
+            )
+    ok_kw = vllm_engine_kwargs(
+        "google/gemma-4-26B-A4B-it",
+        configure_env=False,
+        enable_chunked_prefill=False,
+    )
+    assert ok_kw["enable_chunked_prefill"] is False

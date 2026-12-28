@@ -11,6 +11,7 @@ cross-check, filter, and SHA-256 verification path runs with zero skips.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 import hashlib
 import importlib.util
 import io
@@ -318,6 +319,7 @@ class TestCliAndResolution:
         assert "google/gemma-4-26B-A4B-it" in out
         assert "geo3k" in out
         assert "dapo17k" in out
+        assert "deepmath65" in out
         assert "mmr1_rl" in out
         assert "MMR1/MMR1-RL" in out
 
@@ -507,6 +509,61 @@ class TestModelPreparation:
 
 
 class TestDatasetPreparation:
+    @pytest.fixture(scope="class")
+    def prepared_deepmath65(
+        self, tmp_path_factory: pytest.TempPathFactory
+    ) -> Iterator[tuple[Path, Path, dict[str, Any]]]:
+        """Prepare DeepMath-65 once for schema, --verify-only, and copy-on-write tamper tests."""
+        mp = pytest.MonkeyPatch()
+        try:
+            _install_parquet_shim_if_needed(mp)
+            _skip_redundant_datasets_reverify(mp)
+            import pyarrow as pa
+            import pyarrow.parquet as pq
+
+            base = tmp_path_factory.mktemp("prepared_deepmath65")
+            raw_dir = base / "raw_deepmath" / "data"
+            raw_dir.mkdir(parents=True)
+            raw_table = pa.table(
+                {
+                    "question": [
+                        "Q_low_diff",
+                        "Q_ok_1",
+                        "Q_ok_2",
+                        "Q_ok_2",  # duplicate -> dropped
+                        "Q_ok_3",
+                        "Q_long_ans",
+                        "Q_high_diff",
+                        "Q_ok_4",
+                    ],
+                    "final_answer": [
+                        "1",
+                        " 42 ",
+                        "7",
+                        "7",
+                        "13",
+                        "x" * 55,  # > 50 chars -> dropped
+                        "9",
+                        "99",
+                    ],
+                    "difficulty": [5.0, 6.5, 7.0, 7.0, 7.5, 7.5, 8.5, 8.0],
+                }
+            )
+            pq.write_table(raw_table, raw_dir / "train-00000-of-00001.parquet")
+
+            out_dir = base / "datasets" / "deepmath65"
+            res = pra.prepare_dataset(
+                "deepmath65",
+                output_dir=out_dir,
+                local_source=base / "raw_deepmath",
+                seed=0,
+                val_size=1,
+                log=lambda _: None,
+            )
+            yield base / "raw_deepmath", out_dir, res
+        finally:
+            mp.undo()
+
     def test_geo3k_parquet_schema_and_prompt_styles(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -658,8 +715,38 @@ class TestDatasetPreparation:
         )
         assert res_preserve["rows"]["train"] == 5
 
+    def test_deepmath65_filtering_and_verl_schema(
+        self,
+        prepared_deepmath65: tuple[Path, Path, dict[str, Any]],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        _install_parquet_shim_if_needed(monkeypatch)
+        import pyarrow.parquet as pq
+
+        _raw_dir, out_dir, res = prepared_deepmath65
+        assert res["rows"] == {"raw": 8, "filtered": 4, "train": 3, "val": 1}
+        train_rows = pq.read_table(out_dir / "train.parquet").to_pylist()
+        val_rows = pq.read_table(out_dir / "val.parquet").to_pylist()
+        assert len(train_rows) == 3
+        assert len(val_rows) == 1
+        all_rows = train_rows + val_rows
+        assert {r["reward_model"]["ground_truth"] for r in all_rows} == {"42", "7", "13", "99"}
+        assert all(r["data_source"] == "math_dapo_boxed" for r in all_rows)
+        assert all(r["ability"] == "MATH" for r in all_rows)
+        assert all(
+            r["prompt"][0]["content"].endswith(pra.DEEPMATH_PROMPT_SUFFIX)
+            for r in all_rows
+        )
+        assert {r["extra_info"]["index"] for r in all_rows} == {
+            "deepmath-1",
+            "deepmath-2",
+            "deepmath-4",
+            "deepmath-7",
+        }
+
     def test_dataset_verify_only_and_corruption_detection(
         self,
+        prepared_deepmath65: tuple[Path, Path, dict[str, Any]],
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
@@ -668,63 +755,31 @@ class TestDatasetPreparation:
         import pyarrow as pa
         import pyarrow.parquet as pq
 
-        src_dir = tmp_path / "raw_dapo_verify"
-        src_dir.mkdir()
-        real_rows = [
-            {
-                "data_source": "math_dapo",
-                "prompt": [{"role": "user", "content": "Compute 3+3." + pra.DAPO_REAL_SUFFIX}],
-                "ability": "MATH",
-                "reward_model": {"style": "rule-lighteval/MATH_v2", "ground_truth": "6"},
-                "extra_info": {"index": 0},
-                "__index_level_0__": 0,
-            }
-        ]
-        sppo_rows = [
-            {
-                "data_source": "math_dapo",
-                "prompt": [{"role": "user", "content": "Compute 3+3. " + pra.DAPO_SPPO_SUFFIX}],
-                "ability": "MATH",
-                "reward_model": {"style": "rule-lighteval/MATH_v2", "ground_truth": "6"},
-                "extra_info": {"index": 0},
-                "__index_level_0__": 0,
-            }
-        ]
-        pq.write_table(pa.Table.from_pylist(real_rows), src_dir / "deduplicated-mirror.parquet")
-        pq.write_table(pa.Table.from_pylist(sppo_rows), src_dir / "sppo-dedup.parquet")
-
-        shared_out_dir = tmp_path / "dapo_verified"
-        pra.prepare_dataset(
-            "dapo17k",
-            output_dir=shared_out_dir,
-            local_source=src_dir,
-            policy="dedup-exclude-conflicts",
-            log=lambda _: None,
-        )
+        _raw_dir, shared_out_dir, _res = prepared_deepmath65
         assert pra.main(
-            ["dataset", "dapo17k", "--output-dir", str(shared_out_dir), "--verify-only"]
+            ["dataset", "deepmath65", "--output-dir", str(shared_out_dir), "--verify-only"]
         ) == 0
 
-        # Copy prepared output to an isolated directory before tampering so the original stays clean.
-        out_dir = tmp_path / "dapo_tampered"
+        # Copy prepared output to an isolated directory before tampering so the shared fixture stays clean.
+        out_dir = tmp_path / "deepmath_out"
         shutil.copytree(shared_out_dir, out_dir)
 
-        # Overwrite input-check.parquet with different content -> manifest SHA mismatch must fail closed.
+        # Overwrite val.parquet with different content -> manifest SHA mismatch must fail closed.
         pq.write_table(
             pa.table(
                 {
-                    "data_source": ["math_dapo"],
+                    "data_source": ["math_dapo_boxed"],
                     "prompt": [[{"content": "tampered", "role": "user"}]],
                     "ability": ["MATH"],
                     "reward_model": [{"ground_truth": "0", "style": "rule-lighteval/MATH_v2"}],
-                    "extra_info": [{"index": 999}],
+                    "extra_info": [{"index": "deepmath-999"}],
                 }
             ),
-            out_dir / "input-check.parquet",
+            out_dir / "val.parquet",
         )
         with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
             pra.prepare_dataset(
-                "dapo17k",
+                "deepmath65",
                 output_dir=out_dir,
                 verify_only=True,
                 log=lambda _: None,

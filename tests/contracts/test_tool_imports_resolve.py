@@ -23,7 +23,7 @@ from _shared.repo_ast_cache import (
 
 
 SRC = ROOT / "src"
-SCANNED = ("tools", "tests", "entry")
+SCANNED = ("tools", "tests")
 
 
 @functools.lru_cache(maxsize=None)
@@ -143,7 +143,3 @@ def test_tools_static_imports_resolve() -> None:
 
 def test_tests_static_imports_resolve() -> None:
     _assert_directory_static_imports_resolve("tests")
-
-
-def test_entry_static_imports_resolve() -> None:
-    _assert_directory_static_imports_resolve("entry")

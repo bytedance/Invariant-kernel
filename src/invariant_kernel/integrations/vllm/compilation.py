@@ -56,6 +56,19 @@ _GLM5_PIECEWISE_SPLITTING_OPS = (
     "vllm::glm5_invariant_sparse_mla",
 )
 
+_INKLING2_PIECEWISE_SPLITTING_OPS = (
+    "vllm::unified_kv_cache_update",
+    "vllm::inkling2_invariant_attention",
+    "vllm::inkling2_invariant_sconv",
+)
+
+_DEEPSEEK_V41_PIECEWISE_SPLITTING_OPS = (
+    "vllm::unified_kv_cache_update",
+    "vllm::unified_mla_kv_cache_update",
+    "vllm::deepseek_v41_invariant_attention",
+    "vllm::deepseek_v41_invariant_engram_hash",
+)
+
 
 def _align_emulated_precision_libdevice() -> None:
     """Align Triton's ``libdevice_path`` with ``emulate_precision_casts=True`` before cache load.
@@ -318,7 +331,8 @@ def _build_invariant_compilation_policy(
 
     if enforce_mode3:
         supplied_mode = config.get("mode")
-        if getattr(supplied_mode, "value", supplied_mode) not in (None, 3):
+        resolved_mode = getattr(supplied_mode, "value", supplied_mode)
+        if isinstance(resolved_mode, bool) or resolved_mode not in (None, 3):
             raise RuntimeError(
                 f"{model_label} invariant rollout requires VLLM_COMPILE mode=3"
             )
@@ -397,7 +411,8 @@ def gemma4_invariant_compilation_config(
         model_label="Gemma 4",
         cudagraph_mode=cudagraph_mode,
         admitted_modes=("PIECEWISE", "FULL_AND_PIECEWISE"),
-        enforce_mode3=False,
+        enforce_mode3=True,
+        extra_splitting_ops=(),
     )
 
 
@@ -494,12 +509,90 @@ def glm5_invariant_compilation_config(
     )
 
 
+def inkling2_invariant_compilation_config(
+    requested: Mapping[str, Any] | None,
+    *,
+    cudagraph_mode: str = "FULL_AND_PIECEWISE",
+) -> dict[str, Any]:
+    """Return the Inkling-2 model-wide Inductor/CUDA-Graph policy.
+
+    Protects stateful Inkling-2 paged attention (local SWA + global full with
+    unsheared relative position bias, learned sinks, and sigmoid gate) and paged
+    ShortConv cache updates behind opaque splitting ops under
+    ``VLLM_COMPILE (mode=3)`` and ``FULL_AND_PIECEWISE`` CUDA Graphs.
+    """
+    return _build_invariant_compilation_policy(
+        requested,
+        model_label="Inkling-2",
+        cudagraph_mode=cudagraph_mode,
+        admitted_modes=("FULL_AND_PIECEWISE",),
+        enforce_mode3=True,
+        extra_splitting_ops=_INKLING2_PIECEWISE_SPLITTING_OPS,
+    )
+
+
+def deepseek_v41_invariant_compilation_config(
+    requested: Mapping[str, Any] | None,
+    *,
+    cudagraph_mode: str = "FULL_AND_PIECEWISE",
+) -> dict[str, Any]:
+    """Return the DeepSeek-V4.1-Flash model-wide Inductor/CUDA-Graph policy.
+
+    Protects stateful DeepSeek-V4.1 CSA2 Sparse MQA paged attention (SWA +
+    compressed KV + two-level indexer + compressor state) and GPU Engram rolling
+    hash lookups behind opaque splitting ops under ``VLLM_COMPILE (mode=3)`` and
+    ``FULL_AND_PIECEWISE`` CUDA Graphs.
+    """
+    return _build_invariant_compilation_policy(
+        requested,
+        model_label="DeepSeek-V4.1",
+        cudagraph_mode=cudagraph_mode,
+        admitted_modes=("FULL_AND_PIECEWISE",),
+        enforce_mode3=True,
+        extra_splitting_ops=_DEEPSEEK_V41_PIECEWISE_SPLITTING_OPS,
+    )
+
+
+def register_vllm_splitting_ops(
+    vllm_config: Any,
+    ops: tuple[str, ...] | list[str],
+    *,
+    default_kv_ops: tuple[str, ...] = (
+        "vllm::unified_kv_cache_update",
+        "vllm::unified_mla_kv_cache_update",
+    ),
+) -> None:
+    """Ensure model-specific stateful ops are registered in ``vllm_config.compilation_config.splitting_ops``."""
+    comp = getattr(vllm_config, "compilation_config", None)
+    if comp is None:
+        return
+    splitting_ops = getattr(comp, "splitting_ops", None)
+    if splitting_ops is None or len(splitting_ops) == 0:
+        base_ops = list(getattr(comp, "_attention_ops", ()))
+        for kv_op in default_kv_ops:
+            if kv_op not in base_ops:
+                base_ops.append(kv_op)
+        for op in ops:
+            if op not in base_ops:
+                base_ops.append(op)
+        comp.splitting_ops = base_ops
+    else:
+        updated = list(splitting_ops)
+        for op in ops:
+            if op not in updated:
+                updated.append(op)
+        comp.splitting_ops = updated
+
+
 __all__ = [
+    "deepseek_v41_invariant_compilation_config",
     "gemma4_invariant_compilation_config",
     "glm5_invariant_compilation_config",
+    "inkling2_invariant_compilation_config",
     "install_breakable_cudagraph_guard",
     "install_gemma4_inductor_compatibility",
     "qwen35_invariant_compilation_config",
     "qwen38_invariant_compilation_config",
     "qwen4_35b_invariant_compilation_config",
+    "register_vllm_splitting_ops",
 ]

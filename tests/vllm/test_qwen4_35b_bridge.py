@@ -426,7 +426,7 @@ def test_verl_multimodal_hooks_worker_ple_layer_ids_output_policy_and_gate1(
             tokenizer=range(248320),
             processor=SimpleNamespace(image_token_id=248056, video_token_id=248057),
         ),
-        engine_config=SimpleNamespace(entropy_checkpointing=False),
+        engine_config=SimpleNamespace(entropy_checkpointing=False, batch_invariant=False),
     )
     logits = torch.randn(1, 3, 248320, dtype=torch.bfloat16, requires_grad=True)
     out = FSDPEngineWithLMHead.prepare_model_outputs(
@@ -444,7 +444,7 @@ def test_verl_multimodal_hooks_worker_ple_layer_ids_output_policy_and_gate1(
             tokenizer=range(248077),
             processor=SimpleNamespace(image_token_id=248056, video_token_id=248057),
         ),
-        engine_config=SimpleNamespace(entropy_checkpointing=False),
+        engine_config=SimpleNamespace(entropy_checkpointing=False, batch_invariant=False),
     )
     with pytest.raises(RuntimeError, match="Qwen4-35B RL tokenizer output policy changed"):
         FSDPEngineWithLMHead.prepare_model_outputs(
@@ -552,10 +552,10 @@ def test_qwen4_35b_rl_recipes_validate_and_isolate_across_arms(recipe: str) -> N
     from entry.rl.main import compose_recipe
     from entry.rl.validate import validate_arm_isolation, validate_rl_config
 
-    has_verl_schema = (
-        importlib.util.find_spec("verl") is not None
-        and importlib.util.find_spec("omegaconf") is not None
+    has_verl_schema = all(
+        importlib.util.find_spec(m) is not None for m in ("verl", "omegaconf", "hydra")
     )
+
     composed_by_arm = {}
     for arm in (
         "native_veomni",
@@ -705,3 +705,126 @@ def test_dispatch_to_verl_routes_qwen4_35b_and_fp8(monkeypatch: pytest.MonkeyPat
         assert runner_cls.run(dummy_self, fake_cfg) == "ran"
         assert patch_calls[-1] == ("qwen4_35b", expected_fp8)
         assert gate_calls[-1] == "qwen4_35b"
+
+
+@pytest.mark.vllm
+def test_vllm_035_qwen38_plugin_guards_and_flashinfer_qsa_disable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify vLLM 0.35.0 SHA/version guards, hc_lowrank support, and FlashInfer QSA prefill disable."""
+    pytest.importorskip("vllm")
+    from invariant_kernel.integrations.vllm.rope_alignment import (
+        register_training_aligned_rope,
+    )
+    from invariant_kernel.integrations.vllm.qwen3_8 import (
+        gr as vllm_gr,
+        linear_configs as vllm_linear_configs,
+        moe_complete as vllm_moe_complete,
+        ple as vllm_ple,
+        qsa as vllm_qsa,
+        qsa_output_gate as vllm_qsa_output_gate,
+    )
+
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    monkeypatch.delenv("VLLM_CUSTOM_ALLREDUCE_ALGO", raising=False)
+
+    rope_status = register_training_aligned_rope()
+    assert all(rope_status.values()), rope_status
+
+    lin_info = vllm_linear_configs.install_qwen38_linear_configs_vllm()
+    assert lin_info["shape_count"] > 0
+
+    assert vllm_gr.install_qwen38_gr_vllm() is True
+    # Verify hc_lowrank (vLLM 0.35.0) and legacy lora_rank (vLLM <=0.32) both resolve.
+    assert vllm_gr._module_lowrank(SimpleNamespace(hc_lowrank=320)) == 320
+    assert vllm_gr._module_lowrank(SimpleNamespace(lora_rank=256)) == 256
+
+    assert vllm_ple.install_qwen38_ple_norm_vllm() is True
+    assert vllm_moe_complete.install_qwen38_complete_moe() is True
+
+    import vllm.models.qwen4_exp.nvidia.model  # noqa: F401
+    from vllm.models.qwen4_exp.nvidia import qsa as native_qsa_owner
+    from vllm.models.qwen4_exp.nvidia.ops import qsa_flashinfer as native_qsa_fi
+
+    assert vllm_qsa.install_qwen38_qsa_candidate() is True
+    vllm_qsa_output_gate.install_qwen38_qsa_output_gate()
+
+    # vLLM 0.35.0 FlashInfer QSA prefill bypass must be disabled under invariant candidate.
+    assert (
+        native_qsa_owner.is_flashinfer_qsa_supported(
+            torch.bfloat16, 4, 512, 256, 24, 2
+        )
+        is False
+    )
+    assert (
+        native_qsa_fi.is_flashinfer_qsa_supported(
+            torch.bfloat16, 4, 512, 256, 24, 2
+        )
+        is False
+    )
+
+    # _v32_fixed_sparse_paged_attention must accept valid_counts=None and fail closed on HiSparse.
+    with pytest.raises(RuntimeError, match="HiSparse"):
+        vllm_qsa._v32_fixed_sparse_paged_attention(
+            torch.empty((1, 24, 256), dtype=torch.bfloat16),
+            torch.empty((1, 16, 2, 256), dtype=torch.bfloat16),
+            torch.empty((1, 16, 2, 256), dtype=torch.bfloat16),
+            torch.zeros((1, 2052), dtype=torch.int32),
+            torch.zeros((1, 1), dtype=torch.int32),
+            torch.zeros((1,), dtype=torch.int32),
+            output_gate=torch.empty((1, 24, 256), dtype=torch.bfloat16),
+            valid_counts=torch.ones((1,), dtype=torch.int32),
+        )
+
+
+@pytest.mark.vllm
+def test_transformers_527_compression_mask_and_topk_indexer_abi() -> None:
+    """Verify [B, S+1] compression mask validation and PR #51202 topk_indices backward ABI."""
+    pytest.importorskip("transformers")
+    from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextAttention
+
+    from invariant_kernel.integrations.transformers._packed_row_metadata import (
+        validate_right_padded_lengths,
+    )
+    from invariant_kernel.integrations.transformers.qwen3_8 import attention as q38_attn
+
+    # Valid stateless compression mask: row0 has 3 valid tokens of 5, row1 has 5 of 5.
+    comp_mask = torch.tensor(
+        [[0, 1, 2, 3, 3, 3], [0, 1, 2, 3, 4, 5]], dtype=torch.long
+    )
+    assert validate_right_padded_lengths(comp_mask, 2, 5) == [3, 5]
+    lengths, qpos, token_to_req, starts = q38_attn._qsa_dense_metadata_uncached(
+        comp_mask, 2, 5, comp_mask.device
+    )
+    assert lengths.tolist() == [3, 5]
+    assert qpos.tolist() == [0, 1, 2, 3, 4, 0, 1, 2, 3, 4]
+    assert token_to_req.tolist() == [0, 0, 0, 0, 0, 1, 1, 1, 1, 1]
+    assert starts.tolist() == [0, 5]
+
+    # Reject non-zero prefix, left padding, and packed jumps > 1.
+    with pytest.raises(RuntimeError, match="cache prefix"):
+        validate_right_padded_lengths(
+            torch.tensor([[-1, 0, 1, 2, 3, 4]], dtype=torch.long), 1, 5
+        )
+    with pytest.raises(RuntimeError, match="left padding"):
+        validate_right_padded_lengths(
+            torch.tensor([[0, 0, 1, 2, 3, 4]], dtype=torch.long), 1, 5
+        )
+    with pytest.raises(RuntimeError, match="packed"):
+        validate_right_padded_lengths(
+            torch.tensor([[0, 1, 2, 4, 5, 6]], dtype=torch.long), 1, 5
+        )
+
+    # Verify _qsa_saved_route_indexer yields 3D int32 topk_indices on transformers >= 5.26.
+    dummy_mod = Qwen4ExpTextAttention.__new__(Qwen4ExpTextAttention)
+    torch.nn.Module.__init__(dummy_mod)
+    dummy_mod.indexer = torch.nn.Module()
+    selected = torch.tensor([[0, -1], [0, 1], [0, -1], [0, 1]], dtype=torch.int32)
+    with q38_attn._qsa_saved_route_indexer(
+        dummy_mod, selected, comp_mask, batch=2, sequence=2
+    ):
+        out_topk = dummy_mod.indexer.forward(None)
+        assert out_topk.shape == (2, 2, 2)
+        assert out_topk.dtype == torch.int32
+        assert torch.equal(out_topk, selected.view(2, 2, 2))
+    assert "forward" not in dummy_mod.indexer.__dict__

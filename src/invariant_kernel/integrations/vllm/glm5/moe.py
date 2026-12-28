@@ -35,6 +35,7 @@ from ..fp8_weights import (
     init_dummy_fp8_buffers,
     move_fp8_buffers,
     quantize_for_fp8_dst,
+    register_discardable_weight_attrs,
 )
 from .operators import (
     glm5_invariant_bf16_complete_moe,
@@ -48,30 +49,13 @@ from .operators import (
     glm5_invariant_tp_all_reduce,
 )
 
+from ..symm_p2p import get_tp_rank_and_size
+
 ShardMode = Literal["replicated", "column", "row"]
 
 _PER_EXPERT_WEIGHT_RE = re.compile(
     r"^experts\.(\d+)\.(gate_proj|up_proj|down_proj|gate_up_proj)\.weight$"
 )
-
-
-def get_tp_rank_and_size(vllm_config: Any = None) -> tuple[int, int]:
-    """Return ``(tp_rank, tp_size)`` safely even when distributed groups are uninitialized."""
-    try:
-        from vllm.distributed import (
-            get_tensor_model_parallel_rank,
-            get_tensor_model_parallel_world_size,
-        )
-
-        tp_size = int(get_tensor_model_parallel_world_size())
-        tp_rank = int(get_tensor_model_parallel_rank()) if tp_size > 1 else 0
-        return tp_rank, tp_size
-    except Exception:
-        if vllm_config is not None:
-            parallel = getattr(vllm_config, "parallel_config", None)
-            if parallel is not None:
-                return 0, max(1, int(getattr(parallel, "tensor_parallel_size", 1)))
-        return 0, 1
 
 
 def get_ep_rank_and_size(vllm_config: Any = None) -> tuple[int, int, bool]:
@@ -173,6 +157,7 @@ class Glm5InvariantLinear(nn.Module):
             self._fp8_weight, self._fp8_scale = alloc_fp8_weight_buffers(
                 self._weight_shape, device=dev, use_ue8m0=self._fp8_use_ue8m0
             )
+            register_discardable_weight_attrs(self, ("_fp8_weight", "_fp8_scale"))
         else:
             self.weight = nn.Parameter(
                 torch.empty(self._weight_shape, dtype=torch.bfloat16),
@@ -284,6 +269,7 @@ class Glm5InvariantMLP(nn.Module):
             self._gate_up_fp8, self._gate_up_scale = alloc_fp8_weight_buffers(
                 self._gate_up_shape, device=dev, use_ue8m0=self._fp8_use_ue8m0
             )
+            register_discardable_weight_attrs(self, ("_gate_up_fp8", "_gate_up_scale"))
             self._gate_up_loaded = False
             self.gate_proj = None
             self.up_proj = None
@@ -539,6 +525,9 @@ class Glm5InvariantExperts(nn.Module):
             )
             self._w2_fp8, self._w2_scale = alloc_fp8_weight_buffers(
                 self._w2_shape, device=dev, use_ue8m0=self._fp8_use_ue8m0
+            )
+            register_discardable_weight_attrs(
+                self, ("_w13_fp8", "_w13_scale", "_w2_fp8", "_w2_scale")
             )
         else:
             self.gate_up_proj = nn.Parameter(

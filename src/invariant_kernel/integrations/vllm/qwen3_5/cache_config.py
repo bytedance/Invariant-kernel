@@ -13,6 +13,16 @@ CPR_CHUNK = 64
 DEFAULT_PREFIX_MATCH_UNIT = 128
 
 
+def supports_mamba_cache_mode() -> bool:
+    """Return True when the installed vLLM ``EngineArgs`` still exposes ``mamba_cache_mode``."""
+    try:
+        from vllm.engine.arg_utils import EngineArgs
+
+        return "mamba_cache_mode" in getattr(EngineArgs, "__dataclass_fields__", {})
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def native_cache_options(*, enable_prefix_caching, prefix_match_unit=None, block_size=None):
     """Build engine arguments *before* vLLM resolves hybrid physical pages.
 
@@ -26,10 +36,11 @@ def native_cache_options(*, enable_prefix_caching, prefix_match_unit=None, block
     options = dict(
         block_size=block,
         enable_prefix_caching=bool(enable_prefix_caching),
-        mamba_cache_mode="align" if enable_prefix_caching else "none",
         mamba_block_size=None,
         mamba_ssm_cache_dtype="float32",
     )
+    if supports_mamba_cache_mode():
+        options["mamba_cache_mode"] = "align" if enable_prefix_caching else "none"
     if enable_prefix_caching:
         unit = DEFAULT_PREFIX_MATCH_UNIT if prefix_match_unit is None else prefix_match_unit
         if type(unit) is not int or unit <= 0 or unit % CPR_CHUNK:
@@ -38,7 +49,7 @@ def native_cache_options(*, enable_prefix_caching, prefix_match_unit=None, block
             block_size=lcm(block, unit),
             prefix_match_unit=unit,
         )
-        # Pinned vLLM owns retention through
+        # Pinned vLLM 0.28 owns retention through
         # VLLM_PREFIX_CACHE_RETENTION_INTERVAL, not an EngineArgs field.
         # Preserve its default and any explicit caller policy. Finer prefix
         # matching does not require changing checkpoint retention.
@@ -59,7 +70,12 @@ def validate_native_prefix_config(cache, scheduler):
     block = cache.block_size
     if not block or block % unit or cache.mamba_block_size != block:
         raise ValueError("native Mamba/attention physical blocks must match and divide by prefix_match_unit")
-    if cache.mamba_cache_mode != "align" or not scheduler.enable_chunked_prefill:
+    mode = getattr(
+        cache,
+        "mamba_cache_mode",
+        "align" if cache.enable_prefix_caching else "none",
+    )
+    if mode != "align" or not scheduler.enable_chunked_prefill:
         raise ValueError("native partial-prefix caching requires Mamba align and chunked prefill")
 
 

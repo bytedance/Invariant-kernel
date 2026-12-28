@@ -104,6 +104,12 @@ class TestRun3ArmRlSuiteCli:
             ("qwen38", "dapo17k", "dapo17k"),
             ("glm5", "dapo", "dapo17k"),
             ("glm5", "dapo17k", "dapo17k"),
+            ("inkling2", "geo3k", "geo3k"),
+            ("inkling2", "dapo", "dapo17k"),
+            ("inkling2", "dapo17k", "dapo17k"),
+            ("deepseek_v41", "geo3k", "geo3k"),
+            ("deepseek_v41", "dapo", "dapo17k"),
+            ("deepseek_v41", "dapo17k", "dapo17k"),
         ],
     )
     def test_dry_run_supported_models_and_datasets_non_mutating(
@@ -272,11 +278,55 @@ class TestRun3ArmRlSuiteCli:
         assert not out_root.exists()
 
     @pytest.mark.parametrize(
+        ("model", "dataset", "expected_recipe", "expected_model_dir"),
+        [
+            ("inkling2", "geo3k", "configs/rl/recipes/inkling2_small_geo3k_fp8_32gpu.yaml", "Inkling-2-Small-MXFP8"),
+            ("inkling2", "dapo", "configs/rl/recipes/inkling2_small_dapo_fp8_32gpu.yaml", "Inkling-2-Small-MXFP8"),
+            ("deepseek_v41", "geo3k", "configs/rl/recipes/deepseek_v41_geo3k_fp8_32gpu.yaml", "DeepSeek-V4.1-Flash-1214"),
+            ("deepseek_v41", "dapo", "configs/rl/recipes/deepseek_v41_dapo_fp8_32gpu.yaml", "DeepSeek-V4.1-Flash-1214"),
+        ],
+    )
+    def test_dry_run_inkling2_and_deepseek_v41_fp8_arms_non_mutating(
+        self,
+        tmp_path: Path,
+        model: str,
+        dataset: str,
+        expected_recipe: str,
+        expected_model_dir: str,
+    ) -> None:
+        suite_dir = tmp_path / f"never_created_{model}_{dataset}"
+        out_root = tmp_path / f"never_created_{model}_{dataset}_out"
+        res = _run_suite(
+            "--model",
+            model,
+            "--dataset",
+            dataset,
+            "--steps",
+            "20",
+            "--arms",
+            "invariant_veomni_fp8",
+            "--skip-init",
+            "--suite-dir",
+            str(suite_dir),
+            "--output-root",
+            str(out_root),
+            "--dry-run",
+        )
+        assert res.returncode == 0, f"{model} fp8 --dry-run failed:\n{res.stdout}\n{res.stderr}"
+        assert expected_recipe in res.stdout
+        assert expected_model_dir in res.stdout
+        assert "--arm invariant_veomni_fp8" in res.stdout
+        assert not suite_dir.exists()
+        assert not out_root.exists()
+
+    @pytest.mark.parametrize(
         "bad_args",
         [
             ("--model", "gemma4", "--dataset", "geo3k", "--steps", "10", "--dry-run"),
             ("--model", "glm5", "--dataset", "geo3k", "--steps", "10", "--dry-run"),
             ("--model", "glm5", "--dataset", "mmr1_rl", "--steps", "10", "--dry-run"),
+            ("--model", "inkling2", "--dataset", "mmr1_rl", "--steps", "10", "--dry-run"),
+            ("--model", "deepseek_v41", "--dataset", "mmr1_rl", "--steps", "10", "--dry-run"),
             ("--model", "unknown_model", "--dataset", "geo3k", "--steps", "10", "--dry-run"),
             ("--model", "qwen35", "--dataset", "unknown_ds", "--steps", "10", "--dry-run"),
             ("--model", "qwen35", "--dataset", "geo3k", "--steps", "0", "--dry-run"),
@@ -296,6 +346,8 @@ class TestRun3ArmRlSuiteCli:
             ("qwen35", True),
             ("qwen38", False),
             ("glm5", False),
+            ("inkling2", False),
+            ("deepseek_v41", False),
         ],
     )
     def test_export_runtime_env_overrides_host_gib_for_qwen35_only(
@@ -442,12 +494,8 @@ class TestPureVeOmni3ArmRecipes:
         for arm, composed in composed_by_arm.items():
             cfg = composed.config
             assert cfg["model_engine"] == "veomni"
-            assert cfg["data"]["train_files"] == str(
-                (REPO_ROOT / "data" / "mmr1_rl" / "train.parquet").resolve()
-            )
-            assert cfg["data"]["val_files"] == str(
-                (REPO_ROOT / "data" / "mmr1_rl" / "input-check.parquet").resolve()
-            )
+            assert cfg["data"]["train_files"] == str(REPO_ROOT / "data/mmr1_rl/train.parquet")
+            assert cfg["data"]["val_files"] == str(REPO_ROOT / "data/mmr1_rl/input-check.parquet")
             assert cfg["data"]["train_batch_size"] == 64
             assert cfg["data"]["max_prompt_length"] == 2048
             assert cfg["data"]["max_response_length"] == 32768

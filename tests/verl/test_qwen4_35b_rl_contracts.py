@@ -460,6 +460,7 @@ def test_qwen4_native_vllm_hook_preserves_frozen_vit_and_ple_across_sleep(
     import sys
     from types import ModuleType
 
+    from invariant_kernel.integrations.verl import sleep_preserve
     from invariant_kernel.integrations.verl.qwen3_8 import worker as q38_worker
     from invariant_kernel.integrations.veomni.verl_default import (
         _install_qwen4_native_vllm_bridge_hook,
@@ -481,21 +482,10 @@ def test_qwen4_native_vllm_hook_preserves_frozen_vit_and_ple_across_sleep(
     fake_mod = ModuleType("verl.workers.rollout.vllm_rollout.vllm_async_server")
     fake_mod.vLLMHttpServer = _FakeServer
     monkeypatch.setitem(sys.modules, "verl.workers.rollout.vllm_rollout.vllm_async_server", fake_mod)
-    for parent in (
-        "verl",
-        "verl.workers",
-        "verl.workers.rollout",
-        "verl.workers.rollout.vllm_rollout",
-    ):
-        if parent not in sys.modules:
-            monkeypatch.setitem(sys.modules, parent, ModuleType(parent))
-    monkeypatch.setattr(
-        sys.modules["verl.workers.rollout.vllm_rollout"],
-        "vllm_async_server",
-        fake_mod,
-        raising=False,
-    )
+    if "verl.workers.rollout.vllm_rollout" in sys.modules:
+        monkeypatch.setattr(sys.modules["verl.workers.rollout.vllm_rollout"], "vllm_async_server", fake_mod, raising=False)
     monkeypatch.setattr(q38_worker, "_vllm_supports_sleep_preserve_parameter_names", lambda: True)
+    monkeypatch.setattr(sleep_preserve, "vllm_supports_sleep_preserve_parameter_names", lambda: True)
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "0")
     monkeypatch.setenv("VLLM_PLUGINS", "")
 
@@ -544,9 +534,64 @@ def test_qwen4_vllm_bridge_protects_model_state_across_level2_sleep(
     assert entered == [sentinel_cfg]
 
     # Also verify qwen4_moe_bridge invokes the helper on live vllm.models.qwen4_exp.nvidia.model_state.
+    import importlib.util
+
     if importlib.util.find_spec("vllm") is not None:
         monkeypatch.setattr(qwen4_moe_bridge, "_INSTALLED", False)
         assert qwen4_moe_bridge.install_vllm_qwen4_moe_bridge() is True
         from vllm.models.qwen4_exp.nvidia.model_state import Qwen4ExpModelState
 
         assert getattr(Qwen4ExpModelState.__init__, "_q38_runtime_sleep_pool_patched", False) is True
+
+
+def test_verl_qwen4_dedup_image_tokens_collapses_consecutive_media_placeholders(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify VeRL dedup_image_tokens collapses Qwen4VLProcessor image/video runs and updates re-exports."""
+    from types import ModuleType
+
+    from invariant_kernel.integrations.verl.qwen3_8.worker import (
+        patch_verl_qwen4_dedup_image_tokens_module,
+    )
+
+    orig_calls: list[tuple[list[int], Any]] = []
+
+    def _orig_dedup(prompt_ids: list[int], processor: Any) -> list[int]:
+        orig_calls.append((list(prompt_ids), processor))
+        return prompt_ids
+
+    fake_utils = ModuleType("verl.workers.rollout.utils")
+    fake_utils.dedup_image_tokens = _orig_dedup  # type: ignore[attr-defined]
+    fake_vllm_srv = ModuleType("verl.workers.rollout.vllm_rollout.vllm_async_server")
+    fake_vllm_srv.dedup_image_tokens = _orig_dedup  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "verl.workers.rollout.utils", fake_utils)
+    monkeypatch.setitem(
+        sys.modules, "verl.workers.rollout.vllm_rollout.vllm_async_server", fake_vllm_srv
+    )
+
+    patch_verl_qwen4_dedup_image_tokens_module(fake_utils)
+    # Idempotent on repeated application.
+    patch_verl_qwen4_dedup_image_tokens_module(fake_utils)
+    assert fake_vllm_srv.dedup_image_tokens is fake_utils.dedup_image_tokens
+
+    class Qwen4VLProcessor:
+        image_token_id = 248056
+        video_token_id = 248057
+
+    proc = Qwen4VLProcessor()
+    # Single image run + multi-image + video run must collapse to 1 placeholder per run.
+    expanded = [10, 248053, 248056, 248056, 248056, 248054, 11, 248053, 248056, 248056, 248054, 248057, 248057, 12]
+    deduped = fake_vllm_srv.dedup_image_tokens(expanded, proc)
+    assert deduped == [10, 248053, 248056, 248054, 11, 248053, 248056, 248054, 248057, 12]
+    assert orig_calls == []
+
+    # Adjacent image + video tokens must preserve both distinct modalities.
+    assert fake_utils.dedup_image_tokens([248056, 248056, 248057, 248057], proc) == [248056, 248057]
+
+    # Empty and non-Qwen4 processors pass through cleanly.
+    assert fake_utils.dedup_image_tokens([], proc) == []
+    other_proc = SimpleNamespace(image_token_id=248056)
+    assert fake_utils.dedup_image_tokens([1, 248056, 248056], other_proc) == [1, 248056, 248056]
+    assert len(orig_calls) == 1
+

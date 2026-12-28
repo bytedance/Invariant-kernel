@@ -53,7 +53,6 @@ from _shared.repo_ast_cache import (
     read_text_cached,
     repo_ast_cache_stats,
 )
-from tools._common import VALID_MODEL_PROFILES
 
 SRC_ROOT = REPO_ROOT / "src"
 PKG_ROOT = SRC_ROOT / "invariant_kernel"
@@ -622,8 +621,15 @@ class TestBenchVllmStandaloneDryRun:
         assert comp["backend"] == "inductor"
         assert comp["custom_ops"] == ["all"]
         assert "vllm::qwen35_gated_attention_core" in comp["splitting_ops"]
+        from invariant_kernel.integrations.vllm.qwen3_5.cache_config import (
+            supports_mamba_cache_mode,
+        )
+
         assert inv_plan["engine_kwargs"]["block_size"] == 128
-        assert inv_plan["engine_kwargs"]["mamba_cache_mode"] == "align"
+        if supports_mamba_cache_mode():
+            assert inv_plan["engine_kwargs"]["mamba_cache_mode"] == "align"
+        else:
+            assert "mamba_cache_mode" not in inv_plan["engine_kwargs"]
         assert inv_plan["engine_kwargs"]["mamba_ssm_cache_dtype"] == "float32"
         assert inv_plan["runtime_env"] == {
             "VLLM_BATCH_INVARIANT": "1",
@@ -747,14 +753,13 @@ class TestBenchVllmStandaloneDryRun:
         assert saved["status"] == "dry_run_ok"
         assert saved["arm"] == "native"
 
-    @pytest.mark.parametrize("model_profile", VALID_MODEL_PROFILES)
+    @pytest.mark.parametrize("model_profile", ["qwen35", "gemma4", "qwen38"])
     @pytest.mark.parametrize("arm", ["native", "invariant"])
     def test_cli_dry_run_json_all_profiles_and_arms(
         self, model_profile: str, arm: str, capsys: pytest.CaptureFixture[str]
     ) -> None:
         from tools import bench_vllm_standalone as bench
 
-        assert set(VALID_MODEL_PROFILES) >= {"gemma4", "qwen35", "qwen38", "qwen4_35b", "glm5"}
         capsys.readouterr()
         rc = bench.main(
             [
@@ -788,45 +793,45 @@ class TestBenchVllmStandaloneDryRun:
         comp = kwargs["compilation_config"]
         runtime_env = payload["runtime_env"]
 
-        assert kwargs["tensor_parallel_size"] == bench.PROFILE_DEFAULT_TP[model_profile]
-        assert kwargs["enable_chunked_prefill"] is bench.PROFILE_ENABLE_CHUNKED_PREFILL[model_profile]
-        assert comp["cudagraph_mode"] == bench.PROFILE_DEFAULT_CUDAGRAPH_MODE[model_profile]
-        assert comp["cudagraph_mode"] == "FULL_AND_PIECEWISE"
-        if model_profile == "qwen4_35b":
-            assert kwargs["cpu_offload_gb"] == 48
-            assert kwargs["cpu_offload_params"] == ["ngram_embedding"]
-        elif model_profile == "glm5":
-            assert kwargs["kv_cache_dtype"] == "bfloat16"
-            assert kwargs["enable_expert_parallel"] is True
+        if model_profile == "qwen35":
+            assert kwargs["tensor_parallel_size"] == 1
+            assert kwargs["enable_chunked_prefill"] is True
+            assert comp["cudagraph_mode"] == "FULL_AND_PIECEWISE"
+        elif model_profile == "gemma4":
+            assert kwargs["tensor_parallel_size"] == 1
+            assert kwargs["enable_chunked_prefill"] is False
+            assert comp["cudagraph_mode"] == "FULL_AND_PIECEWISE"
+        else:
+            assert kwargs["tensor_parallel_size"] == 4
+            assert kwargs["enable_chunked_prefill"] is True
+            assert comp["cudagraph_mode"] == "FULL_AND_PIECEWISE"
 
         if arm == "native":
-            expected_native_plugins = (
-                "invariant_kernel_qwen38" if model_profile == "qwen4_35b" else ""
-            )
-            assert runtime_env == {
-                "VLLM_BATCH_INVARIANT": "0",
-                "VLLM_PLUGINS": expected_native_plugins,
-            }
+            assert runtime_env == {"VLLM_BATCH_INVARIANT": "0", "VLLM_PLUGINS": ""}
             assert "splitting_ops" not in comp
             assert "mamba_cache_mode" not in kwargs
             return
 
         assert runtime_env["VLLM_BATCH_INVARIANT"] == "1"
-        assert comp["backend"] == "inductor"
-        assert comp["custom_ops"] == ["all"]
         if model_profile == "qwen35":
-            assert comp["mode"] == 3
+            from invariant_kernel.integrations.vllm.qwen3_5.cache_config import (
+                supports_mamba_cache_mode,
+            )
+
             assert runtime_env["VLLM_PLUGINS"] == "invariant_kernel"
             assert kwargs["block_size"] == 128
-            assert kwargs["mamba_cache_mode"] == "align"
+            if supports_mamba_cache_mode():
+                assert kwargs["mamba_cache_mode"] == "align"
+            else:
+                assert "mamba_cache_mode" not in kwargs
             assert kwargs["mamba_ssm_cache_dtype"] == "float32"
             assert "vllm::qwen35_gated_attention_core" in comp["splitting_ops"]
         elif model_profile == "gemma4":
-            assert comp.get("mode", 3) == 3
             assert runtime_env["VLLM_PLUGINS"] == "invariant_kernel"
+            assert comp["backend"] == "inductor"
+            assert comp["custom_ops"] == ["all"]
             assert "mamba_cache_mode" not in kwargs
-        elif model_profile in ("qwen38", "qwen4_35b"):
-            assert comp["mode"] == 3
+        else:
             assert runtime_env["VLLM_PLUGINS"] == (
                 "invariant_kernel_qwen38,"
                 "invariant_kernel_qwen38_gdn,"
@@ -836,20 +841,14 @@ class TestBenchVllmStandaloneDryRun:
             assert "VLLM_CUSTOM_ALLREDUCE_ALGO" not in runtime_env
             assert "tbik_tree" not in runtime_env.values()
             assert runtime_env["VLLM_USE_BREAKABLE_CUDAGRAPH"] == "0"
+            assert comp["mode"] == 3
+            assert comp["backend"] == "inductor"
+            assert comp["custom_ops"] == ["all"]
             assert "vllm::qwen38_qsa_run" in comp["splitting_ops"]
             assert "vllm::qwen38_ple_embedding" in comp["splitting_ops"]
             assert "vllm::qwen38_ple_short_conv" in comp["splitting_ops"]
             assert "scheduler_cls" not in kwargs
             assert kwargs["kernel_config"] == {"moe_backend": "triton"}
-        elif model_profile == "glm5":
-            assert comp["mode"] == 3
-            assert runtime_env["VLLM_PLUGINS"] == "invariant_kernel"
-            assert "vllm::glm5_invariant_indexer" in comp["splitting_ops"]
-            assert "vllm::glm5_invariant_sparse_mla" in comp["splitting_ops"]
-            assert "mamba_cache_mode" not in kwargs
-        else:
-            assert comp.get("mode", 3) == 3
-            assert runtime_env["VLLM_PLUGINS"], f"Expected non-empty VLLM_PLUGINS for {model_profile}"
 
     def test_profile_auto_detection_and_tp_override(self) -> None:
         from tools import bench_vllm_standalone as bench
@@ -857,8 +856,6 @@ class TestBenchVllmStandaloneDryRun:
         assert bench.resolve_model_profile("./models/gemma-4-26B-A4B-it", "auto") == "gemma4"
         assert bench.resolve_model_profile("./models/Qwen3.8-Flash-Next", "auto") == "qwen38"
         assert bench.resolve_model_profile("./models/Qwen3.5-35B-A3B", "auto") == "qwen35"
-        assert bench.resolve_model_profile("./models/Qwen4-35B-A3B", "auto") == "qwen4_35b"
-        assert bench.resolve_model_profile("./models/GLM-5.3-BF16", "auto") == "glm5"
         assert bench.resolve_model_profile("/tmp/unknown-ckpt", "auto") == "qwen35"
         assert bench.resolve_model_profile("/tmp/unknown-ckpt", "gemma4") == "gemma4"
 

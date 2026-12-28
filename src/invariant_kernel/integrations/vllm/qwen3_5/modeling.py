@@ -54,6 +54,7 @@ from ..fp8_weights import (
     init_dummy_fp8_buffers as _init_dummy_fp8_buffers,
     move_fp8_buffers as _shared_move_fp8_buffers,
     quantize_for_fp8_dst as _quantize_for_fp8_dst,
+    register_discardable_weight_attrs as _register_discardable_weight_attrs,
 )
 from ..gdn_v2_common import (
     assert_v2_model_runner,
@@ -228,6 +229,7 @@ class _InvariantLinear(nn.Module):
                 device=dev,
                 use_ue8m0=self._fp8_use_ue8m0,
             )
+            _register_discardable_weight_attrs(self, ("_fp8_weight", "_fp8_scale"))
         else:
             self.weight = nn.Parameter(torch.empty(output_size, input_size))
             self._fp8_weight = None
@@ -347,6 +349,10 @@ class _InvariantGDN(QwenGatedDeltaNetAttention):
 
     _qwen35_native_pages = True
 
+    def get_cache_checkpoint_alignment(self) -> int | None:
+        """Invariant GDN writes scheduler-endpoint pages, not internal prefill checkpoints."""
+        return None
+
     def _forward_core(self, mixed_qkv, b, a, core_attn_out):
         from .native_gdn import native_forward_core
 
@@ -389,6 +395,16 @@ class _InvariantGDN(QwenGatedDeltaNetAttention):
             (12352, 2048),
             dtype=torch.bfloat16,
             device=current_platform.current_device(),
+        )
+        _register_discardable_weight_attrs(
+            self,
+            ("_in_proj_qkvzba_weight",),
+            depends_on_params=(
+                "in_proj_qkv.weight",
+                "in_proj_z.weight",
+                "in_proj_b.weight",
+                "in_proj_a.weight",
+            ),
         )
 
     def _apply(self, fn, recurse=True):
@@ -529,6 +545,7 @@ class _InvariantFullAttention(nn.Module):
                 device=dev,
                 use_ue8m0=self._fp8_use_ue8m0,
             )
+            _register_discardable_weight_attrs(self, ("_qkv_fp8", "_qkv_scale"))
             self.qkv_proj = None
         else:
             self._qkv_fp8 = None
@@ -726,6 +743,7 @@ class _InvariantMoE(nn.Module):
             self._sd_fp8, self._sd_scale = _alloc_fp8_weight_buffers(
                 self._SD_SHAPE, device=dev, use_ue8m0=self._fp8_use_ue8m0
             )
+            _register_discardable_weight_attrs(self, self._FP8_ATTRS)
         else:
             for attr in self._FP8_ATTRS:
                 setattr(self, attr, None)

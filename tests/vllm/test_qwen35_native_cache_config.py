@@ -45,7 +45,8 @@ def test_default_128_and_cache_off_does_not_require_new_engine_fields():
     assert native_cache_options(enable_prefix_caching=True)["prefix_match_unit"] == 128
     off = native_cache_options(enable_prefix_caching=False)
     assert off["block_size"] == 64
-    assert off["mamba_cache_mode"] == "none"
+    if "mamba_cache_mode" in off:
+        assert off["mamba_cache_mode"] == "none"
     assert "prefix_match_unit" not in off
     assert "prefix_cache_retention_interval" not in off
     validate_native_prefix_config(SimpleNamespace(**off), SimpleNamespace())

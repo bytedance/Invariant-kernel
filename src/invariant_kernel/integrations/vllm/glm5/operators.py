@@ -124,9 +124,11 @@ def _glm5_invariant_tp_all_reduce_impl(
     hidden_states: torch.Tensor,
     tp_size: int,
 ) -> torch.Tensor:
-    from .comm import glm5_tp_all_reduce_symm
+    from ..symm_p2p import model_tp_all_reduce_symm
 
-    return glm5_tp_all_reduce_symm(hidden_states, int(tp_size))
+    return model_tp_all_reduce_symm(
+        hidden_states, int(tp_size), model_label="GLM-5.3"
+    )
 
 
 def _glm5_invariant_tp_all_reduce_fake(

@@ -19,6 +19,10 @@ import sys
 import time
 import types
 
+from invariant_kernel.integrations.verl.sleep_preserve import (
+    merge_preserve_patterns,
+    vllm_supports_sleep_preserve_parameter_names,
+)
 from invariant_kernel.kernels.qwen38.spec import (
     is_qwen4_35b_config,
     is_qwen4_family_config,
@@ -29,7 +33,9 @@ _TARGETS = {
     "verl.utils.attention_utils",
     "verl.utils.tokenizer.tokenizer",
     "verl.workers.engine.veomni.utils",
+    "verl.workers.rollout.utils",
     "vllm.model_executor.layers.fused_moe.layer",
+    "vllm.model_executor.model_loader.reload.layerwise",
     "vllm.models.qwen4_exp.nvidia.model_state",
     "verl.workers.rollout.vllm_rollout.vllm_async_server",
 }
@@ -68,6 +74,56 @@ def _ngram_embedding_param_paths(hf_config=None) -> tuple[str, ...]:
                 for layer_id in layer_ids
             )
     return (_NGRAM_EMBEDDING_PARAM_PATH,)
+
+
+def patch_verl_qwen4_dedup_image_tokens_module(module) -> None:
+    """Extend VeRL ``dedup_image_tokens`` to collapse ``Qwen4VLProcessor`` media placeholders.
+
+    ``verl==0.10.0`` switches on ``processor.__class__.__name__`` and only matches
+    ``Qwen{2,2_5,3}VLProcessor`` and ``Gemma4Processor``, leaving ``Qwen4VLProcessor``
+    prompts un-deduplicated so vLLM expands the first ``<|image_pad|>`` into N tokens
+    while retaining the remaining N-1 placeholders verbatim.
+    """
+    current = getattr(module, "dedup_image_tokens", None)
+    if current is None:
+        return
+    if getattr(current, "_qwen4_vl_dedup_patched", False):
+        patched = current
+    else:
+        original_dedup = getattr(current, "_original_dedup_image_tokens", current)
+
+        @functools.wraps(original_dedup)
+        def _wrapped_dedup_image_tokens(prompt_ids, processor):
+            if processor is not None and processor.__class__.__name__ == "Qwen4VLProcessor":
+                img_id = getattr(processor, "image_token_id", None)
+                vid_id = getattr(processor, "video_token_id", None)
+                collapse_ids = {int(t) for t in (img_id, vid_id) if t is not None}
+                if not collapse_ids or not prompt_ids:
+                    return list(prompt_ids) if not isinstance(prompt_ids, list) else prompt_ids
+                out = []
+                prev = None
+                for tok in prompt_ids:
+                    tok_i = int(tok)
+                    if tok_i in collapse_ids and tok_i == prev:
+                        continue
+                    out.append(tok)
+                    prev = tok_i
+                return out
+            return original_dedup(prompt_ids, processor)
+
+        _wrapped_dedup_image_tokens._qwen4_vl_dedup_patched = True
+        _wrapped_dedup_image_tokens._original_dedup_image_tokens = original_dedup
+        module.dedup_image_tokens = _wrapped_dedup_image_tokens
+        patched = _wrapped_dedup_image_tokens
+
+    for mod_name in (
+        "verl.workers.rollout.utils",
+        "verl.workers.rollout.vllm_rollout.vllm_async_server",
+        "verl.workers.rollout.trtllm_rollout.trtllm_async_server",
+    ):
+        reexport_mod = sys.modules.get(mod_name)
+        if reexport_mod is not None and hasattr(reexport_mod, "dedup_image_tokens"):
+            reexport_mod.dedup_image_tokens = patched
 
 
 def patch_verl_qwen4_vl_type2index_module(module) -> None:
@@ -212,18 +268,9 @@ def patch_verl_qwen4_hf_processor_module(module) -> None:
             reexport_mod.hf_processor = patched
 
 
-def _vllm_supports_sleep_preserve_parameter_names() -> bool:
-    """Return True iff installed vLLM ModelConfig supports sleep_preserve_parameter_names."""
-    try:
-        from vllm.config.model import ModelConfig
-    except Exception:
-        return False
-    if dataclasses.is_dataclass(ModelConfig):
-        return any(
-            field.name == "sleep_preserve_parameter_names"
-            for field in dataclasses.fields(ModelConfig)
-        )
-    return hasattr(ModelConfig, "sleep_preserve_parameter_names")
+# Module-level bindings preserved for unit-test monkeypatching in Qwen3.8/Qwen4 worker tests.
+_vllm_supports_sleep_preserve_parameter_names = vllm_supports_sleep_preserve_parameter_names
+_merge_preserve_patterns = merge_preserve_patterns
 
 
 def _parse_mapping_or_json(raw):
@@ -321,7 +368,7 @@ def _is_ngram_embedding_cpu_offloaded(engine_kwargs: Mapping, hf_config=None) ->
     )
 
 
-def _qwen38_sleep_preserve_parameter_names(hf_config, engine_kwargs: Mapping) -> list[str]:
+def qwen38_sleep_preserve_parameter_names(hf_config, engine_kwargs: Mapping) -> list[str]:
     """Return fnmatch patterns for GPU-resident frozen Qwen4-family parameters.
 
     Frozen set matches VeOmni ``_is_frozen_param_name`` and FSDP ``frozen``:
@@ -339,20 +386,7 @@ def _qwen38_sleep_preserve_parameter_names(hf_config, engine_kwargs: Mapping) ->
     return patterns
 
 
-def _merge_preserve_patterns(existing, extra: list[str]) -> list[str]:
-    merged: list[str] = []
-    if isinstance(existing, str):
-        if existing:
-            merged.append(existing)
-    elif existing is not None:
-        for item in existing:
-            text = str(item)
-            if text and text not in merged:
-                merged.append(text)
-    for pattern in extra:
-        if pattern not in merged:
-            merged.append(pattern)
-    return merged
+_qwen38_sleep_preserve_parameter_names = qwen38_sleep_preserve_parameter_names
 
 
 def _with_final_only_sampling_params(sampling_params):
@@ -390,7 +424,7 @@ def _patch(module):
             module.BaseConfig.__post_init__ = lambda self: None
     elif module.__name__ == "verl.utils.attention_utils":
         def padding_functions():
-            from verl.utils.npu_flash_attn_utils import (
+            from verl.utils.attention_padding_utils import (
                 index_first_axis, pad_input, rearrange, unpad_input,
             )
             return index_first_axis, pad_input, rearrange, unpad_input
@@ -399,9 +433,17 @@ def _patch(module):
         patch_verl_qwen4_hf_processor_module(module)
     elif module.__name__ == "verl.workers.engine.veomni.utils":
         patch_verl_qwen4_vl_type2index_module(module)
+    elif module.__name__ == "verl.workers.rollout.utils":
+        patch_verl_qwen4_dedup_image_tokens_module(module)
     elif module.__name__ == "vllm.model_executor.layers.fused_moe.layer":
         if not hasattr(module, "FusedMoE"):
             module.FusedMoE = module.RoutedExperts
+    elif module.__name__ == "vllm.model_executor.model_loader.reload.layerwise":
+        from invariant_kernel.integrations.vllm.reload_compat import (
+            patch_vllm_layerwise_reload_module,
+        )
+
+        patch_vllm_layerwise_reload_module(module)
     elif module.__name__ == "vllm.models.qwen4_exp.nvidia.model_state":
         from invariant_kernel.integrations.vllm.gdn_v2_common import (
             patch_qwen4_model_state_runtime_sleep_pool,
@@ -409,6 +451,7 @@ def _patch(module):
 
         patch_qwen4_model_state_runtime_sleep_pool(module)
     elif module.__name__ == "verl.workers.rollout.vllm_rollout.vllm_async_server":
+        patch_verl_qwen4_dedup_image_tokens_module(module)
         cli = module.build_cli_args_from_config
         if not getattr(cli, "_q38_cache_booleans", False):
             def build_cli_args(config):
@@ -432,7 +475,7 @@ def _patch(module):
                 hf_config = getattr(getattr(self, "model_config", None), "hf_config", None)
                 if not is_qwen4_family_config(hf_config):
                     return
-                patterns = _qwen38_sleep_preserve_parameter_names(hf_config, engine_kwargs)
+                patterns = qwen38_sleep_preserve_parameter_names(hf_config, engine_kwargs)
                 if not patterns:
                     self._q38_sleep_level2_preserved = True
                 elif _vllm_supports_sleep_preserve_parameter_names():
@@ -574,6 +617,11 @@ def _patch(module):
                     or getattr(self, "node_rank", 0) != 0
                 ):
                     return await orig_abort(self, *args, **kwargs)
+                abort_only = kwargs.get(
+                    "abort_only", args[2] if len(args) >= 3 else False
+                )
+                if abort_only:
+                    return await orig_abort(self, *args, **kwargs)
                 reject_request = kwargs.get(
                     "reject_request", args[1] if len(args) >= 2 else False
                 )
@@ -648,7 +696,11 @@ def _patch(module):
                 or getattr(self, "_q38_sleep_level2_preserved", False)
             ):
                 return await original(self)
-            await self.engine.sleep(level=1)
+            engine_sleep = getattr(self, "_engine_sleep", None)
+            if callable(engine_sleep):
+                await engine_sleep(level=1)
+            else:
+                await self.engine.sleep(level=1)
             await self.engine.reset_encoder_cache()
 
         sleep_hybrid._q38_preserve_frozen = True

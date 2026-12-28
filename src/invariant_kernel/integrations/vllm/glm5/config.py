@@ -52,7 +52,7 @@ _CONFIG_INSTALLED: bool = False
 def glm5_fp8_policy(vllm_config: Any) -> tuple[bool, bool]:
     """Read typed FP8 W8A8 opt-in flags from ``vllm_config.additional_config``.
 
-    Zero non-I/O environment variables are consulted (docs/implementation/knobs.md).
+    Zero non-I/O environment variables are consulted (Decision 0011).
     """
     cfg = getattr(vllm_config, "additional_config", None) or {}
     return (
@@ -161,28 +161,11 @@ def _enforce_glm5_bfloat16_kv_cache(vllm_config: Any) -> None:
 
 def _register_glm5_splitting_ops(vllm_config: Any) -> None:
     """Ensure GLM-5.3 stateful ops are included in this config's splitting_ops."""
-    comp = getattr(vllm_config, "compilation_config", None)
-    if comp is None:
-        return
-    splitting_ops = getattr(comp, "splitting_ops", None)
-    if splitting_ops is None or len(splitting_ops) == 0:
-        base_ops = list(getattr(comp, "_attention_ops", ()))
-        for kv_op in (
-            "vllm::unified_kv_cache_update",
-            "vllm::unified_mla_kv_cache_update",
-        ):
-            if kv_op not in base_ops:
-                base_ops.append(kv_op)
-        for glm_op in GLM5_SPLITTING_OPS:
-            if glm_op not in base_ops:
-                base_ops.append(glm_op)
-        comp.splitting_ops = base_ops
-    else:
-        updated = list(splitting_ops)
-        for glm_op in GLM5_SPLITTING_OPS:
-            if glm_op not in updated:
-                updated.append(glm_op)
-        comp.splitting_ops = updated
+    from invariant_kernel.integrations.vllm.compilation import (
+        register_vllm_splitting_ops,
+    )
+
+    register_vllm_splitting_ops(vllm_config, GLM5_SPLITTING_OPS)
 
 
 class GlmMoeDsaInvariantConfig:
@@ -401,73 +384,30 @@ def _is_invariant_glm5_vllm_config(cfg: Any) -> bool:
 
 
 def _warmup_glm5_selected_logprobs(device: Any) -> None:
-    """Eagerly JIT-compile SM100 selected-logprob kernels for GLM-5.3 V=154880.
-
-    Uses temporary unpooled tensors (``workspace=None``) so no persistent GPU
-    allocations are captured inside vLLM's ``CuMemAllocator(tag='weights')``
-    scope during ``load_model``.
-    """
+    """Eagerly JIT-compile SM100 selected-logprob kernels for GLM-5.3 V=154880."""
     import torch
 
     from invariant_kernel.integrations.vllm.sampling_v2 import (
         GLM5_V2_SAMPLER_CONFIG,
         GLM5_V2_VOCAB_SIZE,
-    )
-    from invariant_kernel.kernels.common.arch import is_sm100
-    from invariant_kernel.kernels.common.logprob.sm100_selected import (
-        launch_sm100_selected_logprobs,
+        warmup_v2_selected_logprobs,
     )
 
-    if device is None:
-        return
-    dev = torch.device(device)
-    if dev.type != "cuda" or not torch.cuda.is_available() or not is_sm100(dev):
-        return
-
-    with torch.no_grad():
-        ids_1 = torch.zeros((16,), dtype=torch.int64, device=dev)
-        out_1 = torch.empty((16,), dtype=torch.float32, device=dev)
-        ids_2 = torch.zeros((16, 2), dtype=torch.int64, device=dev)
-        out_2 = torch.empty((16, 2), dtype=torch.float32, device=dev)
-        for dtype in (torch.bfloat16, torch.float32):
-            logits_buf = torch.zeros((16, GLM5_V2_VOCAB_SIZE), dtype=dtype, device=dev)
-            for rows in (1, 2, 16):
-                launch_sm100_selected_logprobs(
-                    logits_buf[:rows],
-                    ids_1[:rows],
-                    out_1[:rows],
-                    num_token_ids=1,
-                    max_contiguous_4=GLM5_V2_SAMPLER_CONFIG.max_contiguous_4,
-                    scalar_topk=GLM5_V2_SAMPLER_CONFIG.scalar_topk_when_single,
-                    workspace=None,
-                )
-                launch_sm100_selected_logprobs(
-                    logits_buf[:rows],
-                    ids_2[:rows],
-                    out_2[:rows],
-                    num_token_ids=2,
-                    max_contiguous_4=GLM5_V2_SAMPLER_CONFIG.max_contiguous_4,
-                    scalar_topk=False,
-                    workspace=None,
-                )
-            del logits_buf
-        del ids_1, out_1, ids_2, out_2
+    warmup_v2_selected_logprobs(
+        device,
+        vocab_size=GLM5_V2_VOCAB_SIZE,
+        sampler_config=GLM5_V2_SAMPLER_CONFIG,
+        dtypes=(torch.bfloat16, torch.float32),
+    )
 
 
 def _cleanup_glm5_worker_before_sleep(worker: Any) -> None:
     """Release eager sampler/FP8 scratch references before vLLM sleep suspends memory."""
-    runner = getattr(worker, "model_runner", None)
-    if runner is not None:
-        sampler = getattr(runner, "sampler", None)
-        if sampler is not None and hasattr(sampler, "clear_workspace"):
-            sampler.clear_workspace()
-        prompt_worker = getattr(runner, "prompt_logprobs_worker", None)
-        if prompt_worker is not None and hasattr(prompt_worker, "clear_workspace"):
-            prompt_worker.clear_workspace()
+    from invariant_kernel.integrations.vllm.sampling_v2 import (
+        cleanup_v2_worker_before_sleep,
+    )
 
-    from invariant_kernel.kernels.common.fp8.quant import clear_fp8_stream_scratch
-
-    clear_fp8_stream_scratch()
+    cleanup_v2_worker_before_sleep(worker, call_model_hook=False)
 
 
 def install_glm5_vllm_config() -> bool:

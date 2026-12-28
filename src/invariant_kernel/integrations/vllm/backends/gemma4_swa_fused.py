@@ -52,7 +52,8 @@ def gemma4_swa_paged_fused_forward_vllm(
             )
     else:
         slots = gemma4_swa_num_region_slots(max_query_len=max_query_len, max_seq_len=max_seq_len)
-        _gemma4_swa_paged_fused_canonical[(triton.cdiv(max_query_len, 16), (query_start_loc.numel() - 1) * 8)](
+        num_requests = query_start_loc.numel() - 1
+        _gemma4_swa_paged_fused_canonical[(num_requests * triton.cdiv(max_query_len, 16), 8)](
             query, key_cache, value_cache, query_start_loc, seq_lens, block_table, output, lse,
             *query.stride(), *key_cache.stride(), *value_cache.stride(), *block_table.stride(),
             *output.stride(), *lse.stride(), max_query_len, NUM_REGION_SLOTS=slots,

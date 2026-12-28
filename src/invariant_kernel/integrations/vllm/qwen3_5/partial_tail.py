@@ -3,7 +3,7 @@
 
 """Keep vLLM's Mamba partial-tail prefix entry from being re-registered on a live page.
 
-Pinned vLLM registers a prompt's last hash boundary as a partial prefix
+Pinned vLLM 0.28 registers a prompt's last hash boundary as a partial prefix
 entry on the Mamba page that holds it, and copies the page on write (COW) on
 the request's next allocation, because the request keeps writing its running
 state into that same page. Registration runs from ``cache_blocks``, whose token
