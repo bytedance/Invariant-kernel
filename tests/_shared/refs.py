@@ -10,10 +10,33 @@ import triton
 
 
 def deepgemm_nk_ref(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
-    """Compute reference BF16 ``x @ w.T`` using DeepGEMM ``compiled_dims='nk'``."""
-    import deep_gemm
+    """Compute reference BF16 ``x @ w.T`` using DeepGEMM ``compiled_dims='nk'``.
+
+    On GB300/SM103 (where DeepGEMM BF16 is bypassed), use an independent fixed
+    sequential-UMMA_K=16 CuTe kernel (QuACK ``Q_256x256_c21_clc_s6_e2`` for
+    ``M <= 2048`` or Lean ``L_64x32_c11`` for ``M > 2048``) so tests still
+    verify cross-kernel 0-ULP equivalence rather than comparing a dispatch spec
+    to itself.
+    """
+    from invariant_kernel.kernels.common.arch import is_sm103
 
     out = torch.empty((x.shape[0], w.shape[0]), dtype=torch.bfloat16, device=x.device)
+    if x.shape[0] == 0 or w.shape[0] == 0:
+        return out
+    if x.is_cuda and is_sm103(x.device):
+        from invariant_kernel.kernels.common.linear.sm100_core import run_sm100_spec_into
+
+        ref_spec = "L_64x32_c11" if x.shape[0] > 2048 else "Q_256x256_c21_clc_s6_e2"
+        run_sm100_spec_into(
+            x.contiguous(),
+            w.contiguous(),
+            out,
+            spec=ref_spec,
+            load_deep_gemm_fn=lambda: None,
+        )
+        return out
+    import deep_gemm
+
     deep_gemm.bf16_gemm_nt(x, w, out, compiled_dims="nk")
     return out
 

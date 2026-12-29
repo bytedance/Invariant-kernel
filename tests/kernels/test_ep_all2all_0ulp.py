@@ -501,6 +501,14 @@ def test_ep_tree_leaves_validation_cpu() -> None:
     assert _ep_all2all._validate_ep_tree_args(
         8, None, m_local=3, hidden=5120, top_k=6, e_total=384, device=x.device, dtype=x.dtype,
     ) == 8
+    with pytest.raises(ValueError, match="ep_tree_leaves must be in"):
+        _ep_all2all._validate_ep_tree_args(
+            2, None, m_local=3, hidden=2560, top_k=8, e_total=256, device=x.device, dtype=x.dtype,
+        )
+    with pytest.raises(ValueError, match="shared_leaves is only supported for top_k=10"):
+        _ep_all2all._validate_ep_tree_args(
+            4, sh4, m_local=3, hidden=2560, top_k=8, e_total=256, device=x.device, dtype=x.dtype,
+        )
     with pytest.raises(ValueError, match="top_k"):
         _ep_all2all._validate_ep_tree_args(
             4, None, m_local=3, hidden=2560, top_k=4, e_total=512, device=x.device, dtype=x.dtype,

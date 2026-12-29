@@ -11,7 +11,7 @@ import torch
 
 def has_sm100() -> bool:
     """Return True when CUDA is available and device 0 is SM100 (Blackwell)."""
-    return torch.cuda.is_available() and torch.cuda.get_device_capability(0) == (10, 0)
+    return torch.cuda.is_available() and torch.cuda.get_device_capability(0) in ((10, 0), (10, 3))
 
 
 def require_sm100(reason: str = "SM100 CUDA required", *, allow_newer: bool = False) -> None:
@@ -19,7 +19,7 @@ def require_sm100(reason: str = "SM100 CUDA required", *, allow_newer: bool = Fa
     if not torch.cuda.is_available():
         pytest.skip(reason)
     major, minor = torch.cuda.get_device_capability(0)
-    ok = major >= 10 if allow_newer else (major, minor) == (10, 0)
+    ok = major >= 10 if allow_newer else (major, minor) in ((10, 0), (10, 3))
     if not ok:
         pytest.skip(reason)
 

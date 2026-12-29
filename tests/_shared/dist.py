@@ -26,7 +26,7 @@ def has_sm100_multi_gpu(min_gpus: int = 2) -> bool:
         return False
     if torch.cuda.device_count() < min_gpus:
         return False
-    return all(torch.cuda.get_device_capability(idx) == (10, 0) for idx in range(min_gpus))
+    return all(torch.cuda.get_device_capability(idx) in ((10, 0), (10, 3)) for idx in range(min_gpus))
 
 
 def require_sm100_multi_gpu(
@@ -39,7 +39,7 @@ def require_sm100_multi_gpu(
     if torch.cuda.device_count() < min_gpus or not dist.is_nccl_available():
         pytest.skip(reason)
     for idx in range(min_gpus):
-        if torch.cuda.get_device_capability(idx) != (10, 0):
+        if torch.cuda.get_device_capability(idx) not in ((10, 0), (10, 3)):
             pytest.skip(reason)
 
 

@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[2]
 def _has_sm100_quack() -> bool:
     return (
         torch.cuda.is_available()
-        and torch.cuda.get_device_capability() == (10, 0)
+        and torch.cuda.get_device_capability() in ((10, 0), (10, 3))
         and _sm100_moe._HAS_QUACK_SM100
     )
 

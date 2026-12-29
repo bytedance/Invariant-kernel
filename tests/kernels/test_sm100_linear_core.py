@@ -294,8 +294,8 @@ def test_qwen35_dispatch_covers_all_non_scalar_shapes_and_overrides(
 
     assert qwen35_sm100.select_qwen35_spec(8192, 2048, 32, spec_override="L_64x16_s11_t1") == "L_64x16_s11_t1"
     monkeypatch.setenv("BATCH_INVARIANT_QWEN35_SM100_SPEC", "8192x2048=Q_256x256_c21_clc_z8N_s6e2")
-    assert qwen35_sm100.select_qwen35_spec(8192, 2048, 512) == "deep_gemm"
-    assert qwen35_sm100.select_qwen35_spec(4096, 2048, 512) == "Q_256x128_k64_c21_np_s8e2_wLast"
+    assert qwen35_sm100.select_qwen35_spec(8192, 2048, 512) == "LT_256x256_k64_c21_e64_es2_t8_xFwL"
+    assert qwen35_sm100.select_qwen35_spec(4096, 2048, 512) == "LT_256x128_k64_c21_e64_es2_t8_xFwL"
 
     with pytest.raises(ValueError, match="unsupported Qwen3.5"):
         qwen35_sm100.select_qwen35_spec(1, 2048, 16)
@@ -412,12 +412,27 @@ def test_arch_helper_cpu_and_sm_capability_dispatch(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev=None: (10, 0))
     assert _arch.sm_capability(None) == (10, 0)
     assert _arch.is_sm100(None) is True
+    assert _arch.is_sm103(None) is False
     assert _arch.is_sm90(None) is False
+    assert _arch.cute_arch_tag(None) == "sm_100a"
+    assert _arch.cute_compile_options("--opt-level 3", None) == "--opt-level 3 --gpu-arch sm_100a"
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev=None: (10, 3))
+    assert _arch.sm_capability("cuda:0") == (10, 3)
+    assert _arch.is_sm100("cuda:0") is True
+    assert _arch.is_sm103("cuda:0") is True
+    assert _arch.is_sm90("cuda:0") is False
+    assert _arch.cute_arch_tag("cuda:0") == "sm_103a"
+    assert (
+        _arch.cute_compile_options("--opt-level 3 --enable-tvm-ffi", "cuda:0")
+        == "--opt-level 3 --enable-tvm-ffi --gpu-arch sm_103a"
+    )
 
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev=None: (9, 0))
     assert _arch.sm_capability("cuda:0") == (9, 0)
     assert _arch.is_sm90("cuda:0") is True
     assert _arch.is_sm100("cuda:0") is False
+    assert _arch.is_sm103("cuda:0") is False
 
 
 def test_lean_tma_store_spec_2cta_validation_and_defaults() -> None:

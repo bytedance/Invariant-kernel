@@ -559,7 +559,7 @@ def test_corrupt_cleanup_preserves_parallel_writer_replacement(monkeypatch, tmp_
         key_parts=("race",),
         source_files=(),
         compile_options="",
-        cuda_arch="sm_100a",
+        cuda_arch=aot_cache.cute_arch_tag(),
         enable_tvm_ffi=False,
     )
     prefix = f"cute_aot_{digest[:24]}"
@@ -686,9 +686,12 @@ def test_sm100_cute_dsl_export_load_0ulp_roundtrip(tmp_path):
     x = torch.linspace(-4.0, 4.0, 1024, device="cuda", dtype=torch.float32)
     ref = torch.addcmul(torch.full_like(x, 0.25), x, torch.full_like(x, 1.5))
 
+    from invariant_kernel.kernels.common.arch import cute_arch_tag
+
+    arch_tag = cute_arch_tag()
     for enable_tvm_ffi in (False, True):
         aot_cache._LOADED_MODULES.clear()
-        compile_opts = "--gpu-arch sm_100a" + (" --enable-tvm-ffi" if enable_tvm_ffi else "")
+        compile_opts = f"--gpu-arch {arch_tag}" + (" --enable-tvm-ffi" if enable_tvm_ffi else "")
         n_sym = cute.sym_int()
         fx = cr.make_fake_compact_tensor(cutlass.Float32, (n_sym,), stride_order=(0,))
         fy = cr.make_fake_compact_tensor(cutlass.Float32, (n_sym,), stride_order=(0,))
@@ -697,7 +700,7 @@ def test_sm100_cute_dsl_export_load_0ulp_roundtrip(tmp_path):
             key_parts=("sm100_affine_test", enable_tvm_ffi),
             source_files=[Path(__file__)],
             compile_options=compile_opts,
-            cuda_arch="sm_100a",
+            cuda_arch=arch_tag,
             enable_tvm_ffi=enable_tvm_ffi,
             cache_dir=tmp_path,
             build_fn=lambda opts=compile_opts: cute.compile(affine_launch, fx, fy, options=opts),
@@ -718,7 +721,7 @@ def test_sm100_cute_dsl_export_load_0ulp_roundtrip(tmp_path):
             key_parts=("sm100_affine_test", enable_tvm_ffi),
             source_files=[Path(__file__)],
             compile_options=compile_opts,
-            cuda_arch="sm_100a",
+            cuda_arch=arch_tag,
             enable_tvm_ffi=enable_tvm_ffi,
             cache_dir=tmp_path,
             build_fn=lambda: (_ for _ in ()).throw(AssertionError("expected AOT disk cache hit")),
