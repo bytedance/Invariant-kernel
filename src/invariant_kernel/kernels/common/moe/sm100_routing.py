@@ -642,7 +642,6 @@ def _get_qwen35_compiled(has_expanded: bool, has_padding: bool):
         key_parts=("sm100_moe_route_q35_256_k8_v2", has_expanded, has_padding),
         source_files=(Path(__file__), Path(_ptx_math.__file__)),
         compile_options="--enable-tvm-ffi",
-        cuda_arch="sm_100a",
         enable_tvm_ffi=True,
         build_fn=_build,
     )
@@ -855,7 +854,6 @@ def _get_qwen38_compiled(has_expanded: bool, has_padding: bool):
         key_parts=("sm100_moe_route_q38_512_k10_v3", has_expanded, has_padding),
         source_files=(Path(__file__), Path(_ptx_math.__file__), Path(_ptx_mem.__file__)),
         compile_options="--enable-tvm-ffi",
-        cuda_arch="sm_100a",
         enable_tvm_ffi=True,
         build_fn=_build,
     )
@@ -1112,7 +1110,6 @@ def _get_qwen38_small_m_compiled(has_expanded: bool, has_padding: bool):
         key_parts=("sm100_moe_route_q38_512_k10_small_m_v1", has_expanded, has_padding),
         source_files=(Path(__file__), Path(_ptx_math.__file__), Path(_ptx_mem.__file__)),
         compile_options="--enable-tvm-ffi",
-        cuda_arch="sm_100a",
         enable_tvm_ffi=True,
         build_fn=_build,
     )
@@ -1120,8 +1117,8 @@ def _get_qwen38_small_m_compiled(has_expanded: bool, has_padding: bool):
     return compiled
 
 
-def _get_gemma4_compiled(scale_is_bf16: bool):
-    cache = _compiled_cache("gemma4_128_k8", scale_is_bf16)
+def _get_gemma4_compiled(scale_is_bf16: bool, *, pairwise_f32x2: bool = False):
+    cache = _compiled_cache("gemma4_128_k8", scale_is_bf16, pairwise_f32x2)
     compiled = cache.get("fn")
     if compiled is not None:
         return compiled
@@ -1316,12 +1313,16 @@ def _get_gemma4_compiled(scale_is_bf16: bool):
                     id2 = packed_s64_to_id(tk64[6])
                     id3 = packed_s64_to_id(tk64[7])
 
-            # Exact Gemma 4 Triton softmax: ex2.approx.ftz + (((e0+e1)+e2)+e3) + (((e4+e5)+e6)+e7)
+            # Exact Gemma 4 Triton softmax: ex2.approx.ftz + thread-local 4-elem sum
+            # matching active Triton lowering (B200 scalar left-to-right vs SM103 add.f32x2 pairwise).
             e0 = ex2_ftz(mul_rn(sub_rn(v0, max_l), cutlass.Float32(_LOG2E_F32)))
             e1 = ex2_ftz(mul_rn(sub_rn(v1, max_l), cutlass.Float32(_LOG2E_F32)))
             e2 = ex2_ftz(mul_rn(sub_rn(v2, max_l), cutlass.Float32(_LOG2E_F32)))
             e3 = ex2_ftz(mul_rn(sub_rn(v3, max_l), cutlass.Float32(_LOG2E_F32)))
-            half_sum = add_rn(add_rn(add_rn(e0, e1), e2), e3)
+            if cutlass.const_expr(pairwise_f32x2):
+                half_sum = add_rn(add_rn(e0, e2), add_rn(e1, e3))
+            else:
+                half_sum = add_rn(add_rn(add_rn(e0, e1), e2), e3)
             other_sum = shfl_bfly_f32(half_sum, 1)
             renorm = add_rn(half_sum, other_sum)
             renorm = renorm if renorm > cutlass.Float32(0.0) else cutlass.Float32(1.0)
@@ -1367,11 +1368,11 @@ def _get_gemma4_compiled(scale_is_bf16: bool):
             options="--enable-tvm-ffi",
         )
 
+    aot_tag = "sm100_moe_route_gemma4_128_k8_sm103_f32x2_v1" if pairwise_f32x2 else "sm100_moe_route_gemma4_128_k8_v1"
     compiled = load_or_compile_cute_aot(
-        key_parts=("sm100_moe_route_gemma4_128_k8_v1", scale_is_bf16),
+        key_parts=(aot_tag, scale_is_bf16),
         source_files=(Path(__file__), Path(_ptx_math.__file__)),
         compile_options="--enable-tvm-ffi",
-        cuda_arch="sm_100a",
         enable_tvm_ffi=True,
         build_fn=_build,
     )
@@ -1477,6 +1478,10 @@ def can_use_sm100_gemma4_routing(
         or ids.data_ptr() % 16 != 0
     ):
         return False
+    from ..arch import resolve_sm103_triton_4elem_sum_mode
+
+    if resolve_sm103_triton_4elem_sum_mode(logits.device) == "triton":
+        return False
     return True
 
 
@@ -1489,7 +1494,18 @@ def sm100_gemma4_routing_into(
     if logits.shape[0] == 0:
         return
     torch.cuda.set_device(logits.device)
-    fn = _get_gemma4_compiled(per_expert_scale.dtype is torch.bfloat16)
+    from ..arch import resolve_sm103_triton_4elem_sum_mode
+
+    mode = resolve_sm103_triton_4elem_sum_mode(logits.device)
+    if mode == "triton":
+        raise RuntimeError(
+            "SM103 Gemma 4 CuTe routing cannot match unrecognized Triton reduction lowering; "
+            "caller must fall back to Triton"
+        )
+    fn = _get_gemma4_compiled(
+        per_expert_scale.dtype is torch.bfloat16,
+        pairwise_f32x2=(mode == "f32x2"),
+    )
     fn(logits, per_expert_scale, weights, ids)
 
 

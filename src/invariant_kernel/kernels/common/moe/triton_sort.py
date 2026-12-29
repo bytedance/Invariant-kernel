@@ -609,6 +609,53 @@ def _wcomb_k8_1d_kernel(Sorted, Inverse, Weights, Output, H: tl.constexpr, BLOCK
 
 
 @triton.jit
+def _wcomb_k8_b512_ef_kernel(Sorted, Inverse, Weights, Output, H: tl.constexpr, BLOCK_H: tl.constexpr):
+    """Unmasked H%BLOCK_H==0 evict_first K=8 combine with exact _wcomb_k8_1d_kernel tree order (0-ULP)."""
+    token = tl.program_id(0).to(tl.int64)
+    inv_base = token * 8
+    i0 = tl.load(Inverse + inv_base + 0).to(tl.int64)
+    i1 = tl.load(Inverse + inv_base + 1).to(tl.int64)
+    i2 = tl.load(Inverse + inv_base + 2).to(tl.int64)
+    i3 = tl.load(Inverse + inv_base + 3).to(tl.int64)
+    i4 = tl.load(Inverse + inv_base + 4).to(tl.int64)
+    i5 = tl.load(Inverse + inv_base + 5).to(tl.int64)
+    i6 = tl.load(Inverse + inv_base + 6).to(tl.int64)
+    i7 = tl.load(Inverse + inv_base + 7).to(tl.int64)
+    w0 = tl.load(Weights + inv_base + 0).to(tl.float32)
+    w1 = tl.load(Weights + inv_base + 1).to(tl.float32)
+    w2 = tl.load(Weights + inv_base + 2).to(tl.float32)
+    w3 = tl.load(Weights + inv_base + 3).to(tl.float32)
+    w4 = tl.load(Weights + inv_base + 4).to(tl.float32)
+    w5 = tl.load(Weights + inv_base + 5).to(tl.float32)
+    w6 = tl.load(Weights + inv_base + 6).to(tl.float32)
+    w7 = tl.load(Weights + inv_base + 7).to(tl.float32)
+    z0 = tl.zeros_like(i0)
+    r0 = tl.where(i0 >= 0, i0, z0) * H
+    r1 = tl.where(i1 >= 0, i1, z0) * H
+    r2 = tl.where(i2 >= 0, i2, z0) * H
+    r3 = tl.where(i3 >= 0, i3, z0) * H
+    r4 = tl.where(i4 >= 0, i4, z0) * H
+    r5 = tl.where(i5 >= 0, i5, z0) * H
+    r6 = tl.where(i6 >= 0, i6, z0) * H
+    r7 = tl.where(i7 >= 0, i7, z0) * H
+    offs = tl.arange(0, BLOCK_H).to(tl.int64)
+    out_b = Output + token * H
+    for h0 in tl.static_range(0, H, BLOCK_H):
+        col64 = h0 + offs
+        v0 = tl.load(Sorted + r0 + col64, mask=i0 >= 0, other=0.0, eviction_policy="evict_first").to(tl.float32) * w0
+        v4 = tl.load(Sorted + r4 + col64, mask=i4 >= 0, other=0.0, eviction_policy="evict_first").to(tl.float32) * w4
+        v1 = tl.load(Sorted + r1 + col64, mask=i1 >= 0, other=0.0, eviction_policy="evict_first").to(tl.float32) * w1
+        v5 = tl.load(Sorted + r5 + col64, mask=i5 >= 0, other=0.0, eviction_policy="evict_first").to(tl.float32) * w5
+        v2 = tl.load(Sorted + r2 + col64, mask=i2 >= 0, other=0.0, eviction_policy="evict_first").to(tl.float32) * w2
+        v6 = tl.load(Sorted + r6 + col64, mask=i6 >= 0, other=0.0, eviction_policy="evict_first").to(tl.float32) * w6
+        v3 = tl.load(Sorted + r3 + col64, mask=i3 >= 0, other=0.0, eviction_policy="evict_first").to(tl.float32) * w3
+        v7 = tl.load(Sorted + r7 + col64, mask=i7 >= 0, other=0.0, eviction_policy="evict_first").to(tl.float32) * w7
+        total = (((v0 + v4) + (v1 + v5)) + (v2 + v6)) + (v3 + v7)
+        total = tl.where(total == 0, 0.0, total)
+        tl.store(out_b + col64, total.to(Output.dtype.element_ty))
+
+
+@triton.jit
 def _fast_wsum_k8_kernel(
     X,
     W,
@@ -674,5 +721,6 @@ __all__ = [
     "_sm100_sort_v2_scan_cu",
     "sm100_cast_expert_weights_bf16",
     "_wcomb_k8_1d_kernel",
+    "_wcomb_k8_b512_ef_kernel",
     "_fast_wsum_k8_kernel",
 ]

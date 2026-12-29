@@ -24,8 +24,8 @@ from ...common.cute_aot_cache import load_or_compile_cute_aot
 from ...common.cute_ptx_math import _ex2_ftz
 from . import common
 from .common import (
-    _COMPILE_OPTS,
     _DESC_K,
+    _gdn_compile_opts,
     _DESC_MN_128_R128,
     _DESC_MN_128_R64,
     _DESC_MN_64,
@@ -1790,6 +1790,8 @@ def _compile_cute_fused_bwd(
     grouped_qk: bool = False,
     has_l2norm: bool = False,
 ):
+    compile_opts = _gdn_compile_opts()
+
     def _build():
         dev = torch.device("cuda", torch.cuda.current_device())
         qk_h = Hg if grouped_qk else H
@@ -1850,7 +1852,7 @@ def _compile_cute_fused_bwd(
             _mark_1d(cu, 4),
             _mark_1d(off, 8),
             cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
-            options=_COMPILE_OPTS,
+            options=compile_opts,
         )
 
     return load_or_compile_cute_aot(
@@ -1868,8 +1870,7 @@ def _compile_cute_fused_bwd(
             Path(common.__file__).resolve(),
             Path(_cute_ptx_math.__file__).resolve(),
         ),
-        compile_options=_COMPILE_OPTS,
-        cuda_arch="sm_100a",
+        compile_options=compile_opts,
         enable_tvm_ffi=True,
         build_fn=_build,
     )

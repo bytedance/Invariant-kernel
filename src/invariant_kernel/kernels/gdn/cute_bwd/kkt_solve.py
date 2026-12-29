@@ -34,8 +34,8 @@ from ...common.cute_ptx_math import (
 from ...common.cute_ptx_mem import st_shared_u32 as _st_shared_u32
 from . import common
 from .common import (
-    _COMPILE_OPTS,
     _DESC_K,
+    _gdn_compile_opts,
     _IDESC_KK_64x64,
     _OFFS_K128_64,
     _make_sw128_2d,
@@ -633,6 +633,8 @@ class CuteKktSolve64Sm100:
 
 @lru_cache(maxsize=8)
 def _compile_cute_kkt_solve_64(Hg: int, H: int):
+    compile_opts = _gdn_compile_opts()
+
     def _build():
         dev = torch.device("cuda", torch.cuda.current_device())
         k = torch.empty((128, Hg, 128), dtype=torch.bfloat16, device=dev)
@@ -654,7 +656,7 @@ def _compile_cute_kkt_solve_64(Hg: int, H: int):
             _mark_1d(cu, 4),
             _mark_2d(cidx, 4),
             cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
-            options=_COMPILE_OPTS,
+            options=compile_opts,
         )
 
     return load_or_compile_cute_aot(
@@ -665,8 +667,7 @@ def _compile_cute_kkt_solve_64(Hg: int, H: int):
             Path(_cute_ptx_math.__file__).resolve(),
             Path(_cute_ptx_mem.__file__).resolve(),
         ),
-        compile_options=_COMPILE_OPTS,
-        cuda_arch="sm_100a",
+        compile_options=compile_opts,
         enable_tvm_ffi=True,
         build_fn=_build,
     )

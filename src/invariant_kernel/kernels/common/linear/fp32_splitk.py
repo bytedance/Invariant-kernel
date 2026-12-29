@@ -263,10 +263,88 @@ def decompose_fp32_to_bf16x3_kernel(
     tl.store(w2_ptr + offs, b2, mask=mask)
 
 
+@triton.jit(do_not_specialize=["M"])
+def fp32_splitk_fused_linear_kernel(
+    a_ptr,
+    b_ptr,
+    partial_ptr,
+    locks_ptr,
+    out_ptr,
+    M,
+    stride_am,
+    stride_ak,
+    stride_bn,
+    stride_bk,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    CHUNK_K: tl.constexpr,
+    NUM_SPLITS: tl.constexpr,
+    GEMM_MODE: tl.constexpr,
+) -> None:
+    """Single-launch split-K linear fusing ascending ``0..S-1`` fold via atomic arrival counter.
+
+    Caller passes zero-initialized ``locks_ptr`` of length ``ceil(M/BM) * ceil(N/BN)``; the last
+    arriving split resets its lock to 0 so repeated same-stream / CUDA-Graph calls stay zero-cost.
+    """
+    pid_m = tl.program_id(0).to(tl.int64)
+    pid_n = tl.program_id(1).to(tl.int64)
+    pid_s = tl.program_id(2).to(tl.int64)
+
+    m_i64 = M + tl.zeros((), dtype=tl.int64)
+    s_am = stride_am + tl.zeros((), dtype=tl.int64)
+    s_ak = stride_ak + tl.zeros((), dtype=tl.int64)
+    s_bn = stride_bn + tl.zeros((), dtype=tl.int64)
+    s_bk = stride_bk + tl.zeros((), dtype=tl.int64)
+
+    om = pid_m * BM + tl.arange(0, BM).to(tl.int64)
+    on = pid_n * BN + tl.arange(0, BN).to(tl.int64)
+    ok = tl.arange(0, BK).to(tl.int64)
+    m_mask = om < m_i64
+    n_mask = on < N
+    mn_mask = m_mask[:, None] & n_mask[None, :]
+
+    acc = fp32_splitk_k_chunk(
+        a_ptr,
+        b_ptr,
+        om,
+        on,
+        ok,
+        m_mask,
+        n_mask,
+        pid_s * CHUNK_K,
+        s_am,
+        s_ak,
+        s_bn,
+        s_bk,
+        K=K,
+        BM=BM,
+        BN=BN,
+        BK=BK,
+        CHUNK_K=CHUNK_K,
+        GEMM_MODE=GEMM_MODE,
+    )
+    stride_s = m_i64 * N
+    tile_off = om[:, None] * N + on[None, :]
+    tl.store(partial_ptr + pid_s * stride_s + tile_off, acc, mask=mn_mask)
+    tile_id = pid_m * ((N + BN - 1) // BN) + pid_n
+    prev = tl.atomic_add(locks_ptr + tile_id, 1, sem="acq_rel")
+    if prev == NUM_SPLITS - 1:
+        tl.store(locks_ptr + tile_id, 0)
+        total = tl.zeros((BM, BN), dtype=tl.float32)
+        for s in tl.static_range(NUM_SPLITS):
+            val = tl.load(partial_ptr + s * stride_s + tile_off, mask=mn_mask, other=0.0, cache_modifier=".cg")
+            total = total + val
+        tl.store(out_ptr + tile_off, total.to(out_ptr.dtype.element_ty), mask=mn_mask)
+
+
 __all__ = [
     "decompose_fp32_to_bf16x3_kernel",
     "fp32_serial_linear_kernel",
     "fp32_splitk_fold_splits_kernel",
+    "fp32_splitk_fused_linear_kernel",
     "fp32_splitk_k_chunk",
     "fp32_splitk_linear_kernel",
 ]

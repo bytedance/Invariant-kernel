@@ -464,7 +464,16 @@ def launch_sm100_selected_logprobs_aux(
             if unaligned
             else _sm100_tile_exp_sum_aux_kernel
         )
-        exp_sum_kernel[(num_rows, grid_y)](
+        exp_sum_grid_y = grid_y
+        exp_sum_tpc = tiles_per_cta
+        if not tempered:
+            from .sm100_selected import _resolve_split_tile_cfg
+
+            _cfg = _resolve_split_tile_cfg(vocab_size)
+            if _cfg is not None:
+                exp_sum_grid_y = _cfg[1]
+                exp_sum_tpc = _cfg[2]
+        exp_sum_kernel[(num_rows, exp_sum_grid_y)](
             logits_2d,
             logits_2d.stride(0),
             temps_arg,
@@ -475,7 +484,7 @@ def launch_sm100_selected_logprobs_aux(
             num_rows,
             vocab_size,
             BLOCK_SIZE=QWEN_LOGPROB_BLOCK_SIZE,
-            TILES_PER_CTA=tiles_per_cta,
+            TILES_PER_CTA=exp_sum_tpc,
             MAX_CONTIGUOUS_4=lanes_4,
             TEMPERED=tempered,
             WITH_SUM_PI_SQUARED=with_sq,

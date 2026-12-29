@@ -1424,7 +1424,6 @@ def _get_counting_sort_kernel(bn: int, max_experts: int):
             key_parts=("sm100_moe_small_m", *key),
             source_files=_SOURCE_FILES,
             compile_options="--enable-tvm-ffi",
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )
@@ -1506,7 +1505,6 @@ def _get_w13_w2_kernels(
             key_parts=("sm100_moe_small_m", "w13_v2", mode, tm13, bn, bk13, s13, evict_w),
             source_files=_SOURCE_FILES,
             compile_options="--enable-tvm-ffi",
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build_w13,
         )
@@ -1514,7 +1512,6 @@ def _get_w13_w2_kernels(
             key_parts=("sm100_moe_small_m", "w2_v2", bn, bk2, s2, evict_w),
             source_files=_SOURCE_FILES,
             compile_options="--enable-tvm-ffi",
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build_w2,
         )

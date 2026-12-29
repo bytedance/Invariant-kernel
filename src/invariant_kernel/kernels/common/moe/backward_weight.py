@@ -97,8 +97,8 @@ def _launch_weight_gemm(
         raise ValueError("grouped MoE dW accumulator must be FP32")
     if any(t.device != a_rows.device for t in (b_rows, offsets, accumulator)):
         raise ValueError("grouped MoE dW tensors must share a CUDA device")
-    if not a_rows.is_cuda or get_device_capacity(a_rows.device) != (10, 0):
-        raise ValueError("grouped MoE dW requires B200/SM100")
+    if not a_rows.is_cuda or get_device_capacity(a_rows.device) not in ((10, 0), (10, 3)):
+        raise ValueError("grouped MoE dW requires Blackwell SM100/SM103 (B200/GB300)")
     gathered = token_indices is not None
     with torch.cuda.device(a_rows.device):
         a = a_rows.T

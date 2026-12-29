@@ -50,9 +50,8 @@ from .quant import (
     unpack_fp8_weight_ue8m0_scales,
 )
 
-# PDL overlap threshold (matches linear.py: overlap latency-bound GEMMs <= 34B MACs,
-# avoid SM contention on large compute-bound GEMMs).
-_FP8_BWD_PDL_MAX_MACS: int = 34_000_000_000
+# PDL overlap threshold (verified 0-ULP wins through 275G MACs on B200/GB300).
+_FP8_BWD_PDL_MAX_MACS: int = 280_000_000_000
 
 # Calibrated minimum M and MACs where pure-FP8 backward beats BF16 torch.mm on SM100
 # (empirically calibrated across K/N aspect ratios; overridable via force_fp8=True).
@@ -62,6 +61,7 @@ _FP8_SWIGLU_BWD_MIN_M: int = 512
 _FP8_BWD_MIN_MACS: int = 64_000_000_000
 
 _CACHED_DG_MOD: Any = None
+_CACHED_DG_MOD_NAME: str = ""
 _CACHED_DG_BWD_OPS: tuple[Any, Any, Any, Any, Any] | None = None
 _SM100_DEVICE_OK: dict[int, bool] = {}
 
@@ -93,11 +93,17 @@ def _align_up(value: int, align: int) -> int:
 
 def _get_fp8_bwd_deepgemm_ops() -> tuple[Any, Any, Any, Any, Any]:
     """Return cached ``(fp8_gemm_nt, fp8_gemm_nn, fp8_gemm_tn, get_pdl, set_pdl)``."""
-    global _CACHED_DG_MOD, _CACHED_DG_BWD_OPS
+    global _CACHED_DG_MOD, _CACHED_DG_MOD_NAME, _CACHED_DG_BWD_OPS
     mod = _CACHED_DG_MOD
-    if mod is not None and sys.modules.get("deep_gemm") is mod and _CACHED_DG_BWD_OPS is not None:
+    if (
+        mod is not None
+        and _CACHED_DG_MOD_NAME
+        and sys.modules.get(_CACHED_DG_MOD_NAME) is mod
+        and _CACHED_DG_BWD_OPS is not None
+    ):
         return _CACHED_DG_BWD_OPS
     mod = _load_fp8_deep_gemm()
+    mod_name = getattr(mod, "__name__", "") or "deep_gemm"
     ops = (
         mod.fp8_gemm_nt,
         mod.fp8_gemm_nn,
@@ -106,6 +112,7 @@ def _get_fp8_bwd_deepgemm_ops() -> tuple[Any, Any, Any, Any, Any]:
         getattr(mod, "set_pdl", None),
     )
     _CACHED_DG_MOD = mod
+    _CACHED_DG_MOD_NAME = mod_name
     _CACHED_DG_BWD_OPS = ops
     return ops
 
@@ -605,7 +612,7 @@ def _build_sm100_cute_bwd_classes() -> tuple[type, ...]:
 
             self.shared_storage = SharedStorage
             self.kernel(mX, mQT, mST, m, c, m_pad, st_stride_m).launch(
-                grid=(m_blocks, c_blocks, 1),
+                grid=(c_blocks, m_blocks, 1),
                 block=(256, 1, 1),
                 stream=stream,
                 use_pdl=True,
@@ -614,7 +621,7 @@ def _build_sm100_cute_bwd_classes() -> tuple[type, ...]:
         @cute.kernel
         def kernel(self, mX, mQT, mST, m, c, m_pad, st_stride_m):
             tidx, _, _ = cute.arch.thread_idx()
-            pid_m, pid_c, _ = cute.arch.block_idx()
+            pid_c, pid_m, _ = cute.arch.block_idx()
             warp_id = tidx >> 5
             lane_id = tidx & 31
             qw = lane_id >> 3
@@ -940,7 +947,7 @@ def _build_sm100_cute_bwd_classes() -> tuple[type, ...]:
 
             self.shared_storage = SharedStorage
             self.kernel(mX, mQR, mSR, mQT, mST, m, c, m_pad, sr_stride_c, st_stride_m).launch(
-                grid=(m_blocks, c_blocks, 1),
+                grid=(c_blocks, m_blocks, 1),
                 block=(256, 1, 1),
                 stream=stream,
                 use_pdl=True,
@@ -949,7 +956,7 @@ def _build_sm100_cute_bwd_classes() -> tuple[type, ...]:
         @cute.kernel
         def kernel(self, mX, mQR, mSR, mQT, mST, m, c, m_pad, sr_stride_c, st_stride_m):
             tidx, _, _ = cute.arch.thread_idx()
-            pid_m, pid_c, _ = cute.arch.block_idx()
+            pid_c, pid_m, _ = cute.arch.block_idx()
             warp_id = tidx >> 5
             lane_id = tidx & 31
             qw = lane_id >> 3
@@ -1960,10 +1967,9 @@ def _get_col_quant_t_runner() -> Any:
             return cute.compile(cls(), mX, mQT, mST, stream, options="--enable-tvm-ffi")
 
         _COL_QUANT_T_RUNNER = load_or_compile_cute_aot(
-            key_parts=("sm100_fp8_col_quant_128x1_t_packed_v2",),
+            key_parts=("sm100_fp8_col_quant_128x1_t_packed_v3",),
             source_files=_aot_source_files(),
             compile_options="--enable-tvm-ffi",
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )
@@ -2004,7 +2010,6 @@ def _get_col_quant_nt_runner() -> Any:
             key_parts=("sm100_fp8_col_quant_128x1_nt_packed_v2",),
             source_files=_aot_source_files(),
             compile_options="--enable-tvm-ffi",
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )
@@ -2050,10 +2055,9 @@ def _get_dual_row_col_t_runner() -> Any:
             return cute.compile(cls(), mX, mQR, mSR, mQT, mST, stream, options="--enable-tvm-ffi")
 
         _DUAL_ROW_COL_T_RUNNER = load_or_compile_cute_aot(
-            key_parts=("sm100_fp8_dual_row_col_t_packed_v2",),
+            key_parts=("sm100_fp8_dual_row_col_t_packed_v3",),
             source_files=_aot_source_files(),
             compile_options="--enable-tvm-ffi",
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )
@@ -2099,7 +2103,6 @@ def _get_weight_quant_nn_runner(in_f32: bool) -> Any:
             key_parts=("sm100_fp8_weight_quant_128x128_nn_v1", key),
             source_files=_aot_source_files(),
             compile_options="--enable-tvm-ffi",
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )
@@ -2146,7 +2149,6 @@ def _get_weight_quant_t_runner(in_f32: bool) -> Any:
             key_parts=("sm100_fp8_weight_quant_128x128_transposed_v1", key),
             source_files=_aot_source_files(),
             compile_options="--enable-tvm-ffi",
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )
@@ -2184,7 +2186,6 @@ def _get_weight_transpose_runner() -> Any:
             key_parts=("sm100_fp8_weight_transpose_128x128_v1",),
             source_files=_aot_source_files(),
             compile_options="--enable-tvm-ffi",
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )
@@ -2269,7 +2270,6 @@ def _get_fused_dswiglu_quant_runner() -> Any:
             key_parts=("sm100_fp8_fused_dswiglu_quant_512_v3",),
             source_files=_aot_source_files(),
             compile_options="--enable-tvm-ffi",
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )
@@ -3234,29 +3234,51 @@ def sm100_fp8_linear_backward(
         )
         return dx_out, dw_out
 
-    # Run dgrad first (freeing dy_row and weight FP8 buffers immediately) then wgrad.
-    # ABBA benchmarks on SM100 show separate 7.0 TB/s row_cute + 6.3 TB/s col_t_cute
-    # beats/ties single-read dual-quant on large GLM-5.3 shapes while saving up to M*N
-    # bytes (805 MiB at 32Kx24K) of Peak HBM during dgrad.
+    # Single-read dual quant of grad_out cuts quant time by 13-18.5% on mid-sized shapes
+    # (M*N <= 8192*12288) while large shapes (e.g. 32Kx24K) keep the separate path to avoid
+    # holding M*N bytes of dy_t across dgrad.
     dx_2d: torch.Tensor | None = dx_acc_2d
     dw: torch.Tensor | None = dw_accum
+    pre_dy: tuple[torch.Tensor, torch.Tensor] | None = None
+    pre_dy_t: tuple[torch.Tensor, torch.Tensor] | None = None
+    if (
+        need_x
+        and need_w
+        and g_2d.is_cuda
+        and g_2d.dtype is torch.bfloat16
+        and _is_sm100_cached(g_2d.device)
+        and (m * n_dim) <= (8192 * 12288)
+        and (n_dim & 127) == 0
+        and (n_dim >> 7) <= 65535
+        and (g_2d.data_ptr() & 15) == 0
+        and sm100_fp8_dgrad_eligible(n_dim, k_dim)
+        and sm100_fp8_wgrad_eligible(n_dim, k_dim)
+    ):
+        dy_r, dy_sr, dy_t, dy_st = fp8_quantize_row_and_col_t_packed(g_2d)
+        pre_dy = (dy_r, dy_sr)
+        pre_dy_t = (dy_t, dy_st)
+        del dy_r, dy_sr, dy_t, dy_st
     if need_x:
         dx_2d = sm100_fp8_dgrad(
             g_2d,
             weight,
             dx_accum=dx_acc_2d,
             out_dtype=target_x_dtype,
+            prequant_dy=pre_dy,
             force_fp8=force_fp8,
         )
+        pre_dy = None
     if need_w:
         dw = sm100_fp8_wgrad(
             g_2d,
             x_2d,
             dw_accum=dw_accum,
             out_dtype=target_w_dtype,
+            prequant_dy_t=pre_dy_t,
             prequant_x_t=prequant_x_t,
             force_fp8=force_fp8,
         )
+        pre_dy_t = None
 
     if dx_2d is None:
         return None, dw

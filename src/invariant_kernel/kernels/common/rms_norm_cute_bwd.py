@@ -1,7 +1,7 @@
 # Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
 # SPDX-License-Identifier: MIT
 
-"""SM100 (B200) CuTe DSL RMSNorm backward kernels (H in {256, 512, 2048, 2560, 2816}).
+"""SM100 (B200) CuTe DSL RMSNorm backward kernels (H in {256, 512, 2048, 2560, 2816, 6144}).
 
 Provides two specialized SM100 CuTe DSL schedules sharing the same FP32 dot/emit
 arithmetic and PDL-overlapped deterministic Stage 2 `dW` reduction:
@@ -13,10 +13,11 @@ arithmetic and PDL-overlapped deterministic Stage 2 `dW` reduction:
   main loop), zero-copy 2D strided and 3D `[T, HEADS, D]` views, streaming
   `st.global.cs.v4.u32` stores, and a single epilogue warp-merge into per-CTA
   FP32 `dW` partials.
-- **Wide widths (`H in {2048, 2560, 2816}`):** Eliminates Triton's power-of-2 column
+- **Wide widths (`H in {2048, 2560, 2816, 6144}`):** Eliminates Triton's power-of-2 column
   padding with a unified 2-chunk-per-thread schedule (`ceil(width / 512)` warps:
-  4w for 2048, 5w for 2560, 6w for 2816), multi-stage `cp.async` pipelines
-  (`stages=3` 2-row-unrolled for `H=2048/2816`, `stages=4` 1-row for `H=2560`),
+  4w for 2048, 5w for 2560, 6w for 2816, 12w for 6144), multi-stage `cp.async` pipelines
+  (`stages=3` 2-row-unrolled for `H=2048/2816`, `stages=4` 1-row for `H=2560`,
+  `stages=3` 1-row for `H=6144` keeping SMEM <= 96.25 KiB for 2 concurrent CTAs/SM),
   register-packed BF16x2 `W` (or SMEM FP32 `W` when FP32 master weights are
   unrounded), and streaming `st.global.cs.v4.u32` stores.
 
@@ -38,20 +39,26 @@ import torch
 from .arch import sm_count as _arch_sm_count
 from .cute_aot_cache import load_or_compile_cute_aot
 
-SM100_CUTE_RMS_NORM_BWD_WIDTHS: tuple[int, ...] = (256, 512, 2048, 2560, 2816)
+SM100_CUTE_RMS_NORM_BWD_WIDTHS: tuple[int, ...] = (256, 512, 2048, 2560, 2816, 4608, 5120, 6144)
 
 # Calibrated per-width SM100 wide schedules: width -> (num_warps, stages, unroll2, groups_mult)
 _WIDTH_SCHEDULES: dict[int, tuple[int, int, bool, int]] = {
     2048: (4, 3, True, 3),
     2560: (5, 4, False, 2),
     2816: (6, 3, True, 2),
+    # Inkling-2 H=4608: 9w (288t, all_c1=True), stages=2 keeps SMEM ~56 KiB w/ ga_in_smem -> 3 CTAs/SM.
+    4608: (9, 2, False, 2),
+    # DeepSeek-V4.1 H=5120: 10w (320t, all_c1=True), stages=2 keeps SMEM ~62 KiB w/ ga_in_smem -> 3 CTAs/SM.
+    5120: (10, 2, False, 2),
+    # 12w (384t, all_c1=True, 12<=16 red slots): 72.25 KiB (BF16 W) / 96.25 KiB (FP32 W) -> 2 CTAs/SM 1-wave.
+    6144: (12, 3, False, 2),
 }
 # Calibrated per-width SM100 narrow schedules: width -> (num_warps, stages, groups_mult_dw)
 _NARROW_SCHEDULES: dict[int, tuple[int, int, int]] = {
     256: (8, 2, 3),
     512: (8, 2, 4),
 }
-_STAGE2_WARPS = 8
+_STAGE2_WARPS = 16
 
 _COMPILE_LOCK = threading.Lock()
 
@@ -156,8 +163,14 @@ def _build_cute_bwd_class() -> type:
     """Construct the SM100 CuTe DSL wide RMSNorm backward class lazily."""
     import cutlass
     import cutlass.cute as cute
+    import cutlass.utils
     from cutlass._mlir.dialects import llvm
     from cutlass.cutlass_dsl import dsl_user_op
+
+    SmemAllocator = (
+        getattr(getattr(cutlass, "memory", None), "SmemAllocator", None)
+        or cutlass.utils.SmemAllocator
+    )
 
     from .cute_ptx_math import (
         pack_bf16x2 as _pack_bf16x2,
@@ -169,6 +182,7 @@ def _build_cute_bwd_class() -> type:
         cp_async_cg_256 as _cp_async_cg_256,
         cp_async_commit as _cp_async_commit,
         cp_async_wait_group as _cp_async_wait_group,
+        ld_global_f32 as _ld_global_f32,
         ld_global_v4_f32 as _ld_global_v4_f32,
         ld_global_v4_u32 as _ld_global_v4_u32,
         ld_shared_f32 as _ld_shared_f32,
@@ -180,28 +194,7 @@ def _build_cute_bwd_class() -> type:
         st_shared_v4_f32 as _st_shared_v4_f32,
     )
 
-    @dsl_user_op
-    def _rsqrt_rn(val, *, loc=None, ip=None):
-        return cutlass.Float32(
-            llvm.inline_asm(
-                cutlass.Float32.mlir_type,
-                [cutlass.Float32(val).ir_value(loc=loc, ip=ip)],
-                """{
-                    .reg .f32 y, y2, neg_v, e, hy;
-                    rsqrt.approx.f32 y, $1;
-                    mul.rn.f32 y2, y, y;
-                    neg.f32 neg_v, $1;
-                    fma.rn.f32 e, neg_v, y2, 0f3f800000;
-                    mul.rn.f32 hy, y, 0f3f000000;
-                    fma.rn.f32 $0, hy, e, y;
-                }""",
-                "=f,f",
-                has_side_effects=False,
-                is_align_stack=False,
-                loc=loc,
-                ip=ip,
-            )
-        )
+    from .cute_ptx_math import _rsqrt_rn
 
     def _dot_chunk(
         xu0, xu1, xu2, xu3,
@@ -292,6 +285,9 @@ def _build_cute_bwd_class() -> type:
         need_dw,
         has_weight,
         w_in_smem_f32,
+        ga_addr=None,
+        has_grad_added=False,
+        ga_from_smem=False,
     ):
         o0 = cutlass.Uint32(0)
         o1 = cutlass.Uint32(0)
@@ -300,6 +296,11 @@ def _build_cute_bwd_class() -> type:
         if cutlass.const_expr(need_dx and w_in_smem_f32):
             wf0, wf1, wf2, wf3 = _ld_shared_v4_f32(w_f32_smem)
             wf4, wf5, wf6, wf7 = _ld_shared_v4_f32(w_f32_smem + cutlass.Uint32(16))
+        if cutlass.const_expr(need_dx and has_grad_added):
+            if cutlass.const_expr(ga_from_smem):
+                ga0, ga1, ga2, ga3 = _ld_shared_v4_u32(ga_addr)
+            else:
+                ga0, ga1, ga2, ga3 = _ld_global_v4_u32(ga_addr)
 
         a, b = _unpack_bf16x2(xu0)
         c, d = _unpack_bf16x2(gu0)
@@ -317,7 +318,11 @@ def _build_cute_bwd_class() -> type:
                     wa = wa + cutlass.Float32(1.0)
                     wb = wb + cutlass.Float32(1.0)
                 ua, ub = c * wa, d * wb
-            o0 = _pack_bf16x2(ir * (ua - a * k_sc), ir * (ub - b * k_sc))
+            dx_a, dx_b = ir * (ua - a * k_sc), ir * (ub - b * k_sc)
+            if cutlass.const_expr(has_grad_added):
+                raa, rab = _unpack_bf16x2(ga0)
+                dx_a, dx_b = dx_a + raa, dx_b + rab
+            o0 = _pack_bf16x2(dx_a, dx_b)
 
         a, b = _unpack_bf16x2(xu1)
         c, d = _unpack_bf16x2(gu1)
@@ -335,7 +340,11 @@ def _build_cute_bwd_class() -> type:
                     wa = wa + cutlass.Float32(1.0)
                     wb = wb + cutlass.Float32(1.0)
                 ua, ub = c * wa, d * wb
-            o1 = _pack_bf16x2(ir * (ua - a * k_sc), ir * (ub - b * k_sc))
+            dx_a, dx_b = ir * (ua - a * k_sc), ir * (ub - b * k_sc)
+            if cutlass.const_expr(has_grad_added):
+                raa, rab = _unpack_bf16x2(ga1)
+                dx_a, dx_b = dx_a + raa, dx_b + rab
+            o1 = _pack_bf16x2(dx_a, dx_b)
 
         a, b = _unpack_bf16x2(xu2)
         c, d = _unpack_bf16x2(gu2)
@@ -353,7 +362,11 @@ def _build_cute_bwd_class() -> type:
                     wa = wa + cutlass.Float32(1.0)
                     wb = wb + cutlass.Float32(1.0)
                 ua, ub = c * wa, d * wb
-            o2 = _pack_bf16x2(ir * (ua - a * k_sc), ir * (ub - b * k_sc))
+            dx_a, dx_b = ir * (ua - a * k_sc), ir * (ub - b * k_sc)
+            if cutlass.const_expr(has_grad_added):
+                raa, rab = _unpack_bf16x2(ga2)
+                dx_a, dx_b = dx_a + raa, dx_b + rab
+            o2 = _pack_bf16x2(dx_a, dx_b)
 
         a, b = _unpack_bf16x2(xu3)
         c, d = _unpack_bf16x2(gu3)
@@ -371,7 +384,11 @@ def _build_cute_bwd_class() -> type:
                     wa = wa + cutlass.Float32(1.0)
                     wb = wb + cutlass.Float32(1.0)
                 ua, ub = c * wa, d * wb
-            o3 = _pack_bf16x2(ir * (ua - a * k_sc), ir * (ub - b * k_sc))
+            dx_a, dx_b = ir * (ua - a * k_sc), ir * (ub - b * k_sc)
+            if cutlass.const_expr(has_grad_added):
+                raa, rab = _unpack_bf16x2(ga3)
+                dx_a, dx_b = dx_a + raa, dx_b + rab
+            o3 = _pack_bf16x2(dx_a, dx_b)
             _st_global_cs_v4_u32(dx_addr, o0, o1, o2, o3)
 
         return da0, da1, da2, da3, da4, da5, da6, da7
@@ -399,11 +416,30 @@ def _build_cute_bwd_class() -> type:
             )
             cute.arch.griddepcontrol_wait()
 
+            p_base = mPartial.iterator.toint() + cutlass.Int64(col * cutlass.Int32(4))
+            row_stride_b = cutlass.Int64(self.width * 4)
+            step1 = cutlass.Int64(self.stage2_warps) * row_stride_b
+            step2 = step1 + step1
+            step3 = step2 + step1
+            step4 = step2 + step2
+
             acc = cutlass.Float32(0.0)
             g = warp_id
+            g_ptr = p_base + cutlass.Int64(warp_id) * row_stride_b
+            unroll_step = cutlass.Int32(self.stage2_warps * 4)
+            limit = groups - cutlass.Int32(self.stage2_warps * 3)
+            while g < limit:
+                v0 = _ld_global_f32(g_ptr)
+                v1 = _ld_global_f32(g_ptr + step1)
+                v2 = _ld_global_f32(g_ptr + step2)
+                v3 = _ld_global_f32(g_ptr + step3)
+                acc = (((acc + v0) + v1) + v2) + v3
+                g = g + unroll_step
+                g_ptr = g_ptr + step4
             while g < groups:
-                acc = acc + mPartial[g, col]
+                acc = acc + _ld_global_f32(g_ptr)
                 g = g + cutlass.Int32(self.stage2_warps)
+                g_ptr = g_ptr + step1
             s_red[warp_id, lane_id] = acc
             cute.arch.barrier()
 
@@ -428,6 +464,7 @@ def _build_cute_bwd_class() -> type:
             w_packed_bf16: bool,
             need_dx: bool,
             need_dw: bool,
+            has_grad_added: bool = False,
         ) -> None:
             num_warps, stages, unroll2, _ = _WIDTH_SCHEDULES[width]
             self.width = width
@@ -447,6 +484,13 @@ def _build_cute_bwd_class() -> type:
             self.w_in_smem_f32 = has_weight and need_dx and (not self.w_packed_bf16)
             self.need_dx = need_dx
             self.need_dw = need_dw and has_weight
+            self.has_grad_added = bool(has_grad_added and need_dx)
+            _w_smem = (width * 4) if self.w_in_smem_f32 else 0
+            self.ga_in_smem = bool(
+                self.has_grad_added
+                and (not self.unroll2)
+                and (256 + _w_smem + stages * width * 6 <= 114688)
+            )
             self.reduce_ctas = width // 32
             self.stage2_warps = _STAGE2_WARPS
 
@@ -457,6 +501,7 @@ def _build_cute_bwd_class() -> type:
             mG,
             mW,
             mDX,
+            mGradAdded,
             mPartial,
             mDW,
             eps,
@@ -468,11 +513,24 @@ def _build_cute_bwd_class() -> type:
             x_stride_elems = cutlass.Int64(mX.stride[0])
             g_stride_elems = cutlass.Int64(mG.stride[0])
 
+            red_bytes = 512 if self.unroll2 else 256
+            w_smem_bytes = (self.width * 4) if self.w_in_smem_f32 else 0
+            row_bytes = self.width * (6 if self.ga_in_smem else 4)  # X + G (+ GA)
+            slot_bytes = row_bytes * (2 if self.unroll2 else 1)
+            total_smem_u8 = red_bytes + w_smem_bytes + self.stages * slot_bytes
+
+            @cute.struct
+            class Stage1SharedStorage:
+                buf: cute.struct.Align[cute.struct.MemRange[cutlass.Uint8, total_smem_u8], 128]
+
+            self._stage1_smem_storage = Stage1SharedStorage
+
             self.stage1_kernel(
                 mX,
                 mG,
                 mW,
                 mDX,
+                mGradAdded,
                 mPartial,
                 cutlass.Int64(m),
                 x_stride_elems,
@@ -482,6 +540,7 @@ def _build_cute_bwd_class() -> type:
             ).launch(
                 grid=(groups, 1, 1),
                 block=(self.threads, 1, 1),
+                smem=Stage1SharedStorage.size_in_bytes(),
                 stream=stream,
                 use_pdl=self.need_dw,
             )
@@ -505,6 +564,7 @@ def _build_cute_bwd_class() -> type:
             mG,
             mW,
             mDX,
+            mGradAdded,
             mPartial,
             m64,
             x_stride_elems,
@@ -520,12 +580,12 @@ def _build_cute_bwd_class() -> type:
 
             red_bytes = 512 if self.unroll2 else 256
             w_smem_bytes = (self.width * 4) if self.w_in_smem_f32 else 0
-            row_bytes = self.width * 4  # X (width*2) + G (width*2)
+            row_bytes = self.width * (6 if self.ga_in_smem else 4)  # X + G (+ GA)
             slot_bytes = row_bytes * (2 if self.unroll2 else 1)
-            total_smem_u8 = red_bytes + w_smem_bytes + self.stages * slot_bytes
 
-            smem_ptr = cute.arch.alloc_smem(cutlass.Uint8, total_smem_u8, alignment=128)
-            smem_u32 = cutlass.Uint32(smem_ptr.toint())
+            smem = SmemAllocator()
+            storage = smem.allocate(self._stage1_smem_storage)
+            smem_u32 = cutlass.Uint32(storage.buf.data_ptr().toint())
             w_smem_u32 = smem_u32 + cutlass.Uint32(red_bytes)
             pipe_smem_u32 = w_smem_u32 + cutlass.Uint32(w_smem_bytes)
 
@@ -536,6 +596,7 @@ def _build_cute_bwd_class() -> type:
             c0_f32_u32 = cutlass.Uint32(tidx * 32)
             c1_f32_u32 = cutlass.Uint32((tidx + self.threads) * 32)
             xg_off_u32 = cutlass.Uint32(self.width * 2)
+            ga_off_u32 = cutlass.Uint32(self.width * 4)
             row_bytes_u32 = cutlass.Uint32(row_bytes)
 
             # Load W once per CTA when needed for dX.
@@ -638,24 +699,34 @@ def _build_cute_bwd_class() -> type:
             pref_x = mX.iterator.toint() + bidx64 * x_rs_bytes
             pref_g = mG.iterator.toint() + bidx64 * g_rs_bytes
             dx_ptr = cutlass.Int64(0)
+            ga_ptr = cutlass.Int64(0)
             if cutlass.const_expr(self.need_dx):
                 dx_ptr = mDX.iterator.toint() + bidx64 * dx_rs_bytes
+            if cutlass.const_expr(self.has_grad_added):
+                ga_ptr = mGradAdded.iterator.toint() + bidx64 * dx_rs_bytes
 
             buf = cutlass.Int32(0)
 
             if cutlass.const_expr(not self.unroll2):
-                # 1-row-per-stage cp.async pipeline (H=2048 4w/s3, H=2560 5w/s4)
+                # 1-row-per-stage cp.async pipeline (X, G, and pipelined GA when ga_in_smem)
+                pref_ga = ga_ptr
                 pre_cnt = cutlass.Int32(0)
                 for st in cutlass.range_constexpr(self.stages - 1):
                     if pre_cnt < n_iters:
                         dst = pipe_smem_u32 + cutlass.Uint32(st * row_bytes)
                         _cp_async_cg_256(dst + c0_u32, pref_x + c0_i64)
                         _cp_async_cg_256(dst + xg_off_u32 + c0_u32, pref_g + c0_i64)
+                        if cutlass.const_expr(self.ga_in_smem):
+                            _cp_async_cg_256(dst + ga_off_u32 + c0_u32, pref_ga + c0_i64)
                         if cutlass.const_expr(self.all_c1) or has_c1:
                             _cp_async_cg_256(dst + c1_u32, pref_x + c1_i64)
                             _cp_async_cg_256(dst + xg_off_u32 + c1_u32, pref_g + c1_i64)
+                            if cutlass.const_expr(self.ga_in_smem):
+                                _cp_async_cg_256(dst + ga_off_u32 + c1_u32, pref_ga + c1_i64)
                         pref_x = pref_x + x_step_bytes
                         pref_g = pref_g + g_step_bytes
+                        if cutlass.const_expr(self.ga_in_smem):
+                            pref_ga = pref_ga + dx_step_bytes
                     _cp_async_commit()
                     pre_cnt = pre_cnt + cutlass.Int32(1)
 
@@ -667,11 +738,17 @@ def _build_cute_bwd_class() -> type:
                         dst = pipe_smem_u32 + cutlass.Uint32(wr_st) * row_bytes_u32
                         _cp_async_cg_256(dst + c0_u32, pref_x + c0_i64)
                         _cp_async_cg_256(dst + xg_off_u32 + c0_u32, pref_g + c0_i64)
+                        if cutlass.const_expr(self.ga_in_smem):
+                            _cp_async_cg_256(dst + ga_off_u32 + c0_u32, pref_ga + c0_i64)
                         if cutlass.const_expr(self.all_c1) or has_c1:
                             _cp_async_cg_256(dst + c1_u32, pref_x + c1_i64)
                             _cp_async_cg_256(dst + xg_off_u32 + c1_u32, pref_g + c1_i64)
+                            if cutlass.const_expr(self.ga_in_smem):
+                                _cp_async_cg_256(dst + ga_off_u32 + c1_u32, pref_ga + c1_i64)
                         pref_x = pref_x + x_step_bytes
                         pref_g = pref_g + g_step_bytes
+                        if cutlass.const_expr(self.ga_in_smem):
+                            pref_ga = pref_ga + dx_step_bytes
                         pre_cnt = pre_cnt + cutlass.Int32(1)
                     _cp_async_commit()
                     _cp_async_wait_group(self.stages - 1)
@@ -744,6 +821,9 @@ def _build_cute_bwd_class() -> type:
                         self.need_dw,
                         self.has_weight,
                         self.w_in_smem_f32,
+                        (base_s + ga_off_u32 + c0_u32) if cutlass.const_expr(self.ga_in_smem) else (ga_ptr + c0_i64),
+                        self.has_grad_added,
+                        self.ga_in_smem,
                     )
                     if cutlass.const_expr(self.all_c1) or has_c1:
                         xu0, xu1, xu2, xu3 = _ld_shared_v4_u32(base_s + c1_u32)
@@ -760,9 +840,14 @@ def _build_cute_bwd_class() -> type:
                             self.need_dw,
                             self.has_weight,
                             self.w_in_smem_f32,
+                            (base_s + ga_off_u32 + c1_u32) if cutlass.const_expr(self.ga_in_smem) else (ga_ptr + c1_i64),
+                            self.has_grad_added,
+                            self.ga_in_smem,
                         )
 
                     dx_ptr = dx_ptr + dx_step_bytes
+                    if cutlass.const_expr(self.has_grad_added):
+                        ga_ptr = ga_ptr + dx_step_bytes
                     rd_st = rd_st + cutlass.Int32(1)
                     if rd_st == cutlass.Int32(self.stages):
                         rd_st = cutlass.Int32(0)
@@ -912,6 +997,7 @@ def _build_cute_bwd_class() -> type:
                         self.zero_centered, ir0, k0, dx_ptr + c0_i64,
                         d0_0, d0_1, d0_2, d0_3, d0_4, d0_5, d0_6, d0_7,
                         self.need_dx, self.need_dw, self.has_weight, self.w_in_smem_f32,
+                        ga_ptr + c0_i64, self.has_grad_added,
                     )
                     if cutlass.const_expr(self.all_c1) or has_c1:
                         xu0, xu1, xu2, xu3 = _ld_shared_v4_u32(s0 + c1_u32)
@@ -922,6 +1008,7 @@ def _build_cute_bwd_class() -> type:
                             self.zero_centered, ir0, k0, dx_ptr + c1_i64,
                             d1_0, d1_1, d1_2, d1_3, d1_4, d1_5, d1_6, d1_7,
                             self.need_dx, self.need_dw, self.has_weight, self.w_in_smem_f32,
+                            ga_ptr + c1_i64, self.has_grad_added,
                         )
 
                     # Emit Row 1
@@ -936,6 +1023,7 @@ def _build_cute_bwd_class() -> type:
                             self.zero_centered, ir1, k1, dx_ptr + dx_step_bytes + c0_i64,
                             d0_0, d0_1, d0_2, d0_3, d0_4, d0_5, d0_6, d0_7,
                             self.need_dx, self.need_dw, self.has_weight, self.w_in_smem_f32,
+                            ga_ptr + dx_step_bytes + c0_i64, self.has_grad_added,
                         )
                         if cutlass.const_expr(self.all_c1) or has_c1:
                             xu0, xu1, xu2, xu3 = _ld_shared_v4_u32(s1 + c1_u32)
@@ -946,9 +1034,12 @@ def _build_cute_bwd_class() -> type:
                                 self.zero_centered, ir1, k1, dx_ptr + dx_step_bytes + c1_i64,
                                 d1_0, d1_1, d1_2, d1_3, d1_4, d1_5, d1_6, d1_7,
                                 self.need_dx, self.need_dw, self.has_weight, self.w_in_smem_f32,
+                                ga_ptr + dx_step_bytes + c1_i64, self.has_grad_added,
                             )
 
                     dx_ptr = dx_ptr + dx_step2
+                    if cutlass.const_expr(self.has_grad_added):
+                        ga_ptr = ga_ptr + dx_step2
                     rd_st = rd_st + cutlass.Int32(1)
                     if rd_st == cutlass.Int32(self.stages):
                         rd_st = cutlass.Int32(0)
@@ -1430,11 +1521,13 @@ def _get_cute_bwd_runner(
     w_packed_bf16: bool,
     need_dx: bool,
     need_dw: bool,
+    has_grad_added: bool = False,
 ) -> Any:
     eff_zc = bool(zero_centered and has_weight)
     w_fp32 = bool(w_is_fp32 and has_weight)
     eff_need_dw = bool(need_dw and has_weight)
     eff_w_packed = bool(w_packed_bf16 or (not w_fp32))
+    eff_ga = bool(has_grad_added and need_dx)
     key = (
         "wide",
         width,
@@ -1444,6 +1537,7 @@ def _get_cute_bwd_runner(
         eff_w_packed,
         bool(need_dx),
         eff_need_dw,
+        eff_ga,
         _WIDTH_SCHEDULES[width],
         _STAGE2_WARPS,
     )
@@ -1481,6 +1575,11 @@ def _get_cute_bwd_runner(
                 if need_dx
                 else cute.runtime.make_fake_tensor(bf16, (m_sym, width), stride=(sx_sym, 1), assumed_align=16)
             )
+            mGA = (
+                cute.runtime.make_fake_tensor(bf16, (m_sym, width), stride=(width, 1), assumed_align=16)
+                if eff_ga
+                else cute.runtime.make_fake_tensor(bf16, (m_sym, width), stride=(sx_sym, 1), assumed_align=16)
+            )
             mP = (
                 cute.runtime.make_fake_tensor(f32, (g_sym, width), stride=(width, 1), assumed_align=16)
                 if eff_need_dw
@@ -1500,6 +1599,7 @@ def _get_cute_bwd_runner(
                 w_packed_bf16=eff_w_packed,
                 need_dx=need_dx,
                 need_dw=eff_need_dw,
+                has_grad_added=eff_ga,
             )
             return cute.compile(
                 obj,
@@ -1507,6 +1607,7 @@ def _get_cute_bwd_runner(
                 mG,
                 mW,
                 mDX,
+                mGA,
                 mP,
                 mDW,
                 f32(1e-6),
@@ -1517,14 +1618,13 @@ def _get_cute_bwd_runner(
             )
 
         runner = load_or_compile_cute_aot(
-            key_parts=("sm100_rms_norm_bwd_wide_v2", *key),
+            key_parts=("sm100_rms_norm_bwd_wide_v3", *key),
             source_files=(
                 Path(__file__),
                 Path(__file__).with_name("cute_ptx_math.py"),
                 Path(__file__).with_name("cute_ptx_mem.py"),
             ),
             compile_options="--enable-tvm-ffi",
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )
@@ -1639,7 +1739,6 @@ def _get_cute_bwd_narrow_runner(
                 Path(__file__).with_name("cute_ptx_mem.py"),
             ),
             compile_options="--enable-tvm-ffi",
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )
@@ -1680,13 +1779,25 @@ def sm100_cute_rms_norm_backward_wide(
     cast_dw_to_input_dtype: bool,
     need_dx: bool,
     need_dw: bool,
-) -> None:
-    """Launch SM100 CuTe DSL wide RMSNorm backward into preallocated ``dx`` / ``dw``."""
+    grad_added: torch.Tensor | None = None,
+) -> bool:
+    """Launch SM100 CuTe DSL wide RMSNorm backward into preallocated ``dx`` / ``dw``.
+
+    Returns ``True`` when ``grad_added`` was fused into the CuTe kernel epilogue.
+    """
     torch.cuda.set_device(x.device)
     x_2d = _as_2d_view(x, rows, width, x_contig, x_rs)
     g_2d = _as_2d_view(g, rows, width, g_contig, g_rs)
     dummy_1d = x_2d[0]
     dx_2d = dx.reshape(rows, width) if (need_dx and dx is not None) else x_2d
+    has_ga = bool(
+        need_dx
+        and grad_added is not None
+        and grad_added.dtype is torch.bfloat16
+        and grad_added.is_contiguous()
+        and (grad_added.data_ptr() & 15) == 0
+    )
+    ga_2d = grad_added.reshape(rows, width) if has_ga else x_2d
     w_arg = w if (has_weight and w is not None) else dummy_1d
     w_is_fp32 = bool(has_weight and w is not None and w.dtype is torch.float32)
     w_packed_bf16 = bool((not w_is_fp32) or round_weight_to_input)
@@ -1699,19 +1810,28 @@ def sm100_cute_rms_norm_backward_wide(
     )
     dw_arg = dw if (need_dw and dw is not None) else dummy_1d
     runner = _get_cute_bwd_runner(
-        width, has_weight, zero_centered, w_is_fp32, w_packed_bf16, need_dx, need_dw
+        width,
+        has_weight,
+        zero_centered,
+        w_is_fp32,
+        w_packed_bf16,
+        need_dx,
+        need_dw,
+        has_grad_added=has_ga,
     )
     runner(
         x_2d,
         g_2d,
         w_arg,
         dx_2d,
+        ga_2d,
         partial,
         dw_arg,
         float(eps),
         1 if cast_dw_to_input_dtype else 0,
         groups,
     )
+    return has_ga
 
 
 def sm100_cute_rms_norm_backward_narrow(

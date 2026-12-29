@@ -2999,7 +2999,6 @@ def _get_sort_quant_runner(bn: int, do_quant: bool, zero_invalid: bool = False) 
             key_parts=key,
             source_files=_source_files(),
             compile_options="--enable-tvm-ffi",
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )
@@ -3098,7 +3097,6 @@ def _get_fused_w13w2_runner(
             key_parts=key,
             source_files=_source_files(),
             compile_options="--enable-tvm-ffi",
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )
@@ -3205,7 +3203,6 @@ def _get_fused_w13w2_cluster2_runner(
             key_parts=key,
             source_files=_source_files(),
             compile_options="--enable-tvm-ffi",
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )
@@ -3241,7 +3238,8 @@ def select_fp8_small_m_schedule(
         if avg <= 96.0:
             return (32, 5, True)
         return None
-    if avg <= 1.5:
+    # avg <= 8.0 keeps bn=8 (double active tiles across 148/152 SMs, ab_stage=6) over bn=16 (-2..-3% on B200/GB300).
+    if avg <= 8.0:
         return (8, 6, True)
     if avg <= 12.0:
         return (16, 6, True)

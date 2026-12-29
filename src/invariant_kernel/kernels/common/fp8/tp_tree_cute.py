@@ -37,7 +37,7 @@ from typing import Any
 
 import torch
 
-from ..arch import is_sm100
+from ..arch import cute_compile_options, is_sm100, is_sm103
 from ..cute_aot_cache import load_or_compile_cute_aot
 from .quant import (
     alloc_fp8_stream_scratch,
@@ -47,7 +47,7 @@ from .quant import (
 
 SUPPORTED_FP8_TP_TREE_CUTE_TP_SIZES: tuple[int, ...] = (2, 4, 8)
 _FP8_TP_TREE_CUTE_MAX_CHUNK_ROWS: int = 32768
-_FP8_TP_TREE_SWP192_MIN_M: int = 513
+_FP8_TP_TREE_SWP192_MIN_M: int = 4096
 _FP8_TP_TREE_SWP192_MIN_N: int = 256
 
 
@@ -107,8 +107,15 @@ _W_SCRATCH_BY_STREAM = register_fp8_scratch_pool({})
 _X_SCRATCH_BY_STREAM = register_fp8_scratch_pool({})
 
 
-def _select_spec(m: int, n: int) -> _Fp8TpTreeSpec:
-    if m >= _FP8_TP_TREE_SWP192_MIN_M and n >= _FP8_TP_TREE_SWP192_MIN_N:
+def _select_spec(m: int, n: int, device: torch.device | None = None) -> _Fp8TpTreeSpec:
+    # Measured 5-pair ABBA crossover (0-ULP diff=0):
+    # - NVL72 GB300 SM103: dir128 wins for M<=2048 and M<=4096 at N>=4096.
+    # - B200 SM100: dir128 wins for N>=4096 at M<=2048; swp192 wins at N<4096 M>=1024 and N>=4096 M>=4096.
+    if device is not None and not is_sm103(device):
+        min_m = _FP8_TP_TREE_SWP192_MIN_M if n >= 4096 else 1024
+    else:
+        min_m = (_FP8_TP_TREE_SWP192_MIN_M + 1) if n >= 4096 else _FP8_TP_TREE_SWP192_MIN_M
+    if m >= min_m and n >= _FP8_TP_TREE_SWP192_MIN_N:
         return _SPEC_SWP192
     return _SPEC_DIR128
 
@@ -414,7 +421,7 @@ def _get_w_quant_runner(in_f32: bool) -> Any:
                 cutlass.Int32, (rns, rks, 128), stride=(rks * 128, 128, 1), assumed_align=16
             )
             stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
-            return cute.compile(w_cls(in_f32=in_f32), mW, mQ, mS, stream, options="--enable-tvm-ffi")
+            return cute.compile(w_cls(in_f32=in_f32), mW, mQ, mS, stream, options=cute_compile_options("--enable-tvm-ffi"))
 
         common_dir = Path(__file__).resolve().parents[1]
         runner = load_or_compile_cute_aot(
@@ -425,8 +432,7 @@ def _get_w_quant_runner(in_f32: bool) -> Any:
                 common_dir / "cute_ptx_mem.py",
                 common_dir / "cute_ptx_math.py",
             ),
-            compile_options="--enable-tvm-ffi",
-            cuda_arch="sm_100a",
+            compile_options=cute_compile_options("--enable-tvm-ffi"),
             enable_tvm_ffi=True,
             build_fn=_build,
         )
@@ -661,7 +667,7 @@ def _get_gemm_runner(device_index: int, tp_size: int, spec: _Fp8TpTreeSpec) -> t
                     make_fake_stream(),
                     sfa_f,
                     sfb_f,
-                    options="--enable-tvm-ffi",
+                    options=cute_compile_options("--enable-tvm-ffi"),
                 )
 
         common_dir = Path(__file__).resolve().parents[1]
@@ -686,8 +692,7 @@ def _get_gemm_runner(device_index: int, tp_size: int, spec: _Fp8TpTreeSpec) -> t
                 common_dir / "cute_ptx_mem.py",
                 common_dir / "cute_ptx_math.py",
             ),
-            compile_options="--enable-tvm-ffi",
-            cuda_arch="sm_100a",
+            compile_options=cute_compile_options("--enable-tvm-ffi"),
             enable_tvm_ffi=True,
             build_fn=_build,
         )
@@ -805,7 +810,7 @@ def sm100_fp8_tp_tree_cute_forward(
                 else torch.empty((cur_m, n), dtype=torch.bfloat16, device=dev)
             )
 
-            spec = _select_spec(cur_m, n)
+            spec = _select_spec(cur_m, n, dev)
             gemm_fn, epi_args, sched_r = _get_gemm_runner(dev_idx, tp_size, spec)
 
             rm = (cur_m + 127) >> 7
@@ -833,8 +838,127 @@ def sm100_fp8_tp_tree_cute_forward(
     return out_2d
 
 
+def sm100_fp8_tp_tree_cute_p2p_overlap_forward(
+    x_2d: torch.Tensor,
+    weight: torch.Tensor,
+    out_2d: torch.Tensor,
+    ring: Any,
+    *,
+    tp_size: int = 4,
+    num_chunks: int = 4,
+    chunks: Any = None,
+    n_ctas_override: int | None = None,
+    last_ring: Any = None,
+    last_n_ctas: int | None = None,
+    residual: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Fused FP8 K-tree GEMM overlapped with chunked 0-ULP SymmP2P AllReduce (single weight quant)."""
+    from ..dist_p2p import (
+        _sm100_ar_ctas_for_device,
+        apply_then_p2p_allreduce_overlap,
+        p2p_allreduce_into,
+    )
+
+    if tp_size not in SUPPORTED_FP8_TP_TREE_CUTE_TP_SIZES:
+        raise ValueError(
+            f"sm100_fp8_tp_tree_cute_p2p_overlap_forward requires tp_size in "
+            f"{SUPPORTED_FP8_TP_TREE_CUTE_TP_SIZES}, got {tp_size}"
+        )
+    m, k = int(x_2d.shape[0]), int(x_2d.shape[1])
+    n = int(weight.shape[0])
+    if m == 0:
+        return out_2d
+
+    if bool(getattr(ring.pool, "is_cross_host", False)):
+        # Cross-host MNNVL: avoid multi-chunk launch skew & closure dispatch overhead on Grace CPU.
+        sm100_fp8_tp_tree_cute_forward(x_2d, weight, out_2d, tp_size=tp_size)
+        rgl = ring if ring.num_slots >= 3 else (last_ring if last_ring is not None else ring)
+        cl = _sm100_ar_ctas_for_device(out_2d.device, is_cross_host=True)
+        res_1d = None if residual is None else residual.view(-1)
+        p2p_allreduce_into(
+            rgl, out_2d.view(-1), out_2d.view(-1), m * n,
+            is_capturing=False, residual=res_1d, n_ctas_override=cl,
+        )
+        return out_2d
+
+    dev = x_2d.device
+    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    need_dev_ctx = dev_idx != torch.cuda.current_device()
+    dev_ctx = torch.cuda.device(dev) if need_dev_ctx else contextlib.nullcontext()
+
+    with dev_ctx:
+        w_contig = _ensure_contig_aligned16(weight)
+        x_aligned = _ensure_contig_aligned16(x_2d)
+        in_f32 = w_contig.dtype is torch.float32
+        w_runner = _get_w_quant_runner(in_f32)
+        x_runner = _get_x_quant_runner()
+
+        rn = (n + 127) >> 7
+        rk = k >> 7
+        w_fp8, w_sf_i32 = alloc_fp8_stream_scratch(
+            _W_SCRATCH_BY_STREAM,
+            n,
+            k,
+            n * k,
+            rn * rk * 128,
+            (rn, rk, 128),
+            (rk * 128, 128, 1),
+            dev,
+            dev_idx,
+        )
+        w_runner(w_contig, w_fp8, w_sf_i32)
+        w_sf = w_sf_i32.view(torch.float8_e8m0fnu).view(rn, rk, 32, 4, 4)
+
+        def _produce_chunk(r0: int, r1: int, out_chunk: torch.Tensor) -> None:
+            cur_m = r1 - r0
+            x_chunk = x_aligned if (r0 == 0 and cur_m == m) else _ensure_contig_aligned16(x_aligned[r0:r1])
+            out_aligned = (out_chunk.data_ptr() & 15) == 0
+            out_dst = (
+                out_chunk
+                if out_aligned
+                else torch.empty((cur_m, n), dtype=torch.bfloat16, device=dev)
+            )
+            spec = _select_spec(cur_m, n, dev)
+            gemm_fn, epi_args, sched_r = _get_gemm_runner(dev_idx, tp_size, spec)
+            rm = (cur_m + 127) >> 7
+            x_fp8, x_sf_i32 = alloc_fp8_stream_scratch(
+                _X_SCRATCH_BY_STREAM,
+                cur_m,
+                k,
+                cur_m * k,
+                rm * rk * 128,
+                (rm, rk, 128),
+                (rk * 128, 128, 1),
+                dev,
+                dev_idx,
+            )
+            x_runner(x_chunk, x_fp8, x_sf_i32)
+            x_sf = x_sf_i32.view(torch.float8_e8m0fnu).view(rm, rk, 32, 4, 4)
+            if spec.swap_ab:
+                gemm_fn(w_fp8, x_fp8, out_dst.t(), None, epi_args, sched_r, None, w_sf, x_sf)
+            else:
+                gemm_fn(x_fp8, w_fp8, out_dst, None, epi_args, sched_r, None, x_sf, w_sf)
+            if not out_aligned:
+                out_chunk.copy_(out_dst)
+
+        apply_then_p2p_allreduce_overlap(
+            ring,
+            out_2d,
+            _produce_chunk,
+            chunks=chunks,
+            num_chunks=num_chunks,
+            align_rows=128,
+            residual=residual,
+            n_ctas_override=n_ctas_override,
+            last_ring=last_ring,
+            last_n_ctas=last_n_ctas,
+        )
+    return out_2d
+
+
 __all__ = [
     "SUPPORTED_FP8_TP_TREE_CUTE_TP_SIZES",
     "sm100_fp8_tp_tree_cute_forward",
+    "sm100_fp8_tp_tree_cute_p2p_overlap_forward",
     "sm100_fp8_tp_tree_cute_prepare",
 ]

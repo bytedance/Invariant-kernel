@@ -14,11 +14,13 @@ import cutlass.cute.nvgpu.tcgen05 as tcgen05
 from cutlass.cute.typing import BFloat16, Float32, Int32, Int64
 import torch
 
+from ...common.arch import cute_compile_options
 from ...common.cute_ptx_math import _ex2_ftz
 
 _LOG2E = 1.4426950408889634
 _EVICT_FIRST = 0x12F0000000000000
-_COMPILE_OPTS = "--opt-level 3 --gpu-arch sm_100a --enable-tvm-ffi"
+def _gdn_compile_opts() -> str:
+    return cute_compile_options("--opt-level 3 --enable-tvm-ffi")
 
 
 # Canonical SM100 tcgen05 BF16xBF16->FP32 instruction descriptors (CtaGroup.ONE, K=16)
@@ -159,7 +161,14 @@ def _tma_g2s_3d_at_row(
 
 
 @cute.jit
-def _tma_s2g_3d_at_row(tma_atom, m_tma, s_tile_2d, row_start: Int32, head_idx: Int32):
+def _tma_s2g_3d_at_row(
+    tma_atom,
+    m_tma,
+    s_tile_2d,
+    row_start: Int32,
+    head_idx: Int32,
+    evict_first: cutlass.Constexpr[bool] = True,
+):
     """TMA S2G store of a 2D (64, C) tile starting at arbitrary token row ``row_start``."""
     g_slice = m_tma[None, None, head_idx]
     g_shifted = cute.domain_offset((row_start, Int32(0)), g_slice)
@@ -171,7 +180,10 @@ def _tma_s2g_3d_at_row(tma_atom, m_tma, s_tile_2d, row_start: Int32, head_idx: I
         cute.group_modes(s_tile_2d, 0, 2),
         cute.group_modes(g_tile, 0, 2),
     )
-    cute.copy(tma_atom, tSs, tSg, cache_policy=Int64(_EVICT_FIRST))
+    if cutlass.const_expr(evict_first):
+        cute.copy(tma_atom, tSs, tSg, cache_policy=Int64(_EVICT_FIRST))
+    else:
+        cute.copy(tma_atom, tSs, tSg)
 
 
 @cute.jit
@@ -190,7 +202,14 @@ def _tma_g2s_h_tile(tma_atom, m_tma, s_tile_2d, chunk_idx: Int32, head_idx: Int3
 
 
 @cute.jit
-def _tma_s2g_h_tile(tma_atom, m_tma, s_tile_2d, chunk_idx: Int32, head_idx: Int32):
+def _tma_s2g_h_tile(
+    tma_atom,
+    m_tma,
+    s_tile_2d,
+    chunk_idx: Int32,
+    head_idx: Int32,
+    evict_first: cutlass.Constexpr[bool] = True,
+):
     """TMA S2G store of a (128, 128) BF16 state tile into ``h[chunk_idx, head_idx]``."""
     g_slice = m_tma[None, None, head_idx, chunk_idx]
     g_tile = cute.local_tile(g_slice, (128, 128), (0, 0))
@@ -201,7 +220,10 @@ def _tma_s2g_h_tile(tma_atom, m_tma, s_tile_2d, chunk_idx: Int32, head_idx: Int3
         cute.group_modes(s_tile_2d, 0, 2),
         cute.group_modes(g_tile, 0, 2),
     )
-    cute.copy(tma_atom, tSs, tSg, cache_policy=Int64(_EVICT_FIRST))
+    if cutlass.const_expr(evict_first):
+        cute.copy(tma_atom, tSs, tSg, cache_policy=Int64(_EVICT_FIRST))
+    else:
+        cute.copy(tma_atom, tSs, tSg)
 
 
 @cute.jit

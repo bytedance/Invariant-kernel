@@ -2444,7 +2444,6 @@ def _get_cute_row_quant_runner(src_mode: int) -> Any:
             key_parts=("sm100_fp8_moe_bwd_gather_row_quant_v2", int(src_mode)),
             source_files=(Path(__file__), common_dir / "cute_ptx_mem.py", common_dir / "cute_ptx_math.py"),
             compile_options="--enable-tvm-ffi",
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )
@@ -2493,7 +2492,6 @@ def _get_cute_col_quant_runner(src_mode: int) -> Any:
             key_parts=("sm100_fp8_moe_bwd_gather_col_quant_v7", int(src_mode)),
             source_files=(Path(__file__), common_dir / "cute_ptx_mem.py", common_dir / "cute_ptx_math.py"),
             compile_options="--enable-tvm-ffi",
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )
@@ -2579,7 +2577,6 @@ def _get_cute_dswiglu_runner(
             key_parts=aot_key,
             source_files=(Path(__file__), common_dir / "cute_ptx_mem.py", common_dir / "cute_ptx_math.py"),
             compile_options="--enable-tvm-ffi",
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )
@@ -2818,7 +2815,7 @@ def _run_dswiglu_step(
                 NEED_DFC1_COL=need_dfc1_col,
                 NEED_POSTACT_COL=need_postact_col,
                 NEED_DSCORE=need_dscore,
-                BM_STRIP=16,
+                BM_STRIP=32,
                 GATE_SOFTCAP=float(gate_softcap),
                 UP_SOFTCAP=float(up_softcap),
                 SWIGLU_LIMIT=float(swiglu_limit),

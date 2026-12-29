@@ -37,10 +37,14 @@ import cutlass.utils as utils
 import cutlass.utils.blackwell_helpers as bh
 import torch
 from cutlass.cute.nvgpu import OperandMajorMode
-from cutlass.cute.typing import BFloat16, Float32, Int32, Int64
+from cutlass.cute.typing import BFloat16, Float32, Int32, Int64, Uint32
 
 from ..common import cute_ptx_math as _ptx_math_mod
 from ..common import cute_ptx_mem as _ptx_mem_mod
+from cutlass._mlir.dialects import llvm
+from cutlass.cutlass_dsl import T, dsl_user_op
+
+from ..common import arch as _arch_mod
 from ..common.arch import is_sm100, sm_count
 from ..common.cute_aot_cache import load_or_compile_cute_aot
 from ..common.cute_ptx_math import (
@@ -49,6 +53,7 @@ from ..common.cute_ptx_math import (
     _fma_rn,
     _mul_rn,
     _sub_rn,
+    _unpack_bf16x2,
     ldmatrix_x2_trans_sync as _ldmatrix_x2_trans,
     ldmatrix_x4_sync as _ldmatrix_x4,
     mma_m16n8k16_bf16 as _mma_m16n8k16_bf16,
@@ -56,7 +61,13 @@ from ..common.cute_ptx_math import (
     stmatrix_x2 as _stmatrix_x2,
     stmatrix_x4 as _stmatrix_x4,
 )
-from ..common.cute_ptx_mem import st_shared_u32 as _st_shared_u32
+from ..common.cute_ptx_mem import (
+    cp_async_commit as _cp_async_commit,
+    cp_async_wait_group as _cp_async_wait_group,
+    ld_global_cs_v4_u32 as _ld_global_cs_v4_u32,
+    ld_shared_v4_u32 as _ld_shared_v4_u32,
+    st_shared_u32 as _st_shared_u32,
+)
 from . import causal_wy_common as _cwy_common_mod
 from .causal_wy_common import (
     CAUSAL_WY_CHUNK,
@@ -72,11 +83,14 @@ from .causal_wy_common import (
     _OFFS_K128_128,
     _OFFS_MN64,
     _OFFS_MN64_SW64,
+    _ld_global_cs_v2_f32,
     _make_pitched_e_fake,
     _make_sw64_2d,
     _make_sw64_3d,
     _neg_f32,
+    _st_shared_v4_u32,
     _store_sH_transposed_sw128,
+    _sw128_8x128,
     _tma_g2s_3d_at_row_col,
     _tma_s2g_3d_at_row_col,
     _tma_s2g_h_tile_v,
@@ -92,13 +106,15 @@ from .causal_wy_common import (
 )
 from .cute_bwd import common as _bwd_common_mod
 from .cute_bwd.common import (
-    _COMPILE_OPTS,
     _DESC_K,
+    _EVICT_FIRST,
+    _gdn_compile_opts,
     _DESC_MN_64,
     _DESC_MN_128_R64,
     _IDESC_KK_64x64,
     _IDESC_KK_64x128,
     _IDESC_KMN_64x128,
+    _IDESC_MN_64x64,
     _IDESC_MN_128x128,
     _make_sw128_2d,
     _make_sw128_3d,
@@ -114,19 +130,113 @@ from .cute_bwd.common import (
     _tma_s2g_3d_at_row,
     _tma_s2g_h_tile,
 )
+from .cute_bwd import kkt_solve as _kkt_solve_mod
 from .cute_bwd.kkt_solve import _sw128_addr_64
+
+
+@cute.jit
+def _tma_g2s_h_half(
+    tma_atom,
+    m_tma,
+    s_tile_2d,
+    row_start: Int32,
+    chunk_idx: Int32,
+    head_idx: Int32,
+    mbar_ptr,
+):
+    """TMA G2S load of a (64, 128) BF16 half-tile from ``h[chunk_idx, head_idx, row_start:+64, :]``."""
+    g_slice = m_tma[None, None, head_idx, chunk_idx]
+    g_shifted = cute.domain_offset((row_start, Int32(0)), g_slice)
+    g_tile = cute.local_tile(g_shifted, (64, 128), (0, 0))
+    tQs, tQg = cpasync.tma_partition(
+        tma_atom,
+        0,
+        cute.make_layout(1),
+        cute.group_modes(s_tile_2d, 0, 2),
+        cute.group_modes(g_tile, 0, 2),
+    )
+    cute.copy(tma_atom, tQg, tQs, tma_bar_ptr=mbar_ptr, cache_policy=Int64(_EVICT_FIRST))
 
 _C = CAUSAL_WY_CHUNK
 _D = CAUSAL_WY_HEAD_DIM
 _DEFAULT_SLAB_L = 32768
+_IDESC_KMN_64x64 = 0x04110490  # A=K-major (M=64), B=MN-major (N=64), BF16->FP32
 
 _AOT_SOURCES = (
     __file__,
     _cwy_common_mod.__file__,
     _bwd_common_mod.__file__,
+    _kkt_solve_mod.__file__,
+    _arch_mod.__file__,
     _ptx_math_mod.__file__,
     _ptx_mem_mod.__file__,
 )
+
+
+# ============================================================================
+
+@dsl_user_op
+def _ld_global_nc_v2_u32(gmem_addr: Int64, *, loc=None, ip=None):
+    st = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [gmem_addr.ir_value(loc=loc, ip=ip)],
+        "ld.global.nc.v2.u32 {$0,$1}, [$2];",
+        "=r,=r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), st, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), st, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _st_global_v2_u32(gmem_addr: Int64, v0: Uint32, v1: Uint32, *, loc=None, ip=None):
+    llvm.inline_asm(
+        None,
+        [gmem_addr.ir_value(loc=loc, ip=ip), v0.ir_value(loc=loc, ip=ip), v1.ir_value(loc=loc, ip=ip)],
+        "st.global.v2.u32 [$0], {$1,$2};",
+        "l,r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+from .causal_wy_common import _cp_async_cg_16_pred
+
+
+@dsl_user_op
+def _st_shared_v2_u32(saddr: Int32, v0: Uint32, v1: Uint32, *, loc=None, ip=None):
+    llvm.inline_asm(
+        None,
+        [saddr.ir_value(loc=loc, ip=ip), v0.ir_value(loc=loc, ip=ip), v1.ir_value(loc=loc, ip=ip)],
+        "st.shared.v2.u32 [$0], {$1,$2};",
+        "r,r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@cute.jit
+def _sw128_64x128_addr_el4(base: Int32, row: Int32, d0: Int32) -> Int32:
+    col8 = d0 >> Int32(3)
+    return (
+        base
+        + ((col8 >> Int32(3)) << Int32(13))
+        + (row << Int32(7))
+        + (((col8 & Int32(7)) ^ (row & Int32(7))) << Int32(4))
+        + ((d0 & Int32(4)) << Int32(1))
+    )
 
 
 # ============================================================================
@@ -165,7 +275,7 @@ class CausalWyStage1Sm100:
         mAlog: cute.Tensor,       # [Hv] FP32 or BF16
         mDtb: cute.Tensor,        # [Hv] FP32 or BF16
         mKn_flat: cute.Tensor,    # [n_chunks * 64, Hk, 128] BF16
-        mGcs: cute.Tensor,        # [n_chunks * 64, Hv] FP32
+        mGcs: cute.Tensor,        # [n_chunks * Hv, 64] FP32 (coalesced stride-1 per chunk/head)
         mW_tma_in: cute.Tensor,   # [n_chunks * 64, 128, Hv] BF16
         mU_tma_in: cute.Tensor,   # [n_chunks * 64, 128, Hv] BF16
         # Compact open-tail decode state buffers (used only when save_open_tail=True)
@@ -199,14 +309,15 @@ class CausalWyStage1Sm100:
             mbar_tc: cute.struct.Align[cute.struct.MemRange[Int64, 1], 8]
             tmem_addr: cute.struct.Align[cute.struct.MemRange[Int32, 1], 16]
             sZero: cute.struct.Align[cute.struct.MemRange[Int32, 1], 16]
-            sGamma: cute.struct.Align[cute.struct.MemRange[Float32, 64], 16]
-            sBeta: cute.struct.Align[cute.struct.MemRange[Float32, 64], 16]
+            sGamma: cute.struct.Align[cute.struct.MemRange[Float32, self.rep * 64], 16]
+            sBeta: cute.struct.Align[cute.struct.MemRange[Float32, self.rep * 64], 16]
             sK: cute.struct.Align[cute.struct.MemRange[BFloat16, cute.cosize(s64x128)], 1024]
             sWork: cute.struct.Align[cute.struct.MemRange[BFloat16, cute.cosize(s64x128)], 1024]
             sTbf: cute.struct.Align[cute.struct.MemRange[BFloat16, cute.cosize(s64x64)], 1024]
+            sVpart: cute.struct.Align[cute.struct.MemRange[BFloat16, 6 * 8 * 128], 128]
 
-        assert SharedStorage.size_in_bytes() <= 46 * 1024, (
-            f"Stage1 SMEM {SharedStorage.size_in_bytes()} B exceeds 46 KB (4 CTAs/SM budget)"
+        assert SharedStorage.size_in_bytes() <= 58112, (
+            f"Stage1 SMEM {SharedStorage.size_in_bytes()} B exceeds 58112 B (4 CTAs/SM budget)"
         )
         self.shared_storage = SharedStorage
 
@@ -291,8 +402,8 @@ class CausalWyStage1Sm100:
         tmem_ptr = tmem.retrieve_ptr(Float32)
         tmem.relinquish_alloc_permit()
 
-        sGamma = storage.sGamma.get_tensor(cute.make_layout((64,)))
-        sBeta = storage.sBeta.get_tensor(cute.make_layout((64,)))
+        sGammaAll = storage.sGamma.get_tensor(cute.make_layout((rep_c, 64), stride=(64, 1)))
+        sBetaAll = storage.sBeta.get_tensor(cute.make_layout((rep_c, 64), stride=(64, 1)))
         sK = storage.sK.get_tensor(s64x128.outer, swizzle=s64x128.inner)
         sWork = storage.sWork.get_tensor(s64x128.outer, swizzle=s64x128.inner)
         sTbf = storage.sTbf.get_tensor(s64x64.outer, swizzle=s64x64.inner)
@@ -305,6 +416,7 @@ class CausalWyStage1Sm100:
         p_Work = storage.sWork.data_ptr().toint()
         p_schur = p_Work + Int32(5120)
         p_Tbf = storage.sTbf.data_ptr().toint()
+        p_Vpart = storage.sVpart.data_ptr().toint()
         p_tc = mb_tc.toint()
         p_z = storage.sZero.data_ptr().toint()
 
@@ -321,28 +433,26 @@ class CausalWyStage1Sm100:
         thr_64 = mma_kk_64.get_slice(0)
         t64_lay = thr_64.make_fragment_C(thr_64.partition_shape_C((64, 64))).layout
         t64_sub = cute.make_tensor(tmem_ptr, t64_lay)[(None, None), 0, 0]
+        t64_sub1 = cute.make_tensor(tmem_ptr + 64, t64_lay)[(None, None), 0, 0]
         ld64_atom = cute.make_copy_atom(tcgen05.copy.Ld16x256bOp(tcgen05.copy.Repetition(8)), Float32)
-        thr_ld64 = tcgen05.make_tmem_copy(ld64_atom, t64_sub).get_slice(tidx)
+        tiled_ld64 = tcgen05.make_tmem_copy(ld64_atom, t64_sub)
+        thr_ld64 = tiled_ld64.get_slice(tidx)
         c64_id = thr_64.partition_C(cute.make_identity_tensor((64, 64)))[(None, None), 0, 0]
         rG_kk = cute.make_rmem_tensor(thr_ld64.partition_D(c64_id).shape, Float32)
         rCol = cute.make_rmem_tensor((16,), Float32)
 
-        thr_128 = mma_kmn_128.get_slice(0)
-        t128_lay = thr_128.make_fragment_C(thr_128.partition_shape_C((64, 128))).layout
-        t128_sub = cute.make_tensor(tmem_ptr, t128_lay)[(None, None), 0, 0]
-        ld128_atom = cute.make_copy_atom(tcgen05.copy.Ld16x256bOp(tcgen05.copy.Repetition(16)), Float32)
-        tiled_ld128 = tcgen05.make_tmem_copy(ld128_atom, t128_sub)
-        thr_ld128 = tiled_ld128.get_slice(tidx)
-        t128s = thr_ld128.partition_S(t128_sub)
-        c128_id = thr_128.partition_C(cute.make_identity_tensor((64, 128)))[(None, None), 0, 0]
-        r128 = cute.make_rmem_tensor(thr_ld128.partition_D(c128_id).shape, Float32)
-        r128_bf = cute.make_rmem_tensor(r128.shape, BFloat16)
+        # Two 64x64 half-tile TMEM loads avoid 96-reg r128+r128_bf spills at 128-reg 4-CTA/SM cap.
+        r64 = cute.make_rmem_tensor(rG_kk.shape, Float32)
+        r64_bf = cute.make_rmem_tensor(rG_kk.shape, BFloat16)
+        t64s0 = thr_ld64.partition_S(t64_sub)
+        t64s1 = thr_ld64.partition_S(t64_sub1)
 
         st_mat_atom = cute.make_copy_atom(warp.StMatrix8x8x16bOp(False, 4), BFloat16)
-        tiled_st128 = cute.make_tiled_copy_D(st_mat_atom, tiled_ld128)
-        thr_st128 = tiled_st128.get_slice(tidx)
-        tDsWork = thr_st128.partition_D(sWork)
-        r128_bf_view = thr_st128.retile(r128_bf)
+        tiled_st64 = cute.make_tiled_copy_D(st_mat_atom, tiled_ld64)
+        thr_st64 = tiled_st64.get_slice(tidx)
+        tDsW0 = thr_st64.partition_D(cute.local_tile(sWork, (64, 64), (0, 0)))
+        tDsW1 = thr_st64.partition_D(cute.local_tile(sWork, (64, 64), (0, 1)))
+        r64_bf_view = thr_st64.retile(r64_bf)
 
         gid = lane_idx >> Int32(2)
         c_base = (lane_idx & Int32(3)) * Int32(2)
@@ -366,32 +476,7 @@ class CausalWyStage1Sm100:
         ld4_dc = (sub4 >> Int32(1)) << Int32(3)
         ld2_dr = lane_idx & Int32(15)
 
-        addr_3a_A = _sw128_addr_64(p_Tbf, q_off + Int32(16) + ld4_dr, q_off + Int32(16) + ld4_dc)
-        addr_3a_B = _sw128_addr_64(p_schur, r0_4 + ld2_dr, Int32(32) + nh)
-        addr_3a_D = _sw128_addr_64(p_schur, Int32(32) + r0_4 + ld2_dr, nh)
-
-        addr_3b_A = _sw128_addr_64(p_schur, Int32(32) + r0_4 + ld4_dr, ld4_dc)
-        addr_3b_B = _sw128_addr_64(p_Tbf, q_off + ld2_dr, q_off + nh)
-        addr_3b_D = _sw128_addr_64(p_Tbf, q_off + Int32(16) + ld2_dr, q_off + nh)
-
-        addr_4a_A2 = _sw128_addr_64(p_Tbf, Int32(32) + ld4_dr, Int32(32) + ld4_dc)
-        addr_4a_L1 = _sw128_addr_64(p_Tbf, Int32(48) + ld4_dr, Int32(32) + ld4_dc)
-        addr_4a_A3 = _sw128_addr_64(p_Tbf, Int32(48) + ld4_dr, Int32(48) + ld4_dc)
-        addr_4a_B00 = _sw128_addr_64(p_schur, ld2_dr, c0_4)
-        addr_4a_B01 = _sw128_addr_64(p_schur, ld2_dr, c1_4)
-        addr_4a_B10 = _sw128_addr_64(p_schur, Int32(16) + ld2_dr, c0_4)
-        addr_4a_B11 = _sw128_addr_64(p_schur, Int32(16) + ld2_dr, c1_4)
-        addr_4a_D = _sw128_addr_64(p_schur, Int32(32) + r0_4 + ld4_dr, c0_4 + ld4_dc)
-
-        addr_4b_T0 = _sw128_addr_64(p_schur, Int32(32) + r0_4 + ld4_dr, ld4_dc)
-        addr_4b_T1 = _sw128_addr_64(p_schur, Int32(32) + r0_4 + ld4_dr, Int32(16) + ld4_dc)
-        addr_4b_A0_0 = _sw128_addr_64(p_Tbf, ld2_dr, Int32(0))
-        addr_4b_A0_1 = _sw128_addr_64(p_Tbf, ld2_dr, Int32(8))
-        addr_4b_L0_0 = _sw128_addr_64(p_Tbf, Int32(16) + ld2_dr, Int32(0))
-        addr_4b_L0_1 = _sw128_addr_64(p_Tbf, Int32(16) + ld2_dr, Int32(8))
-        addr_4b_A1_0 = _sw128_addr_64(p_Tbf, Int32(16) + ld2_dr, Int32(16))
-        addr_4b_A1_1 = _sw128_addr_64(p_Tbf, Int32(16) + ld2_dr, Int32(24))
-        addr_4b_D = _sw128_addr_64(p_Tbf, Int32(32) + r0_4 + ld4_dr, c0_4 + ld4_dc)
+        # Recompute Schur smem addresses inline to save ~20 live regs.
 
         d0 = lane_idx * Int32(4)
         total_jobs = n_chunks * Int32(Hk_c)
@@ -418,30 +503,28 @@ class CausalWyStage1Sm100:
 
             # 1. Load & L2Norm K [0..c_len-1] once per K-head (zero-padded in chunk-aligned mKn_flat)
             k_col_base = Int32(kd_off) + i_hk * Int32(128) + d0
+            k_stride_bytes = Int64(Hk_c * 256) if cutlass.const_expr(self.split_qkv) else Int64((2 * Hk_c * 128 + self.Hv * 128) * 2)
+            k_src_base = (
+                mK_in.iterator.toint() + Int64(i_hk) * Int64(256) + Int64(d0) * Int64(2)
+                if cutlass.const_expr(self.split_qkv)
+                else mY.iterator.toint() + Int64(k_col_base) * Int64(2)
+            )
+            kn_base_ptr = mKn_flat.iterator.toint() + Int64(i_hk) * Int64(256) + Int64(d0) * Int64(2)
             for step in cutlass.range_constexpr(16):
                 r = warp_idx + Int32(step * 4)
                 kn_row = ch_row + Int64(r)
+                sk_addr = _sw128_64x128_addr_el4(p_K, r, d0)
+                kn_addr = kn_base_ptr + kn_row * Int64(Hk_c * 256)
                 if r < c_len:
                     tok = tok_base + Int64(r)
-                    if cutlass.const_expr(self.split_qkv):
-                        x0 = Float32(mK_in[tok, Int64(i_hk), Int64(d0 + Int32(0))])
-                        x1 = Float32(mK_in[tok, Int64(i_hk), Int64(d0 + Int32(1))])
-                        x2 = Float32(mK_in[tok, Int64(i_hk), Int64(d0 + Int32(2))])
-                        x3 = Float32(mK_in[tok, Int64(i_hk), Int64(d0 + Int32(3))])
-                    else:
-                        x0 = Float32(mY[tok, Int64(k_col_base + Int32(0))])
-                        x1 = Float32(mY[tok, Int64(k_col_base + Int32(1))])
-                        x2 = Float32(mY[tok, Int64(k_col_base + Int32(2))])
-                        x3 = Float32(mY[tok, Int64(k_col_base + Int32(3))])
+                    ku0, ku1 = _ld_global_nc_v2_u32(k_src_base + tok * k_stride_bytes)
+                    x0, x1 = _unpack_bf16x2(ku0)
+                    x2, x3 = _unpack_bf16x2(ku1)
                     y0, y1, y2, y3 = l2norm_warp_128_4elem(x0, x1, x2, x3, Float32(1.0))
-                    sK[r, d0 + Int32(0)] = y0
-                    sK[r, d0 + Int32(1)] = y1
-                    sK[r, d0 + Int32(2)] = y2
-                    sK[r, d0 + Int32(3)] = y3
-                    mKn_flat[kn_row, Int64(i_hk), d0 + Int32(0)] = y0
-                    mKn_flat[kn_row, Int64(i_hk), d0 + Int32(1)] = y1
-                    mKn_flat[kn_row, Int64(i_hk), d0 + Int32(2)] = y2
-                    mKn_flat[kn_row, Int64(i_hk), d0 + Int32(3)] = y3
+                    pk0 = _pack_bf16x2(Float32(y0), Float32(y1))
+                    pk1 = _pack_bf16x2(Float32(y2), Float32(y3))
+                    _st_shared_v2_u32(sk_addr, pk0, pk1)
+                    _st_global_v2_u32(kn_addr, pk0, pk1)
                     if cutlass.const_expr(self.save_open_tail):
                         if write_tail:
                             mTailK[tail_row, Int64(i_hk), Int64(r), d0 + Int32(0)] = y0
@@ -449,27 +532,72 @@ class CausalWyStage1Sm100:
                             mTailK[tail_row, Int64(i_hk), Int64(r), d0 + Int32(2)] = y2
                             mTailK[tail_row, Int64(i_hk), Int64(r), d0 + Int32(3)] = y3
                 else:
-                    sK[r, d0 + Int32(0)] = BFloat16(0.0)
-                    sK[r, d0 + Int32(1)] = BFloat16(0.0)
-                    sK[r, d0 + Int32(2)] = BFloat16(0.0)
-                    sK[r, d0 + Int32(3)] = BFloat16(0.0)
-                    mKn_flat[kn_row, Int64(i_hk), d0 + Int32(0)] = BFloat16(0.0)
-                    mKn_flat[kn_row, Int64(i_hk), d0 + Int32(1)] = BFloat16(0.0)
-                    mKn_flat[kn_row, Int64(i_hk), d0 + Int32(2)] = BFloat16(0.0)
-                    mKn_flat[kn_row, Int64(i_hk), d0 + Int32(3)] = BFloat16(0.0)
+                    _st_shared_v2_u32(sk_addr, Uint32(0), Uint32(0))
+                    _st_global_v2_u32(kn_addr, Uint32(0), Uint32(0))
 
             cute.arch.fence_proxy("async.shared", space="cta")
             cute.arch.barrier()
 
-            # 2. G^(KK) = K @ K^T [64, 64] ONCE per K-head -> canonical rG_kk in regs
+            # 2. Kick off G^(KK) = K @ K^T [64, 64] ONCE per K-head and overlap with all rep_c gate/beta loads + parallel prefix sums
             if warp_idx == Int32(0):
                 _tcgen05_mma_commit_ptx(
                     tmem_base, p_K, p_K, p_tc, p_z,
                     _IDESC_KK_64x64, _DESC_K, _DESC_K,
                     _OFFS_K128_64, _OFFS_K128_64, True,
                 )
+
+            # Split mA/mB + compute_gate_and_beta across all 4 warps (rr even/odd).
+            t_col = tidx & Int32(63)
+            rr_par = tidx >> Int32(6)
+            for rr_base in cutlass.range_constexpr(0, rep_c, 2):
+                rr = rr_base + rr_par
+                if rr < Int32(rep_c):
+                    hv_r = i_hk * Int32(rep_c) + rr
+                    al_r = Float32(mAlog[hv_r])
+                    db_r = Float32(mDtb[hv_r])
+                    if t_col < c_len:
+                        tok_g = tok_base + Int64(t_col)
+                        gv, bv = compute_gate_and_beta(
+                            mA[tok_g, Int64(hv_r)], mB[tok_g, Int64(hv_r)], al_r, db_r
+                        )
+                        sGammaAll[rr, t_col] = gv
+                        sBetaAll[rr, t_col] = bv
+                        if cutlass.const_expr(self.save_open_tail):
+                            if write_tail:
+                                mTailB[tail_row, Int64(hv_r), Int64(t_col)] = bv
+                    else:
+                        sGammaAll[rr, t_col] = Float32(0.0)
+                        sBetaAll[rr, t_col] = Float32(0.0)
+                        if cutlass.const_expr(self.save_open_tail):
+                            if write_tail:
+                                mTailB[tail_row, Int64(hv_r), Int64(t_col)] = Float32(0.0)
+            cute.arch.barrier()
+
+            # Parallel exact 0-ULP sequential FP32 prefix sum (one warp per r_rep)
+            if lane_idx == Int32(0):
+                rr_s = warp_idx
+                while rr_s < Int32(rep_c):
+                    acc_g = Float32(0.0)
+                    for j_g in cutlass.range(0, 64, unroll=1):
+                        if j_g < c_len:
+                            acc_g = _add_rn(acc_g, sGammaAll[rr_s, j_g])
+                            sGammaAll[rr_s, j_g] = acc_g
+                    rr_s = rr_s + Int32(4)
+
             cute.arch.mbarrier_wait(mb_tc, ph_tc)
             ph_tc = ph_tc ^ Int32(1)
+            cute.arch.barrier()
+
+            # Coalesced stride-1 mGcs writes across tidx < 64
+            if tidx < Int32(64):
+                for rr in cutlass.range_constexpr(rep_c):
+                    hv_r = i_hk * Int32(rep_c) + Int32(rr)
+                    gcs_row = Int64(ch_global) * Int64(self.Hv) + Int64(hv_r)
+                    gv_out = sGammaAll[Int32(rr), tidx] if tidx < c_len else Float32(0.0)
+                    mGcs[gcs_row, tidx] = gv_out
+                    if cutlass.const_expr(self.save_open_tail):
+                        if write_tail:
+                            mTailG[tail_row, Int64(hv_r), Int64(tidx)] = gv_out
 
             cute.copy(thr_ld64, thr_ld64.partition_S(t64_sub), rG_kk)
             cute.arch.fence_view_async_tmem_load()
@@ -482,8 +610,8 @@ class CausalWyStage1Sm100:
             # 3. Loop over GQA value heads r_rep = 0 .. rep - 1
             for r_rep in cutlass.range(0, rep_c, unroll=1):
                 i_hv = i_hk * Int32(rep_c) + r_rep
-                al_v = Float32(mAlog[i_hv])
-                db_v = Float32(mDtb[i_hv])
+                sGamma = sGammaAll[r_rep, None]
+                sBeta = sBetaAll[r_rep, None]
 
                 if tma_pending != Int32(0):
                     if warp_idx == Int32(0):
@@ -492,42 +620,23 @@ class CausalWyStage1Sm100:
                     tma_pending = Int32(0)
                 cute.arch.barrier()
 
-                # Step 0b: gate & beta + sequential prefix sum gamma
-                if tidx < Int32(64):
-                    if tidx < c_len:
-                        tok_g = tok_base + Int64(tidx)
-                        gv, bv = compute_gate_and_beta(
-                            mA[tok_g, Int64(i_hv)], mB[tok_g, Int64(i_hv)], al_v, db_v
-                        )
-                        sGamma[tidx] = gv
-                        sBeta[tidx] = bv
-                        if cutlass.const_expr(self.save_open_tail):
-                            if write_tail:
-                                mTailB[tail_row, Int64(i_hv), Int64(tidx)] = bv
-                    else:
-                        sGamma[tidx] = Float32(0.0)
-                        sBeta[tidx] = Float32(0.0)
-                        if cutlass.const_expr(self.save_open_tail):
-                            if write_tail:
-                                mTailB[tail_row, Int64(i_hv), Int64(tidx)] = Float32(0.0)
-                cute.arch.barrier()
-
-                if tidx == Int32(0):
-                    acc_g = Float32(0.0)
-                    for j_g in cutlass.range(0, 64, unroll=1):
-                        if j_g < c_len:
-                            acc_g = _add_rn(acc_g, sGamma[j_g])
-                            sGamma[j_g] = acc_g
-                            mGcs[ch_row + Int64(j_g), Int64(i_hv)] = acc_g
-                            if cutlass.const_expr(self.save_open_tail):
-                                if write_tail:
-                                    mTailG[tail_row, Int64(i_hv), Int64(j_g)] = acc_g
-                        else:
-                            mGcs[ch_row + Int64(j_g), Int64(i_hv)] = Float32(0.0)
-                            if cutlass.const_expr(self.save_open_tail):
-                                if write_tail:
-                                    mTailG[tail_row, Int64(i_hv), Int64(j_g)] = Float32(0.0)
-                cute.arch.barrier()
+                # Overlap first 48 V rows (12 KB cp.async.cg.16) with Schur inversion to cut S1 spills/latency.
+                v_col_base = Int32(vd_off) + i_hv * Int32(128) + col8_t * Int32(8)
+                v_base_ptr = (
+                    (mV_in.iterator.toint() + (tok_base * Int64(self.Hv) + Int64(i_hv)) * Int64(256) + Int64(col8_t) * Int64(16))
+                    if cutlass.const_expr(self.split_qkv)
+                    else (mY.iterator.toint() + tok_base * Int64(2 * Hk_c * 128 + self.Hv * 128) * Int64(2) + Int64(v_col_base) * Int64(2))
+                )
+                v_row_bytes = (
+                    Int64(self.Hv * 256)
+                    if cutlass.const_expr(self.split_qkv)
+                    else Int64((2 * Hk_c * 128 + self.Hv * 128) * 2)
+                )
+                for it_v in cutlass.range_constexpr(6):
+                    rv_e = Int32(it_v * 8) + row_t
+                    sv_dst = p_Vpart + (rv_e * Int32(16) + col8_t) * Int32(16)
+                    _cp_async_cg_16_pred(sv_dst, v_base_ptr + Int64(rv_e) * v_row_bytes, Int32(16) if rv_e < c_len else Int32(0))
+                _cp_async_commit()
 
                 # Step 1b: Scatter causal L -> sA16 [4, 16, 17] (diag) & -L_bf16 -> sSchur (off-diag)
                 b0 = sBeta[row0]
@@ -536,88 +645,94 @@ class CausalWyStage1Sm100:
                 g1 = sGamma[row1]
                 for rep in cutlass.range_constexpr(8):
                     col_blk = rep >> 1
-                    col0 = c_base + Int32(rep * 8)
-                    col1 = col0 + Int32(1)
-                    col_loc0 = col0 & Int32(15)
-                    col_loc1 = col_loc0 + Int32(1)
-                    gc0 = sGamma[col0]
-                    gc1 = sGamma[col1]
+                    col_ok = (
+                        (warp_idx == Int32(3))
+                        if cutlass.const_expr(col_blk == 3)
+                        else (warp_idx >= Int32(col_blk))
+                    )
+                    if col_ok:
+                        col0 = c_base + Int32(rep * 8)
+                        col1 = col0 + Int32(1)
+                        col_loc0 = col0 & Int32(15)
+                        col_loc1 = col_loc0 + Int32(1)
+                        gc0 = sGamma[col0]
+                        gc1 = sGamma[col1]
 
-                    l00 = (
-                        _mul_rn(_mul_rn(b0, exp_decay(_sub_rn(g0, gc0))), rG_kk[((0, 0, rep), 0), 0, 0])
-                        if (row0 > col0 and row0 < c_len)
-                        else Float32(0.0)
-                    )
-                    l01 = (
-                        _mul_rn(_mul_rn(b0, exp_decay(_sub_rn(g0, gc1))), rG_kk[((1, 0, rep), 0), 0, 0])
-                        if (row0 > col1 and row0 < c_len)
-                        else Float32(0.0)
-                    )
-                    l10 = (
-                        _mul_rn(_mul_rn(b1, exp_decay(_sub_rn(g1, gc0))), rG_kk[((0, 1, rep), 0), 0, 0])
-                        if (row1 > col0 and row1 < c_len)
-                        else Float32(0.0)
-                    )
-                    l11 = (
-                        _mul_rn(_mul_rn(b1, exp_decay(_sub_rn(g1, gc1))), rG_kk[((1, 1, rep), 0), 0, 0])
-                        if (row1 > col1 and row1 < c_len)
-                        else Float32(0.0)
-                    )
+                        l00 = (
+                            _mul_rn(_mul_rn(b0, exp_decay(_sub_rn(g0, gc0))), rG_kk[((0, 0, rep), 0), 0, 0])
+                            if (row0 > col0 and row0 < c_len)
+                            else Float32(0.0)
+                        )
+                        l01 = (
+                            _mul_rn(_mul_rn(b0, exp_decay(_sub_rn(g0, gc1))), rG_kk[((1, 0, rep), 0), 0, 0])
+                            if (row0 > col1 and row0 < c_len)
+                            else Float32(0.0)
+                        )
+                        l10 = (
+                            _mul_rn(_mul_rn(b1, exp_decay(_sub_rn(g1, gc0))), rG_kk[((0, 1, rep), 0), 0, 0])
+                            if (row1 > col0 and row1 < c_len)
+                            else Float32(0.0)
+                        )
+                        l11 = (
+                            _mul_rn(_mul_rn(b1, exp_decay(_sub_rn(g1, gc1))), rG_kk[((1, 1, rep), 0), 0, 0])
+                            if (row1 > col1 and row1 < c_len)
+                            else Float32(0.0)
+                        )
 
-                    if warp_idx == Int32(col_blk):
-                        sA16[warp_idx, row0_loc, col_loc0] = (
-                            l00 if (row0 > col0) else (Float32(1.0) if (row0 == col0 and row0 < c_len) else Float32(0.0))
-                        )
-                        sA16[warp_idx, row0_loc, col_loc1] = (
-                            l01 if (row0 > col1) else (Float32(1.0) if (row0 == col1 and row0 < c_len) else Float32(0.0))
-                        )
-                        sA16[warp_idx, row1_loc, col_loc0] = (
-                            l10 if (row1 > col0) else (Float32(1.0) if (row1 == col0 and row1 < c_len) else Float32(0.0))
-                        )
-                        sA16[warp_idx, row1_loc, col_loc1] = (
-                            l11 if (row1 > col1) else (Float32(1.0) if (row1 == col1 and row1 < c_len) else Float32(0.0))
-                        )
-                    elif cutlass.const_expr(col_blk == 0):
-                        p0 = _pack_bf16x2(_neg_f32(l00), _neg_f32(l01))
-                        p1 = _pack_bf16x2(_neg_f32(l10), _neg_f32(l11))
-                        if warp_idx == Int32(1):
-                            _st_shared_u32(_sw128_addr_64(p_schur, row0_loc, Int32(32) + col_loc0), p0)
-                            _st_shared_u32(_sw128_addr_64(p_schur, row1_loc, Int32(32) + col_loc0), p1)
-                            if cutlass.const_expr(self.save_open_tail):
-                                if write_tail:
-                                    mTailSch16[tail_row, Int64(i_hv), Int32(1), row0_loc, col_loc0] = _cvt_bf16_rn(_neg_f32(l00))
-                                    mTailSch16[tail_row, Int64(i_hv), Int32(1), row0_loc, col_loc1] = _cvt_bf16_rn(_neg_f32(l01))
-                                    mTailSch16[tail_row, Int64(i_hv), Int32(1), row1_loc, col_loc0] = _cvt_bf16_rn(_neg_f32(l10))
-                                    mTailSch16[tail_row, Int64(i_hv), Int32(1), row1_loc, col_loc1] = _cvt_bf16_rn(_neg_f32(l11))
-                        else:
-                            _st_shared_u32(_sw128_addr_64(p_schur, row0 - Int32(32), col0), p0)
-                            _st_shared_u32(_sw128_addr_64(p_schur, row1 - Int32(32), col0), p1)
-                            if cutlass.const_expr(self.save_open_tail):
-                                if write_tail:
-                                    mTailNLbot[tail_row, Int64(i_hv), row0 - Int32(32), col0] = _cvt_bf16_rn(_neg_f32(l00))
-                                    mTailNLbot[tail_row, Int64(i_hv), row0 - Int32(32), col1] = _cvt_bf16_rn(_neg_f32(l01))
-                                    mTailNLbot[tail_row, Int64(i_hv), row1 - Int32(32), col0] = _cvt_bf16_rn(_neg_f32(l10))
-                                    mTailNLbot[tail_row, Int64(i_hv), row1 - Int32(32), col1] = _cvt_bf16_rn(_neg_f32(l11))
-                    elif cutlass.const_expr(col_blk == 1):
-                        if warp_idx >= Int32(2):
-                            _st_shared_u32(_sw128_addr_64(p_schur, row0 - Int32(32), col0), _pack_bf16x2(_neg_f32(l00), _neg_f32(l01)))
-                            _st_shared_u32(_sw128_addr_64(p_schur, row1 - Int32(32), col0), _pack_bf16x2(_neg_f32(l10), _neg_f32(l11)))
-                            if cutlass.const_expr(self.save_open_tail):
-                                if write_tail:
-                                    mTailNLbot[tail_row, Int64(i_hv), row0 - Int32(32), col0] = _cvt_bf16_rn(_neg_f32(l00))
-                                    mTailNLbot[tail_row, Int64(i_hv), row0 - Int32(32), col1] = _cvt_bf16_rn(_neg_f32(l01))
-                                    mTailNLbot[tail_row, Int64(i_hv), row1 - Int32(32), col0] = _cvt_bf16_rn(_neg_f32(l10))
-                                    mTailNLbot[tail_row, Int64(i_hv), row1 - Int32(32), col1] = _cvt_bf16_rn(_neg_f32(l11))
-                    elif cutlass.const_expr(col_blk == 2):
-                        if warp_idx == Int32(3):
-                            _st_shared_u32(_sw128_addr_64(p_schur, Int32(16) + row0_loc, Int32(32) + col_loc0), _pack_bf16x2(_neg_f32(l00), _neg_f32(l01)))
-                            _st_shared_u32(_sw128_addr_64(p_schur, Int32(16) + row1_loc, Int32(32) + col_loc0), _pack_bf16x2(_neg_f32(l10), _neg_f32(l11)))
-                            if cutlass.const_expr(self.save_open_tail):
-                                if write_tail:
-                                    mTailSch16[tail_row, Int64(i_hv), Int32(2), row0_loc, col_loc0] = _cvt_bf16_rn(_neg_f32(l00))
-                                    mTailSch16[tail_row, Int64(i_hv), Int32(2), row0_loc, col_loc1] = _cvt_bf16_rn(_neg_f32(l01))
-                                    mTailSch16[tail_row, Int64(i_hv), Int32(2), row1_loc, col_loc0] = _cvt_bf16_rn(_neg_f32(l10))
-                                    mTailSch16[tail_row, Int64(i_hv), Int32(2), row1_loc, col_loc1] = _cvt_bf16_rn(_neg_f32(l11))
+                        if warp_idx == Int32(col_blk):
+                            sA16[warp_idx, row0_loc, col_loc0] = (
+                                l00 if (row0 > col0) else (Float32(1.0) if (row0 == col0 and row0 < c_len) else Float32(0.0))
+                            )
+                            sA16[warp_idx, row0_loc, col_loc1] = (
+                                l01 if (row0 > col1) else (Float32(1.0) if (row0 == col1 and row0 < c_len) else Float32(0.0))
+                            )
+                            sA16[warp_idx, row1_loc, col_loc0] = (
+                                l10 if (row1 > col0) else (Float32(1.0) if (row1 == col0 and row1 < c_len) else Float32(0.0))
+                            )
+                            sA16[warp_idx, row1_loc, col_loc1] = (
+                                l11 if (row1 > col1) else (Float32(1.0) if (row1 == col1 and row1 < c_len) else Float32(0.0))
+                            )
+                        elif cutlass.const_expr(col_blk == 0):
+                            p0 = _pack_bf16x2(_neg_f32(l00), _neg_f32(l01))
+                            p1 = _pack_bf16x2(_neg_f32(l10), _neg_f32(l11))
+                            if warp_idx == Int32(1):
+                                _st_shared_u32(_sw128_addr_64(p_schur, row0_loc, Int32(32) + col_loc0), p0)
+                                _st_shared_u32(_sw128_addr_64(p_schur, row1_loc, Int32(32) + col_loc0), p1)
+                                if cutlass.const_expr(self.save_open_tail):
+                                    if write_tail:
+                                        mTailSch16[tail_row, Int64(i_hv), Int32(1), row0_loc, col_loc0] = _cvt_bf16_rn(_neg_f32(l00))
+                                        mTailSch16[tail_row, Int64(i_hv), Int32(1), row0_loc, col_loc1] = _cvt_bf16_rn(_neg_f32(l01))
+                                        mTailSch16[tail_row, Int64(i_hv), Int32(1), row1_loc, col_loc0] = _cvt_bf16_rn(_neg_f32(l10))
+                                        mTailSch16[tail_row, Int64(i_hv), Int32(1), row1_loc, col_loc1] = _cvt_bf16_rn(_neg_f32(l11))
+                            else:
+                                _st_shared_u32(_sw128_addr_64(p_schur, row0 - Int32(32), col0), p0)
+                                _st_shared_u32(_sw128_addr_64(p_schur, row1 - Int32(32), col0), p1)
+                                if cutlass.const_expr(self.save_open_tail):
+                                    if write_tail:
+                                        mTailNLbot[tail_row, Int64(i_hv), row0 - Int32(32), col0] = _cvt_bf16_rn(_neg_f32(l00))
+                                        mTailNLbot[tail_row, Int64(i_hv), row0 - Int32(32), col1] = _cvt_bf16_rn(_neg_f32(l01))
+                                        mTailNLbot[tail_row, Int64(i_hv), row1 - Int32(32), col0] = _cvt_bf16_rn(_neg_f32(l10))
+                                        mTailNLbot[tail_row, Int64(i_hv), row1 - Int32(32), col1] = _cvt_bf16_rn(_neg_f32(l11))
+                        elif cutlass.const_expr(col_blk == 1):
+                            if warp_idx >= Int32(2):
+                                _st_shared_u32(_sw128_addr_64(p_schur, row0 - Int32(32), col0), _pack_bf16x2(_neg_f32(l00), _neg_f32(l01)))
+                                _st_shared_u32(_sw128_addr_64(p_schur, row1 - Int32(32), col0), _pack_bf16x2(_neg_f32(l10), _neg_f32(l11)))
+                                if cutlass.const_expr(self.save_open_tail):
+                                    if write_tail:
+                                        mTailNLbot[tail_row, Int64(i_hv), row0 - Int32(32), col0] = _cvt_bf16_rn(_neg_f32(l00))
+                                        mTailNLbot[tail_row, Int64(i_hv), row0 - Int32(32), col1] = _cvt_bf16_rn(_neg_f32(l01))
+                                        mTailNLbot[tail_row, Int64(i_hv), row1 - Int32(32), col0] = _cvt_bf16_rn(_neg_f32(l10))
+                                        mTailNLbot[tail_row, Int64(i_hv), row1 - Int32(32), col1] = _cvt_bf16_rn(_neg_f32(l11))
+                        elif cutlass.const_expr(col_blk == 2):
+                            if warp_idx == Int32(3):
+                                _st_shared_u32(_sw128_addr_64(p_schur, Int32(16) + row0_loc, Int32(32) + col_loc0), _pack_bf16x2(_neg_f32(l00), _neg_f32(l01)))
+                                _st_shared_u32(_sw128_addr_64(p_schur, Int32(16) + row1_loc, Int32(32) + col_loc0), _pack_bf16x2(_neg_f32(l10), _neg_f32(l11)))
+                                if cutlass.const_expr(self.save_open_tail):
+                                    if write_tail:
+                                        mTailSch16[tail_row, Int64(i_hv), Int32(2), row0_loc, col_loc0] = _cvt_bf16_rn(_neg_f32(l00))
+                                        mTailSch16[tail_row, Int64(i_hv), Int32(2), row0_loc, col_loc1] = _cvt_bf16_rn(_neg_f32(l01))
+                                        mTailSch16[tail_row, Int64(i_hv), Int32(2), row1_loc, col_loc0] = _cvt_bf16_rn(_neg_f32(l10))
+                                        mTailSch16[tail_row, Int64(i_hv), Int32(2), row1_loc, col_loc1] = _cvt_bf16_rn(_neg_f32(l11))
                 cute.arch.barrier()
 
                 # Step 2a: Invert 4 diagonal 16x16 blocks in exact FP32 (0-LDS shuffle_sync)
@@ -657,27 +772,27 @@ class CausalWyStage1Sm100:
                 cute.arch.barrier()
 
                 # Step 2b: Level-1 Schur
-                a0, a1, a2, a3 = _ldmatrix_x4(addr_3a_A)
-                b0m, b1m = _ldmatrix_x2_trans(addr_3a_B)
+                a0, a1, a2, a3 = _ldmatrix_x4(_sw128_addr_64(p_Tbf, q_off + Int32(16) + ld4_dr, q_off + Int32(16) + ld4_dc))
+                b0m, b1m = _ldmatrix_x2_trans(_sw128_addr_64(p_schur, r0_4 + ld2_dr, Int32(32) + nh))
                 d0m, d1m, d2m, d3m = _mma_m16n8k16_bf16(
                     a0, a1, a2, a3, b0m, b1m,
                     Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0),
                 )
                 _stmatrix_x2(
-                    addr_3a_D,
+                    _sw128_addr_64(p_schur, Int32(32) + r0_4 + ld2_dr, nh),
                     _pack_bf16x2(canonicalize_f32(d0m), canonicalize_f32(d1m)),
                     _pack_bf16x2(canonicalize_f32(d2m), canonicalize_f32(d3m)),
                 )
                 cute.arch.barrier()
 
-                a0, a1, a2, a3 = _ldmatrix_x4(addr_3b_A)
-                b0m, b1m = _ldmatrix_x2_trans(addr_3b_B)
+                a0, a1, a2, a3 = _ldmatrix_x4(_sw128_addr_64(p_schur, Int32(32) + r0_4 + ld4_dr, ld4_dc))
+                b0m, b1m = _ldmatrix_x2_trans(_sw128_addr_64(p_Tbf, q_off + ld2_dr, q_off + nh))
                 d0m, d1m, d2m, d3m = _mma_m16n8k16_bf16(
                     a0, a1, a2, a3, b0m, b1m,
                     Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0),
                 )
                 _stmatrix_x2(
-                    addr_3b_D,
+                    _sw128_addr_64(p_Tbf, q_off + Int32(16) + ld2_dr, q_off + nh),
                     _pack_bf16x2(canonicalize_f32(d0m), canonicalize_f32(d1m)),
                     _pack_bf16x2(canonicalize_f32(d2m), canonicalize_f32(d3m)),
                 )
@@ -687,24 +802,24 @@ class CausalWyStage1Sm100:
                 d00 = Float32(0.0); d01 = Float32(0.0); d02 = Float32(0.0); d03 = Float32(0.0)
                 d10 = Float32(0.0); d11 = Float32(0.0); d12 = Float32(0.0); d13 = Float32(0.0)
                 if wr == Int32(0):
-                    a0, a1, a2, a3 = _ldmatrix_x4(addr_4a_A2)
-                    b0m, b1m = _ldmatrix_x2_trans(addr_4a_B00)
+                    a0, a1, a2, a3 = _ldmatrix_x4(_sw128_addr_64(p_Tbf, Int32(32) + ld4_dr, Int32(32) + ld4_dc))
+                    b0m, b1m = _ldmatrix_x2_trans(_sw128_addr_64(p_schur, ld2_dr, c0_4))
                     d00, d01, d02, d03 = _mma_m16n8k16_bf16(a0, a1, a2, a3, b0m, b1m, d00, d01, d02, d03)
-                    b0m, b1m = _ldmatrix_x2_trans(addr_4a_B01)
+                    b0m, b1m = _ldmatrix_x2_trans(_sw128_addr_64(p_schur, ld2_dr, c1_4))
                     d10, d11, d12, d13 = _mma_m16n8k16_bf16(a0, a1, a2, a3, b0m, b1m, d10, d11, d12, d13)
                 else:
-                    a0, a1, a2, a3 = _ldmatrix_x4(addr_4a_L1)
-                    b0m, b1m = _ldmatrix_x2_trans(addr_4a_B00)
+                    a0, a1, a2, a3 = _ldmatrix_x4(_sw128_addr_64(p_Tbf, Int32(48) + ld4_dr, Int32(32) + ld4_dc))
+                    b0m, b1m = _ldmatrix_x2_trans(_sw128_addr_64(p_schur, ld2_dr, c0_4))
                     d00, d01, d02, d03 = _mma_m16n8k16_bf16(a0, a1, a2, a3, b0m, b1m, d00, d01, d02, d03)
-                    b0m, b1m = _ldmatrix_x2_trans(addr_4a_B01)
+                    b0m, b1m = _ldmatrix_x2_trans(_sw128_addr_64(p_schur, ld2_dr, c1_4))
                     d10, d11, d12, d13 = _mma_m16n8k16_bf16(a0, a1, a2, a3, b0m, b1m, d10, d11, d12, d13)
-                    a0, a1, a2, a3 = _ldmatrix_x4(addr_4a_A3)
-                    b0m, b1m = _ldmatrix_x2_trans(addr_4a_B10)
+                    a0, a1, a2, a3 = _ldmatrix_x4(_sw128_addr_64(p_Tbf, Int32(48) + ld4_dr, Int32(48) + ld4_dc))
+                    b0m, b1m = _ldmatrix_x2_trans(_sw128_addr_64(p_schur, Int32(16) + ld2_dr, c0_4))
                     d00, d01, d02, d03 = _mma_m16n8k16_bf16(a0, a1, a2, a3, b0m, b1m, d00, d01, d02, d03)
-                    b0m, b1m = _ldmatrix_x2_trans(addr_4a_B11)
+                    b0m, b1m = _ldmatrix_x2_trans(_sw128_addr_64(p_schur, Int32(16) + ld2_dr, c1_4))
                     d10, d11, d12, d13 = _mma_m16n8k16_bf16(a0, a1, a2, a3, b0m, b1m, d10, d11, d12, d13)
                 _stmatrix_x4(
-                    addr_4a_D,
+                    _sw128_addr_64(p_schur, Int32(32) + r0_4 + ld4_dr, c0_4 + ld4_dc),
                     _pack_bf16x2(canonicalize_f32(d00), canonicalize_f32(d01)),
                     _pack_bf16x2(canonicalize_f32(d02), canonicalize_f32(d03)),
                     _pack_bf16x2(canonicalize_f32(d10), canonicalize_f32(d11)),
@@ -715,29 +830,32 @@ class CausalWyStage1Sm100:
                 d00 = Float32(0.0); d01 = Float32(0.0); d02 = Float32(0.0); d03 = Float32(0.0)
                 d10 = Float32(0.0); d11 = Float32(0.0); d12 = Float32(0.0); d13 = Float32(0.0)
                 if wc == Int32(0):
-                    a0, a1, a2, a3 = _ldmatrix_x4(addr_4b_T0)
-                    b0m, b1m = _ldmatrix_x2_trans(addr_4b_A0_0)
+                    a0, a1, a2, a3 = _ldmatrix_x4(_sw128_addr_64(p_schur, Int32(32) + r0_4 + ld4_dr, ld4_dc))
+                    b0m, b1m = _ldmatrix_x2_trans(_sw128_addr_64(p_Tbf, ld2_dr, Int32(0)))
                     d00, d01, d02, d03 = _mma_m16n8k16_bf16(a0, a1, a2, a3, b0m, b1m, d00, d01, d02, d03)
-                    b0m, b1m = _ldmatrix_x2_trans(addr_4b_A0_1)
+                    b0m, b1m = _ldmatrix_x2_trans(_sw128_addr_64(p_Tbf, ld2_dr, Int32(8)))
                     d10, d11, d12, d13 = _mma_m16n8k16_bf16(a0, a1, a2, a3, b0m, b1m, d10, d11, d12, d13)
-                    a0, a1, a2, a3 = _ldmatrix_x4(addr_4b_T1)
-                    b0m, b1m = _ldmatrix_x2_trans(addr_4b_L0_0)
+                    a0, a1, a2, a3 = _ldmatrix_x4(_sw128_addr_64(p_schur, Int32(32) + r0_4 + ld4_dr, Int32(16) + ld4_dc))
+                    b0m, b1m = _ldmatrix_x2_trans(_sw128_addr_64(p_Tbf, Int32(16) + ld2_dr, Int32(0)))
                     d00, d01, d02, d03 = _mma_m16n8k16_bf16(a0, a1, a2, a3, b0m, b1m, d00, d01, d02, d03)
-                    b0m, b1m = _ldmatrix_x2_trans(addr_4b_L0_1)
+                    b0m, b1m = _ldmatrix_x2_trans(_sw128_addr_64(p_Tbf, Int32(16) + ld2_dr, Int32(8)))
                     d10, d11, d12, d13 = _mma_m16n8k16_bf16(a0, a1, a2, a3, b0m, b1m, d10, d11, d12, d13)
                 else:
-                    a0, a1, a2, a3 = _ldmatrix_x4(addr_4b_T1)
-                    b0m, b1m = _ldmatrix_x2_trans(addr_4b_A1_0)
+                    a0, a1, a2, a3 = _ldmatrix_x4(_sw128_addr_64(p_schur, Int32(32) + r0_4 + ld4_dr, Int32(16) + ld4_dc))
+                    b0m, b1m = _ldmatrix_x2_trans(_sw128_addr_64(p_Tbf, Int32(16) + ld2_dr, Int32(16)))
                     d00, d01, d02, d03 = _mma_m16n8k16_bf16(a0, a1, a2, a3, b0m, b1m, d00, d01, d02, d03)
-                    b0m, b1m = _ldmatrix_x2_trans(addr_4b_A1_1)
+                    b0m, b1m = _ldmatrix_x2_trans(_sw128_addr_64(p_Tbf, Int32(16) + ld2_dr, Int32(24)))
                     d10, d11, d12, d13 = _mma_m16n8k16_bf16(a0, a1, a2, a3, b0m, b1m, d10, d11, d12, d13)
                 _stmatrix_x4(
-                    addr_4b_D,
+                    _sw128_addr_64(p_Tbf, Int32(32) + r0_4 + ld4_dr, c0_4 + ld4_dc),
                     _pack_bf16x2(canonicalize_f32(d00), canonicalize_f32(d01)),
                     _pack_bf16x2(canonicalize_f32(d02), canonicalize_f32(d03)),
                     _pack_bf16x2(canonicalize_f32(d10), canonicalize_f32(d11)),
                     _pack_bf16x2(canonicalize_f32(d12), canonicalize_f32(d13)),
                 )
+                # Hoist sBeta[r]*exp_decay(sGamma[r]) once per row (sGamma dead after Step 2a).
+                if tidx < Int32(64):
+                    sGamma[tidx] = _mul_rn(sBeta[tidx], exp_decay(sGamma[tidx])) if tidx < c_len else Float32(0.0)
                 cute.arch.barrier()
 
                 # Direct compact Schur open-tail writeback: T_top32 [32,32] and sch16[0] = T[32:48,32:48]
@@ -757,7 +875,7 @@ class CausalWyStage1Sm100:
                     r = Int32(it * 8) + row_t
                     dst_w = cute.local_tile(sWork, (1, 8), (r, col8_t))
                     if r < c_len:
-                        sc = _mul_rn(sBeta[r], exp_decay(sGamma[r]))
+                        sc = sGamma[r]
                         cute.autovec_copy(cute.local_tile(sK, (1, 8), (r, col8_t)), r_ld8)
                         for e in cutlass.range_constexpr(8):
                             r_ld8[e] = _cvt_bf16_rn(_mul_rn(sc, Float32(r_ld8[e])))
@@ -776,15 +894,15 @@ class CausalWyStage1Sm100:
                 cute.arch.mbarrier_wait(mb_tc, ph_tc)
                 ph_tc = ph_tc ^ Int32(1)
 
-                cute.copy(tiled_ld128, t128s, r128)
-                cute.arch.fence_view_async_tmem_load()
-                for rep in cutlass.range_constexpr(16):
-                    r128_bf[((0, 0, rep), 0), 0, 0] = _cvt_bf16_rn(canonicalize_f32(r128[((0, 0, rep), 0), 0, 0]))
-                    r128_bf[((1, 0, rep), 0), 0, 0] = _cvt_bf16_rn(canonicalize_f32(r128[((1, 0, rep), 0), 0, 0]))
-                    r128_bf[((0, 1, rep), 0), 0, 0] = _cvt_bf16_rn(canonicalize_f32(r128[((0, 1, rep), 0), 0, 0]))
-                    r128_bf[((1, 1, rep), 0), 0, 0] = _cvt_bf16_rn(canonicalize_f32(r128[((1, 1, rep), 0), 0, 0]))
-                cute.arch.barrier()
-                cute.copy(tiled_st128, r128_bf_view, tDsWork)
+                for half in cutlass.range_constexpr(2):
+                    cute.copy(tiled_ld64, t64s0 if half == 0 else t64s1, r64)
+                    cute.arch.fence_view_async_tmem_load()
+                    for rep in cutlass.range_constexpr(8):
+                        r64_bf[((0, 0, rep), 0), 0, 0] = _cvt_bf16_rn(canonicalize_f32(r64[((0, 0, rep), 0), 0, 0]))
+                        r64_bf[((1, 0, rep), 0), 0, 0] = _cvt_bf16_rn(canonicalize_f32(r64[((1, 0, rep), 0), 0, 0]))
+                        r64_bf[((0, 1, rep), 0), 0, 0] = _cvt_bf16_rn(canonicalize_f32(r64[((0, 1, rep), 0), 0, 0]))
+                        r64_bf[((1, 1, rep), 0), 0, 0] = _cvt_bf16_rn(canonicalize_f32(r64[((1, 1, rep), 0), 0, 0]))
+                    cute.copy(tiled_st64, r64_bf_view, tDsW0 if half == 0 else tDsW1)
                 cute.arch.fence_proxy("async.shared", space="cta")
                 cute.arch.barrier()
 
@@ -792,30 +910,66 @@ class CausalWyStage1Sm100:
                     _tma_s2g_3d_at_row(tma_W, mW_tma, sWork, tma_row, i_hv)
                     with cute.arch.elect_one():
                         cute.arch.cp_async_bulk_commit_group()
+
+                # Step 3b: Prefetch remaining 16 V rows (48..63) via ld.global.cs.v4.u32 while tma_W S2G runs.
+                p0_arr = cute.make_rmem_tensor((2,), Uint32)
+                p1_arr = cute.make_rmem_tensor((2,), Uint32)
+                p2_arr = cute.make_rmem_tensor((2,), Uint32)
+                p3_arr = cute.make_rmem_tensor((2,), Uint32)
+                for it in cutlass.range_constexpr(2):
+                    r = Int32((it + 6) * 8) + row_t
+                    if r < c_len:
+                        w0, w1, w2, w3 = _ld_global_cs_v4_u32(v_base_ptr + Int64(r) * v_row_bytes)
+                        p0_arr[it] = w0
+                        p1_arr[it] = w1
+                        p2_arr[it] = w2
+                        p3_arr[it] = w3
+                    else:
+                        p0_arr[it] = Uint32(0)
+                        p1_arr[it] = Uint32(0)
+                        p2_arr[it] = Uint32(0)
+                        p3_arr[it] = Uint32(0)
+
+                if warp_idx == Int32(0):
+                    with cute.arch.elect_one():
                         cute.arch.cp_async_bulk_wait_group(0, read=True)
+                _cp_async_wait_group(0)
                 cute.arch.barrier()
 
-                # Step 3b: Build sVb in sWork -> MMA U_c = sTbf @ sVb -> 100% TMA S2G
-                v_col_base = Int32(vd_off) + i_hv * Int32(128) + col8_t * Int32(8)
                 for it in cutlass.range_constexpr(8):
                     r = Int32(it * 8) + row_t
-                    dst_w = cute.local_tile(sWork, (1, 8), (r, col8_t))
+                    sw_addr = p_Work + ((col8_t >> Int32(3)) << Int32(13)) + (r << Int32(7)) + (((col8_t & Int32(7)) ^ (r & Int32(7))) << Int32(4))
                     if r < c_len:
-                        tok_v = tok_base + Int64(r)
                         bv_r = sBeta[r]
-                        for e in cutlass.range_constexpr(8):
-                            if cutlass.const_expr(self.split_qkv):
-                                v_el = Float32(mV_in[tok_v, Int64(i_hv), Int64(col8_t * Int32(8) + Int32(e))])
-                            else:
-                                v_el = Float32(mY[tok_v, Int64(v_col_base + Int32(e))])
-                            r_ld8[e] = _cvt_bf16_rn(_mul_rn(bv_r, v_el))
-                        cute.autovec_copy(r_ld8, dst_w)
+                        if cutlass.const_expr(it < 6):
+                            sv_src = p_Vpart + (r * Int32(16) + col8_t) * Int32(16)
+                            w0, w1, w2, w3 = _ld_shared_v4_u32(sv_src)
+                            f0, f1 = _unpack_bf16x2(w0)
+                            f2, f3 = _unpack_bf16x2(w1)
+                            f4, f5 = _unpack_bf16x2(w2)
+                            f6, f7 = _unpack_bf16x2(w3)
+                        else:
+                            f0, f1 = _unpack_bf16x2(p0_arr[it - 6])
+                            f2, f3 = _unpack_bf16x2(p1_arr[it - 6])
+                            f4, f5 = _unpack_bf16x2(p2_arr[it - 6])
+                            f6, f7 = _unpack_bf16x2(p3_arr[it - 6])
+                        u0 = _pack_bf16x2(_mul_rn(bv_r, f0), _mul_rn(bv_r, f1))
+                        u1 = _pack_bf16x2(_mul_rn(bv_r, f2), _mul_rn(bv_r, f3))
+                        u2 = _pack_bf16x2(_mul_rn(bv_r, f4), _mul_rn(bv_r, f5))
+                        u3 = _pack_bf16x2(_mul_rn(bv_r, f6), _mul_rn(bv_r, f7))
+                        _st_shared_v4_u32(sw_addr, u0, u1, u2, u3)
                         if cutlass.const_expr(self.save_open_tail):
                             if write_tail:
-                                for e in cutlass.range_constexpr(8):
-                                    mTailVb[tail_row, Int64(i_hv), Int64(r), col8_t * Int32(8) + Int32(e)] = r_ld8[e]
+                                mTailVb[tail_row, Int64(i_hv), Int64(r), col8_t * Int32(8) + Int32(0)] = _cvt_bf16_rn(_mul_rn(bv_r, f0))
+                                mTailVb[tail_row, Int64(i_hv), Int64(r), col8_t * Int32(8) + Int32(1)] = _cvt_bf16_rn(_mul_rn(bv_r, f1))
+                                mTailVb[tail_row, Int64(i_hv), Int64(r), col8_t * Int32(8) + Int32(2)] = _cvt_bf16_rn(_mul_rn(bv_r, f2))
+                                mTailVb[tail_row, Int64(i_hv), Int64(r), col8_t * Int32(8) + Int32(3)] = _cvt_bf16_rn(_mul_rn(bv_r, f3))
+                                mTailVb[tail_row, Int64(i_hv), Int64(r), col8_t * Int32(8) + Int32(4)] = _cvt_bf16_rn(_mul_rn(bv_r, f4))
+                                mTailVb[tail_row, Int64(i_hv), Int64(r), col8_t * Int32(8) + Int32(5)] = _cvt_bf16_rn(_mul_rn(bv_r, f5))
+                                mTailVb[tail_row, Int64(i_hv), Int64(r), col8_t * Int32(8) + Int32(6)] = _cvt_bf16_rn(_mul_rn(bv_r, f6))
+                                mTailVb[tail_row, Int64(i_hv), Int64(r), col8_t * Int32(8) + Int32(7)] = _cvt_bf16_rn(_mul_rn(bv_r, f7))
                     else:
-                        cute.autovec_copy(r_z8, dst_w)
+                        _st_shared_v4_u32(sw_addr, Uint32(0), Uint32(0), Uint32(0), Uint32(0))
                 cute.arch.fence_proxy("async.shared", space="cta")
                 cute.arch.barrier()
 
@@ -828,15 +982,15 @@ class CausalWyStage1Sm100:
                 cute.arch.mbarrier_wait(mb_tc, ph_tc)
                 ph_tc = ph_tc ^ Int32(1)
 
-                cute.copy(tiled_ld128, t128s, r128)
-                cute.arch.fence_view_async_tmem_load()
-                for rep in cutlass.range_constexpr(16):
-                    r128_bf[((0, 0, rep), 0), 0, 0] = _cvt_bf16_rn(canonicalize_f32(r128[((0, 0, rep), 0), 0, 0]))
-                    r128_bf[((1, 0, rep), 0), 0, 0] = _cvt_bf16_rn(canonicalize_f32(r128[((1, 0, rep), 0), 0, 0]))
-                    r128_bf[((0, 1, rep), 0), 0, 0] = _cvt_bf16_rn(canonicalize_f32(r128[((0, 1, rep), 0), 0, 0]))
-                    r128_bf[((1, 1, rep), 0), 0, 0] = _cvt_bf16_rn(canonicalize_f32(r128[((1, 1, rep), 0), 0, 0]))
-                cute.arch.barrier()
-                cute.copy(tiled_st128, r128_bf_view, tDsWork)
+                for half in cutlass.range_constexpr(2):
+                    cute.copy(tiled_ld64, t64s0 if half == 0 else t64s1, r64)
+                    cute.arch.fence_view_async_tmem_load()
+                    for rep in cutlass.range_constexpr(8):
+                        r64_bf[((0, 0, rep), 0), 0, 0] = _cvt_bf16_rn(canonicalize_f32(r64[((0, 0, rep), 0), 0, 0]))
+                        r64_bf[((1, 0, rep), 0), 0, 0] = _cvt_bf16_rn(canonicalize_f32(r64[((1, 0, rep), 0), 0, 0]))
+                        r64_bf[((0, 1, rep), 0), 0, 0] = _cvt_bf16_rn(canonicalize_f32(r64[((0, 1, rep), 0), 0, 0]))
+                        r64_bf[((1, 1, rep), 0), 0, 0] = _cvt_bf16_rn(canonicalize_f32(r64[((1, 1, rep), 0), 0, 0]))
+                    cute.copy(tiled_st64, r64_bf_view, tDsW0 if half == 0 else tDsW1)
                 cute.arch.fence_proxy("async.shared", space="cta")
                 cute.arch.barrier()
 
@@ -881,11 +1035,12 @@ class CausalWyStage2Sm100:
         self.save_open_tail = bool(save_open_tail)
         self.BV = int(bv)
         self.n_v = _D // self.BV
-        self.num_stages = 2 if self.BV == 128 else 3
+        self.num_stages = 2 if self.BV in (32, 128) else 4
         self.tmem_cols = 2 * self.BV
-        self.reg_wg0 = 232 if self.BV == 128 else (200 if self.BV == 64 else 176)
-        self.reg_wg1 = 192 if self.BV == 128 else (176 if self.BV == 64 else 168)
-        self.reg_wg2 = 40 if self.BV == 128 else 64
+        # BV=32 with ns=2 fits 2 CTAs/SM (104 KB SMEM, 0 spills, reg sum 240 <= 256 at 384 thr/CTA).
+        self.reg_wg0 = 232 if self.BV == 128 else (208 if self.BV == 64 else 104)
+        self.reg_wg1 = 192 if self.BV == 128 else (176 if self.BV == 64 else 96)
+        self.reg_wg2 = 40 if self.BV == 128 else (48 if self.BV == 64 else 40)
 
     @cute.jit
     def __call__(
@@ -901,7 +1056,7 @@ class CausalWyStage2Sm100:
         mU_tma_in: cute.Tensor,   # [n_chunks * 64, 128, Hv] BF16
         mH_tma_in: cute.Tensor,   # [128, 128, Hv, n_chunks] BF16
         mD_tma_in: cute.Tensor,   # [n_chunks * 64, 128, Hv] BF16
-        mGcs: cute.Tensor,        # [n_chunks * 64, Hv] FP32
+        mGcs: cute.Tensor,        # [n_chunks * Hv, 64] FP32 (coalesced stride-1 per chunk/head)
         mE0: cute.Tensor,         # [S_e, Hv, 128, 128] FP32 (possibly pitched dim 0)
         mEout: cute.Tensor,       # [S_e, Hv, 128, 128] FP32 (possibly pitched dim 0)
         mHpool: cute.Tensor,      # [S_t, Hv, 128, 128] BF16 (used if save_open_tail)
@@ -988,7 +1143,7 @@ class CausalWyStage2Sm100:
             cluster=(1, 1, 1),
             smem=SharedStorage.size_in_bytes(),
             stream=stream,
-            min_blocks_per_mp=1,
+            min_blocks_per_mp=2 if self.BV == 32 else 1,
         )
 
     @cute.kernel
@@ -1033,6 +1188,7 @@ class CausalWyStage2Sm100:
         ns: cutlass.Constexpr[int] = self.num_stages
         tmem_cols: cutlass.Constexpr[int] = self.tmem_cols
 
+        i_seq = Int32(0)
         if cutlass.const_expr(BV == 128):
             i_seq = job // Int32(self.Hv)
             i_hv = job - i_seq * Int32(self.Hv)
@@ -1040,8 +1196,16 @@ class CausalWyStage2Sm100:
         else:
             iv = job % Int32(self.n_v)
             head_seq = job // Int32(self.n_v)
-            i_seq = head_seq // Int32(self.Hv)
-            i_hv = head_seq - i_seq * Int32(self.Hv)
+            i_seq_r = head_seq // Int32(self.Hv)
+            i_hv = head_seq - i_seq_r * Int32(self.Hv)
+            # True LPT for N==2: schedule the longer sequence first so the shorter yields its SM early.
+            i_seq = i_seq_r
+            n_seqs_c = Int32(cute.size(mCuSeqlens, mode=[0])) - Int32(1)
+            if n_seqs_c == Int32(2):
+                c0_len = Int32(mChunkOffs[Int32(1)]) - Int32(mChunkOffs[Int32(0)])
+                c1_len = Int32(mChunkOffs[Int32(2)]) - Int32(mChunkOffs[Int32(1)])
+                if c1_len > c0_len:
+                    i_seq = Int32(1) - i_seq_r
             v_off = iv * Int32(BV)
         i_hk = i_hv // Int32(self.rep)
 
@@ -1437,7 +1601,8 @@ class CausalWyStage2Sm100:
                     with cute.arch.elect_one():
                         cute.arch.mbarrier_arrive_and_expect_tx(mbar_dr + st, tx_kwu)
                     _tma_g2s_3d_at_row(tma_K, mK_tma, sK[None, None, st], tma_row, i_hk, mbar_dr + st, False)
-                    _tma_g2s_3d_at_row(tma_W, mW_tma, sW[None, None, st], tma_row, i_hv, mbar_dr + st, False)
+                    # W is dead after Stage 2; evict_first preserves Stage 3's H/D in 126MB L2.
+                    _tma_g2s_3d_at_row(tma_W, mW_tma, sW[None, None, st], tma_row, i_hv, mbar_dr + st, True)
                     if cutlass.const_expr(BV == 128):
                         _tma_g2s_3d_at_row(tma_U, mU_tma, sU[None, None, st], tma_row, i_hv, mbar_dr + st, True)
                     else:
@@ -1449,12 +1614,14 @@ class CausalWyStage2Sm100:
                 for ci in cutlass.range(0, nt_seq, unroll=1):
                     st = ci % Int32(ns)
                     st_ph = (ci // Int32(ns)) & Int32(1)
-                    ch_row = Int64(ch_base + ci) * Int64(64)
+                    gcs_row = Int64(ch_base + ci) * Int64(self.Hv) + Int64(i_hv)
 
                     cute.arch.mbarrier_wait(mbar_df + st, st_ph ^ Int32(1))
-                    for j2 in cutlass.range_constexpr(2):
-                        r = lane_idx + Int32(j2 * 32)
-                        sG[st, r] = mGcs[ch_row + Int64(r), Int64(i_hv)]
+                    r0 = lane_idx * Int32(2)
+                    g_ptr = mGcs.iterator.toint() + gcs_row * Int64(256) + Int64(r0) * Int64(4)
+                    g0, g1 = _ld_global_cs_v2_f32(g_ptr)
+                    sG[st, r0] = g0
+                    sG[st, r0 + Int32(1)] = g1
                     cute.arch.sync_warp()
                     with cute.arch.elect_one():
                         cute.arch.mbarrier_arrive(mbar_dr + st)
@@ -1470,17 +1637,17 @@ class CausalWyStage2Sm100:
 
                     cute.arch.mbarrier_wait(mbar_hr + hst, h_ph)
                     if cutlass.const_expr(BV == 128):
-                        _tma_s2g_h_tile(tma_H, mH_tma, sH[None, None, hst], cf, i_hv)
+                        _tma_s2g_h_tile(tma_H, mH_tma, sH[None, None, hst], cf, i_hv, evict_first=False)
                     else:
-                        _tma_s2g_h_tile_v(tma_H, mH_tma, sH[None, None, hst], cf, i_hv, v_off)
+                        _tma_s2g_h_tile_v(tma_H, mH_tma, sH[None, None, hst], cf, i_hv, v_off, evict_first=False)
                     with cute.arch.elect_one():
                         cute.arch.cp_async_bulk_commit_group()
 
                     cute.arch.mbarrier_wait(mbar_dor + hst, h_ph)
                     if cutlass.const_expr(BV == 128):
-                        _tma_s2g_3d_at_row(tma_D, mD_tma, sDout[None, None, hst], tma_row, i_hv)
+                        _tma_s2g_3d_at_row(tma_D, mD_tma, sDout[None, None, hst], tma_row, i_hv, evict_first=False)
                     else:
-                        _tma_s2g_3d_at_row_col(tma_D, mD_tma, sDout[None, None, hst], tma_row, v_off, i_hv)
+                        _tma_s2g_3d_at_row_col(tma_D, mD_tma, sDout[None, None, hst], tma_row, v_off, i_hv, evict_first=False)
                     with cute.arch.elect_one():
                         cute.arch.cp_async_bulk_commit_group()
                     if cutlass.const_expr(self.save_open_tail):
@@ -1527,7 +1694,7 @@ class CausalWyStage3Sm100:
         mH_tma_in: cute.Tensor,   # [128, 128, Hv, n_chunks] BF16
         mO_tma_in: cute.Tensor,   # [T, 128, Hv] BF16
         mO_flat: cute.Tensor,     # [T, Hv, 128] BF16
-        mGcs: cute.Tensor,        # [n_chunks * 64, Hv] FP32
+        mGcs: cute.Tensor,        # [n_chunks * Hv, 64] FP32 (coalesced stride-1 per chunk/head)
         stream,
     ):
         mma_kk_64 = bh.make_trivial_tiled_mma(
@@ -1547,21 +1714,24 @@ class CausalWyStage3Sm100:
         tma_K, mK_tma = cpasync.make_tiled_tma_atom(tma_g2s, mK_tma_in, s64x128, (64, 128))
         tma_D, mD_tma = cpasync.make_tiled_tma_atom(tma_g2s, mD_tma_in, s64x128, (64, 128))
         tma_O, mO_tma = cpasync.make_tiled_tma_atom(tma_s2g, mO_tma_in, s64x128, (64, 128))
-        tma_H, mH_tma = cpasync.make_tiled_tma_atom(tma_g2s, mH_tma_in, s128x128, (128, 128))
+        tma_H, mH_tma = cpasync.make_tiled_tma_atom(tma_g2s, mH_tma_in, s64x128, (64, 128))
         tx_kd = cute.size_in_bytes(BFloat16, s64x128)
-        tx_h = cute.size_in_bytes(BFloat16, s128x128)
+        tx_h = cute.size_in_bytes(BFloat16, s64x128)
 
         @cute.struct
         class SharedStorage:
             mbar_kd: cute.struct.Align[cute.struct.MemRange[Int64, 1], 8]
-            mbar_h: cute.struct.Align[cute.struct.MemRange[Int64, 1], 8]
+            mbar_h0: cute.struct.Align[cute.struct.MemRange[Int64, 1], 8]
+            mbar_h1: cute.struct.Align[cute.struct.MemRange[Int64, 1], 8]
             mbar_tc: cute.struct.Align[cute.struct.MemRange[Int64, 1], 8]
+            mbar_tc2: cute.struct.Align[cute.struct.MemRange[Int64, 1], 8]
             tmem_addr: cute.struct.Align[cute.struct.MemRange[Int32, 1], 16]
             sZero: cute.struct.Align[cute.struct.MemRange[Int32, 1], 16]
             sGamma: cute.struct.Align[cute.struct.MemRange[Float32, 64], 16]
             sQ: cute.struct.Align[cute.struct.MemRange[BFloat16, cute.cosize(s64x128)], 1024]
             sKD: cute.struct.Align[cute.struct.MemRange[BFloat16, cute.cosize(s64x128)], 1024]
-            sH: cute.struct.Align[cute.struct.MemRange[BFloat16, cute.cosize(s128x128)], 1024]
+            sH0: cute.struct.Align[cute.struct.MemRange[BFloat16, cute.cosize(s64x128)], 1024]
+            sH1: cute.struct.Align[cute.struct.MemRange[BFloat16, cute.cosize(s64x128)], 1024]
             sM: cute.struct.Align[cute.struct.MemRange[BFloat16, cute.cosize(s64x64)], 1024]
 
         assert SharedStorage.size_in_bytes() <= 75 * 1024
@@ -1620,12 +1790,16 @@ class CausalWyStage3Sm100:
         smem = utils.SmemAllocator()
         storage = smem.allocate(self.shared_storage)
         mb_kd = storage.mbar_kd.data_ptr()
-        mb_h = storage.mbar_h.data_ptr()
+        mb_h0 = storage.mbar_h0.data_ptr()
+        mb_h1 = storage.mbar_h1.data_ptr()
         mb_tc = storage.mbar_tc.data_ptr()
+        mb_tc2 = storage.mbar_tc2.data_ptr()
         if tidx == Int32(0):
             cute.arch.mbarrier_init(mb_kd, 1)
-            cute.arch.mbarrier_init(mb_h, 1)
+            cute.arch.mbarrier_init(mb_h0, 1)
+            cute.arch.mbarrier_init(mb_h1, 1)
             cute.arch.mbarrier_init(mb_tc, 1)
+            cute.arch.mbarrier_init(mb_tc2, 1)
             storage.sZero.get_tensor(cute.make_layout((1,)))[Int32(0)] = Int32(0)
 
         tmem_bar = pipeline.NamedBarrier(barrier_id=1, num_threads=128)
@@ -1645,15 +1819,18 @@ class CausalWyStage3Sm100:
         sGamma = storage.sGamma.get_tensor(cute.make_layout((64,)))
         sQ = storage.sQ.get_tensor(s64x128.outer, swizzle=s64x128.inner)
         sKD = storage.sKD.get_tensor(s64x128.outer, swizzle=s64x128.inner)
-        sH = storage.sH.get_tensor(s128x128.outer, swizzle=s128x128.inner)
+        sH0 = storage.sH0.get_tensor(s64x128.outer, swizzle=s64x128.inner)
+        sH1 = storage.sH1.get_tensor(s64x128.outer, swizzle=s64x128.inner)
         sM = storage.sM.get_tensor(s64x64.outer, swizzle=s64x64.inner)
 
         tmem_base = storage.tmem_addr.get_tensor(cute.make_layout((1,)))[Int32(0)]
         p_Q = storage.sQ.data_ptr().toint()
         p_KD = storage.sKD.data_ptr().toint()
-        p_H = storage.sH.data_ptr().toint()
+        p_H0 = storage.sH0.data_ptr().toint()
+        p_H1 = storage.sH1.data_ptr().toint()
         p_M = storage.sM.data_ptr().toint()
         p_tc = mb_tc.toint()
+        p_tc2 = mb_tc2.toint()
         p_z = storage.sZero.data_ptr().toint()
 
         row_t = tidx >> Int32(4)
@@ -1663,9 +1840,12 @@ class CausalWyStage3Sm100:
         thr_64 = mma_kk_64.get_slice(0)
         t64_lay = thr_64.make_fragment_C(thr_64.partition_shape_C((64, 64))).layout
         t64_sub = cute.make_tensor(tmem_ptr, t64_lay)[(None, None), 0, 0]
+        t64_sub1 = cute.make_tensor(tmem_ptr + 64, t64_lay)[(None, None), 0, 0]
         ld64_atom = cute.make_copy_atom(tcgen05.copy.Ld16x256bOp(tcgen05.copy.Repetition(8)), Float32)
         tiled_ld64 = tcgen05.make_tmem_copy(ld64_atom, t64_sub)
         thr_ld64 = tiled_ld64.get_slice(tidx)
+        t64s0 = thr_ld64.partition_S(t64_sub)
+        t64s1 = thr_ld64.partition_S(t64_sub1)
         c64_id = thr_64.partition_C(cute.make_identity_tensor((64, 64)))[(None, None), 0, 0]
         rG_qk = cute.make_rmem_tensor(thr_ld64.partition_D(c64_id).shape, Float32)
         rM_bf = cute.make_rmem_tensor(rG_qk.shape, BFloat16)
@@ -1676,28 +1856,12 @@ class CausalWyStage3Sm100:
         tDsM = thr_st64.partition_D(sM)
         rM_view = thr_st64.retile(rM_bf)
 
-        thr_128 = mma_kmn_128.get_slice(0)
-        t128_lay = thr_128.make_fragment_C(thr_128.partition_shape_C((64, 128))).layout
-        t128_sub = cute.make_tensor(tmem_ptr, t128_lay)[(None, None), 0, 0]
-        ld128_atom = cute.make_copy_atom(tcgen05.copy.Ld16x256bOp(tcgen05.copy.Repetition(16)), Float32)
-        tiled_ld128 = tcgen05.make_tmem_copy(ld128_atom, t128_sub)
-        thr_ld128 = tiled_ld128.get_slice(tidx)
-        t128s = thr_ld128.partition_S(t128_sub)
-        c128_id = thr_128.partition_C(cute.make_identity_tensor((64, 128)))[(None, None), 0, 0]
-        rO_init = cute.make_rmem_tensor(thr_ld128.partition_D(c128_id).shape, Float32)
-        rO_bf = cute.make_rmem_tensor(rO_init.shape, BFloat16)
-
-        ld32_atom = cute.make_copy_atom(tcgen05.copy.Ld16x256bOp(tcgen05.copy.Repetition(4)), Float32)
-        tiled_ld32 = tcgen05.make_tmem_copy(ld32_atom, t128_sub)
-        thr_ld32 = tiled_ld32.get_slice(tidx)
-        t128s_q = thr_ld32.partition_S(t128_sub)
-        q_shape = thr_ld32.partition_D(c128_id).shape
-        rO_q = cute.make_rmem_tensor((q_shape[0], q_shape[1]), Float32)
-
-        tiled_st128 = cute.make_tiled_copy_D(st_mat_atom, tiled_ld128)
-        thr_st128 = tiled_st128.get_slice(tidx)
-        tDsO = thr_st128.partition_D(sKD)
-        rO_view = thr_st128.retile(rO_bf)
+        # Dual 64x64 half-tile pipeline keeps peak regs well below 168 (zero spills) & overlaps tma_H0(next).
+        rO_0 = cute.make_rmem_tensor(rG_qk.shape, Float32)
+        rO_1 = cute.make_rmem_tensor(rG_qk.shape, Float32)
+        tDsO0 = thr_st64.partition_D(cute.local_tile(sKD, (64, 64), (0, 0)))
+        tDsO1 = thr_st64.partition_D(cute.local_tile(sKD, (64, 64), (0, 1)))
+        rO_view0 = rM_view
 
         gid = lane_idx >> Int32(2)
         c_base = (lane_idx & Int32(3)) * Int32(2)
@@ -1706,8 +1870,10 @@ class CausalWyStage3Sm100:
         d0 = lane_idx * Int32(4)
 
         ph_kd = Int32(0)
-        ph_h = Int32(0)
+        ph_h0 = Int32(0)
+        ph_h1 = Int32(0)
         ph_tc = Int32(0)
+        ph_tc2 = Int32(0)
         tma_o_pending = Int32(0)
         z2 = (Float32(0.0), Float32(0.0))
 
@@ -1735,37 +1901,38 @@ class CausalWyStage3Sm100:
                 tma_o_pending = Int32(0)
             cute.arch.barrier()
 
-            # 1. Start 100% TMA G2S of K_n into sKD while normalizing Q into sQ
+            # 1. Start 100% TMA G2S of K_n into sKD (+ r_rep=0 H0 into sH0) while normalizing Q into sQ
             if warp_idx == Int32(0):
                 with cute.arch.elect_one():
                     cute.arch.mbarrier_arrive_and_expect_tx(mb_kd, tx_kd)
                 _tma_g2s_3d_at_row(tma_K, mK_tma, sKD, tma_row, i_hk, mb_kd, True)
+                with cute.arch.elect_one():
+                    cute.arch.mbarrier_arrive_and_expect_tx(mb_h0, tx_h)
+                _tma_g2s_h_half(tma_H, mH_tma, sH0, Int32(0), ch_global, i_hk * Int32(rep_c), mb_h0)
 
             q_col_base = i_hk * Int32(128) + d0
+            q_stride_bytes = Int64(Hk_c * 256) if cutlass.const_expr(self.split_qkv) else Int64((2 * Hk_c * 128 + self.Hv * 128) * 2)
+            q_src_base = (
+                mQ_in.iterator.toint() + Int64(i_hk) * Int64(256) + Int64(d0) * Int64(2)
+                if cutlass.const_expr(self.split_qkv)
+                else mY.iterator.toint() + Int64(q_col_base) * Int64(2)
+            )
             for step in cutlass.range_constexpr(16):
                 rq_t = warp_idx + Int32(step * 4)
+                sq_addr = _sw128_64x128_addr_el4(p_Q, rq_t, d0)
                 if rq_t < c_len:
                     tok = tok_base + Int64(rq_t)
-                    if cutlass.const_expr(self.split_qkv):
-                        x0 = Float32(mQ_in[tok, Int64(i_hk), Int64(d0 + Int32(0))])
-                        x1 = Float32(mQ_in[tok, Int64(i_hk), Int64(d0 + Int32(1))])
-                        x2 = Float32(mQ_in[tok, Int64(i_hk), Int64(d0 + Int32(2))])
-                        x3 = Float32(mQ_in[tok, Int64(i_hk), Int64(d0 + Int32(3))])
-                    else:
-                        x0 = Float32(mY[tok, Int64(q_col_base + Int32(0))])
-                        x1 = Float32(mY[tok, Int64(q_col_base + Int32(1))])
-                        x2 = Float32(mY[tok, Int64(q_col_base + Int32(2))])
-                        x3 = Float32(mY[tok, Int64(q_col_base + Int32(3))])
+                    qu0, qu1 = _ld_global_nc_v2_u32(q_src_base + tok * q_stride_bytes)
+                    x0, x1 = _unpack_bf16x2(qu0)
+                    x2, x3 = _unpack_bf16x2(qu1)
                     y0, y1, y2, y3 = l2norm_warp_128_4elem(x0, x1, x2, x3, Float32(_INV_SQRT_128))
-                    sQ[rq_t, d0 + Int32(0)] = y0
-                    sQ[rq_t, d0 + Int32(1)] = y1
-                    sQ[rq_t, d0 + Int32(2)] = y2
-                    sQ[rq_t, d0 + Int32(3)] = y3
+                    _st_shared_v2_u32(
+                        sq_addr,
+                        _pack_bf16x2(Float32(y0), Float32(y1)),
+                        _pack_bf16x2(Float32(y2), Float32(y3)),
+                    )
                 else:
-                    sQ[rq_t, d0 + Int32(0)] = BFloat16(0.0)
-                    sQ[rq_t, d0 + Int32(1)] = BFloat16(0.0)
-                    sQ[rq_t, d0 + Int32(2)] = BFloat16(0.0)
-                    sQ[rq_t, d0 + Int32(3)] = BFloat16(0.0)
+                    _st_shared_v2_u32(sq_addr, Uint32(0), Uint32(0))
 
             cute.arch.mbarrier_wait(mb_kd, ph_kd)
             ph_kd = ph_kd ^ Int32(1)
@@ -1793,6 +1960,16 @@ class CausalWyStage3Sm100:
             # 3. Loop over GQA value heads r_rep = 0 .. rep - 1
             for r_rep in cutlass.range(0, rep_c, unroll=1):
                 i_hv = i_hk * Int32(rep_c) + r_rep
+                gcs_row = Int64(ch_global) * Int64(self.Hv) + Int64(i_hv)
+
+                # Overlap tma_H1(r_rep) and sGamma (r_rep=0 H0 already prefetched with K_n) BEFORE waiting on previous tma_O.
+                if warp_idx == Int32(0):
+                    with cute.arch.elect_one():
+                        cute.arch.mbarrier_arrive_and_expect_tx(mb_h1, tx_h)
+                    _tma_g2s_h_half(tma_H, mH_tma, sH1, Int32(64), ch_global, i_hv, mb_h1)
+
+                if tidx < Int32(64):
+                    sGamma[tidx] = mGcs[gcs_row, tidx] if tidx < c_len else Float32(0.0)
 
                 if tma_o_pending != Int32(0):
                     if warp_idx == Int32(0):
@@ -1803,14 +1980,8 @@ class CausalWyStage3Sm100:
 
                 if warp_idx == Int32(0):
                     with cute.arch.elect_one():
-                        cute.arch.mbarrier_arrive_and_expect_tx(mb_h, tx_h)
                         cute.arch.mbarrier_arrive_and_expect_tx(mb_kd, tx_kd)
-                    _tma_g2s_h_tile(tma_H, mH_tma, sH, ch_global, i_hv, mb_h)
                     _tma_g2s_3d_at_row(tma_D, mD_tma, sKD, tma_row, i_hv, mb_kd, True)
-
-                if tidx < Int32(64):
-                    sGamma[tidx] = mGcs[ch_row + Int64(tidx), Int64(i_hv)] if tidx < c_len else Float32(0.0)
-                cute.arch.barrier()
 
                 g0 = sGamma[row0]
                 g1 = sGamma[row1]
@@ -1838,59 +2009,91 @@ class CausalWyStage3Sm100:
                 cute.copy(tiled_st64, rM_view, tDsM)
                 cute.arch.fence_proxy("async.shared", space="cta")
 
-                cute.arch.mbarrier_wait(mb_h, ph_h)
-                ph_h = ph_h ^ Int32(1)
-                cute.arch.barrier()
-
-                # MMA O_init = Q_c @ H_c^T
-                if warp_idx == Int32(0):
-                    _tcgen05_mma_commit_ptx(
-                        tmem_base, p_Q, p_H, p_tc, p_z,
-                        _IDESC_KK_64x128, _DESC_K, _DESC_K,
-                        _OFFS_K128_64, _OFFS_K128_128, True,
-                    )
-                cute.arch.mbarrier_wait(mb_tc, ph_tc)
-                ph_tc = ph_tc ^ Int32(1)
-                cute.copy(tiled_ld128, t128s, rO_init)
-                cute.arch.fence_view_async_tmem_load()
-
-                # MMA O_intra = M_hat @ D_hat
-                cute.arch.mbarrier_wait(mb_kd, ph_kd)
-                ph_kd = ph_kd ^ Int32(1)
-                cute.arch.barrier()
-
-                if warp_idx == Int32(0):
-                    _tcgen05_mma_commit_ptx(
-                        tmem_base, p_M, p_KD, p_tc, p_z,
-                        _IDESC_KMN_64x128, _DESC_K, _DESC_MN_128_R64,
-                        _OFFS_K64, _OFFS_MN64, True,
-                    )
-                cute.arch.mbarrier_wait(mb_tc, ph_tc)
-                ph_tc = ph_tc ^ Int32(1)
-
                 eg0 = exp_decay(g0) if row0 < c_len else Float32(0.0)
                 eg1 = exp_decay(g1) if row1 < c_len else Float32(0.0)
                 eg0_2 = (eg0, eg0)
                 eg1_2 = (eg1, eg1)
 
-                for blk in cutlass.range_constexpr(4):
-                    cute.copy(tiled_ld32, t128s_q[None, None, blk], rO_q)
-                    cute.arch.fence_view_async_tmem_load()
-                    for sub in cutlass.range_constexpr(4):
-                        rep = blk * 4 + sub
-                        i00, i01 = cute.arch.add_packed_f32x2((rO_init[((0, 0, rep), 0), 0, 0], rO_init[((1, 0, rep), 0), 0, 0]), z2)
-                        i10, i11 = cute.arch.add_packed_f32x2((rO_init[((0, 1, rep), 0), 0, 0], rO_init[((1, 1, rep), 0), 0, 0]), z2)
-                        a00, a01 = cute.arch.add_packed_f32x2((rO_q[((0, 0, sub), 0), 0], rO_q[((1, 0, sub), 0), 0]), z2)
-                        a10, a11 = cute.arch.add_packed_f32x2((rO_q[((0, 1, sub), 0), 0], rO_q[((1, 1, sub), 0), 0]), z2)
-                        o00, o01 = cute.arch.fma_packed_f32x2(eg0_2, (i00, i01), (a00, a01))
-                        o10, o11 = cute.arch.fma_packed_f32x2(eg1_2, (i10, i11), (a10, a11))
-                        rO_bf[((0, 0, rep), 0), 0, 0] = _cvt_bf16_rn(o00)
-                        rO_bf[((1, 0, rep), 0), 0, 0] = _cvt_bf16_rn(o01)
-                        rO_bf[((0, 1, rep), 0), 0, 0] = _cvt_bf16_rn(o10)
-                        rO_bf[((1, 1, rep), 0), 0, 0] = _cvt_bf16_rn(o11)
-
+                # Half 0: O_init0 = Q_c @ H0^T -> tmem[0..63], then prefetch H0(r_rep+1) while D0/H1 run.
+                cute.arch.mbarrier_wait(mb_h0, ph_h0)
+                ph_h0 = ph_h0 ^ Int32(1)
                 cute.arch.barrier()
-                cute.copy(tiled_st128, rO_view, tDsO)
+                if warp_idx == Int32(0):
+                    _tcgen05_mma_commit_ptx(
+                        tmem_base, p_Q, p_H0, p_tc, p_z,
+                        _IDESC_KK_64x64, _DESC_K, _DESC_K,
+                        _OFFS_K128_64, _OFFS_K128_64, True,
+                    )
+                cute.arch.mbarrier_wait(mb_kd, ph_kd)
+                ph_kd = ph_kd ^ Int32(1)
+                cute.arch.barrier()
+                if warp_idx == Int32(0):
+                    _tcgen05_mma_commit_ptx(
+                        tmem_base + Int32(64), p_M, p_KD, p_tc2, p_z,
+                        _IDESC_KMN_64x64, _DESC_K, _DESC_MN_128_R64,
+                        _OFFS_K64, _OFFS_MN64, True,
+                    )
+                cute.arch.mbarrier_wait(mb_tc, ph_tc)
+                ph_tc = ph_tc ^ Int32(1)
+                if warp_idx == Int32(0):
+                    if r_rep + Int32(1) < Int32(rep_c):
+                        with cute.arch.elect_one():
+                            cute.arch.mbarrier_arrive_and_expect_tx(mb_h0, tx_h)
+                        _tma_g2s_h_half(tma_H, mH_tma, sH0, Int32(0), ch_global, i_hv + Int32(1), mb_h0)
+                cute.arch.mbarrier_wait(mb_tc2, ph_tc2)
+                ph_tc2 = ph_tc2 ^ Int32(1)
+                cute.copy(tiled_ld64, t64s0, rO_0)
+                cute.copy(tiled_ld64, t64s1, rO_1)
+                cute.arch.fence_view_async_tmem_load()
+                for rep in cutlass.range_constexpr(8):
+                    i00, i01 = cute.arch.add_packed_f32x2((rO_0[((0, 0, rep), 0), 0, 0], rO_0[((1, 0, rep), 0), 0, 0]), z2)
+                    i10, i11 = cute.arch.add_packed_f32x2((rO_0[((0, 1, rep), 0), 0, 0], rO_0[((1, 1, rep), 0), 0, 0]), z2)
+                    a00, a01 = cute.arch.add_packed_f32x2((rO_1[((0, 0, rep), 0), 0, 0], rO_1[((1, 0, rep), 0), 0, 0]), z2)
+                    a10, a11 = cute.arch.add_packed_f32x2((rO_1[((0, 1, rep), 0), 0, 0], rO_1[((1, 1, rep), 0), 0, 0]), z2)
+                    o00, o01 = cute.arch.fma_packed_f32x2(eg0_2, (i00, i01), (a00, a01))
+                    o10, o11 = cute.arch.fma_packed_f32x2(eg1_2, (i10, i11), (a10, a11))
+                    rM_bf[((0, 0, rep), 0), 0, 0] = _cvt_bf16_rn(o00)
+                    rM_bf[((1, 0, rep), 0), 0, 0] = _cvt_bf16_rn(o01)
+                    rM_bf[((0, 1, rep), 0), 0, 0] = _cvt_bf16_rn(o10)
+                    rM_bf[((1, 1, rep), 0), 0, 0] = _cvt_bf16_rn(o11)
+                cute.arch.barrier()
+                cute.copy(tiled_st64, rO_view0, tDsO0)
+
+                # Half 1: Q_c @ H1^T -> tmem[0..63], M_hat @ D1 -> tmem[64..127] (D1 untouched at p_KD+8192).
+                cute.arch.mbarrier_wait(mb_h1, ph_h1)
+                ph_h1 = ph_h1 ^ Int32(1)
+                cute.arch.barrier()
+                if warp_idx == Int32(0):
+                    _tcgen05_mma_commit_ptx(
+                        tmem_base, p_Q, p_H1, p_tc, p_z,
+                        _IDESC_KK_64x64, _DESC_K, _DESC_K,
+                        _OFFS_K128_64, _OFFS_K128_64, True,
+                    )
+                    _tcgen05_mma_commit_ptx(
+                        tmem_base + Int32(64), p_M, p_KD + Int32(8192), p_tc2, p_z,
+                        _IDESC_KMN_64x64, _DESC_K, _DESC_MN_128_R64,
+                        _OFFS_K64, _OFFS_MN64, True,
+                    )
+                cute.arch.mbarrier_wait(mb_tc, ph_tc)
+                ph_tc = ph_tc ^ Int32(1)
+                cute.arch.mbarrier_wait(mb_tc2, ph_tc2)
+                ph_tc2 = ph_tc2 ^ Int32(1)
+                cute.copy(tiled_ld64, t64s0, rO_0)
+                cute.copy(tiled_ld64, t64s1, rO_1)
+                cute.arch.fence_view_async_tmem_load()
+                for rep in cutlass.range_constexpr(8):
+                    i00, i01 = cute.arch.add_packed_f32x2((rO_0[((0, 0, rep), 0), 0, 0], rO_0[((1, 0, rep), 0), 0, 0]), z2)
+                    i10, i11 = cute.arch.add_packed_f32x2((rO_0[((0, 1, rep), 0), 0, 0], rO_0[((1, 1, rep), 0), 0, 0]), z2)
+                    a00, a01 = cute.arch.add_packed_f32x2((rO_1[((0, 0, rep), 0), 0, 0], rO_1[((1, 0, rep), 0), 0, 0]), z2)
+                    a10, a11 = cute.arch.add_packed_f32x2((rO_1[((0, 1, rep), 0), 0, 0], rO_1[((1, 1, rep), 0), 0, 0]), z2)
+                    o00, o01 = cute.arch.fma_packed_f32x2(eg0_2, (i00, i01), (a00, a01))
+                    o10, o11 = cute.arch.fma_packed_f32x2(eg1_2, (i10, i11), (a10, a11))
+                    rM_bf[((0, 0, rep), 0), 0, 0] = _cvt_bf16_rn(o00)
+                    rM_bf[((1, 0, rep), 0), 0, 0] = _cvt_bf16_rn(o01)
+                    rM_bf[((0, 1, rep), 0), 0, 0] = _cvt_bf16_rn(o10)
+                    rM_bf[((1, 1, rep), 0), 0, 0] = _cvt_bf16_rn(o11)
+                cute.arch.barrier()
+                cute.copy(tiled_st64, rO_view0, tDsO1)
                 cute.arch.fence_proxy("async.shared", space="cta")
                 cute.arch.barrier()
 
@@ -1948,7 +2151,7 @@ def _compile_causal_wy_stage1_sm100(
         al = torch.empty((Hv,), dtype=torch.bfloat16 if a_log_bf16 else torch.float32, device=dev)
         db = torch.empty((Hv,), dtype=torch.bfloat16 if dt_bias_bf16 else torch.float32, device=dev)
         kn = torch.empty((nc * _C, Hk, _D), dtype=torch.bfloat16, device=dev)
-        gcs = torch.empty((nc * _C, Hv), dtype=torch.float32, device=dev)
+        gcs = torch.empty((nc * Hv, _C), dtype=torch.float32, device=dev)
         w = torch.empty((nc * _C, Hv, _D), dtype=torch.bfloat16, device=dev)
         u = torch.empty((nc * _C, Hv, _D), dtype=torch.bfloat16, device=dev)
         tk = torch.empty((2, Hk, _C, _D), dtype=torch.bfloat16, device=dev)
@@ -1965,11 +2168,11 @@ def _compile_causal_wy_stage1_sm100(
         )
         return load_or_compile_cute_aot(
             key_parts=(
-                "gdn_causal_wy_stage1_sm100_v1",
+                "gdn_causal_wy_stage1_sm100_v5",
                 Hk, Hv, split_qkv, save_open_tail, a_log_bf16, dt_bias_bf16,
             ),
             source_files=_AOT_SOURCES,
-            compile_options=_COMPILE_OPTS,
+            compile_options=_gdn_compile_opts(),
             enable_tvm_ffi=True,
             build_fn=lambda: cute.compile(
                 op,
@@ -1984,7 +2187,7 @@ def _compile_causal_wy_stage1_sm100(
                 mark_compact_4d(tnLbot, 16), mark_compact_5d(tSch16, 16),
                 mark_compact_3d(tG, 4), mark_compact_3d(tB, 4),
                 cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
-                options=_COMPILE_OPTS,
+                options=_gdn_compile_opts(),
             ),
         )
 
@@ -2011,7 +2214,7 @@ def _compile_causal_wy_stage2_sm100(
         u = torch.empty((nc * _C, Hv, _D), dtype=torch.bfloat16, device=dev)
         h = torch.empty((nc, Hv, _D, _D), dtype=torch.bfloat16, device=dev)
         d = torch.empty((nc * _C, Hv, _D), dtype=torch.bfloat16, device=dev)
-        gcs = torch.empty((nc * _C, Hv), dtype=torch.float32, device=dev)
+        gcs = torch.empty((nc * Hv, _C), dtype=torch.float32, device=dev)
         hpool = torch.empty((2, Hv, _D, _D), dtype=torch.bfloat16, device=dev)
         dbuf = torch.empty((2, Hv, _C, _D), dtype=torch.bfloat16, device=dev)
 
@@ -2020,11 +2223,11 @@ def _compile_causal_wy_stage2_sm100(
         )
         return load_or_compile_cute_aot(
             key_parts=(
-                "gdn_causal_wy_stage2_sm100_v2",
+                "gdn_causal_wy_stage2_sm100_v3",
                 Hk, Hv, has_e0, save_open_tail, bv_i,
             ),
             source_files=_AOT_SOURCES,
-            compile_options=_COMPILE_OPTS,
+            compile_options=_gdn_compile_opts(),
             enable_tvm_ffi=True,
             build_fn=lambda: cute.compile(
                 op,
@@ -2042,7 +2245,7 @@ def _compile_causal_wy_stage2_sm100(
                 mark_compact_4d(hpool, 16),
                 mark_compact_4d(dbuf, 16),
                 cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
-                options=_COMPILE_OPTS,
+                options=_gdn_compile_opts(),
             ),
         )
 
@@ -2062,16 +2265,16 @@ def _compile_causal_wy_stage3_sm100(Hk: int, Hv: int, split_qkv: bool):
         d = torch.empty((nc * _C, Hv, _D), dtype=torch.bfloat16, device=dev)
         h = torch.empty((nc, Hv, _D, _D), dtype=torch.bfloat16, device=dev)
         o = torch.empty((T, Hv, _D), dtype=torch.bfloat16, device=dev)
-        gcs = torch.empty((nc * _C, Hv), dtype=torch.float32, device=dev)
+        gcs = torch.empty((nc * Hv, _C), dtype=torch.float32, device=dev)
 
         op = CausalWyStage3Sm100(Hk=Hk, Hv=Hv, split_qkv=split_qkv)
         return load_or_compile_cute_aot(
             key_parts=(
-                "gdn_causal_wy_stage3_sm100_v1",
+                "gdn_causal_wy_stage3_sm100_v5",
                 Hk, Hv, split_qkv,
             ),
             source_files=_AOT_SOURCES,
-            compile_options=_COMPILE_OPTS,
+            compile_options=_gdn_compile_opts(),
             enable_tvm_ffi=True,
             build_fn=lambda: cute.compile(
                 op,
@@ -2085,7 +2288,7 @@ def _compile_causal_wy_stage3_sm100(Hk: int, Hv: int, split_qkv: bool):
                 _mark_3d_flat(o, 16),
                 _mark_2d(gcs, 4),
                 cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
-                options=_COMPILE_OPTS,
+                options=_gdn_compile_opts(),
             ),
         )
 
@@ -2095,6 +2298,36 @@ def _compile_causal_wy_stage3_sm100(Hk: int, Hv: int, split_qkv: bool):
 # ============================================================================
 _DUMMY_CACHE: dict[tuple[int, int, int], dict[str, torch.Tensor]] = {}
 _UNIFORM_META_CACHE: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+_CONST_VEC_CACHE: dict[tuple[int, str, int], torch.Tensor] = {}
+
+
+def _get_const_vec(kind: str, n: int, dev: torch.device) -> torch.Tensor:
+    """Cache small read-only int32/int64 constant vectors to avoid per-call fill/copy launches."""
+    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    if n <= 4096:
+        key = (dev_idx, kind, n)
+        cached = _CONST_VEC_CACHE.get(key)
+        if cached is not None:
+            return cached
+        if kind == "i64_neg1":
+            t = torch.full((n,), -1, dtype=torch.int64, device=dev)
+        elif kind == "i64_0":
+            t = torch.zeros((n,), dtype=torch.int64, device=dev)
+        elif kind == "i32_0":
+            t = torch.zeros((n,), dtype=torch.int32, device=dev)
+        elif kind == "i32_1":
+            t = torch.ones((n,), dtype=torch.int32, device=dev)
+        else:
+            raise ValueError(f"unknown const vec kind={kind}")
+        _CONST_VEC_CACHE[key] = t
+        return t
+    if kind == "i64_neg1":
+        return torch.full((n,), -1, dtype=torch.int64, device=dev)
+    if kind == "i64_0":
+        return torch.zeros((n,), dtype=torch.int64, device=dev)
+    if kind == "i32_0":
+        return torch.zeros((n,), dtype=torch.int32, device=dev)
+    return torch.ones((n,), dtype=torch.int32, device=dev)
 
 
 def _get_dummies(Hk: int, Hv: int, dev: torch.device) -> dict[str, torch.Tensor]:
@@ -2222,7 +2455,8 @@ def _select_stage2_bv(n_seqs: int, hv: int, device: torch.device) -> int:
     """Select Stage 2 V-split tile (32, 64, or 128) purely from ``(N * Hv)`` vs ``sm_count``."""
     nsm = max(1, int(sm_count(device)))
     ctas_128 = max(1, int(n_seqs)) * int(hv)
-    if ctas_128 * 4 <= nsm:
+    # BV=32 runs 2 CTAs/SM with ns=2 (~104 KB SMEM, 0 spills), so 4*N*Hv <= 2*nsm fits 1 wave.
+    if ctas_128 * 4 <= 2 * nsm:
         return 32
     if ctas_128 * 2 <= nsm:
         return 64
@@ -2236,7 +2470,7 @@ def _alloc_prefill_workspace(
     T_pad = max_chunks * _C
     return (
         torch.empty((T_pad, Hk, _D), dtype=torch.bfloat16, device=dev),
-        torch.empty((T_pad, Hv), dtype=torch.float32, device=dev),
+        torch.empty((max_chunks * Hv, _C), dtype=torch.float32, device=dev),
         torch.empty((T_pad, Hv, _D), dtype=torch.bfloat16, device=dev),
         torch.empty((T_pad, Hv, _D), dtype=torch.bfloat16, device=dev),
         torch.empty((max_chunks, Hv, _D, _D), dtype=torch.bfloat16, device=dev),
@@ -2600,22 +2834,22 @@ def causal_wy_prefill_varlen(
         srows = dum["i64_0"] if N == 1 else torch.arange(N, dtype=torch.int64, device=dev)
     else:
         # Caller does not want final state written; pass -1 so Stage 2 skips E store.
-        srows = dum["i64_neg1"] if N == 1 else torch.full((N,), -1, dtype=torch.int64, device=dev)
+        srows = dum["i64_neg1"] if N == 1 else _get_const_vec("i64_neg1", N, dev)
 
     if save_tail:
         trows = tail_rows.to(device=dev, dtype=torch.int64).contiguous()
     else:
-        trows = dum["i64_0"].expand(N).contiguous() if N > 1 else dum["i64_0"]
+        trows = dum["i64_0"] if N == 1 else _get_const_vec("i64_0", N, dev)
 
     has_e0 = initial_E is not None
     if has_e0:
         if has_initial_state is not None:
             hinit = has_initial_state.to(device=dev, dtype=torch.int32).contiguous()
         else:
-            hinit = dum["i32_1"].expand(N).contiguous() if N > 1 else dum["i32_1"]
+            hinit = dum["i32_1"] if N == 1 else _get_const_vec("i32_1", N, dev)
         e_in = initial_E
     else:
-        hinit = dum["i32_0"].expand(N).contiguous() if N > 1 else dum["i32_0"]
+        hinit = dum["i32_0"] if N == 1 else _get_const_vec("i32_0", N, dev)
         e_in = dum["e"]
 
     if out_E is not None:
@@ -2630,14 +2864,14 @@ def causal_wy_prefill_varlen(
     if _workspace is not None:
         kn_ws, gcs_ws, w_ws, u_ws, h_ws, d_ws = _workspace
         kn = kn_ws[:T_pad]
-        gcs = gcs_ws[:T_pad]
+        gcs = gcs_ws[: n_chunks * Hv]
         w = w_ws[:T_pad]
         u = u_ws[:T_pad]
         h = h_ws[:n_chunks]
         d = d_ws[:T_pad]
     else:
         kn = torch.empty((T_pad, Hk, _D), dtype=torch.bfloat16, device=dev)
-        gcs = torch.empty((T_pad, Hv), dtype=torch.float32, device=dev)
+        gcs = torch.empty((n_chunks * Hv, _C), dtype=torch.float32, device=dev)
         w = torch.empty((T_pad, Hv, _D), dtype=torch.bfloat16, device=dev)
         u = torch.empty((T_pad, Hv, _D), dtype=torch.bfloat16, device=dev)
         h = None

@@ -24,13 +24,40 @@ FP8_MAX: float = 448.0
 _SCALE_FLOOR: float = 1e-4
 FP8_BWD_SCALE_FLOOR: float = 1e-12
 
-_load_fp8_deep_gemm = make_deep_gemm_loader(
-    required_version="2.6.1",
+# Verified 0-ULP FP8 W8A8 DeepGEMM builds:
+# - B200 (SM100) remains strictly pinned to standalone DeepGEMM 2.6.1.
+# - GB300 (SM103) additionally allows verified vendored/standalone 2.8.1.
+_FP8_SM100_DEEP_GEMM_VERSION: str = "2.6.1"
+_FP8_SM103_DEEP_GEMM_VERSIONS: tuple[str, ...] = ("2.6.1", "2.8.1")
+
+_load_fp8_deep_gemm_sm100 = make_deep_gemm_loader(
+    required_version=_FP8_SM100_DEEP_GEMM_VERSION,
     consumer_label="shared SM100 FP8 W8A8",
     allow_vllm_vendored=False,
     require_bf16_gemm_nt=False,
     track_sys_modules=True,
 )
+_load_fp8_deep_gemm_sm103 = make_deep_gemm_loader(
+    required_version=_FP8_SM103_DEEP_GEMM_VERSIONS,
+    consumer_label="shared SM103 FP8 W8A8",
+    allow_vllm_vendored=True,
+    require_bf16_gemm_nt=False,
+    track_sys_modules=True,
+)
+
+
+def _load_fp8_deep_gemm() -> Any:
+    from ..arch import is_sm103
+
+    return _load_fp8_deep_gemm_sm103() if is_sm103() else _load_fp8_deep_gemm_sm100()
+
+
+def _clear_fp8_deep_gemm_cache() -> None:
+    _load_fp8_deep_gemm_sm100.cache_clear()
+    _load_fp8_deep_gemm_sm103.cache_clear()
+
+
+_load_fp8_deep_gemm.cache_clear = _clear_fp8_deep_gemm_cache  # type: ignore[attr-defined]
 
 _CUTE_COMPILE_LOCK = threading.Lock()
 _ACT_QUANT_RUNNERS: dict[tuple[Any, ...], Any] = {}
@@ -725,7 +752,6 @@ def compile_sm100_act_quant_aot_runner(
             key_parts=key_parts,
             source_files=source_files,
             compile_options="--enable-tvm-ffi",
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )
@@ -845,7 +871,6 @@ def _get_sm100_weight_quant_runner(in_f32: bool, *, use_256ld: bool = False) -> 
             key_parts=("sm100_fp8_weight_quant_128x128_packed_ue8m0_v3", bool(in_f32), use_256),
             source_files=(Path(__file__), common_dir / "cute_ptx_mem.py", common_dir / "cute_ptx_math.py"),
             compile_options="--enable-tvm-ffi",
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )
@@ -1328,6 +1353,300 @@ def extract_fp8_weight_for_deepgemm(
     raise TypeError(f"Unsupported {weight_label} weight type {type(weight)!r}")
 
 
+_RMSNORM_QUANT_RUNNERS: dict[tuple[Any, ...], Any] = {}
+
+
+def _build_sm100_rmsnorm_fp8_op(
+    n_warps: int,
+    hidden: int,
+    eps: float,
+    *,
+    w_in_smem: bool,
+) -> Any:
+    import cutlass
+    import cutlass.cute as cute
+    from cutlass.cute.typing import Uint32 as U32
+
+    from ..cute_ptx_math import (
+        _fma_rn,
+        _pack_bf16x2,
+        _unpack_bf16x2,
+        _warp_sum_f32,
+        fp8_pack_qwarp_exps,
+        fp8_quant16_bf16_qwarp_ue8m0,
+        rsqrt_approx_ftz_f32,
+    )
+    from ..cute_ptx_mem import (
+        _ld_v4,
+        ld_global_v4_f32,
+        st_global_cs_u32,
+        st_global_cs_v4_u32,
+    )
+
+    @cute.jit
+    def _ld_cs(addr_i64):
+        return _ld_v4(
+            cutlass.Int64(addr_i64).ir_value(),
+            "ld.global.cs.v4.u32 {$0,$1,$2,$3}, [$4];",
+            U32,
+        )
+
+    threads = n_warps * 32
+    inv_h = float(1.0 / hidden)
+    eps_f = float(eps)
+    smem_bytes = max(256, n_warps * 8 + 64 + (hidden * 4 if w_in_smem else 0))
+
+    class _Sm100RmsNormFp8Fused:
+        @cute.jit
+        def __call__(self, mX, mW, mQ, mS, grid_m, stream):
+            m = cute.size(mX, mode=[0])
+            s_stride_k = mS.stride[1]
+            self.kernel(mX, mW, mQ, mS, m, s_stride_k, grid_m).launch(
+                grid=(grid_m, 1, 1),
+                block=(threads, 1, 1),
+                smem=smem_bytes,
+                stream=stream,
+            )
+
+        @cute.kernel
+        def kernel(self, mX, mW, mQ, mS, m, s_stride_k, grid_m):
+            tidx, _, _ = cute.arch.thread_idx()
+            bid, _, _ = cute.arch.block_idx()
+            warp_id = tidx >> 5
+            lane_id = tidx & 31
+            h64 = cutlass.Int64(hidden)
+            m64 = cutlass.Int64(m)
+            step = cutlass.Int64(grid_m)
+            col_elem = cutlass.Int64(tidx << 4)
+            x_base = mX.iterator.toint() + col_elem * cutlass.Int64(2)
+            q_base = mQ.iterator.toint() + col_elem
+            s_base = mS.iterator.toint() + cutlass.Int64(warp_id) * cutlass.Int64(s_stride_k) * cutlass.Int64(4)
+            w_addr = mW.iterator.toint() + col_elem * cutlass.Int64(4)
+
+            smem = cutlass.memory.SmemAllocator()
+            s_sum = smem.allocate_tensor(cutlass.Float32, cute.make_layout((2, n_warps)), byte_alignment=16)
+
+            if cutlass.const_expr(w_in_smem):
+                # Keep FP32 W in SMEM (0 extra regs -> 5 CTAs/SM at H>=5120).
+                s_w = smem.allocate_tensor(cutlass.Float32, cute.make_layout((threads, 16)), byte_alignment=16)
+                wt0, wt1, wt2, wt3 = ld_global_v4_f32(w_addr)
+                s_w[tidx, 0] = wt0; s_w[tidx, 1] = wt1; s_w[tidx, 2] = wt2; s_w[tidx, 3] = wt3
+                wt4, wt5, wt6, wt7 = ld_global_v4_f32(w_addr + cutlass.Int64(16))
+                s_w[tidx, 4] = wt4; s_w[tidx, 5] = wt5; s_w[tidx, 6] = wt6; s_w[tidx, 7] = wt7
+                wt8, wt9, wt10, wt11 = ld_global_v4_f32(w_addr + cutlass.Int64(32))
+                s_w[tidx, 8] = wt8; s_w[tidx, 9] = wt9; s_w[tidx, 10] = wt10; s_w[tidx, 11] = wt11
+                wt12, wt13, wt14, wt15 = ld_global_v4_f32(w_addr + cutlass.Int64(48))
+                s_w[tidx, 12] = wt12; s_w[tidx, 13] = wt13; s_w[tidx, 14] = wt14; s_w[tidx, 15] = wt15
+                row = cutlass.Int64(bid)
+                if row < m64:
+                    xa = x_base + row * (h64 << 1)
+                    u0, u1, u2, u3 = _ld_cs(xa)
+                    u4, u5, u6, u7 = _ld_cs(xa + cutlass.Int64(16))
+                    st = cutlass.Int32(0)
+                    while row < m64:
+                        f0, f1 = _unpack_bf16x2(u0); f2, f3 = _unpack_bf16x2(u1)
+                        f4, f5 = _unpack_bf16x2(u2); f6, f7 = _unpack_bf16x2(u3)
+                        f8, f9 = _unpack_bf16x2(u4); f10, f11 = _unpack_bf16x2(u5)
+                        f12, f13 = _unpack_bf16x2(u6); f14, f15 = _unpack_bf16x2(u7)
+                        ss = _fma_rn(f0, f0, f1 * f1)
+                        ss = _fma_rn(f2, f2, ss); ss = _fma_rn(f3, f3, ss)
+                        ss = _fma_rn(f4, f4, ss); ss = _fma_rn(f5, f5, ss)
+                        ss = _fma_rn(f6, f6, ss); ss = _fma_rn(f7, f7, ss)
+                        ss = _fma_rn(f8, f8, ss); ss = _fma_rn(f9, f9, ss)
+                        ss = _fma_rn(f10, f10, ss); ss = _fma_rn(f11, f11, ss)
+                        ss = _fma_rn(f12, f12, ss); ss = _fma_rn(f13, f13, ss)
+                        ss = _fma_rn(f14, f14, ss); ss = _fma_rn(f15, f15, ss)
+                        ws = _warp_sum_f32(ss)
+                        if lane_id == 0:
+                            s_sum[st, warp_id] = ws
+                        cute.arch.barrier()
+                        total = cutlass.Float32(0.0)
+                        for j in cutlass.range_constexpr(n_warps):
+                            total = total + s_sum[st, j]
+                        inv = rsqrt_approx_ftz_f32(total * cutlass.Float32(inv_h) + cutlass.Float32(eps_f))
+                        g0, g1 = _unpack_bf16x2(u0); g2, g3 = _unpack_bf16x2(u1)
+                        g4, g5 = _unpack_bf16x2(u2); g6, g7 = _unpack_bf16x2(u3)
+                        g8, g9 = _unpack_bf16x2(u4); g10, g11 = _unpack_bf16x2(u5)
+                        g12, g13 = _unpack_bf16x2(u6); g14, g15 = _unpack_bf16x2(u7)
+                        nxt = row + step
+                        if nxt < m64:
+                            xn = x_base + nxt * (h64 << 1)
+                            u0, u1, u2, u3 = _ld_cs(xn)
+                            u4, u5, u6, u7 = _ld_cs(xn + cutlass.Int64(16))
+                        y0 = _pack_bf16x2(g0 * inv * s_w[tidx, 0], g1 * inv * s_w[tidx, 1])
+                        y1 = _pack_bf16x2(g2 * inv * s_w[tidx, 2], g3 * inv * s_w[tidx, 3])
+                        y2 = _pack_bf16x2(g4 * inv * s_w[tidx, 4], g5 * inv * s_w[tidx, 5])
+                        y3 = _pack_bf16x2(g6 * inv * s_w[tidx, 6], g7 * inv * s_w[tidx, 7])
+                        y4 = _pack_bf16x2(g8 * inv * s_w[tidx, 8], g9 * inv * s_w[tidx, 9])
+                        y5 = _pack_bf16x2(g10 * inv * s_w[tidx, 10], g11 * inv * s_w[tidx, 11])
+                        y6 = _pack_bf16x2(g12 * inv * s_w[tidx, 12], g13 * inv * s_w[tidx, 13])
+                        y7 = _pack_bf16x2(g14 * inv * s_w[tidx, 14], g15 * inv * s_w[tidx, 15])
+                        q0, q1, q2, q3, e_raw = fp8_quant16_bf16_qwarp_ue8m0(
+                            y0, y1, y2, y3, y4, y5, y6, y7, amax_floor=_SCALE_FLOOR
+                        )
+                        st_global_cs_v4_u32(q_base + row * h64, q0, q1, q2, q3)
+                        packed = fp8_pack_qwarp_exps(e_raw)
+                        if lane_id == 0:
+                            st_global_cs_u32(s_base + row * cutlass.Int64(4), packed)
+                        row = nxt
+                        st = st ^ cutlass.Int32(1)
+            else:
+                w0, w1, w2, w3 = ld_global_v4_f32(w_addr)
+                w4, w5, w6, w7 = ld_global_v4_f32(w_addr + cutlass.Int64(16))
+                w8, w9, w10, w11 = ld_global_v4_f32(w_addr + cutlass.Int64(32))
+                w12, w13, w14, w15 = ld_global_v4_f32(w_addr + cutlass.Int64(48))
+                row_i = cutlass.Int32(bid)
+                m_i = cutlass.Int32(m)
+                step_i = cutlass.Int32(grid_m)
+                if row_i < m_i:
+                    xa = x_base + cutlass.Int64(row_i) * (h64 << 1)
+                    u0, u1, u2, u3 = _ld_cs(xa)
+                    u4, u5, u6, u7 = _ld_cs(xa + cutlass.Int64(16))
+                    st = cutlass.Int32(0)
+                    while row_i < m_i:
+                        f0, f1 = _unpack_bf16x2(u0); f2, f3 = _unpack_bf16x2(u1)
+                        f4, f5 = _unpack_bf16x2(u2); f6, f7 = _unpack_bf16x2(u3)
+                        f8, f9 = _unpack_bf16x2(u4); f10, f11 = _unpack_bf16x2(u5)
+                        f12, f13 = _unpack_bf16x2(u6); f14, f15 = _unpack_bf16x2(u7)
+                        ss = (f0*f0 + f1*f1 + f2*f2 + f3*f3 + f4*f4 + f5*f5 + f6*f6 + f7*f7
+                              + f8*f8 + f9*f9 + f10*f10 + f11*f11 + f12*f12 + f13*f13 + f14*f14 + f15*f15)
+                        ws = _warp_sum_f32(ss)
+                        if lane_id == 0:
+                            s_sum[st, warp_id] = ws
+                        cute.arch.barrier()
+                        nxt_i = row_i + step_i
+                        if cutlass.const_expr(hidden == 4608):
+                            # Re-unpack after barrier drops 8 live regs across sync -> <=56 regs (4 CTAs/SM) without m_spec.
+                            g0, g1 = _unpack_bf16x2(u0); g2, g3 = _unpack_bf16x2(u1)
+                            g4, g5 = _unpack_bf16x2(u2); g6, g7 = _unpack_bf16x2(u3)
+                            g8, g9 = _unpack_bf16x2(u4); g10, g11 = _unpack_bf16x2(u5)
+                            g12, g13 = _unpack_bf16x2(u6); g14, g15 = _unpack_bf16x2(u7)
+                            if nxt_i < m_i:
+                                xn = x_base + cutlass.Int64(nxt_i) * (h64 << 1)
+                                u0, u1, u2, u3 = _ld_cs(xn)
+                                u4, u5, u6, u7 = _ld_cs(xn + cutlass.Int64(16))
+                            total = cutlass.Float32(0.0)
+                            for j in cutlass.range_constexpr(n_warps):
+                                total = total + s_sum[st, j]
+                            inv = rsqrt_approx_ftz_f32(total * cutlass.Float32(inv_h) + cutlass.Float32(eps_f))
+                            y0 = _pack_bf16x2(g0 * inv * w0, g1 * inv * w1)
+                            y1 = _pack_bf16x2(g2 * inv * w2, g3 * inv * w3)
+                            y2 = _pack_bf16x2(g4 * inv * w4, g5 * inv * w5)
+                            y3 = _pack_bf16x2(g6 * inv * w6, g7 * inv * w7)
+                            y4 = _pack_bf16x2(g8 * inv * w8, g9 * inv * w9)
+                            y5 = _pack_bf16x2(g10 * inv * w10, g11 * inv * w11)
+                            y6 = _pack_bf16x2(g12 * inv * w12, g13 * inv * w13)
+                            y7 = _pack_bf16x2(g14 * inv * w14, g15 * inv * w15)
+                        else:
+                            if nxt_i < m_i:
+                                xn = x_base + cutlass.Int64(nxt_i) * (h64 << 1)
+                                u0, u1, u2, u3 = _ld_cs(xn)
+                                u4, u5, u6, u7 = _ld_cs(xn + cutlass.Int64(16))
+                            total = cutlass.Float32(0.0)
+                            for j in cutlass.range_constexpr(n_warps):
+                                total = total + s_sum[st, j]
+                            inv = rsqrt_approx_ftz_f32(total * cutlass.Float32(inv_h) + cutlass.Float32(eps_f))
+                            y0 = _pack_bf16x2(f0 * inv * w0, f1 * inv * w1)
+                            y1 = _pack_bf16x2(f2 * inv * w2, f3 * inv * w3)
+                            y2 = _pack_bf16x2(f4 * inv * w4, f5 * inv * w5)
+                            y3 = _pack_bf16x2(f6 * inv * w6, f7 * inv * w7)
+                            y4 = _pack_bf16x2(f8 * inv * w8, f9 * inv * w9)
+                            y5 = _pack_bf16x2(f10 * inv * w10, f11 * inv * w11)
+                            y6 = _pack_bf16x2(f12 * inv * w12, f13 * inv * w13)
+                            y7 = _pack_bf16x2(f14 * inv * w14, f15 * inv * w15)
+                        q0, q1, q2, q3, e_raw = fp8_quant16_bf16_qwarp_ue8m0(
+                            y0, y1, y2, y3, y4, y5, y6, y7, amax_floor=_SCALE_FLOOR
+                        )
+                        st_global_cs_v4_u32(q_base + cutlass.Int64(row_i) * h64, q0, q1, q2, q3)
+                        packed = fp8_pack_qwarp_exps(e_raw)
+                        if lane_id == 0:
+                            st_global_cs_u32(s_base + cutlass.Int64(row_i) * cutlass.Int64(4), packed)
+                        row_i = nxt_i
+                        st = st ^ cutlass.Int32(1)
+
+    return _Sm100RmsNormFp8Fused()
+
+
+def _get_sm100_rmsnorm_fp8_runner(hidden: int, eps: float, device: torch.device, m: int | None = None) -> Any:
+    del m
+    # Keep FP32 W in SMEM only for H>=5120 (5 CTAs/SM at 40 regs); H=4608 stays reg-resident
+    # with unpack-after-barrier + Int32 row/step to avoid the dynamic m_spec=None spill cliff.
+    w_in_smem = hidden >= 5120
+    m_spec = None
+    opt_opts = "--enable-tvm-ffi" if hidden == 4608 else "--enable-tvm-ffi --opt-level 3"
+    key = (int(hidden), float(eps), bool(w_in_smem), m_spec)
+    runner = _RMSNORM_QUANT_RUNNERS.get(key)
+    if runner is not None:
+        return runner
+    with _CUTE_COMPILE_LOCK:
+        runner = _RMSNORM_QUANT_RUNNERS.get(key)
+        if runner is not None:
+            return runner
+        common_dir = Path(__file__).resolve().parents[1]
+
+        def _build() -> Any:
+            import cutlass
+            import cutlass.cute as cute
+
+            op = _build_sm100_rmsnorm_fp8_op(hidden // 512, hidden, eps, w_in_smem=w_in_smem)
+            m_sym = cute.sym_int() if m_spec is None else m_spec
+            sstride_sym = cute.sym_int64(divisibility=4) if m_spec is None else ((m_spec + 3) & ~3)
+            mX = cute.runtime.make_fake_tensor(cutlass.BFloat16, (m_sym, hidden), stride=(hidden, 1), assumed_align=16)
+            mW = cute.runtime.make_fake_tensor(cutlass.Float32, (hidden,), stride=(1,), assumed_align=16)
+            mQ = cute.runtime.make_fake_tensor(cutlass.Float8E4M3FN, (m_sym, hidden), stride=(hidden, 1), assumed_align=16)
+            mS = cute.runtime.make_fake_tensor(cutlass.Int32, (m_sym, hidden // 512), stride=(1, sstride_sym), assumed_align=16)
+            stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
+            return cute.compile(op, mX, mW, mQ, mS, cutlass.Int32(1), stream, options=opt_opts)
+
+        with torch.cuda.device(device):
+            runner = load_or_compile_cute_aot(
+                key_parts=("sm100_rmsnorm_fp8_1x128_v4", hidden, f"{float(eps):.6e}", int(w_in_smem), -1 if m_spec is None else m_spec),
+                source_files=(Path(__file__), common_dir / "cute_ptx_mem.py", common_dir / "cute_ptx_math.py"),
+                compile_options=opt_opts,
+                enable_tvm_ffi=True,
+                build_fn=_build,
+            )
+        _RMSNORM_QUANT_RUNNERS[key] = runner
+        return runner
+
+
+def sm100_rmsnorm_fp8_quantize_1x128_packed(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused 0-ULP SM100 persistent CuTe RMSNorm + 1x128 packed-UE8M0 FP8 quantization."""
+    x_c = x if x.is_contiguous() else x.contiguous()
+    w_c = weight if (weight.dtype is torch.float32 and weight.is_contiguous()) else weight.to(torch.float32).contiguous()
+    m, h = x_c.shape
+    dev = x_c.device
+    if (
+        m > 0
+        and x_c.is_cuda
+        and x_c.dtype is torch.bfloat16
+        and is_sm100(dev)
+        and (h % 512) == 0
+        and 512 <= h <= 8192
+        and (x_c.data_ptr() & 15) == 0
+        and (w_c.data_ptr() & 15) == 0
+    ):
+        from ..arch import sm_count
+
+        s_cols = h >> 9
+        aligned_m = (m + 3) & ~3
+        q = torch.empty((m, h), dtype=torch.float8_e4m3fn, device=dev)
+        s = torch.empty_strided((m, s_cols), (1, aligned_m), dtype=torch.int32, device=dev)
+        grid_mult = 4 if h >= 4096 else 6
+        grid_m = min(int(m), int(sm_count(dev)) * grid_mult)
+        runner = _get_sm100_rmsnorm_fp8_runner(h, float(eps), dev, m=int(m))
+        runner(x_c, w_c, q, s, grid_m)
+        return q, s
+
+    from ..rms_norm import sm100_rms_norm_forward
+
+    return _fp8_quantize_act_1x128_packed_sm100_fast(sm100_rms_norm_forward(x_c, w_c, eps))
+
+
 __all__ = [
     "FP8_BLOCK_SIZE",
     "FP8_BWD_SCALE_FLOOR",
@@ -1341,5 +1660,6 @@ __all__ = [
     "fp8_quantize_weight_128x128",
     "is_fp8_weight_carrier",
     "prepare_fp8_weight_for_deepgemm",
+    "sm100_rmsnorm_fp8_quantize_1x128_packed",
     "unpack_fp8_weight_ue8m0_scales",
 ]

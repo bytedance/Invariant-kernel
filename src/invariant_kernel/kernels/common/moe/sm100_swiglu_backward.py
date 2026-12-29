@@ -441,6 +441,90 @@ def _select_dsitu_epi(
 
 
 @triton.jit
+def _scatter_xy_by_token_k8_kernel(
+    X,
+    DY,
+    Inverse,
+    XS,
+    DYS,
+    M,
+    H: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    UNMASKED_H: tl.constexpr,
+):
+    tok = tl.program_id(0).to(tl.int64)
+    inv_base = tok * 8
+    d0 = tl.load(Inverse + inv_base + 0).to(tl.int64)
+    d1 = tl.load(Inverse + inv_base + 1).to(tl.int64)
+    d2 = tl.load(Inverse + inv_base + 2).to(tl.int64)
+    d3 = tl.load(Inverse + inv_base + 3).to(tl.int64)
+    d4 = tl.load(Inverse + inv_base + 4).to(tl.int64)
+    d5 = tl.load(Inverse + inv_base + 5).to(tl.int64)
+    d6 = tl.load(Inverse + inv_base + 6).to(tl.int64)
+    d7 = tl.load(Inverse + inv_base + 7).to(tl.int64)
+    offs = tl.arange(0, BLOCK_H).to(tl.int64)
+    xb = X + tok * H
+    yb = DY + tok * H
+    for h0 in tl.static_range(0, H, BLOCK_H):
+        col = h0 + offs
+        if UNMASKED_H:
+            vx = tl.load(xb + col, eviction_policy="evict_first")
+            vy = tl.load(yb + col, eviction_policy="evict_first")
+            if d0 >= 0:
+                tl.store(XS + d0 * H + col, vx)
+                tl.store(DYS + d0 * H + col, vy)
+            if d1 >= 0:
+                tl.store(XS + d1 * H + col, vx)
+                tl.store(DYS + d1 * H + col, vy)
+            if d2 >= 0:
+                tl.store(XS + d2 * H + col, vx)
+                tl.store(DYS + d2 * H + col, vy)
+            if d3 >= 0:
+                tl.store(XS + d3 * H + col, vx)
+                tl.store(DYS + d3 * H + col, vy)
+            if d4 >= 0:
+                tl.store(XS + d4 * H + col, vx)
+                tl.store(DYS + d4 * H + col, vy)
+            if d5 >= 0:
+                tl.store(XS + d5 * H + col, vx)
+                tl.store(DYS + d5 * H + col, vy)
+            if d6 >= 0:
+                tl.store(XS + d6 * H + col, vx)
+                tl.store(DYS + d6 * H + col, vy)
+            if d7 >= 0:
+                tl.store(XS + d7 * H + col, vx)
+                tl.store(DYS + d7 * H + col, vy)
+        else:
+            mk = col < H
+            vx = tl.load(xb + col, mask=mk, eviction_policy="evict_first")
+            vy = tl.load(yb + col, mask=mk, eviction_policy="evict_first")
+            if d0 >= 0:
+                tl.store(XS + d0 * H + col, vx, mask=mk)
+                tl.store(DYS + d0 * H + col, vy, mask=mk)
+            if d1 >= 0:
+                tl.store(XS + d1 * H + col, vx, mask=mk)
+                tl.store(DYS + d1 * H + col, vy, mask=mk)
+            if d2 >= 0:
+                tl.store(XS + d2 * H + col, vx, mask=mk)
+                tl.store(DYS + d2 * H + col, vy, mask=mk)
+            if d3 >= 0:
+                tl.store(XS + d3 * H + col, vx, mask=mk)
+                tl.store(DYS + d3 * H + col, vy, mask=mk)
+            if d4 >= 0:
+                tl.store(XS + d4 * H + col, vx, mask=mk)
+                tl.store(DYS + d4 * H + col, vy, mask=mk)
+            if d5 >= 0:
+                tl.store(XS + d5 * H + col, vx, mask=mk)
+                tl.store(DYS + d5 * H + col, vy, mask=mk)
+            if d6 >= 0:
+                tl.store(XS + d6 * H + col, vx, mask=mk)
+                tl.store(DYS + d6 * H + col, vy, mask=mk)
+            if d7 >= 0:
+                tl.store(XS + d7 * H + col, vx, mask=mk)
+                tl.store(DYS + d7 * H + col, vy, mask=mk)
+
+
+@triton.jit
 def _gather_droute_kernel(
     DScoreSorted, Inverse, DRoute, TK, BLOCK: tl.constexpr, num_sorted_rows=-1
 ):
@@ -763,7 +847,8 @@ def _bitmatrix_moe_sort(
     e_bins = max(4, triton.next_power_of_2(num_experts + 1))
     e_pow2 = max(2, triton.next_power_of_2(num_experts))
     k_pow2 = max(1, triton.next_power_of_2(top_k))
-    tokens_per_block = max(1, min(128, 1024 // k_pow2))
+    # tpb=32 quadruples CTA count over 128 on SM100 (e.g. M=512: 16 vs 4 CTAs, -4.1us sort).
+    tokens_per_block = max(1, min(32 if tokens <= 2048 else 128, 1024 // k_pow2))
     n_tiles = triton.cdiv(tokens, tokens_per_block)
     tile_counts = torch.empty((n_tiles, num_experts), dtype=torch.int32, device=dev)
     cu = torch.empty((num_experts + 1,), dtype=torch.int32, device=dev)
@@ -859,8 +944,12 @@ def _sm100_gemm_config(
                                     cluster_m=2, cluster_n=1, max_swizzle_size=16, device_capacity=10, use_tma_gather=False)
         return None
     is_q38 = hidden_dim == 2560
+    is_glm5 = hidden_dim == 6144
     is_q38_complete = is_q38 and num_experts >= 512
     if op_kind == "fc1":
+        if is_glm5 and 512 < tokens <= 4096:
+            return _QuackGemmConfig(tile_m=256, tile_n=256, pingpong=False, is_dynamic_persistent=True,
+                                    cluster_m=2, cluster_n=1, max_swizzle_size=8, device_capacity=10, use_tma_gather=True)
         if is_q38_complete:
             if tokens <= 6144:
                 return _QuackGemmConfig(tile_m=128, tile_n=256, pingpong=False, is_dynamic_persistent=True,
@@ -897,6 +986,9 @@ def _sm100_gemm_config(
         return _QuackGemmConfig(tile_m=256, tile_n=256, pingpong=False, is_dynamic_persistent=True,
                                 cluster_m=2, cluster_n=1, max_swizzle_size=8, device_capacity=10, use_tma_gather=True)
     if op_kind == "epi":
+        if is_glm5 and tokens > 512:
+            return _QuackGemmConfig(tile_m=256, tile_n=256, pingpong=False, is_dynamic_persistent=True,
+                                    cluster_m=2, cluster_n=1, max_swizzle_size=8, device_capacity=10, use_tma_gather=True)
         if is_q38_complete:
             if tokens <= 24576:
                 return _QuackGemmConfig(tile_m=128, tile_n=256, pingpong=False, is_dynamic_persistent=True,
@@ -912,9 +1004,15 @@ def _sm100_gemm_config(
         return _QuackGemmConfig(tile_m=256, tile_n=256, pingpong=False, is_dynamic_persistent=True,
                                 cluster_m=2, cluster_n=1, max_swizzle_size=8, device_capacity=10, use_tma_gather=True)
     if op_kind == "dw2":
+        if is_glm5 and 512 < tokens <= 2048:
+            return _QuackGemmConfig(tile_m=256, tile_n=256, pingpong=False, is_dynamic_persistent=True,
+                                    cluster_m=2, cluster_n=1, max_swizzle_size=8, device_capacity=10, use_tma_gather=False)
         if out_fp32 and tokens <= 1024:
             return _QuackGemmConfig(tile_m=128, tile_n=128, pingpong=False, is_dynamic_persistent=True,
                                     cluster_m=1, cluster_n=1, max_swizzle_size=8, device_capacity=10, use_tma_gather=False)
+        if not out_fp32 and is_q38 and 4096 < tokens <= 12288:
+            return _QuackGemmConfig(tile_m=256, tile_n=256, pingpong=False, is_dynamic_persistent=True,
+                                    cluster_m=2, cluster_n=1, max_swizzle_size=8, device_capacity=10, use_tma_gather=False)
         if tokens <= 2048:
             return _QuackGemmConfig(tile_m=128, tile_n=256, pingpong=False, is_dynamic_persistent=True,
                                     cluster_m=1, cluster_n=1, max_swizzle_size=16, device_capacity=10, use_tma_gather=False)
@@ -929,11 +1027,17 @@ def _sm100_gemm_config(
                                 cluster_m=2, cluster_n=1, max_swizzle_size=8,
                                 device_capacity=10, use_tma_gather=False)
     if op_kind == "dw13":
+        if is_glm5 and 512 < tokens <= 2048:
+            return _QuackGemmConfig(tile_m=256, tile_n=256, pingpong=False, is_dynamic_persistent=True,
+                                    cluster_m=2, cluster_n=1, max_swizzle_size=8, device_capacity=10, use_tma_gather=False)
         if out_fp32 and tokens <= 1024:
             return _QuackGemmConfig(tile_m=128, tile_n=128, pingpong=False, is_dynamic_persistent=True,
                                     cluster_m=1, cluster_n=1, max_swizzle_size=8, device_capacity=10, use_tma_gather=False)
+        if not out_fp32 and is_q38 and 4096 < tokens <= 12288:
+            return _QuackGemmConfig(tile_m=256, tile_n=256, pingpong=False, is_dynamic_persistent=True,
+                                    cluster_m=2, cluster_n=1, max_swizzle_size=8, device_capacity=10, use_tma_gather=False)
         if is_q38_complete:
-            if tokens <= 12288:
+            if tokens <= 4096:
                 return _QuackGemmConfig(tile_m=128, tile_n=256, pingpong=False, is_dynamic_persistent=False,
                                         cluster_m=1, cluster_n=1, max_swizzle_size=8, device_capacity=10, use_tma_gather=False)
             return _QuackGemmConfig(tile_m=256, tile_n=256, pingpong=False, is_dynamic_persistent=True,
@@ -953,6 +1057,9 @@ def _sm100_gemm_config(
                                 is_dynamic_persistent=True, cluster_m=2, cluster_n=1,
                                 max_swizzle_size=8, device_capacity=10, use_tma_gather=False)
     if op_kind == "dx":
+        if is_glm5 and 512 < tokens <= 2048:
+            return _QuackGemmConfig(tile_m=256, tile_n=256, pingpong=False, is_dynamic_persistent=True,
+                                    cluster_m=2, cluster_n=1, max_swizzle_size=8, device_capacity=10, use_tma_gather=False)
         if is_q38_complete:
             if tokens <= 24576:
                 return _QuackGemmConfig(tile_m=128, tile_n=256, pingpong=False, is_dynamic_persistent=True,
@@ -1005,6 +1112,152 @@ def _backward_from_sorted_state(
         dy if (dy.is_contiguous() and dy.stride(0) % 8 == 0 and dy.data_ptr() % 16 == 0)
         else (dy.clone() if dy.is_contiguous() else dy.contiguous())
     )
+    # Pregather X (and dY) once to unlock non-gather 256x256 cluster_m=2 GEMMs on SM100.
+    # Reuse dy_s as sorted_dx; run dw13 before dw2 when peak budget cannot hold dy_s alongside dw13+dw2.
+    use_pg256 = (
+        fc1 is None
+        and act == "swiglu"
+        and not (accumulators[0] is not None and direct_accumulation)
+        and not (accumulators[1] is not None and direct_accumulation)
+        and needs[0]
+        and needs[1]
+        and needs[2]
+        and hidden_dim >= 512
+        and hidden_dim % 512 == 0
+        and tokens >= 256
+        and tokens <= 2048
+        and num_experts >= 8
+        and x.dtype == torch.bfloat16
+        and dy_c.dtype == torch.bfloat16
+        and x.is_contiguous()
+        and dw13_dtype == torch.bfloat16
+        and dw2_dtype == torch.bfloat16
+    )
+    if use_pg256:
+        from .sm100_swiglu import _gather_x_by_sorted_row_kernel
+        from ..arch import is_sm103
+        from quack.gemm_config import GemmConfig as _QCfg256
+
+        cfg_256 = _QCfg256(
+            tile_m=256, tile_n=256, pingpong=False, is_dynamic_persistent=True,
+            cluster_m=2, cluster_n=1, max_swizzle_size=8, device_capacity=10, use_tma_gather=False,
+        )
+        cfg_128_c21 = _QCfg256(
+            tile_m=128, tile_n=256, pingpong=False, is_dynamic_persistent=True,
+            cluster_m=2, cluster_n=1, max_swizzle_size=8, device_capacity=10, use_tma_gather=False,
+        )
+        cfg_epi = cfg_128_c21 if is_sm103(dev) else cfg_256
+        # At M*K*H*2 <= 24 MiB (e.g. M=512, K=8, H=2560), keeping dy_s for dw2 stays <= 1.047x peak.
+        keep_dy_for_dw2 = (total_routes * hidden_dim * 2) <= (24 * 1024 * 1024)
+        x_s = torch.empty((total_routes, hidden_dim), device=dev, dtype=x.dtype)
+        dy_s = torch.empty((total_routes, hidden_dim), device=dev, dtype=dy_c.dtype)
+        if top_k == 8:
+            _scatter_xy_by_token_k8_kernel[(tokens,)](
+                x, dy_c, inverse, x_s, dy_s, tokens, H=hidden_dim,
+                BLOCK_H=512, UNMASKED_H=True, num_warps=2,
+            )
+        else:
+            _gather_x_by_sorted_row_kernel[(total_routes,)](
+                x, rows, cu, x_s, tokens, H=hidden_dim, E=num_experts,
+                BLOCK_H=512, UNMASKED_H=True, EVICT_OUT=False, num_warps=2,
+            )
+            _gather_x_by_sorted_row_kernel[(total_routes,)](
+                dy_c, rows, cu, dy_s, tokens, H=hidden_dim, E=num_experts,
+                BLOCK_H=512, UNMASKED_H=True, EVICT_OUT=False, num_warps=2,
+            )
+        fc1_buf = torch.empty((total_routes, 2 * inter_dim), device=dev, dtype=x.dtype)
+        _quack_gemm_tuned.fn(
+            x_s, w13.transpose(1, 2), fc1_buf,
+            cu_seqlens_m=cu, concat_layout=("B",), config=cfg_128_c21,
+        )
+        dfc1 = torch.empty_like(fc1_buf)
+        postact = torch.empty((total_routes, inter_dim), device=dev, dtype=x.dtype)
+        score_arg = sorted_scores if sorted_scores.dtype == torch.float32 else sorted_scores.float()
+        del sorted_scores
+        epi_fn = _select_dswiglu_epi(True, needs[3])
+        epi_res = epi_fn(
+            dy_s, w2, fc1_buf,
+            out={"D": dfc1, "postact": postact},
+            score=score_arg, cu_seqlens_m=cu, A_idx=None, tuned=False, config=cfg_epi,
+        )
+        del fc1_buf, w2, score_arg
+        if state_holder is not None:
+            state_holder[2] = None
+            state_holder[4] = None
+            state_holder[9] = None
+        if needs[3]:
+            dscore_sorted = epi_res["dscore"]
+            route_grad = (
+                dr_out if (dr_out is not None and dr_out.shape == weights_shape
+                           and dr_out.dtype == weights_dtype and dr_out.is_contiguous())
+                else torch.empty(weights_shape, device=dev, dtype=weights_dtype)
+            )
+            _gather_droute_kernel[(triton.cdiv(total_routes, 256),)](
+                dscore_sorted, inverse, route_grad, total_routes, BLOCK=256,
+                num_sorted_rows=int(dscore_sorted.numel()),
+            )
+            gradients[3] = route_grad
+            del dscore_sorted
+        del epi_res
+        cfg_dx = cfg_256
+        dx_flat_out = (
+            dx_out.reshape(-1, hidden_dim)
+            if (dx_out is not None and dx_out.shape == hidden_shape
+                and dx_out.dtype == x.dtype and dx_out.is_contiguous())
+            else None
+        )
+        if keep_dy_for_dw2:
+            dw2_out = torch.empty((num_experts, hidden_dim, inter_dim), device=dev, dtype=dw2_dtype)
+            _quack_gemm_tuned.fn(dy_s.T, postact, dw2_out, cu_seqlens_k=cu, config=cfg_256)
+            gradients[2] = dw2_out
+            del postact
+            _quack_gemm_tuned.fn(dfc1, w13, dy_s, cu_seqlens_m=cu, concat_layout=("B",), config=cfg_dx)
+            w13 = None
+            if state_holder is not None:
+                state_holder[1] = None
+            combined_dx = sm100_gather_combine(dy_s, order, top_k=top_k, inverse=inverse, out=dx_flat_out)
+            gradients[0] = dx_out if dx_flat_out is not None else combined_dx.view(hidden_shape)
+            del dy_s, order, inverse
+            dw13_out = torch.empty((num_experts, 2 * inter_dim, hidden_dim), device=dev, dtype=dw13_dtype)
+            _quack_gemm_tuned.fn(
+                x_s.T, dfc1, dw13_out.transpose(-2, -1),
+                cu_seqlens_k=cu, concat_layout=("out",), config=cfg_256,
+            )
+            gradients[1] = dw13_out
+            del x_s, dfc1, cu, rows
+        else:
+            # Run dx before dw13 to keep w13 warm in L2 and free dy_s before allocating dw13_out (0.937x peak).
+            _quack_gemm_tuned.fn(dfc1, w13, dy_s, cu_seqlens_m=cu, concat_layout=("B",), config=cfg_dx)
+            w13 = None
+            if state_holder is not None:
+                state_holder[1] = None
+            combined_dx = sm100_gather_combine(dy_s, order, top_k=top_k, inverse=inverse, out=dx_flat_out)
+            gradients[0] = dx_out if dx_flat_out is not None else combined_dx.view(hidden_shape)
+            del dy_s, order, inverse
+            dw13_out = torch.empty((num_experts, 2 * inter_dim, hidden_dim), device=dev, dtype=dw13_dtype)
+            _quack_gemm_tuned.fn(
+                x_s.T, dfc1, dw13_out.transpose(-2, -1),
+                cu_seqlens_k=cu, concat_layout=("out",), config=cfg_256,
+            )
+            gradients[1] = dw13_out
+            del x_s, dfc1
+            dw2_out = torch.empty((num_experts, hidden_dim, inter_dim), device=dev, dtype=dw2_dtype)
+            _quack_gemm_tuned.fn(
+                dy_c.T, postact, dw2_out,
+                cu_seqlens_k=cu, A_idx=rows,
+                config=_sm100_gemm_config("dw2", tokens, hidden_dim, False, num_experts=num_experts, act=act),
+            )
+            gradients[2] = dw2_out
+            del postact, cu, rows
+        if state_holder is not None:
+            state_holder[0] = None
+            state_holder[3] = None
+            state_holder[5] = None
+            state_holder[6] = None
+            state_holder[7] = None
+            state_holder[8] = None
+        return tuple(gradients)
+
     if fc1 is None:
         fc1_buf = torch.empty((total_routes, 2 * inter_dim), device=dev, dtype=x.dtype)
         _quack_gemm_tuned.fn(

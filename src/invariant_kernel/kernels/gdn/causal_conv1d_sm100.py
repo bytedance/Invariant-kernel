@@ -940,7 +940,6 @@ def _get_fwd_runner(has_bias: bool, silu_act: bool) -> Any:
             key_parts=("sm100_gdn_causal_conv1d_fwd_v1", *key),
             source_files=(Path(__file__), common_dir / "cute_ptx_mem.py"),
             compile_options="--enable-tvm-ffi",
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )
@@ -1007,7 +1006,6 @@ def _get_bwd_runner(has_bias: bool, silu_act: bool, out_fp32: bool) -> Any:
                 common_dir / "cute_ptx_mem.py",
             ),
             compile_options="--enable-tvm-ffi",
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )

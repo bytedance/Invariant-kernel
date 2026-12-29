@@ -246,27 +246,62 @@ def _sm100_tile_max_kernel(
     TILES_PER_CTA: tl.constexpr,
     MAX_CONTIGUOUS_4: tl.constexpr = False,
     SOFTCAP: tl.constexpr = 0.0,
+    BF16_MAX: tl.constexpr = False,
 ):
-    # max is associative/commutative across lane widths (0-ULP).
+    # max is associative/commutative across lane widths (0-ULP); native BF16 max is exact when SOFTCAP==0.
     row = tl.program_id(0).to(tl.int64)
     pid_t = tl.program_id(1)
     tile_base = pid_t * TILES_PER_CTA
     stride_i64 = logits_stride + tl.zeros((), dtype=tl.int64)
     grid_y_i64 = grid_y + tl.zeros((), dtype=tl.int64)
     row_ptr = logits_ptr + row * stride_i64
+    offs = tl.arange(0, BLOCK_SIZE)
+    if BF16_MAX:
+        acc_b = tl.full((BLOCK_SIZE,), float("-inf"), dtype=tl.bfloat16)
+        ninf_b = tl.full((BLOCK_SIZE,), float("-inf"), dtype=tl.bfloat16)
+        for k in tl.static_range(TILES_PER_CTA):
+            tile = tile_base + k
+            tile_start = tile.to(tl.int64) * BLOCK_SIZE
+            if tile_start < vocab_size:
+                cols = tl.max_contiguous(tile * BLOCK_SIZE + offs, 16)
+                if tile_start + BLOCK_SIZE <= vocab_size:
+                    raw_b = tl.load(row_ptr + cols, eviction_policy="evict_first")
+                else:
+                    in_b = cols < vocab_size
+                    raw_b = tl.where(
+                        in_b,
+                        tl.load(row_ptr + cols, mask=in_b, other=0, eviction_policy="evict_first").to(tl.bfloat16),
+                        ninf_b,
+                    )
+                acc_b = tl.maximum(acc_b, raw_b).to(tl.bfloat16)
+        tl.store(partial_max_ptr + row * grid_y_i64 + pid_t, tl.max(acc_b, 0).to(tl.float32))
+        return
     acc = tl.full((BLOCK_SIZE,), float("-inf"), dtype=tl.float32)
     for k in tl.static_range(TILES_PER_CTA):
         tile = tile_base + k
-        if tile.to(tl.int64) * BLOCK_SIZE < vocab_size:
-            cols = tl.max_contiguous(tile * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE), 16)
-            in_bounds = cols < vocab_size
-            if SOFTCAP is not None and SOFTCAP > 0.0:
-                raw = tl.load(row_ptr + cols, mask=in_bounds, other=0.0).to(tl.float32)
-                logits = tl.where(in_bounds, _apply_fp32_softcap(raw, SOFTCAP), float("-inf"))
+        tile_start = tile.to(tl.int64) * BLOCK_SIZE
+        if tile_start < vocab_size:
+            cols = tl.max_contiguous(tile * BLOCK_SIZE + offs, 16)
+            if tile_start + BLOCK_SIZE <= vocab_size:
+                raw = tl.load(row_ptr + cols, eviction_policy="evict_first").to(tl.float32)
+                if SOFTCAP is not None and SOFTCAP > 0.0:
+                    logits = _apply_fp32_softcap(raw, SOFTCAP)
+                else:
+                    logits = raw
             else:
-                logits = tl.load(row_ptr + cols, mask=in_bounds, other=float("-inf")).to(
-                    tl.float32
-                )
+                in_bounds = cols < vocab_size
+                if SOFTCAP is not None and SOFTCAP > 0.0:
+                    raw = tl.load(
+                        row_ptr + cols, mask=in_bounds, other=0.0, eviction_policy="evict_first"
+                    ).to(tl.float32)
+                    logits = tl.where(in_bounds, _apply_fp32_softcap(raw, SOFTCAP), float("-inf"))
+                else:
+                    logits = tl.load(
+                        row_ptr + cols,
+                        mask=in_bounds,
+                        other=float("-inf"),
+                        eviction_policy="evict_first",
+                    ).to(tl.float32)
             acc = tl.maximum(acc, logits)
     tl.store(partial_max_ptr + row * grid_y_i64 + pid_t, tl.max(acc, 0))
 
@@ -309,18 +344,32 @@ def _sm100_tile_exp_sum_kernel(
     nr_i64 = num_rows + tl.zeros((), dtype=tl.int64)
     row_ptr = logits_ptr + row * stride_i64
     max_val = tl.load(row_max_ptr + row)
+    offs = tl.arange(0, BLOCK_SIZE)
     for k in tl.static_range(TILES_PER_CTA):
         tile = tile_base + k
-        if tile.to(tl.int64) * BLOCK_SIZE < vocab_size:
+        tile_start = tile.to(tl.int64) * BLOCK_SIZE
+        if tile_start < vocab_size:
             if MAX_CONTIGUOUS_4:
-                cols = tl.max_contiguous(tile * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE), 4)
+                cols = tl.max_contiguous(tile * BLOCK_SIZE + offs, 4)
             else:
-                cols = tile * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-            in_bounds = cols < vocab_size
-            logits = tl.load(row_ptr + cols, mask=in_bounds, other=0.0).to(tl.float32)
-            if SOFTCAP is not None and SOFTCAP > 0.0:
-                logits = _apply_fp32_softcap(logits, SOFTCAP)
-            e = tl.where(in_bounds, tl.exp(logits - max_val), 0.0)
+                cols = tile * BLOCK_SIZE + offs
+            if tile_start + BLOCK_SIZE <= vocab_size:
+                logits = tl.load(row_ptr + cols, eviction_policy="evict_first").to(tl.float32)
+                if SOFTCAP is not None and SOFTCAP > 0.0:
+                    logits = _apply_fp32_softcap(logits, SOFTCAP)
+                # Identical PTX (mul.f32 ..., 0f3FB8AA3B; ex2.approx.f32) to tl.exp (0-ULP across
+                # all 65,536 BF16 values), batching FP32 muls ahead of SFU ex2 to overlap both pipes.
+                e = tl.exp2((logits - max_val) * 1.4426950408889634)
+            else:
+                in_bounds = cols < vocab_size
+                logits = tl.load(
+                    row_ptr + cols, mask=in_bounds, other=0.0, eviction_policy="evict_first"
+                ).to(tl.float32)
+                if SOFTCAP is not None and SOFTCAP > 0.0:
+                    logits = _apply_fp32_softcap(logits, SOFTCAP)
+                e = tl.where(
+                    in_bounds, tl.exp2((logits - max_val) * 1.4426950408889634), 0.0
+                )
             tl.store(partial_sum_t_ptr + tile * nr_i64 + row, tl.sum(e, 0))
 
 
@@ -759,6 +808,19 @@ def launch_sm100_selected_logprobs(
     num_rows = int(logits_2d.shape[0])
     if num_rows == 0:
         return output
+    from .sm100_selected_cute import try_launch_sm100_selected_logprobs_0ulp_cute
+
+    if try_launch_sm100_selected_logprobs_0ulp_cute(
+        logits_2d,
+        token_ids,
+        output,
+        num_token_ids=num_token_ids,
+        max_contiguous_4=max_contiguous_4,
+        split_max_rows=split_max_rows,
+        precomputed_row_max=precomputed_row_max,
+        softcap_val=softcap_val,
+    ):
+        return output
     vocab_size = int(logits_2d.shape[1])
     split_cfg = _resolve_split_tile_cfg(vocab_size)
     token_ids_block_size = (
@@ -799,28 +861,33 @@ def launch_sm100_selected_logprobs(
                 )
             else:
                 partial_max = _ws_1d(
-                    workspace, "lp_pmax", num_rows * grid_y, logits_2d.device, torch.float32
+                    workspace,
+                    "lp_pmax",
+                    num_rows * (small_grid_y if softcap_val == 0.0 else grid_y),
+                    logits_2d.device,
+                    torch.float32,
                 )
                 row_max = _ws_1d(
                     workspace, "lp_rmax", num_rows, logits_2d.device, torch.float32
                 )
-                _sm100_tile_max_kernel[(num_rows, grid_y)](
+                _sm100_tile_max_kernel[(num_rows, small_grid_y if softcap_val == 0.0 else grid_y)](
                     logits_2d,
                     logits_2d.stride(0),
                     partial_max,
-                    grid_y,
+                    small_grid_y if softcap_val == 0.0 else grid_y,
                     vocab_size,
                     BLOCK_SIZE=QWEN_LOGPROB_BLOCK_SIZE,
-                    TILES_PER_CTA=tiles_per_cta,
+                    TILES_PER_CTA=small_tpc if softcap_val == 0.0 else tiles_per_cta,
                     MAX_CONTIGUOUS_4=max_contiguous_4,
+                    BF16_MAX=(softcap_val == 0.0 and logits_2d.dtype is torch.bfloat16),
                     num_warps=2,
                     **softcap_kw,
                 )
                 _sm100_fold_max_kernel[(num_rows,)](
                     partial_max,
                     row_max,
-                    grid_y,
-                    GRID_Y_POW2=grid_y_pow2,
+                    small_grid_y if softcap_val == 0.0 else grid_y,
+                    GRID_Y_POW2=small_pow2 if softcap_val == 0.0 else grid_y_pow2,
                     num_warps=1,
                 )
 
@@ -832,7 +899,10 @@ def launch_sm100_selected_logprobs(
                 if (vocab_size % 16) != 0
                 else _sm100_tile_exp_sum_kernel
             )
-            exp_sum_kernel[(num_rows, grid_y)](
+            exp_sum_grid_y = small_grid_y if softcap_val == 0.0 else grid_y
+            exp_sum_tpc = small_tpc if softcap_val == 0.0 else tiles_per_cta
+            exp_sum_warps = 4
+            exp_sum_kernel[(num_rows, exp_sum_grid_y)](
                 logits_2d,
                 logits_2d.stride(0),
                 row_max,
@@ -840,13 +910,15 @@ def launch_sm100_selected_logprobs(
                 num_rows,
                 vocab_size,
                 BLOCK_SIZE=QWEN_LOGPROB_BLOCK_SIZE,
-                TILES_PER_CTA=tiles_per_cta,
+                TILES_PER_CTA=exp_sum_tpc,
                 MAX_CONTIGUOUS_4=max_contiguous_4,
-                num_warps=4,
+                num_warps=exp_sum_warps,
+                num_stages=1 if softcap_val == 0.0 else 3,
                 **softcap_kw,
             )
             if scalar_topk or num_token_ids == 1:
-                block_r = 128
+                block_r = 32
+                fold_vec_warps = 1
                 _sm100_fold_selected_logprob_vec_kernel[(triton.cdiv(num_rows, block_r),)](
                     output,
                     logits_2d,
@@ -858,7 +930,7 @@ def launch_sm100_selected_logprobs(
                     BLOCK_R=block_r,
                     NUM_TILES=num_tiles,
                     vocab_size=vocab_size,
-                    num_warps=4,
+                    num_warps=fold_vec_warps,
                     **softcap_kw,
                 )
             else:
@@ -885,6 +957,7 @@ def launch_sm100_selected_logprobs(
                 if (vocab_size % 16) != 0
                 else _sm100_selected_logprob_kernel
             )
+            selected_warps = 4
             selected_kernel[(num_rows,)](
                 output,
                 logits_2d,
@@ -896,7 +969,7 @@ def launch_sm100_selected_logprobs(
                 TOPK_BLOCK_SIZE=token_ids_block_size,
                 MAX_CONTIGUOUS_4=max_contiguous_4,
                 SCALAR_TOPK=scalar_topk,
-                num_warps=4,
+                num_warps=selected_warps,
                 **softcap_kw,
             )
     return output
