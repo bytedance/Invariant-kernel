@@ -112,6 +112,10 @@ _TUNING_CONFIG = {
     (True, True, 256, False): {"ex2_emu_freq": 0, "num_regs_softmax": 208, "num_regs_correction": 208, "num_regs_other": 48},
     (True, False, 512, False): {"ex2_emu_freq": 0, "num_regs_softmax": 208, "num_regs_correction": 208, "num_regs_other": 48},
     (True, True, 512, False): {"ex2_emu_freq": 0, "num_regs_softmax": 208, "num_regs_correction": 208, "num_regs_other": 48},
+    (True, False, 256, True): {"ex2_emu_freq": 0, "num_regs_softmax": 208, "num_regs_correction": 208, "num_regs_other": 48},
+    (True, True, 256, True): {"ex2_emu_freq": 0, "num_regs_softmax": 208, "num_regs_correction": 208, "num_regs_other": 48},
+    (True, False, 512, True): {"ex2_emu_freq": 0, "num_regs_softmax": 208, "num_regs_correction": 208, "num_regs_other": 48},
+    (True, True, 512, True): {"ex2_emu_freq": 0, "num_regs_softmax": 208, "num_regs_correction": 208, "num_regs_other": 48},
 }
 _FP8_TUNING_CONFIG = {
     (True, False, 128, False): {'ex2_emu_freq': 10, 'ex2_emu_start_frg': 1, 'num_regs_softmax': 160, 'num_regs_correction': 72},

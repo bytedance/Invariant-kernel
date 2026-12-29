@@ -407,6 +407,11 @@ def ld_global_v4_f32(addr_i64, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def ld_global_cs_v4_f32(addr_i64, *, loc=None, ip=None):
+    return _ld_v4(Int64(addr_i64).ir_value(loc=loc, ip=ip), "ld.global.cs.v4.f32 {$0, $1, $2, $3}, [$4];", Float32, loc=loc, ip=ip)
+
+
+@dsl_user_op
 def st_global_v4_f32(addr_i64, v0, v1, v2, v3, *, loc=None, ip=None):
     _st_v4(Int64(addr_i64).ir_value(loc=loc, ip=ip), (v0, v1, v2, v3), "st.global.v4.f32 [$0], {$1, $2, $3, $4};", Float32, loc=loc, ip=ip)
 
@@ -738,7 +743,26 @@ def ld_shared_i64(smem_u32, *, loc=None, ip=None) -> Int64:
     )
 
 
+
+@dsl_user_op
+def ld_global_evict_first_v4_u32(addr_i64, *, loc=None, ip=None):
+    u32 = Uint32.mlir_type
+    struct_ty = llvm.StructType.get_literal([u32] * 4)
+    res = llvm.inline_asm(
+        struct_ty,
+        [Int64(addr_i64).ir_value(loc=loc, ip=ip)],
+        "ld.global.L1::evict_first.v4.u32 {$0, $1, $2, $3}, [$4];",
+        "=r,=r,=r,=r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(Uint32(llvm.extractvalue(u32, res, [i], loc=loc, ip=ip)) for i in range(4))
+
+
 __all__ = [
+    "ld_global_evict_first_v4_u32",
     "cp_async_ca_16",
     "cp_async_cg_256",
     "cp_async_commit",
@@ -752,6 +776,7 @@ __all__ = [
     "ld_global_cg_u64",
     "ld_global_cg_v4_i32",
     "ld_global_cg_v4_u64",
+    "ld_global_cs_v4_f32",
     "ld_global_cs_v4_u32",
     "ld_global_f32",
     "ld_global_nc_u64",

@@ -16,6 +16,8 @@ import threading
 import time
 from typing import Any, Callable, Sequence
 
+from .arch import cute_arch_tag
+
 DEFAULT_CUTE_AOT_DIR = "~/.cache/invariant_kernel/cute_aot"
 
 _CACHE_LOCK = threading.Lock()
@@ -210,7 +212,7 @@ def load_or_compile_cute_aot(
     key_parts: Any,
     source_files: Sequence[str | os.PathLike[str]] = (),
     compile_options: str = "",
-    cuda_arch: str = "sm_100a",
+    cuda_arch: str | None = None,
     enable_tvm_ffi: bool = False,
     cache_dir: str | os.PathLike[str] | None = None,
     enabled: bool = True,
@@ -220,13 +222,16 @@ def load_or_compile_cute_aot(
     if not enabled:
         return build_fn()
 
+    # Resolve SM100-family target arch dynamically so SM100 (B200) and SM103 (GB300)
+    # never collide in the local AOT cache while preserving exact SM100 key digests.
+    resolved_cuda_arch = cute_arch_tag() if cuda_arch is None else str(cuda_arch)
     tvm_ffi_flag = bool(enable_tvm_ffi)
     resolved_cache_dir = _resolve_cache_dir(cache_dir)
     digest = _compute_key_digest(
         key_parts=key_parts,
         source_files=source_files,
         compile_options=compile_options,
-        cuda_arch=cuda_arch,
+        cuda_arch=resolved_cuda_arch,
         enable_tvm_ffi=tvm_ffi_flag,
     )
     prefix = f"cute_aot_{digest[:24]}"

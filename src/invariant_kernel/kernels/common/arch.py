@@ -9,6 +9,9 @@ from typing import Any
 
 SM90: tuple[int, int] = (9, 0)
 SM100: tuple[int, int] = (10, 0)
+SM103: tuple[int, int] = (10, 3)
+BLACKWELL_SM100_FAMILY: frozenset[tuple[int, int]] = frozenset({SM100, SM103})
+DEFAULT_BLACKWELL_SM_COUNT: int = 148
 SUPPORTED_CUTE_DSL_VERSIONS: frozenset[str] = frozenset({"4.6.2", "4.7.1", "4.8.0"})
 
 _SM_COUNTS: dict[int, int] = {}
@@ -17,6 +20,8 @@ _TORCH_CUDA: Any = None
 _TORCH_DEVICE_TYPE: type | None = None
 _SM100_FAST_KEY: tuple[Any, Any, Any] | None = None
 _SM100_FAST_CACHE: dict[int, bool] = {}
+_SM103_FAST_KEY: tuple[Any, Any, Any] | None = None
+_SM103_FAST_CACHE: dict[int, bool] = {}
 
 
 def sm_capability(device: Any = None) -> tuple[int, int]:
@@ -107,7 +112,7 @@ def sm_count(device: Any = None) -> int:
 
 
 def is_sm100(device: Any = None) -> bool:
-    """Return True iff ``device`` resolves to an NVIDIA SM100 (B200, ``(10, 0)``) GPU."""
+    """Return True iff ``device`` resolves to an SM100-family Blackwell GPU (B200 ``(10, 0)`` or GB300 ``(10, 3)``)."""
     global _SM100_FAST_KEY
     tc = _TORCH_CUDA
     if tc is not None and type(device) is _TORCH_DEVICE_TYPE:
@@ -123,10 +128,53 @@ def is_sm100(device: Any = None) -> bool:
             else:
                 _SM100_FAST_KEY = key
                 _SM100_FAST_CACHE.clear()
-            ok = sm_capability(device) == SM100
+            ok = sm_capability(device) in BLACKWELL_SM100_FAMILY
             _SM100_FAST_CACHE[idx] = ok
             return ok
-    return sm_capability(device) == SM100
+    return sm_capability(device) in BLACKWELL_SM100_FAMILY
+
+
+def is_sm103(device: Any = None) -> bool:
+    """Return True iff ``device`` resolves to an NVIDIA SM103 (GB300, ``(10, 3)``) GPU."""
+    global _SM103_FAST_KEY
+    tc = _TORCH_CUDA
+    if tc is not None and type(device) is _TORCH_DEVICE_TYPE:
+        if device.type != "cuda":
+            return False
+        idx = device.index
+        if idx is not None:
+            key = (tc.get_device_capability, tc.is_available, sm_capability)
+            if key == _SM103_FAST_KEY:
+                cached = _SM103_FAST_CACHE.get(idx)
+                if cached is not None:
+                    return cached
+            else:
+                _SM103_FAST_KEY = key
+                _SM103_FAST_CACHE.clear()
+            ok = sm_capability(device) == SM103
+            _SM103_FAST_CACHE[idx] = ok
+            return ok
+    return sm_capability(device) == SM103
+
+
+def cute_arch_tag(device: Any = None) -> str:
+    """Return the active architecture-accelerated PTX/CuTe arch tag (e.g. ``sm_100a`` or ``sm_103a``)."""
+    cap = sm_capability(device)
+    if cap in BLACKWELL_SM100_FAMILY:
+        return f"sm_{cap[0]}{cap[1]}a"
+    return "sm_100a"
+
+
+def cute_compile_options(
+    base_options: str | None = None,
+    device: Any = None,
+) -> str:
+    """Build CuTe DSL compile options with ``--gpu-arch <cute_arch_tag(device)>`` lazily at compile time."""
+    arch = cute_arch_tag(device)
+    if base_options is None:
+        return f"--opt-level 3 --gpu-arch {arch} --enable-tvm-ffi"
+    base = base_options.strip()
+    return f"{base} --gpu-arch {arch}" if base else f"--gpu-arch {arch}"
 
 
 def is_sm90(device: Any = None) -> bool:
@@ -134,12 +182,104 @@ def is_sm90(device: Any = None) -> bool:
     return sm_capability(device) == SM90
 
 
+_SM103_4ELEM_SUM_MODE_CACHE: dict[int, str] = {}
+_SM103_4ELEM_SUM_PROBE_KERNEL: Any = None
+
+
+def _classify_triton_4elem_sum_ptx(ptx: str) -> str:
+    """Classify Triton's 4-elem/thread ``tl.sum`` PTX before warp butterfly shuffles.
+
+    Returns ``"f32x2"`` when Triton lowers the 4-element thread-local reduction
+    to packed ``add[.rn].f32x2`` (pairwise ``(e0+e2)+(e1+e3)``), ``"scalar"``
+    for scalar ``add[.rn].f32`` left-to-right ``(((e0+e1)+e2)+e3)``, or
+    ``"triton"`` (fail closed) for any unrecognized lowering.
+    """
+    shfl_idx = ptx.find("shfl.sync.bfly")
+    if shfl_idx < 0:
+        return "triton"
+    pre = ptx[:shfl_idx]
+    if "add.f32x2" in pre or "add.rn.f32x2" in pre:
+        return "f32x2"
+    if "add.f32" in pre or "add.rn.f32" in pre:
+        return "scalar"
+    return "triton"
+
+
+def resolve_sm103_triton_4elem_sum_mode(device: Any = None) -> str:
+    """Resolve SM103 Triton 4-elem/thread ``tl.sum`` reduction order via host-only PTX probe.
+
+    Returns ``"scalar"`` immediately on B200/SM100 (zero overhead, zero behavior change).
+    On GB300/SM103, compiles a tiny private 128-elem/1-warp Triton kernel via ``.warmup``
+    (zero GPU launch, zero host sync) and caches the lowering per device. Fails closed to
+    ``"triton"`` on unknown lowering or cold CUDA Graph capture.
+    """
+    if not is_sm103(device):
+        return "scalar"
+    import torch
+
+    if isinstance(device, torch.Tensor):
+        device = device.device
+    if isinstance(device, torch.device):
+        if device.type != "cuda":
+            return "triton"
+        dev_idx = int(torch.cuda.current_device()) if device.index is None else int(device.index)
+    elif isinstance(device, int):
+        dev_idx = int(device)
+    elif device is None:
+        dev_idx = int(torch.cuda.current_device())
+    else:
+        dev = torch.device(device)
+        if dev.type != "cuda":
+            return "triton"
+        dev_idx = int(torch.cuda.current_device()) if dev.index is None else int(dev.index)
+    cached = _SM103_4ELEM_SUM_MODE_CACHE.get(dev_idx)
+    if cached is not None:
+        return cached
+    if torch.cuda.is_current_stream_capturing():
+        return "triton"
+    try:
+        import triton
+        import triton.language as tl
+
+        global _SM103_4ELEM_SUM_PROBE_KERNEL
+        if _SM103_4ELEM_SUM_PROBE_KERNEL is None:
+
+            @triton.jit
+            def _probe_4elem_sum(x_ptr, out_ptr):
+                offs = tl.arange(0, 128)
+                x = tl.load(x_ptr + offs).to(tl.float32)
+                tl.store(out_ptr, tl.sum(x, axis=0))
+
+            _SM103_4ELEM_SUM_PROBE_KERNEL = _probe_4elem_sum
+
+        with torch.cuda.device(dev_idx):
+            compiled = _SM103_4ELEM_SUM_PROBE_KERNEL.warmup(
+                triton.MockTensor(torch.float32),
+                triton.MockTensor(torch.float32),
+                grid=(1,),
+                num_warps=1,
+            )
+            ptx = compiled.asm.get("ptx", "") if hasattr(compiled, "asm") else ""
+        mode = _classify_triton_4elem_sum_ptx(ptx)
+    except Exception:
+        mode = "triton"
+    _SM103_4ELEM_SUM_MODE_CACHE[dev_idx] = mode
+    return mode
+
+
 __all__ = [
+    "BLACKWELL_SM100_FAMILY",
     "SM90",
     "SM100",
+    "SM103",
     "SUPPORTED_CUTE_DSL_VERSIONS",
+    "_classify_triton_4elem_sum_ptx",
+    "cute_arch_tag",
+    "cute_compile_options",
     "is_sm90",
     "is_sm100",
+    "is_sm103",
+    "resolve_sm103_triton_4elem_sum_mode",
     "sm_capability",
     "sm_count",
 ]

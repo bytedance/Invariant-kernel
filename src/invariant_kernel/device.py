@@ -12,6 +12,7 @@ import torch
 
 
 TARGET_CUDA_SM = 100
+SUPPORTED_CUDA_SMS: frozenset[int] = frozenset({100, 103})
 
 
 def _device_index(device: torch.device | str | int | None = None) -> int:
@@ -43,10 +44,10 @@ def require_supported_cuda_device(
     """Return actual device identity or reject anything outside the target SM."""
     index = _device_index(device)
     sm = effective_cuda_sm(index)
-    if sm != TARGET_CUDA_SM:
+    if sm not in SUPPORTED_CUDA_SMS:
         raise RuntimeError(
-            "invariant kernels support only B200/SM100 "
-            "(CUDA compute capability sm_100); "
+            "invariant kernels support only Blackwell B200/GB300 "
+            "(CUDA compute capability sm_100 or sm_103); "
             f"detected cuda:{index} ({torch.cuda.get_device_name(index)}, sm_{sm})"
         )
     return {
@@ -69,7 +70,8 @@ def select_gqa_kernel_config(
     grid_dependent_dkv: bool = True,
 ) -> dict[str, Any]:
     """Select the production SM100 launch parameters used by training backward."""
-    require_supported_cuda_device(device)
+    dev_info = require_supported_cuda_device(device)
+    sm = int(dev_info["sm"])
     phase = phase.strip().lower()
     if phase not in {"backward_dq", "backward_dkv"}:
         raise ValueError("phase must be 'backward_dq' or 'backward_dkv'")
@@ -86,9 +88,9 @@ def select_gqa_kernel_config(
 
     config: dict[str, Any] = {
         "phase": phase,
-        "sm": TARGET_CUDA_SM,
-        "arch": "sm_100",
-        "architecture": "Blackwell/B200",
+        "sm": sm,
+        "arch": f"sm_{sm}",
+        "architecture": "Blackwell/GB300" if sm == 103 else "Blackwell/B200",
         "head_dim": D,
         "n_q_heads": H_Q,
         "n_kv_heads": H_KV,
@@ -161,6 +163,7 @@ def select_gqa_kernel_config(
 
 
 __all__ = [
+    "SUPPORTED_CUDA_SMS",
     "TARGET_CUDA_SM",
     "effective_cuda_sm",
     "require_supported_cuda_device",

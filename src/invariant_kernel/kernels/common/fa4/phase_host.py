@@ -28,7 +28,7 @@ import uuid
 
 import torch
 
-from ..arch import is_sm100
+from ..arch import cute_arch_tag, is_sm100
 from ..cute_aot_cache import load_or_compile_cute_aot
 from .source_contract import verify_fa4_source
 
@@ -66,7 +66,10 @@ def load_phase_decode_library(
     configure_bindings: Callable[[ctypes.CDLL], None],
 ) -> ctypes.CDLL:
     """Compile (if needed) and load a phase ``decode.cu`` shared library."""
-    flags = list(_PHASE_NVCC_FLAGS)
+    flags = [
+        f"-arch={cute_arch_tag()}" if f == "-arch=sm_100a" else f
+        for f in _PHASE_NVCC_FLAGS
+    ]
     key = hashlib.sha256(source.read_bytes() + repr(flags).encode()).hexdigest()
     base = _resolve_phase_build_base(build_dir, default_subdir)
     root = base / key
@@ -145,7 +148,6 @@ def cached_compile(
         key_parts=(cache_tag, key),
         source_files=tuple(source_files),
         compile_options="--enable-tvm-ffi",
-        cuda_arch="sm_100a",
         enable_tvm_ffi=True,
         build_fn=build,
     )

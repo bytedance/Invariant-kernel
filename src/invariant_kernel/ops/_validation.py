@@ -11,12 +11,12 @@ from invariant_kernel.kernels.common.arch import is_sm100
 
 
 def _require_sm100_cuda(tensor: torch.Tensor, op_name: str) -> None:
-    """Validate that ``tensor`` is a ``torch.Tensor`` on an NVIDIA SM100 (B200) CUDA device."""
+    """Validate that ``tensor`` is a ``torch.Tensor`` on an NVIDIA Blackwell (B200/GB300, SM100/SM103) CUDA device."""
     if not isinstance(tensor, torch.Tensor):
         raise TypeError(f"{op_name} expected torch.Tensor, got {type(tensor).__name__}")
     if not tensor.is_cuda or not is_sm100(tensor.device):
         raise RuntimeError(
-            f"{op_name} requires NVIDIA B200 / SM100 (compute capability (10, 0)) CUDA tensors, "
+            f"{op_name} requires NVIDIA Blackwell B200/GB300 (SM100/SM103) CUDA tensors, "
             f"got device={tensor.device}"
         )
 

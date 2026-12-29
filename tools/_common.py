@@ -214,10 +214,15 @@ def require_cuda(
 
 
 def require_sm100(
-    message: str = "requires an SM100/B200 CUDA device",
+    message: str = "requires a Blackwell SM100/SM103 (B200/GB300) CUDA device",
 ) -> tuple[int, int]:
-    """Fail closed unless an SM100/B200 CUDA device is active."""
-    return require_cuda(capability=(10, 0), message=message)
+    """Fail closed unless a Blackwell SM100/SM103 CUDA device is active."""
+    observed = require_cuda(capability=None, message=message)
+    if observed not in ((10, 0), (10, 3)):
+        raise RuntimeError(
+            f"{message} (found CUDA capability {observed})"
+        )
+    return observed
 
 
 def tensor_sha256(tensor: Any) -> str:
@@ -236,6 +241,8 @@ _STANDARD_NCCL_LIB_DIRS: tuple[str, ...] = (
     "/usr/lib64",
     "/usr/lib/x86_64-linux-gnu",
     "/lib/x86_64-linux-gnu",
+    "/usr/lib/aarch64-linux-gnu",
+    "/lib/aarch64-linux-gnu",
 )
 _ALLOC_CONF_KEYS: tuple[str, ...] = ("PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_ALLOC_CONF")
 _TRUTHY_ALLOC_VALUES: frozenset[str] = frozenset({"true", "1", "yes", "on"})
@@ -371,6 +378,17 @@ def _discover_active_rdma_hcas(ib_root: Path | None = None) -> list[str]:
     return [item[2] for item in found]
 
 
+def _count_physical_nvidia_gpus(dev_root: Path = Path("/dev")) -> int | None:
+    """Return physical NVIDIA GPU device count on this host, or ``None`` if unavailable."""
+    try:
+        devs = [p.name for p in dev_root.iterdir() if re.fullmatch(r"nvidia\d+", p.name)]
+        if devs:
+            return len(devs)
+    except OSError:
+        pass
+    return None
+
+
 def pin_local_rank_ib_hca(
     env: MutableMapping[str, str],
     *,
@@ -382,19 +400,15 @@ def pin_local_rank_ib_hca(
     min_nchannels: int | None = None,
     ib_qps_per_connection: int | None = None,
     nccl_proto: str | None = None,
+    total_physical_gpus: int | None = None,
 ) -> str | None:
-    """Bind each local GPU rank 1-to-1 to its own active RDMA HCA under multi-node EP.
+    """Bind each local GPU rank to its own active RDMA HCA(s) under multi-node EP.
 
-    When ``ep_size > 1`` creates disjoint per-local-rank ``FSDP_ep`` NCCL communicators
-    (``localRanks == 1`` per communicator), NCCL on dual-NIC PCIe switches (e.g. 2 GPUs
-    + 2 ``PIX`` NICs per switch) independently assigns every GPU to the first NIC on
-    its switch, leaving half of the node's RDMA NICs idle (``~21 GiB/s`` instead of
-    ``~42 GiB/s`` per 400Gbps CX-7). Pinning each local rank to its corresponding
-    active HCA restores full 8-NIC bisection bandwidth.
-
-    Only activates when ``nnodes > 1``, ``ep_size > 1``, ``NCCL_IB_DISABLE != '1'``,
-    the active HCA count matches ``local_world_size``, and ``NCCL_IB_HCA`` is either
-    unset or a generic prefix (e.g. ``mlx5``) rather than an explicit per-rank device.
+    Supports both 1:1 hosts (e.g. 8xB200 with 8 HCAs) and N:1 multi-NIC-per-GPU
+    hosts (e.g. 4xGB300 with 8 HCAs -> 2 HCAs/GPU). N:1 slicing only activates
+    when ``local_world_size`` matches the full physical host GPU count so a
+    partial-node slice (e.g. 4 GPUs on an 8-GPU host) never over-allocates
+    neighboring GPUs' HCAs.
     """
     if int(nnodes) <= 1 or int(ep_size) <= 1 or int(local_world_size) <= 1:
         return None
@@ -412,15 +426,36 @@ def pin_local_rank_ib_hca(
         if 0 <= int(local_rank) < len(vis_parts) and vis_parts[int(local_rank)].isdigit():
             phys_idx = int(vis_parts[int(local_rank)])
 
+    phys_gpu_cnt = (
+        int(total_physical_gpus)
+        if total_physical_gpus is not None
+        else _count_physical_nvidia_gpus()
+    )
+
+    def _select_hca_slice(hcas: Sequence[str], exact_prefix: str) -> str | None:
+        n_hca = len(hcas)
+        lws = int(local_world_size)
+        if n_hca == lws and 0 <= phys_idx < n_hca:
+            return f"{exact_prefix}{hcas[phys_idx]}"
+        if (
+            n_hca > lws
+            and n_hca % lws == 0
+            and phys_gpu_cnt is not None
+            and phys_gpu_cnt == lws
+            and 0 <= phys_idx < lws
+        ):
+            stride = n_hca // lws
+            lo = phys_idx * stride
+            return f"{exact_prefix}{','.join(hcas[lo : lo + stride])}"
+        return None
+
     chosen: str | None = None
     if "," in cur_hca:
         exact_prefix = "=" if cur_hca.startswith("=") else ""
         hca_list = [p.strip() for p in cur_hca.lstrip("=").split(",") if p.strip()]
-        # Full-node HCA list (e.g. "mlx5_0:1,...,mlx5_7:1") -> pin 1:1 per GPU;
-        # custom subsets (len != local_world_size) are left untouched.
-        if len(hca_list) != int(local_world_size) or not (0 <= phys_idx < len(hca_list)):
+        chosen = _select_hca_slice(hca_list, exact_prefix)
+        if chosen is None:
             return None
-        chosen = f"{exact_prefix}{hca_list[phys_idx]}"
     else:
         stripped = cur_hca.lstrip("=")
         # Respect explicit single-device pins (e.g. "mlx5_3" or "mlx5_3:1").
@@ -429,9 +464,9 @@ def pin_local_rank_ib_hca(
         active_hcas = _discover_active_rdma_hcas(ib_root=ib_root)
         if stripped:
             active_hcas = [h for h in active_hcas if h.startswith(stripped)]
-        if len(active_hcas) != int(local_world_size) or not (0 <= phys_idx < len(active_hcas)):
+        chosen = _select_hca_slice(active_hcas, "")
+        if chosen is None:
             return None
-        chosen = active_hcas[phys_idx]
 
     env["NCCL_IB_HCA"] = chosen
     if min_nchannels is not None:

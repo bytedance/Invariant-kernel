@@ -880,7 +880,7 @@ def compile_sm100_decode_kernel(
     return load_or_compile_cute_aot(
         key_parts=key_parts,
         source_files=(*source_files, Path(__file__), Path(_cute_ptx_math.__file__), Path(__file__).with_name("fa4-helper-sha256.json")),
-        compile_options="--enable-tvm-ffi", cuda_arch="sm_100a", enable_tvm_ffi=True, build_fn=_build,
+        compile_options="--enable-tvm-ffi", enable_tvm_ffi=True, build_fn=_build,
     )
 
 

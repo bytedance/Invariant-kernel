@@ -7,7 +7,7 @@ Strictly acyclic ``kernels/common/`` module (zero model-package imports) shared 
 ``head_dim=64`` multimodal Vision Transformers (DeepSeek-V4.1-Flash, Inkling-2-Small):
   1. Single pinned SM100 CuTe FA4 ``FwdConfig`` (:func:`sm100_vit_fa4_config`) with
      ``tile_m=128, tile_n=128, num_splits=1, pack_gqa=False, disable_scheduler_metadata=True,
-     is_static_persistent=False, use_clc_scheduler=False, use_dynamic_varlen=False`` —
+     is_static_persistent=(max_seqlen<=256), use_clc_scheduler=(T>4096), kv_stage=8, use_dynamic_varlen=False`` —
      guaranteeing exact ``0-ULP`` ``B=1 == B=N`` batch invariance across all resolutions
      and 100% CUDA Graph capture-safety.
   2. Dual-regime in-process ``BIN_BATCH_SEARCH_THRESH`` (``B <= 256`` and ``B > 256``)
@@ -40,18 +40,20 @@ DEFAULT_VIT_ROPE_THETA: float = 10000.0
 # ---------------------------------------------------------------------------
 
 
-@lru_cache(maxsize=1)
-def sm100_vit_fa4_config() -> Any:
-    """Single pinned SM100 CuTe FA4 ``FwdConfig`` for frozen ``head_dim=64`` ViT varlen attention.
+@lru_cache(maxsize=4)
+def sm100_vit_fa4_config(max_seqlen: int | None = None, *, use_clc_for_long: bool = True) -> Any:
+    """Pinned SM100 CuTe FA4 ``FwdConfig`` for frozen ``head_dim=64`` ViT varlen attention.
 
-    Pinning ``tile_m=128, tile_n=128, num_splits=1, pack_gqa=False, q_stage=2, kv_stage=10,
-    is_static_persistent=False, use_clc_scheduler=False, use_dynamic_varlen=False`` guarantees:
-      - One compiled CuTe kernel across all image counts ``B=1..N`` and resolutions ``1..4096+``
-      - Exact ``0-ULP`` ``B=1 == B=N`` batch invariance (fixed KV reduction tile & single split)
-      - Zero host sync / zero scheduler metadata kernel (100% CUDA Graph capture-safe).
+    Uses ``is_static_persistent=True`` when ``max_seqlen <= 256`` (``q_stage * tile_m``
+    single M-block limit in FA4's ``can_use_static_persistent``), ``use_clc_scheduler=True``
+    for longer ragged varlen batches (``T > 4096``), and the baseline non-CLC scheduler
+    for medium batches (``256 < max_seqlen``, ``T <= 4096``); all preserve exact ``0-ULP``
+    ``B=1 == B=N`` invariance and zero scheduler metadata sync.
     """
     from flash_attn.cute.config import FwdConfig, Sm100Registers
 
+    static_persistent = max_seqlen is not None and 0 < int(max_seqlen) <= 256
+    use_clc = (not static_persistent) and bool(use_clc_for_long)
     return FwdConfig(
         device_capacity=10,
         tile_m=128,
@@ -60,8 +62,8 @@ def sm100_vit_fa4_config() -> Any:
         intra_wg_overlap=False,
         q_stage=2,
         pack_gqa=False,
-        use_clc_scheduler=False,
-        is_static_persistent=False,
+        use_clc_scheduler=use_clc,
+        is_static_persistent=static_persistent,
         use_tma_o=False,
         use_s_ping_pong=False,
         num_splits=1,
@@ -70,7 +72,7 @@ def sm100_vit_fa4_config() -> Any:
         ex2_emu_freq=16,
         ex2_emu_start_frg=1,
         overlap_sO_sQ=False,
-        kv_stage=10,
+        kv_stage=8,
         sm_stats_cross_stage=False,
         use_swapab=False,
         use_dynamic_varlen=False,
@@ -115,6 +117,9 @@ def sm100_vit_fa4_varlen_forward(
         if out is None
         else out
     )
+    msl = int(max_seqlen)
+    total_tokens = int(q_bf16.shape[0])
+    sp_ok = q_bf16.shape[1] <= 65535 and (cu_seqlens_i32.shape[0] - 1) <= 65535
     with torch.cuda.device(q_bf16.device):
         _flash_attn_fwd(
             q_bf16.contiguous(),
@@ -122,8 +127,8 @@ def sm100_vit_fa4_varlen_forward(
             v_bf16.contiguous(),
             cu_seqlens_q=cu_seqlens_i32,
             cu_seqlens_k=cu_seqlens_i32,
-            max_seqlen_q=int(max_seqlen),
-            max_seqlen_k=int(max_seqlen),
+            max_seqlen_q=msl,
+            max_seqlen_k=msl,
             softmax_scale=float(softmax_scale),
             causal=False,
             num_splits=1,
@@ -131,7 +136,10 @@ def sm100_vit_fa4_varlen_forward(
             disable_scheduler_metadata=True,
             return_lse=False,
             out=target,
-            config=sm100_vit_fa4_config(),
+            config=sm100_vit_fa4_config(
+                msl if sp_ok else None,
+                use_clc_for_long=(total_tokens > 4096) or (not sp_ok),
+            ),
         )
     return target
 
