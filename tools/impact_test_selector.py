@@ -959,12 +959,25 @@ def analyze_impact(
                     rl_recipes.append(rel)
     layer4_rl_recipes = tuple(rl_recipes)
 
+    requires_gpu = bool(
+        touched_kernels
+        or touched_integrations
+        or touched_rl
+        or bool(layer1_gpu_frozen)
+        or bool(layer2_campaigns)
+    )
+    status = "GPU_REGRESSION_REQUIRED" if requires_gpu else "CPU_ONLY_SUFFICIENT"
+    target_backends = infer_target_backends(
+        normalized, requires_gpu_regression=requires_gpu
+    )
+    arch_flag = f" --arch {target_backends[0]}" if len(target_backends) == 1 else " --arch auto"
+
     commands: dict[str, tuple[str, ...]] = {}
     l1_cmds: list[str] = []
     if marked_gpu:
-        l1_cmds.append('pytest -m "gpu and not full and not e2e" ' + " ".join(marked_gpu))
+        l1_cmds.append(f'pytest -m "gpu and not full and not e2e"{arch_flag} ' + " ".join(marked_gpu))
     if cuda_guarded:
-        l1_cmds.append('pytest -m "not full and not e2e" ' + " ".join(cuda_guarded))
+        l1_cmds.append(f'pytest -m "not full and not e2e"{arch_flag} ' + " ".join(cuda_guarded))
     if l1_cmds:
         commands["layer1_gpu_pytest"] = tuple(l1_cmds)
 
@@ -989,17 +1002,6 @@ def analyze_impact(
         if l4_smoke_cmds:
             commands["layer4_rl_smoke"] = l4_smoke_cmds
 
-    requires_gpu = bool(
-        touched_kernels
-        or touched_integrations
-        or touched_rl
-        or bool(layer1_gpu_frozen)
-        or bool(layer2_campaigns)
-    )
-    status = "GPU_REGRESSION_REQUIRED" if requires_gpu else "CPU_ONLY_SUFFICIENT"
-    target_backends = infer_target_backends(
-        normalized, requires_gpu_regression=requires_gpu
-    )
     supported_by_model = _load_model_supported_backends(root)
     model_backend_matrix = compute_model_backend_matrix(
         affected_models, target_backends, supported_by_model

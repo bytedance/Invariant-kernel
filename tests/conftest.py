@@ -272,10 +272,33 @@ def classify_test_module(path: str | Path) -> frozenset[str]:
     return frozenset(marks)
 
 
+def _resolve_applicable_arch_markers(arch_opt: str) -> frozenset[str] | None:
+    """Resolve ``--arch`` into the set of compatible ``sm*`` markers via ``arch_profiles`` fallback chain."""
+    if not arch_opt or arch_opt == "all":
+        return None
+    if arch_opt == "auto":
+        try:
+            from invariant_kernel.kernels.common import arch as _ik_arch
+
+            cap = _ik_arch.sm_capability()
+            target_sm = int(cap[0]) * 10 + int(cap[1])
+        except Exception:
+            return None
+    else:
+        target_sm = int(arch_opt.removeprefix("sm"))
+    try:
+        from invariant_kernel.kernels.common import arch as _ik_arch
+
+        chain = _ik_arch.fallback_chain(target_sm)
+    except Exception:
+        chain = ()
+    effective = chain if chain else (target_sm,)
+    return frozenset(f"sm{s}" for s in effective)
+
+
 @pytest.hookimpl(tryfirst=True)
 def pytest_collection_modifyitems(config, items):
-    """Attach orthogonal boundary markers and ensure ``sm*`` arch markers imply ``gpu``."""
-    del config
+    """Attach orthogonal boundary markers, imply ``gpu`` for ``sm*``, and apply ``--arch`` filtering."""
     for item in items:
         item_path = Path(str(getattr(item, "path", item.fspath)))
         all_names = {mark.name for mark in item.iter_markers()}
@@ -284,6 +307,22 @@ def pytest_collection_modifyitems(config, items):
             item.add_marker(getattr(pytest.mark, boundary))
         if (all_names & ARCH_GPU_MARKERS) and "gpu" not in all_names:
             item.add_marker(pytest.mark.gpu)
+
+    arch_opt = config.getoption("--arch", default="all") if config is not None else "all"
+    applicable = _resolve_applicable_arch_markers(arch_opt)
+    if applicable is None:
+        return
+    kept = []
+    deselected = []
+    for item in items:
+        item_arch = {mark.name for mark in item.iter_markers()} & ARCH_GPU_MARKERS
+        if not item_arch or (item_arch & applicable):
+            kept.append(item)
+        else:
+            deselected.append(item)
+    if deselected:
+        config.hook.pytest_deselected(items=deselected)
+        items[:] = kept
 
 
 # ---------------------------------------------------------------------------
@@ -313,6 +352,9 @@ def pytest_addoption(parser):
                      help="Contract tier: a skip not recorded in expected_skips.txt fails the run.")
     parser.addoption("--update-expected-skips", action="store_true",
                      help="Rewrite expected_skips.txt from this run. Use when a new skip is intended.")
+    parser.addoption("--arch", action="store", default="all",
+                     choices=("all", "auto", "sm90", "sm100", "sm103"),
+                     help="Run tests applicable to one target GPU arch (respects fallback_chain; deselects disjoint sm* tests).")
 
 
 def pytest_sessionstart(session):

@@ -253,6 +253,26 @@ class TestSm103BaseCpuContracts:
         )
         assert chosen == "mlx5_4,mlx5_5"
 
+        # Full 4-GPU/node GB300 cross-node (2x4 / 4x4) symmetry: all 4 local ranks get disjoint 2-HCA pairs.
+        for nnodes, ep_size in ((2, 8), (4, 8), (4, 4)):
+            assigned: list[set[str]] = []
+            for local_rank in range(4):
+                env_r: dict[str, str] = {}
+                hca = pin_local_rank_ib_hca(
+                    env_r,
+                    local_rank=local_rank,
+                    local_world_size=4,
+                    nnodes=nnodes,
+                    ep_size=ep_size,
+                    ib_root=ib_root,
+                    total_physical_gpus=4,
+                )
+                assert hca is not None
+                pair = set(hca.split(","))
+                assert len(pair) == 2
+                assigned.append(pair)
+            assert len(set().union(*assigned)) == 8, f"Overlapping IB HCAs across 4 GB300 ranks: {assigned}"
+
     def test_gpu_profile_joint_identification_and_mig_safety(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

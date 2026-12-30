@@ -381,6 +381,63 @@ class TestDeviceGuardAndDynamicReachability:
             assert "gpu" in item.names
             assert "kernel" in item.names
 
+    def test_conftest_arch_cli_filter_uses_fallback_chain_and_deselects_disjoint(self) -> None:
+        import conftest as tests_conftest
+
+        class _FakeItem:
+            def __init__(self, name: str, markers: tuple[str, ...]) -> None:
+                self.name = name
+                self.path = REPO_ROOT / "tests" / "kernels" / f"{name}.py"
+                self.fspath = str(self.path)
+                self._marks = [getattr(pytest.mark, m) for m in markers]
+
+            def iter_markers(self):
+                return iter(self._marks)
+
+            def add_marker(self, mark) -> None:
+                self._marks.append(mark)
+
+        class _FakeConfig:
+            def __init__(self, arch_opt: str) -> None:
+                self._arch = arch_opt
+                self.deselected: list[str] = []
+                self.hook = SimpleNamespace(
+                    pytest_deselected=lambda items: self.deselected.extend(i.name for i in items)
+                )
+
+            def getoption(self, name: str, default: Any = None) -> Any:
+                return self._arch if name == "--arch" else default
+
+        def _run(arch_opt: str) -> tuple[list[str], list[str]]:
+            items = [
+                _FakeItem("test_generic_op", ("gpu",)),
+                _FakeItem("test_b200_op", ("sm100",)),
+                _FakeItem("test_b300_op", ("sm103",)),
+                _FakeItem("test_hopper_op", ("sm90",)),
+            ]
+            cfg = _FakeConfig(arch_opt)
+            tests_conftest.pytest_collection_modifyitems(cfg, items)
+            return [i.name for i in items], cfg.deselected
+
+        # SM103 keeps generic + shared SM100 (fallback_chain) + SM103, deselects SM90.
+        kept_103, des_103 = _run("sm103")
+        assert kept_103 == ["test_generic_op", "test_b200_op", "test_b300_op"]
+        assert des_103 == ["test_hopper_op"]
+
+        # SM100 keeps generic + SM100, deselects SM103 + SM90.
+        kept_100, des_100 = _run("sm100")
+        assert kept_100 == ["test_generic_op", "test_b200_op"]
+        assert des_100 == ["test_b300_op", "test_hopper_op"]
+
+        # SM90 keeps generic + SM90, deselects SM100 + SM103.
+        kept_90, des_90 = _run("sm90")
+        assert kept_90 == ["test_generic_op", "test_hopper_op"]
+        assert des_90 == ["test_b200_op", "test_b300_op"]
+
+        # Default 'all' keeps everything unchanged.
+        kept_all, des_all = _run("all")
+        assert len(kept_all) == 4 and des_all == []
+
 
 @pytest.mark.contract
 def test_impact_selector_arch_profiles_support_hub_and_model_backend_matrix() -> None:

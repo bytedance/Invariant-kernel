@@ -1749,7 +1749,7 @@ class TestSm100TpcClusterPackingContract:
         # 2. Even CTA grids across all SM counts / EP sizes / row widths (required for cluster=(2, 1, 1))
         #    and compact small-metadata layout (preventing 60-CTA lockout).
         cpu_dev = torch.device("cpu")
-        for n_sms in (148, 132, 108):
+        for n_sms in (152, 148, 132, 108):
             monkeypatch.setattr(ep_all2all, "_STREAM_CTA_LAYOUT_CACHE", {})
             monkeypatch.setattr(ep_all2all, "sm_count", lambda _d, _n=n_sms: _n)
             for ep_size in (2, 4, 8):
@@ -1772,18 +1772,20 @@ class TestSm100TpcClusterPackingContract:
                                 f"Small metadata (rb={rb}) must stay compact (k=1, local=2), got ({k_act}, {l_act})"
                             )
 
-        # 3. Complementary even DeepGEMM SM budget on 148-SM B200 (46 P2P CTAs + 102 DG SMs = 148).
-        monkeypatch.setattr(ep_all2all, "_STREAM_CTA_LAYOUT_CACHE", {})
-        monkeypatch.setattr(ep_all2all, "sm_count", lambda _d: 148)
+        # 3. Complementary even DeepGEMM SM budget on 148-SM B200 and 152-SM GB300.
         monkeypatch.setattr(ep_all2all, "is_sm100", lambda _d: True)
-        assert ep_all2all._compute_overlap_dg_sms(8, cpu_dev, 12288) == 102
-        for ep_size in (2, 4, 8):
-            k_ovl, l_ovl, *_ = ep_all2all._compute_stream_cta_layout(
-                ep_size, cpu_dev, 12288, overlap_mode=True
-            )
-            grid_comm = 2 * (ep_size - 1) * k_ovl + l_ovl
-            dg_sms = ep_all2all._compute_overlap_dg_sms(ep_size, cpu_dev, 12288)
-            assert dg_sms > 0 and dg_sms % 2 == 0 and (grid_comm + dg_sms) <= 148
+        for hw_sms in (148, 152):
+            monkeypatch.setattr(ep_all2all, "_STREAM_CTA_LAYOUT_CACHE", {})
+            monkeypatch.setattr(ep_all2all, "sm_count", lambda _d, _n=hw_sms: _n)
+            if hw_sms == 148:
+                assert ep_all2all._compute_overlap_dg_sms(8, cpu_dev, 12288) == 102
+            for ep_size in (2, 4, 8):
+                k_ovl, l_ovl, *_ = ep_all2all._compute_stream_cta_layout(
+                    ep_size, cpu_dev, 12288, overlap_mode=True
+                )
+                grid_comm = 2 * (ep_size - 1) * k_ovl + l_ovl
+                dg_sms = ep_all2all._compute_overlap_dg_sms(ep_size, cpu_dev, 12288)
+                assert dg_sms > 0 and dg_sms % 2 == 0 and (grid_comm + dg_sms) <= hw_sms
 
     def test_sm100_tpc_cluster_and_comm_guards_negative_controls(self) -> None:
         """Synthetic negative-control self-tests proving every SM100 TPC/comm AST guard catches real bugs."""

@@ -102,7 +102,7 @@ def test_select_decode_nc_prime_splits() -> None:
     smooth_splits = (2, 4, 8, 16, 32, 64, 128, 256)
     batches = (1, 2, 4, 8, 16, 24, 32)
 
-    for sm_count in (148, 132):
+    for sm_count in (152, 148, 132):
         for batch in batches:
             for splits in (*prime_and_odd_splits, *smooth_splits):
                 nc_cap = min(splits, max(1, sm_count // (batch * 2)))
@@ -244,7 +244,7 @@ def test_inkling2_decode_splits_prime_and_plus1_wave_balanced() -> None:
     smooth_splits = (4, 8, 16, 32, 64, 128, 256)
     cpu = torch.device("cpu")
 
-    for sm_count in (148, 132):
+    for sm_count in (152, 148, 132):
         for num_kv_heads in (1, 8):  # TP=8 (1 KV) and TP=1 (8 KV)
             for batch in (1, 2, 4, 8, 16, 24, 32, 64):
                 for max_slots in (*prime_and_odd_splits, *smooth_splits):
