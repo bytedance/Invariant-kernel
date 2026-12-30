@@ -169,8 +169,11 @@ _MODEL_STANDALONE_SPECS: dict[str, dict[str, Any]] = {
 def _build_layer3_standalone_commands(
     vllm_models: Sequence[str],
     sft_models: Sequence[str],
+    *,
+    gpus_per_node: int = 8,
 ) -> tuple[str, ...]:
     """Build topology- and arm-accurate Layer 3 standalone vLLM and VeOmni SFT commands."""
+    gpn = max(1, int(gpus_per_node))
     cmds: list[str] = []
     for m in vllm_models:
         prof = _MODEL_PROFILE_MAP[m]
@@ -182,8 +185,9 @@ def _build_layer3_standalone_commands(
     for m in sft_models:
         prof = _MODEL_PROFILE_MAP[m]
         spec = _MODEL_STANDALONE_SPECS[m]
-        nnodes = int(spec["sft_nnodes"])
-        nproc = int(spec["sft_nproc_per_node"])
+        total_gpus = int(spec["sft_nnodes"]) * int(spec["sft_nproc_per_node"])
+        nproc = min(total_gpus, gpn)
+        nnodes = max(1, (total_gpus + nproc - 1) // nproc)
         launcher = (
             f"torchrun --standalone --nproc_per_node={nproc}"
             if nnodes == 1
@@ -242,14 +246,59 @@ _SKIP_DIRS: frozenset[str] = frozenset(
     {"__pycache__", ".git", ".pytest_cache", ".venv", ".mypy_cache", ".ruff_cache"}
 )
 _BOUNDARY_ORDER: tuple[str, ...] = ("kernels", "trainer", "vllm", "verl", "contracts")
-_GPU_MARKER_RE = re.compile(r"\bpytest\.mark\.(?:gpu|sm100)\b")
+BACKEND_QUEUES: tuple[str, ...] = ("sm100", "sm103", "sm90")
+_GPU_MARKER_RE = re.compile(r"\bpytest\.mark\.(?:gpu|sm90|sm100|sm103)\b")
 _CUDA_GUARD_RE = re.compile(
-    r"skipif\([^\n]*(?:cuda|sm100)"
-    r"|(?:^|[^\w.])_?require_(?:sm100|cuda)\s*\("
-    r"|pytest\.skip\([^\n]*(?:cuda|sm100|b200)",
+    r"skipif\([^\n]*(?:cuda|sm90|sm100|sm103|supported_gpu)"
+    r"|(?:^|[^\w.])_?require_(?:sm90|sm100|sm103|supported_gpu|cuda)\s*\("
+    r"|pytest\.skip\([^\n]*(?:cuda|sm90|sm100|sm103|b200|b300|gb300|hopper)",
     re.IGNORECASE | re.MULTILINE,
 )
-_GPU_SKIP_REASON_RE = re.compile(r"cuda|sm100|b200|gpu|quack", re.IGNORECASE)
+_GPU_SKIP_REASON_RE = re.compile(
+    r"cuda|sm90|sm100|sm103|b200|b300|gb300|hopper|h20|h100|gpu|quack",
+    re.IGNORECASE,
+)
+_SM90_PATH_RE = re.compile(r"(?:^|[/_])sm90(?:[/_.]|$)", re.IGNORECASE)
+_SM100_PATH_RE = re.compile(r"(?:^|[/_])sm100(?:[/_.]|$)", re.IGNORECASE)
+_SM103_PATH_RE = re.compile(r"(?:^|[/_])sm103(?:[/_.]|$)", re.IGNORECASE)
+
+
+def infer_target_backends(
+    changed_files: Sequence[str],
+    *,
+    requires_gpu_regression: bool,
+) -> tuple[str, ...]:
+    """Infer minimal hardware backend queues to trigger for a diff.
+
+    - Hopper-only ``sm90_*`` edits trigger ``('sm90',)``.
+    - Blackwell-only ``sm100_*`` / ``sm103_*`` edits trigger ``('sm100', 'sm103')``.
+    - Shared base / arch / ops / integration edits trigger all ``('sm100', 'sm103', 'sm90')``.
+    - Non-GPU diffs trigger ``()``.
+    """
+    if not requires_gpu_regression:
+        return ()
+    selected: set[str] = set()
+    for rel in changed_files:
+        norm = rel.lstrip("./")
+        if not (
+            norm.startswith(_SRC_PREFIX)
+            or norm.startswith("tests/")
+            or norm.startswith("configs/rl/")
+            or norm.startswith("tools/kernel_benchmark/")
+        ):
+            continue
+        if norm.startswith("tests/contracts/"):
+            continue
+        stem = Path(norm).name
+        if _SM90_PATH_RE.search(stem):
+            selected.add("sm90")
+        elif _SM103_PATH_RE.search(stem) or _SM100_PATH_RE.search(stem):
+            selected.update(("sm100", "sm103"))
+        else:
+            return BACKEND_QUEUES
+    if not selected:
+        return BACKEND_QUEUES
+    return tuple(b for b in BACKEND_QUEUES if b in selected)
 _PKG_PREFIX = "invariant_kernel"
 _SRC_PREFIX = "src/invariant_kernel/"
 _MULTI_MODEL_BARREL_INITS: frozenset[str] = frozenset(
@@ -327,6 +376,8 @@ class ImpactReport:
     layer3_sft_models: tuple[str, ...]
     layer4_rl_recipes: tuple[str, ...]
     commands: dict[str, tuple[str, ...]]
+    target_backends: tuple[str, ...] = ()
+    gpus_per_node: int = 8
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -334,6 +385,8 @@ class ImpactReport:
             "head": self.head,
             "status": self.status,
             "requires_gpu_regression": self.requires_gpu_regression,
+            "target_backends": list(self.target_backends),
+            "gpus_per_node": self.gpus_per_node,
             "touched": {
                 "kernels": self.touched_kernels,
                 "integrations": self.touched_integrations,
@@ -519,6 +572,7 @@ def analyze_impact(
     *,
     base: str = "",
     head: str = "HEAD",
+    gpus_per_node: int = 8,
 ) -> ImpactReport:
     """Compute reverse-reachable modules, affected models, and 4-rung GPU commands."""
     root = repo_root.resolve()
@@ -821,7 +875,9 @@ def analyze_impact(
             l2_cmds.append(f"python -m tools.kernel_benchmark campaign --config {cfg} --canary-plus1")
         commands["layer2_kernel_benchmark"] = tuple(l2_cmds)
 
-    l3_cmds = _build_layer3_standalone_commands(layer3_vllm_models, layer3_sft_models)
+    l3_cmds = _build_layer3_standalone_commands(
+        layer3_vllm_models, layer3_sft_models, gpus_per_node=gpus_per_node
+    )
     if l3_cmds:
         commands["layer3_standalone"] = l3_cmds
 
@@ -841,6 +897,9 @@ def analyze_impact(
         or bool(layer2_campaigns)
     )
     status = "GPU_REGRESSION_REQUIRED" if requires_gpu else "CPU_ONLY_SUFFICIENT"
+    target_backends = infer_target_backends(
+        normalized, requires_gpu_regression=requires_gpu
+    )
 
     return ImpactReport(
         base=base,
@@ -864,6 +923,8 @@ def analyze_impact(
         layer3_sft_models=layer3_sft_models,
         layer4_rl_recipes=layer4_rl_recipes,
         commands=commands,
+        target_backends=target_backends,
+        gpus_per_node=gpus_per_node,
     )
 
 
@@ -871,6 +932,7 @@ def analyze_all_models(
     repo_root: Path,
     *,
     head: str = "HEAD",
+    gpus_per_node: int = 8,
 ) -> ImpactReport:
     """Emit the complete 7-model Layer 1–4 pre-release qualification plan."""
     root = repo_root.resolve()
@@ -932,7 +994,7 @@ def analyze_all_models(
         commands["layer2_kernel_benchmark"] = tuple(l2_cmds)
 
     commands["layer3_standalone"] = _build_layer3_standalone_commands(
-        MODEL_FAMILIES, MODEL_FAMILIES
+        MODEL_FAMILIES, MODEL_FAMILIES, gpus_per_node=gpus_per_node
     )
 
     if layer4_rl_recipes:
@@ -965,6 +1027,8 @@ def analyze_all_models(
         layer3_sft_models=MODEL_FAMILIES,
         layer4_rl_recipes=layer4_rl_recipes,
         commands=commands,
+        target_backends=BACKEND_QUEUES,
+        gpus_per_node=gpus_per_node,
     )
 
 
@@ -984,10 +1048,13 @@ def format_text_report(report: ImpactReport, *, commands_only: bool = False) -> 
         f"Diff: {report.base or '<explicit>'}..{report.head} ({len(report.changed_files)} changed files, "
         f"{len(report.reachable_src_modules)} reverse-reachable src modules)",
         "Affected models: " + (", ".join(report.affected_models) if report.affected_models else "none"),
+        "Target GPU backends: "
+        + (", ".join(report.target_backends) if report.target_backends else "none (CPU only)")
+        + f" (gpus_per_node={report.gpus_per_node})",
     ]
     if report.requires_gpu_regression:
         out.append(
-            "NOTE: CPU-only `pytest --contract` skips GPU tests; execute required SM100 rungs below before release."
+            "NOTE: CPU-only `pytest --contract` skips GPU tests; execute required rungs on target backends below."
         )
 
     out.append("\n[Layer 1] Fast GPU pytest:")
@@ -1044,6 +1111,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="Emit the complete 7-model Layer 1-4 pre-release qualification plan without git diff.",
     )
+    parser.add_argument(
+        "--gpus-per-node",
+        type=int,
+        default=8,
+        help="GPUs per physical node for Layer 3 multi-node commands (8 for HGX B200/B300, 4 for GB300 NVL72).",
+    )
     parser.add_argument("--repo-root", type=Path, default=None, help="Repository root override.")
     parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
     parser.add_argument(
@@ -1055,10 +1128,16 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     repo_root = _find_repo_root(args.repo_root)
     if args.all_models:
-        report = analyze_all_models(repo_root, head=args.head)
+        report = analyze_all_models(repo_root, head=args.head, gpus_per_node=args.gpus_per_node)
     else:
         changed = git_changed_files(repo_root, args.base, args.head)
-        report = analyze_impact(repo_root, changed, base=args.base, head=args.head)
+        report = analyze_impact(
+            repo_root,
+            changed,
+            base=args.base,
+            head=args.head,
+            gpus_per_node=args.gpus_per_node,
+        )
 
     if args.as_json:
         print(json.dumps(report.to_dict(), indent=2, sort_keys=True))

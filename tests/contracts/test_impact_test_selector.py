@@ -251,3 +251,43 @@ def test_p2_7_impact_selector_all_models_uses_exact_arms_32g_topology_and_real_r
     assert len(report.commands["layer4_rl_smoke"]) == 7
     assert all("entry.rl.main launch" in c for c in report.commands["layer4_rl_smoke"])
     assert all("entry.rl.main validate" not in c for c in report.commands["layer4_rl_smoke"])
+
+
+@pytest.mark.contract
+def test_impact_selector_multi_arch_target_backends_guards_and_gb300_4gpu_topology() -> None:
+    """Multi-arch triggers isolate sm90 vs Blackwell, recognize new guards, and scale 4-GPU/node commands."""
+    from tools import impact_test_selector as its
+
+    # 1. Multi-arch markers and guards are recognized as GPU-gated.
+    for marker in ("@pytest.mark.sm103", "@pytest.mark.sm90", "@pytest.mark.gpu"):
+        assert its._GPU_MARKER_RE.search(marker)
+    for guard in ("require_sm103()", "require_sm90()", "require_supported_gpu()"):
+        assert its._CUDA_GUARD_RE.search(guard)
+
+    # 2. Target backend inference: Blackwell-only vs Hopper-only vs shared base vs docs-only.
+    bw_report = analyze_impact(REPO_ROOT, ["src/invariant_kernel/kernels/common/moe/sm100_ep_ce.py"])
+    assert bw_report.target_backends == ("sm100", "sm103")
+
+    assert its.infer_target_backends(
+        ["src/invariant_kernel/kernels/common/moe/sm90_ep_all2all.py"],
+        requires_gpu_regression=True,
+    ) == ("sm90",)
+
+    shared_report = analyze_impact(REPO_ROOT, ["src/invariant_kernel/kernels/common/arch.py"])
+    assert shared_report.target_backends == ("sm100", "sm103", "sm90")
+
+    docs_report = analyze_impact(REPO_ROOT, ["docs/testing.md"])
+    assert docs_report.target_backends == ()
+
+    # 3. GB300 NVL72 (--gpus-per-node 4) converts 1x8 SFT to 2x4 and 4x8 to 8x4.
+    gb300_all = its.analyze_all_models(REPO_ROOT, gpus_per_node=4)
+    l3_gb300 = gb300_all.commands["layer3_standalone"]
+    q35_sft = [c for c in l3_gb300 if "bench_veomni_train_standalone.py" in c and "--model-profile qwen35" in c]
+    assert len(q35_sft) == 1
+    assert "--nnodes=2 --nproc_per_node=4" in q35_sft[0]
+    assert "--nnodes 2" in q35_sft[0]
+
+    dsv_sft = [c for c in l3_gb300 if "bench_veomni_train_standalone.py" in c and "--model-profile deepseek_v41" in c]
+    assert len(dsv_sft) == 1
+    assert "--nnodes=8 --nproc_per_node=4" in dsv_sft[0]
+    assert "--nnodes 8" in dsv_sft[0]
