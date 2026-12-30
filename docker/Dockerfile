@@ -8,15 +8,15 @@
 # Everything is installed under ${INSTALL_PREFIX} (/opt/invariant-kernel) so custom
 # cluster base images can reuse the exact verified runtime via multi-stage COPY --from.
 
-ARG BASE_IMAGE=nvidia/cuda:13.0.3-devel-ubuntu24.04
+ARG BASE_IMAGE=nvidia/cuda:13.1.2-devel-ubuntu24.04
 FROM ${BASE_IMAGE}
 
 ARG INSTALL_PREFIX=/opt/invariant-kernel
 ARG TORCH_CUDA_ARCH_LIST="10.0a"
 ARG VLLM_SOURCE_BUILD=1
 ARG KERNELS_ONLY=0
-ARG MAX_JOBS=16
-ARG NVCC_THREADS=4
+ARG MAX_JOBS=24
+ARG NVCC_THREADS=2
 
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 
