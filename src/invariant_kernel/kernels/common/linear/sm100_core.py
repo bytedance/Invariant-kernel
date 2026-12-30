@@ -19,7 +19,7 @@ from typing import Any
 
 import torch
 
-from ..arch import is_sm100, is_sm103
+from ..arch import DEFAULT_BLACKWELL_SM_COUNT, is_sm100, is_sm103, sm_count as _arch_sm_count
 from ..cute_aot_cache import load_or_compile_cute_aot
 
 
@@ -300,11 +300,52 @@ def _sm103_deep_gemm_fallback_probe_ms(n: int) -> tuple[int, ...]:
     """Representative M values covering every SM103 fallback bucket for AOT precompilation."""
     if n <= 128:
         return (64, 512, 2048)
-    return (8, 16, 32, 64, 128, 512, 2048, 4097)
+    return (8, 16, 32, 64, 128, 257, 512, 1024, 2048, 4097)
 
 
-def _select_deep_gemm_fallback_spec(m: int, n: int) -> str:
+def _select_sm_aware_fallback_spec(m: int, n: int, sm_count: int | None = None) -> str:
+    """SM-count (148 vs 152) and N-divisibility aware 0-ULP fallback for 256 < M <= 1024."""
+    sms = sm_count if (sm_count is not None and sm_count > 0) else (_arch_sm_count() or DEFAULT_BLACKWELL_SM_COUNT)
+    max_clusters = max(1, sms // 2)
+
+    cands: list[tuple[int, int, str, int]] = []
+    if m <= 512:
+        cands.append((128, 64, "LT_128x64_k128_c21_e64_es2_t4_xLwF", 0))
+        cands.append((128, 128, "LT_128x128_k64_c21_e64_es2_t8_xLwF", 0))
+    cands.append((256, 128, "LT_256x128_k64_c21_e64_es2_t8_xFwL", 0))
+    if (sms < 152 and (n % 160 == 0 or n % 256 != 0)) or (
+        sms >= 152 and n == 2560 and 512 <= m <= 1024
+    ):
+        cands.append((256, 160, "Q_256x160_k64_c21_np_wLast", 1))
+    if n % 192 == 0:
+        cands.append((256, 192, "Q_256x192_c21_clc_s7e1_wLast", 1))
+    cands.append((256, 256, "LT_256x256_k64_c21_e64_es2_t8_xFwL", 0))
+
+    best_key = cands[0][2]
+    best_rank: tuple[int, int, int, int] | None = None
+    for tm, tn, key, is_quack in cands:
+        tiles_m = (m + tm - 1) // tm
+        tiles_n = (n + tn - 1) // tn
+        clusters = tiles_m * tiles_n
+        waves = (clusters + max_clusters - 1) // max_clusters
+        wave_cost = waves * (tm * tn + 128 * (tm + tn))
+        n_waste_pen = 0 if (n % tn == 0) else (wave_cost * (tiles_n * tn - n)) // (tiles_n * tn)
+        rank = (wave_cost + n_waste_pen, 0 if (n % tn == 0) else 1, is_quack, -(tm * tn))
+        if best_rank is None or rank < best_rank:
+            best_rank = rank
+            best_key = key
+    return best_key
+
+
+def _select_deep_gemm_fallback_spec(
+    m: int,
+    n: int,
+    *,
+    sm_count: int | None = None,
+) -> str:
     """Select a calibrated 0-ULP QuACK/Lean SM100/SM103 spec when bypassing DeepGEMM BF16."""
+    if n > 128 and 256 < m <= 1024:
+        return _select_sm_aware_fallback_spec(m, n, sm_count=sm_count)
     if n <= 128:
         if m <= 256:
             return "L_64x32_c11_xLast_wFirst"
@@ -326,7 +367,7 @@ def _select_deep_gemm_fallback_spec(m: int, n: int) -> str:
     if m <= 4096:
         if n <= 1024 and m <= 1024:
             return "Q_256x128_c21_clc_s8e2_wLast"
-        if n >= 12288 and m >= 2048:
+        if n >= 12288 and m > 2048:
             return "Q_256x256_c21_clc_z16H_s6e2"
         return "Q_256x192_c21_clc_s7e1_wLast"
     if n <= 1536 and n % 192 == 0 and n % 256 != 0:
@@ -1812,6 +1853,11 @@ def _is_16b_aligned_row_major(tensor: torch.Tensor) -> bool:
     )
 
 
+_SM103_FALLBACK_RUNNER_CACHE: dict[
+    tuple[int, int, int, int], Callable[[torch.Tensor, torch.Tensor, torch.Tensor], None]
+] = {}
+
+
 def _run_deepgemm_fallback_into(
     hidden_states: torch.Tensor,
     weight: torch.Tensor,
@@ -1821,21 +1867,27 @@ def _run_deepgemm_fallback_into(
     """Run calibrated 0-ULP QuACK/Lean fallback bypassing DeepGEMM BF16 on SM103."""
     m = int(hidden_states.shape[0])
     n, k = int(weight.shape[0]), int(weight.shape[1])
+    dev = hidden_states.device
     if (
         not hidden_states.is_cuda
-        or not is_sm100(hidden_states.device)
-        or (n % 8) != 0
-        or (k % 8) != 0
+        or (n & 7) != 0
+        or (k & 7) != 0
+        or not is_sm100(dev)
     ):
         # Fail closed with the loader's original missing-DeepGEMM error on ineligible inputs.
         load_deep_gemm_fn()
         raise RuntimeError(f"SM100 QuACK/Lean fallback requires CUDA SM100/SM103 and 8-aligned (N,K), got ({n},{k})")
     x_run = hidden_states if _is_16b_aligned_row_major(hidden_states) else hidden_states.clone(memory_format=torch.contiguous_format)
     w_run = weight if _is_16b_aligned_row_major(weight) else weight.clone(memory_format=torch.contiguous_format)
-    need_out_copy = not (output.is_contiguous() and output.data_ptr() % 16 == 0)
-    out_run = torch.empty((m, n), dtype=output.dtype, device=output.device) if need_out_copy else output
-    fallback_spec = _select_deep_gemm_fallback_spec(m, n)
-    runner = _get_runner(fallback_spec, load_deep_gemm_fn)
+    need_out_copy = not (output.is_contiguous() and (output.data_ptr() & 15) == 0)
+    out_run = torch.empty((m, n), dtype=output.dtype, device=dev) if need_out_copy else output
+    sms = _arch_sm_count(dev) or DEFAULT_BLACKWELL_SM_COUNT
+    cache_key = (m, n, sms, id(load_deep_gemm_fn))
+    runner = _SM103_FALLBACK_RUNNER_CACHE.get(cache_key)
+    if runner is None:
+        fallback_spec = _select_deep_gemm_fallback_spec(m, n, sm_count=sms)
+        runner = _get_runner(fallback_spec, load_deep_gemm_fn)
+        _SM103_FALLBACK_RUNNER_CACHE[cache_key] = runner
     runner(x_run, w_run, out_run)
     if need_out_copy:
         output.copy_(out_run)
@@ -1968,6 +2020,14 @@ class Sm100LinearDispatcher:
     default_spec: str = DEFAULT_SPEC
     is_supported_layout: Callable[[torch.Tensor, int, int], bool] | None = None
     default_load_deep_gemm_fn: Callable[[], Any] | None = None
+    sm103_dispatch_by_nk: Mapping[tuple[int, int], tuple[tuple[int, str], ...]] | None = None
+
+    def _active_dispatch(
+        self, device: torch.device | int | None = None
+    ) -> Mapping[tuple[int, int], tuple[tuple[int, str], ...]]:
+        if self.sm103_dispatch_by_nk is not None and device is not None and is_sm103(device):
+            return self.sm103_dispatch_by_nk
+        return self.dispatch_by_nk
 
     def select_spec(
         self,
@@ -1976,21 +2036,35 @@ class Sm100LinearDispatcher:
         m: int,
         *,
         spec_override: str | None = None,
+        device: torch.device | int | None = None,
     ) -> str:
-        """Select the SM100 linear spec key for shape ``(n, k, m)``."""
+        """Select the SM100/SM103 linear spec key for shape ``(n, k, m)``."""
+        table = self._active_dispatch(device)
+        if (n, k) not in table:
+            table = self.dispatch_by_nk
         return select_spec_with_override(
             n,
             k,
             m,
-            self.dispatch_by_nk,
+            table,
             model_name=self.model_name,
             spec_override=spec_override,
             default=self.default_spec,
         )
 
-    def select_kernel_key(self, m: int, n: int, k: int) -> str:
-        """Select the SM100 linear kernel key for ``(m, n, k)``."""
-        return select_bucket_spec(m, n, k, self.dispatch_by_nk, default=self.default_spec)
+    def select_kernel_key(
+        self,
+        m: int,
+        n: int,
+        k: int,
+        *,
+        device: torch.device | int | None = None,
+    ) -> str:
+        """Select the SM100/SM103 linear kernel key for ``(m, n, k)``."""
+        table = self._active_dispatch(device)
+        if (n, k) not in table:
+            table = self.dispatch_by_nk
+        return select_bucket_spec(m, n, k, table, default=self.default_spec)
 
     def validate_inputs(
         self,
@@ -2022,7 +2096,7 @@ class Sm100LinearDispatcher:
         if m == 0:
             return
         torch.cuda.set_device(hidden_states.device)
-        spec = self.select_spec(n, k, m, spec_override=spec_override)
+        spec = self.select_spec(n, k, m, spec_override=spec_override, device=hidden_states.device)
         loader = self.default_load_deep_gemm_fn if load_deep_gemm_fn is None else load_deep_gemm_fn
         if loader is None:
             raise RuntimeError(f"{self.model_name} SM100 linear requires a DeepGEMM loader")
@@ -2050,7 +2124,7 @@ class Sm100LinearDispatcher:
             torch.cuda.set_device(hidden_states.device)
         n = int(weight.shape[0])
         k = int(hidden_states.shape[1])
-        key = self.select_kernel_key(m, n, k)
+        key = self.select_kernel_key(m, n, k, device=hidden_states.device)
         run_sm100_spec_into(
             hidden_states,
             weight,

@@ -37,7 +37,7 @@ from typing import Any
 
 import torch
 
-from ..arch import is_sm100
+from ..arch import cute_compile_options, is_sm100, is_sm103
 from ..cute_aot_cache import load_or_compile_cute_aot
 from .quant import (
     alloc_fp8_stream_scratch,
@@ -107,8 +107,16 @@ _W_SCRATCH_BY_STREAM = register_fp8_scratch_pool({})
 _X_SCRATCH_BY_STREAM = register_fp8_scratch_pool({})
 
 
-def _select_spec(m: int, n: int) -> _Fp8TpTreeSpec:
-    if m >= _FP8_TP_TREE_SWP192_MIN_M and n >= _FP8_TP_TREE_SWP192_MIN_N:
+_FP8_TP_TREE_SM103_SWP192_MIN_M: int = 4096
+
+
+def _select_spec(m: int, n: int, device: torch.device | None = None) -> _Fp8TpTreeSpec:
+    # Keep B200 SM100 threshold untouched (513); NVL72 GB300 SM103 uses measured ABBA crossover.
+    if device is not None and is_sm103(device):
+        min_m = (_FP8_TP_TREE_SM103_SWP192_MIN_M + 1) if n >= 4096 else _FP8_TP_TREE_SM103_SWP192_MIN_M
+    else:
+        min_m = _FP8_TP_TREE_SWP192_MIN_M
+    if m >= min_m and n >= _FP8_TP_TREE_SWP192_MIN_N:
         return _SPEC_SWP192
     return _SPEC_DIR128
 
@@ -414,7 +422,7 @@ def _get_w_quant_runner(in_f32: bool) -> Any:
                 cutlass.Int32, (rns, rks, 128), stride=(rks * 128, 128, 1), assumed_align=16
             )
             stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
-            return cute.compile(w_cls(in_f32=in_f32), mW, mQ, mS, stream, options="--enable-tvm-ffi")
+            return cute.compile(w_cls(in_f32=in_f32), mW, mQ, mS, stream, options=cute_compile_options("--enable-tvm-ffi"))
 
         common_dir = Path(__file__).resolve().parents[1]
         runner = load_or_compile_cute_aot(
@@ -425,7 +433,7 @@ def _get_w_quant_runner(in_f32: bool) -> Any:
                 common_dir / "cute_ptx_mem.py",
                 common_dir / "cute_ptx_math.py",
             ),
-            compile_options="--enable-tvm-ffi",
+            compile_options=cute_compile_options("--enable-tvm-ffi"),
             enable_tvm_ffi=True,
             build_fn=_build,
         )
@@ -660,7 +668,7 @@ def _get_gemm_runner(device_index: int, tp_size: int, spec: _Fp8TpTreeSpec) -> t
                     make_fake_stream(),
                     sfa_f,
                     sfb_f,
-                    options="--enable-tvm-ffi",
+                    options=cute_compile_options("--enable-tvm-ffi"),
                 )
 
         common_dir = Path(__file__).resolve().parents[1]
@@ -685,7 +693,7 @@ def _get_gemm_runner(device_index: int, tp_size: int, spec: _Fp8TpTreeSpec) -> t
                 common_dir / "cute_ptx_mem.py",
                 common_dir / "cute_ptx_math.py",
             ),
-            compile_options="--enable-tvm-ffi",
+            compile_options=cute_compile_options("--enable-tvm-ffi"),
             enable_tvm_ffi=True,
             build_fn=_build,
         )
@@ -803,7 +811,7 @@ def sm100_fp8_tp_tree_cute_forward(
                 else torch.empty((cur_m, n), dtype=torch.bfloat16, device=dev)
             )
 
-            spec = _select_spec(cur_m, n)
+            spec = _select_spec(cur_m, n, dev)
             gemm_fn, epi_args, sched_r = _get_gemm_runner(dev_idx, tp_size, spec)
 
             rm = (cur_m + 127) >> 7

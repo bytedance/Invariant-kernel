@@ -412,6 +412,95 @@ QWEN4_FAMILY_SM100_DISPATCH: dict[tuple[int, int], tuple[tuple[int, str], ...]] 
     **QWEN4_35B_SM100_DISPATCH,
 }
 
+# SM103-only calibrated LT_* / exact-shape overrides (keeps B200 dispatch tables byte-identical).
+_Q4_35B_SM103_640_2048_SCHEDULE: tuple[tuple[int, str], ...] = (
+    (8, "L_64x8_s8_t2"),
+    (16, "L_64x16_s11_t1"),
+    (32, "L_sw_64x32_c11"),
+    (64, "L_64x32_c11"),
+    (256, "L_128x32_c21"),
+    (512, "L_128x64_c21_s9_t8"),
+    (1024, "L_128x64_c21_s9_t2_xLast_wFirst"),
+    (2048, "L_128x128_c21_s7_t8"),
+    (8192, "Q_256x160_k64_c21_np_wLast"),
+    (32768, "Q_256x128_c21_clc_s8e2_wLast"),
+    (65536, "Q_256x224_c21_clc_wLast"),
+    (_INF, "deep_gemm"),
+)
+_Q4_35B_SM103_64_2048_SCHEDULE: tuple[tuple[int, str], ...] = (
+    (4, "L_sw_128x32_c21"),
+    (8, "L_128x32_c21"),
+    (16, "L_64x8_s8_t2"),
+    (32, "L_64x8_s12_t2"),
+    (128, "L_64x16_s11_t1"),
+    (2048, "L_64x32_c11_xLast_wFirst"),
+    (8192, "L_128x64_c21_s9_t2_xLast_wFirst"),
+    (16384, "Q_256x128_k64_c21_np_s8e2_xFirst_wLast"),
+    (32768, "Q_256x128_c21_clc_s8e2_wLast"),
+    (131072, "deep_gemm"),
+    (_INF, "Q_sw_128x256_c21_clc_z8H"),
+)
+_Q4_35B_SM103_2048_2048_SCHEDULE: tuple[tuple[int, str], ...] = (
+    (2, "L_64x16_s11_t2_wFirst_xLast"),
+    (8, "L_64x8_s12_t2_wFirst"),
+    (32, "L_64x16_s11_t2_wFirst_xLast"),
+    (64, "L_sw_128x32_c21_wFirst_xLast"),
+    (128, "L_128x64_c21_s9_t2_xLast_wFirst"),
+    (256, "L_128x128_k64_c41_t4_xLast_wFirst"),
+    (512, "L_128x128_c21_s8_t1_wLast"),
+    (1024, "LT_256x128_k64_c21_e64_es2_t8_xFwL"),
+    (2048, "Q_256x256_k64_c21_np_s6e4_acc1_wLast"),
+    (4096, "Q_sw_256x160_c21_clc_wLast"),
+    (65536, "Q_256x256_c21_clc_z8H_s6e2_wLast"),
+    (131072, "Q_256x256_c21_clc_z1M_s6e2_wLast"),
+    (_INF, "Q_256x256_c21_clc_z4M_s6e2"),
+)
+QWEN4_FAMILY_SM103_DISPATCH_OVERRIDES: dict[tuple[int, int], tuple[tuple[int, str], ...]] = {
+    (4096, 2560): tuple(
+        (m, "LT_256x128_k64_c21_e64_es2_t8_xFwL")
+        if m == 512
+        else ((m, "LT_256x256_k64_c21_e64_es2_t8_xFwL") if m == 1024 else (m, s))
+        for m, s in QWEN38_SM100_DISPATCH[(4096, 2560)]
+    ),
+    (2560, 1536): tuple(
+        (m, "LT_256x128_k64_c21_e64_es2_t8_xFwL") if m == 512 else (m, s)
+        for m, s in QWEN38_SM100_DISPATCH[(2560, 1536)]
+    ),
+    (8192, 2048): (
+        (2, "L_64x8_s12_t2_wFirst"),
+        (8, "L_64x8_s12_t2_wFirst"),
+        (16, "L_64x16_s11_t2_wFirst_xLast"),
+        (32, "L_sw_64x32_c11_wFirst_xLast"),
+        (64, "L_64x64_c11_k64"),
+        (127, "Q_128x128_k64_c22_np_xLwF"),
+        (128, "LT_128x128_k64_c21_e64_es2_t8_xLwF"),
+        (256, "LT_256x128_k64_c21_e64_es2_t8_xFwL"),
+        (512, "LT_256x256_k64_c21_e64_es2_t8_xFwL"),
+        (1024, "Q_256x224_c21_clc_wLast"),
+        (2048, "deep_gemm"),
+        (4096, "Q_256x256_c21_clc_z8N_s6e2"),
+        (32768, "Q_256x256_c21_clc_z1M"),
+        (_INF, "Q_256x256_c21_clc_z16N"),
+    ),
+    (4096, 2048): tuple(
+        (m, "LT_256x128_k64_c21_e64_es2_t8_xFwL")
+        if m == 512
+        else ((m, "LT_256x256_k64_c21_e64_es2_t8_xFwL") if m == 1024 else (m, s))
+        for m, s in _Q4_35B_4096_2048_SCHEDULE
+    ),
+    (2048, 4096): tuple(
+        (m, "LT_256x128_k64_c21_e64_es2_t8_xFwL") if m == 1024 else (m, s)
+        for m, s in _Q4_35B_2048_4096_SCHEDULE
+    ),
+    (2048, 512): tuple(
+        (m, "LT_256x128_k64_c21_e64_es2_t8_xFwL") if m == 1024 else (m, s)
+        for m, s in _Q4_35B_2048_512_SCHEDULE
+    ),
+    (640, 2048): _Q4_35B_SM103_640_2048_SCHEDULE,
+    (64, 2048): _Q4_35B_SM103_64_2048_SCHEDULE,
+    (2048, 2048): _Q4_35B_SM103_2048_2048_SCHEDULE,
+}
+
 # Qwen3.8-tailored 0-ULP SM100 Lean/QuACK specs (AOT-cached via sm100_core compilers).
 _QWEN38_CUSTOM_LEAN_SPECS: dict[str, _LeanSpec] = {
     "Q38L_64x48_c11_k128_xFwL": _LeanSpec(
@@ -690,6 +779,7 @@ _DISPATCHER = Sm100LinearDispatcher(
     default_spec=DEFAULT_SPEC,
     is_supported_layout=_is_qwen38_supported_layout,
     default_load_deep_gemm_fn=_load_deep_gemm,
+    sm103_dispatch_by_nk=QWEN4_FAMILY_SM103_DISPATCH_OVERRIDES,
 )
 select_qwen38_spec = _DISPATCHER.select_spec
 validate_qwen38_sm100_inputs = _DISPATCHER.validate_inputs
@@ -768,7 +858,7 @@ def run_qwen38_sm100_linear_into(
         if custom_key is not None:
             _get_qwen38_custom_runner(custom_key)(hidden_states, weight, output)
             return
-    spec = _DISPATCHER.select_spec(n, k, m, spec_override=spec_override)
+    spec = _DISPATCHER.select_spec(n, k, m, spec_override=spec_override, device=hidden_states.device)
     loader = _load_deep_gemm if load_deep_gemm_fn is None else load_deep_gemm_fn
     run_sm100_spec_into(
         hidden_states,
@@ -1235,8 +1325,14 @@ QWEN38_VLLM_SM100_SHAPES: frozenset[tuple[int, int]] = frozenset(
 )
 
 
-def select_qwen38_vllm_spec(n: int, k: int, m: int) -> str:
-    """Select the calibrated 0-ULP SM100 linear spec for a Qwen3.8/Qwen4-35B vLLM BF16 projection."""
+def select_qwen38_vllm_spec(
+    n: int,
+    k: int,
+    m: int,
+    *,
+    device: torch.device | int | None = None,
+) -> str:
+    """Select the calibrated 0-ULP SM100/SM103 linear spec for a Qwen3.8/Qwen4-35B vLLM BF16 projection."""
     if m < 0:
         raise ValueError(f"Qwen3.8 vLLM SM100 linear requires M >= 0, got {m}")
     nk = (int(n), int(k))
@@ -1252,7 +1348,7 @@ def select_qwen38_vllm_spec(n: int, k: int, m: int) -> str:
         custom_key = _select_qwen38_attn_custom_spec(nk[0], nk[1], m)
         if custom_key is not None:
             return custom_key
-        return select_qwen38_spec(nk[0], nk[1], m)
+        return select_qwen38_spec(nk[0], nk[1], m, device=device)
     if nk in QWEN38_VLLM_SM100_SHAPES:
         return DEFAULT_SPEC
     raise ValueError(f"Unsupported Qwen3.8 vLLM SM100 linear shape (N, K)={nk}")
@@ -1271,7 +1367,7 @@ def run_qwen38_vllm_sm100_linear_into(
         return
     n, k = int(weight.shape[0]), int(weight.shape[1])
     torch.cuda.set_device(hidden_states.device)
-    spec = select_qwen38_vllm_spec(n, k, m)
+    spec = select_qwen38_vllm_spec(n, k, m, device=hidden_states.device)
     loader = _load_deep_gemm if load_deep_gemm_fn is None else load_deep_gemm_fn
     run_qwen38_sm100_spec_into(
         hidden_states,

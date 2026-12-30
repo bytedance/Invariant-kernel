@@ -29,7 +29,7 @@ from typing import Any
 
 import torch
 
-from .arch import is_sm100
+from .arch import is_sm100, is_sm103
 
 SM100_VIT_FA4_HEAD_DIM: int = 64
 DEFAULT_VIT_ROPE_THETA: float = 10000.0
@@ -78,6 +78,39 @@ def sm100_vit_fa4_config() -> Any:
     )
 
 
+@lru_cache(maxsize=4)
+def sm103_vit_fa4_config(max_seqlen: int | None = None, *, use_clc_for_long: bool = True) -> Any:
+    """SM103-tuned 0-ULP CuTe FA4 ``FwdConfig`` (static-persistent <=256, CLC >4096, kv_stage=8)."""
+    from flash_attn.cute.config import FwdConfig, Sm100Registers
+
+    static_persistent = max_seqlen is not None and 0 < int(max_seqlen) <= 256
+    use_clc = (not static_persistent) and bool(use_clc_for_long)
+    return FwdConfig(
+        device_capacity=10,
+        tile_m=128,
+        tile_n=128,
+        mma_pv_is_rs=False,
+        intra_wg_overlap=False,
+        q_stage=2,
+        pack_gqa=False,
+        use_clc_scheduler=use_clc,
+        is_static_persistent=static_persistent,
+        use_tma_o=False,
+        use_s_ping_pong=False,
+        num_splits=1,
+        use_2cta_instrs=False,
+        registers=Sm100Registers(softmax=200, correction=64, other=48),
+        ex2_emu_freq=16,
+        ex2_emu_start_frg=1,
+        overlap_sO_sQ=False,
+        kv_stage=8,
+        sm_stats_cross_stage=False,
+        use_swapab=False,
+        use_dynamic_varlen=False,
+        lpt_global=False,
+    )
+
+
 def can_use_sm100_vit_fa4(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -115,6 +148,16 @@ def sm100_vit_fa4_varlen_forward(
         if out is None
         else out
     )
+    msl = int(max_seqlen)
+    if is_sm103(q_bf16.device):
+        total_tokens = int(q_bf16.shape[0])
+        sp_ok = q_bf16.shape[1] <= 65535 and (cu_seqlens_i32.shape[0] - 1) <= 65535
+        cfg = sm103_vit_fa4_config(
+            msl if sp_ok else None,
+            use_clc_for_long=(total_tokens > 4096) or (not sp_ok),
+        )
+    else:
+        cfg = sm100_vit_fa4_config()
     with torch.cuda.device(q_bf16.device):
         _flash_attn_fwd(
             q_bf16.contiguous(),
@@ -122,8 +165,8 @@ def sm100_vit_fa4_varlen_forward(
             v_bf16.contiguous(),
             cu_seqlens_q=cu_seqlens_i32,
             cu_seqlens_k=cu_seqlens_i32,
-            max_seqlen_q=int(max_seqlen),
-            max_seqlen_k=int(max_seqlen),
+            max_seqlen_q=msl,
+            max_seqlen_k=msl,
             softmax_scale=float(softmax_scale),
             causal=False,
             num_splits=1,
@@ -131,7 +174,7 @@ def sm100_vit_fa4_varlen_forward(
             disable_scheduler_metadata=True,
             return_lse=False,
             out=target,
-            config=sm100_vit_fa4_config(),
+            config=cfg,
         )
     return target
 

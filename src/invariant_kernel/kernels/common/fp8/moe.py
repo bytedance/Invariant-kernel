@@ -3826,6 +3826,7 @@ def _sm100_fp8_swiglu_moe_forward_impl(
                 top_k,
                 expert_offset=expert_offset,
                 num_total_experts=num_total_experts,
+                on_sm103=is_sm103(dev),
             )
             if not capture_state
             else None
@@ -4063,6 +4064,7 @@ def sm100_fp8_swiglu_moe_forward_routed(
             top_k,
             expert_offset=expert_offset,
             num_total_experts=num_total_experts,
+            on_sm103=is_sm103(dev),
         )
         if small_m_sched is not None and supports_fp8_small_m_cute(
             hidden_dim,

@@ -10,7 +10,7 @@ autograd, FSDP state, and engine workspace lifecycle stay with their frontends.
 """
 
 from __future__ import annotations
-from ...common.arch import is_sm100, sm_count
+from ...common.arch import is_sm100, is_sm103, sm_count
 
 import torch
 import triton
@@ -341,18 +341,24 @@ def _gemma4_fast_weighted_sum8(
     return out
 
 
-def _quack_sm100_config(op: str, m: int, *, store_preact: bool = False):
+def _quack_sm100_config(op: str, m: int, *, store_preact: bool = False, on_sm103: bool = False):
     if op == "w13":
-        if m <= 4096:
+        if m <= 2048 or (m <= 4096 and not on_sm103):
             return _QuackGemmConfig(
                 tile_m=128, tile_n=256, pingpong=False, is_dynamic_persistent=True,
                 cluster_m=1, cluster_n=1, max_swizzle_size=8, device_capacity=10,
                 use_tma_gather=True,
             )
+        if m <= 4096:
+            return _QuackGemmConfig(
+                tile_m=256, tile_n=192, pingpong=False, is_dynamic_persistent=True,
+                cluster_m=2, cluster_n=1, max_swizzle_size=8, device_capacity=10,
+                use_tma_gather=True,
+            )
         if m <= 8192:
             return _QuackGemmConfig(
-                tile_m=256, tile_n=512, pingpong=False, is_dynamic_persistent=True,
-                cluster_m=2, cluster_n=1, max_swizzle_size=16, device_capacity=10,
+                tile_m=256, tile_n=(256 if on_sm103 else 512), pingpong=bool(on_sm103), is_dynamic_persistent=True,
+                cluster_m=2, cluster_n=1, max_swizzle_size=(8 if on_sm103 else 16), device_capacity=10,
                 use_tma_gather=True,
             )
         return _QuackGemmConfig(
@@ -367,8 +373,8 @@ def _quack_sm100_config(op: str, m: int, *, store_preact: bool = False):
         )
     if m <= 4096:
         return _QuackGemmConfig(
-            tile_m=256, tile_n=256, pingpong=False, is_dynamic_persistent=False,
-            cluster_m=2, cluster_n=1, max_swizzle_size=4, device_capacity=10,
+            tile_m=256, tile_n=256, pingpong=False, is_dynamic_persistent=bool(on_sm103),
+            cluster_m=2, cluster_n=1, max_swizzle_size=(8 if on_sm103 else 4), device_capacity=10,
         )
     if m <= 8192:
         return _QuackGemmConfig(
@@ -464,15 +470,16 @@ def _quack_sm100_forward_impl(
     )
     out = torch.empty_like(hidden_states)
 
+    on_sm103 = is_sm103(dev)
     _quack_gi.gemm_act(
         hidden_states, gate_up_weight.transpose(-2, -1),
         activation="geglu", preact_out=fc1, postact_out=postact, store_preact=return_state,
         cu_seqlens_m=cu, A_idx=rows, concat_layout=("B",),
-        tuned=False, config=_quack_sm100_config("w13", m, store_preact=return_state),
+        tuned=False, config=_quack_sm100_config("w13", m, store_preact=return_state, on_sm103=on_sm103),
     )
     _quack_gi.gemm_tuned.fn(
         postact, down_weight.transpose(-2, -1), sorted_out,
-        cu_seqlens_m=cu, config=_quack_sm100_config("w2", m),
+        cu_seqlens_m=cu, config=_quack_sm100_config("w2", m, on_sm103=on_sm103),
     )
     del postact
     _wcomb_k8_1d_kernel[(m,)](

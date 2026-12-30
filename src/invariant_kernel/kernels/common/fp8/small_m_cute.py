@@ -55,7 +55,7 @@ from typing import Any
 
 import torch
 
-from ..arch import is_sm100, sm_count as _arch_sm_count
+from ..arch import is_sm100, is_sm103, sm_count as _arch_sm_count
 from ..cute_aot_cache import load_or_compile_cute_aot
 from .quant import fp8_quantize_act_1x128
 
@@ -3217,6 +3217,7 @@ def select_fp8_small_m_schedule(
     *,
     expert_offset: int = 0,
     num_total_experts: int | None = None,
+    on_sm103: bool = False,
 ) -> tuple[int, int, bool] | None:
     """Return ``(bn, ab_stage, evict_w)`` for small-M FP8 MoE, or ``None`` to use DeepGEMM."""
     num_slots = num_tokens * top_k
@@ -3238,7 +3239,7 @@ def select_fp8_small_m_schedule(
         if avg <= 96.0:
             return (32, 5, True)
         return None
-    if avg <= 1.5:
+    if avg <= (8.0 if on_sm103 else 1.5):
         return (8, 6, True)
     if avg <= 12.0:
         return (16, 6, True)
@@ -3393,6 +3394,7 @@ def sm100_fp8_small_m_routed_cute(
             top_k,
             expert_offset=expert_offset,
             num_total_experts=num_total_experts,
+            on_sm103=is_sm103(dev),
         )
         if sched is None:
             bn, ab_stage, evict_w = (32, 5, True)

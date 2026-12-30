@@ -34,7 +34,7 @@ import torch
 import triton
 import triton.language as tl
 
-from ..arch import is_sm100
+from ..arch import is_sm100, is_sm103
 from ..cute_aot_cache import load_or_compile_cute_aot
 from ..degradation import record_degradation
 from ..dummy_buf import get_dummy_out_buf
@@ -2815,7 +2815,7 @@ def _run_dswiglu_step(
                 NEED_DFC1_COL=need_dfc1_col,
                 NEED_POSTACT_COL=need_postact_col,
                 NEED_DSCORE=need_dscore,
-                BM_STRIP=16,
+                BM_STRIP=32 if is_sm103(dev) else 16,
                 GATE_SOFTCAP=float(gate_softcap),
                 UP_SOFTCAP=float(up_softcap),
                 SWIGLU_LIMIT=float(swiglu_limit),

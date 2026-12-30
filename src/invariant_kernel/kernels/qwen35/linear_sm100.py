@@ -182,6 +182,40 @@ QWEN35_SM100_DISPATCH: dict[tuple[int, int], tuple[tuple[int, str], ...]] = {
     ),
 }
 
+# SM103-only tuned LT_* overrides (keeps B200 QWEN35_SM100_DISPATCH byte-identical).
+QWEN35_SM103_DISPATCH_OVERRIDES: dict[tuple[int, int], tuple[tuple[int, str], ...]] = {
+    (8192, 2048): (
+        (2, "L_64x8_s12_t2_wFirst"),
+        (8, "L_64x8_s12_t2_wFirst"),
+        (16, "L_64x16_s11_t2_wFirst_xLast"),
+        (32, "L_sw_64x32_c11_wFirst_xLast"),
+        (64, "L_64x64_c11_k64"),
+        (127, "Q_128x128_k64_c22_np_xLwF"),
+        (128, "LT_128x128_k64_c21_e64_es2_t8_xLwF"),
+        (256, "LT_256x128_k64_c21_e64_es2_t8_xFwL"),
+        (512, "LT_256x256_k64_c21_e64_es2_t8_xFwL"),
+        (1024, "Q_256x224_c21_clc_wLast"),
+        (2048, "deep_gemm"),
+        (4096, "Q_256x256_c21_clc_z8N_s6e2"),
+        (32768, "Q_256x256_c21_clc_z1M"),
+        (_INF, "Q_256x256_c21_clc_z16N"),
+    ),
+    (4096, 2048): tuple(
+        (m, "LT_256x128_k64_c21_e64_es2_t8_xFwL")
+        if m == 512
+        else ((m, "LT_256x256_k64_c21_e64_es2_t8_xFwL") if m == 1024 else (m, s))
+        for m, s in QWEN35_SM100_DISPATCH[(4096, 2048)]
+    ),
+    (2048, 4096): tuple(
+        (m, "LT_256x128_k64_c21_e64_es2_t8_xFwL") if m == 1024 else (m, s)
+        for m, s in QWEN35_SM100_DISPATCH[(2048, 4096)]
+    ),
+    (2048, 512): tuple(
+        (m, "LT_256x128_k64_c21_e64_es2_t8_xFwL") if m == 1024 else (m, s)
+        for m, s in QWEN35_SM100_DISPATCH[(2048, 512)]
+    ),
+}
+
 QWEN35_SM100_CANDIDATE_SPECS: tuple[str, ...] = CANDIDATE_SPEC_KEYS
 
 _DISPATCHER = Sm100LinearDispatcher(
@@ -189,6 +223,7 @@ _DISPATCHER = Sm100LinearDispatcher(
     dispatch_by_nk=QWEN35_SM100_DISPATCH,
     default_spec=DEFAULT_SPEC,
     default_load_deep_gemm_fn=_load_deep_gemm,
+    sm103_dispatch_by_nk=QWEN35_SM103_DISPATCH_OVERRIDES,
 )
 select_qwen35_spec = _DISPATCHER.select_spec
 validate_qwen35_sm100_inputs = _DISPATCHER.validate_inputs
