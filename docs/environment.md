@@ -82,6 +82,41 @@ smoke tests (`bash tools/init_rl_node.sh --check` re-runs the read-only environm
 asset, and cache checks). Place virtual environments and compiler/JIT caches on local
 SSD rather than NAS-backed storage.
 
+### Quick Start with Docker (`docker/Dockerfile`)
+
+`docker/Dockerfile` is a thin wrapper over `nvidia/cuda:13.0.3-devel-ubuntu24.04`
+(official multi-arch `linux/amd64` + `linux/arm64`) that delegates directly to
+`tools/init_rl_node.sh --step env` without duplicating any version pins:
+
+```bash
+# Default (B200 SM100, R580 / CUDA 13.0-13.1 driver — source-builds patched vLLM):
+docker build -f docker/Dockerfile \
+  --build-arg TORCH_CUDA_ARCH_LIST="10.0a" \
+  --build-arg VLLM_SOURCE_BUILD=1 \
+  --build-arg MAX_JOBS=24 \
+  -t invariant-kernel:cu130-sm100 .
+
+# Fast path (~3 min) on CUDA >= 13.2 drivers (reuses precompiled PyPI vLLM wheel):
+docker build -f docker/Dockerfile \
+  --build-arg VLLM_SOURCE_BUILD=0 \
+  -t invariant-kernel:cu132-fast .
+
+# Standalone kernels only (skips vLLM / VeRL / VeOmni):
+docker build -f docker/Dockerfile \
+  --build-arg KERNELS_ONLY=1 \
+  -t invariant-kernel:kernels-only .
+```
+
+All artifacts (standalone Python 3.12, frozen virtualenv, pinned FLA, and repo source)
+live under `/opt/invariant-kernel`. Custom cluster base images (with site-specific
+storage/RDMA runtimes) can inherit the exact verified environment via multi-stage copy:
+
+```dockerfile
+FROM <your-cluster-ubuntu2404-cuda130-base>
+COPY --from=invariant-kernel:cu130-sm100 /opt/invariant-kernel /opt/invariant-kernel
+ENV PATH="/opt/invariant-kernel/venv/bin:${PATH}"
+```
+
 ## 4. Using and checking an environment
 
 Keep `CUDA_HOME`, `TORCH_CUDA_ARCH_LIST=10.0`, and per-process compiler/JIT cache

@@ -1,0 +1,16 @@
+# Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
+# SPDX-License-Identifier: MIT
+
+.git
+.venv
+.pytest_cache
+__pycache__
+*.py[cod]
+build/
+dist/
+*.egg-info/
+models/
+data/
+logs/
+reports/
+.cache/
