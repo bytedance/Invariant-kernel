@@ -246,6 +246,9 @@ _SKIP_DIRS: frozenset[str] = frozenset(
 )
 _BOUNDARY_ORDER: tuple[str, ...] = ("kernels", "trainer", "vllm", "verl", "contracts")
 BACKEND_QUEUES: tuple[str, ...] = ("sm100", "sm103", "sm90")
+_GPU_MARKER_NAMES: frozenset[str] = frozenset(
+    {"gpu", "blackwell", "hopper", "sm90", "sm100", "sm100_only", "sm103"}
+)
 _GPU_MARKER_RE = re.compile(r"\bpytest\.mark\.(?:gpu|blackwell|hopper|sm90|sm100|sm100_only|sm103)\b")
 _CUDA_GUARD_RE = re.compile(
     r"skipif\([^\n]*(?:cuda|sm90|sm100|sm103|supported_gpu|model_support|multi_gpu)"
@@ -253,26 +256,157 @@ _CUDA_GUARD_RE = re.compile(
     r"|pytest\.skip\([^\n]*(?:cuda|sm90|sm100|sm103|b200|b300|gb300|hopper)",
     re.IGNORECASE | re.MULTILINE,
 )
+_REQUIRE_GPU_CALL_RE = re.compile(
+    r"^_?require_(?:sm90|sm100|sm100_only|sm103|supported_gpu|model_supported|multi_gpu|cuda)$",
+    re.IGNORECASE,
+)
 _GPU_SKIP_REASON_RE = re.compile(
-    r"cuda|sm90|sm100|sm103|b200|b300|gb300|hopper|h20|h100|gpu|quack",
+    r"cuda|sm90|sm100|sm103|b200|b300|gb300|hopper|h20|h100|supported_gpu|model_support|multi_gpu|gpu|quack",
     re.IGNORECASE,
 )
 _SM90_PATH_RE = re.compile(r"(?:^|[/_])sm90(?:[/_.]|$)", re.IGNORECASE)
 _SM100_PATH_RE = re.compile(r"(?:^|[/_])sm100(?:[/_.]|$)", re.IGNORECASE)
 _SM103_PATH_RE = re.compile(r"(?:^|[/_])sm103(?:[/_.]|$)", re.IGNORECASE)
+_SM90_SOURCE_RE = re.compile(
+    r"(?<![a-z0-9])(?:sm90|sm_90a?|is_sm90|is_hopper|hopper)(?![a-z0-9])",
+    re.IGNORECASE,
+)
+
+
+def _inspect_test_gpu_flags(
+    source: str,
+    *,
+    tree: ast.AST | None = None,
+) -> tuple[bool, bool]:
+    """AST-inspect a test file for real GPU markers and CUDA/SM runtime guards.
+
+    Avoids false positives from string literals (e.g. CPU contract tests that assert
+    against ``"@pytest.mark.sm90"`` or mock CUDA guards via ``monkeypatch``).
+    """
+    if not (
+        re.search(r"\bmark\.(?:gpu|blackwell|hopper|sm90|sm100|sm100_only|sm103)\b", source)
+        or _CUDA_GUARD_RE.search(source)
+    ):
+        return False, False
+    if tree is None:
+        try:
+            tree = ast.parse(source)
+        except SyntaxError:
+            return bool(_GPU_MARKER_RE.search(source)), bool(_CUDA_GUARD_RE.search(source))
+
+    has_marker = False
+    has_guard = False
+    lines = source.splitlines()
+
+    def _node_text(node: ast.AST) -> str:
+        lineno = getattr(node, "lineno", None)
+        end_lineno = getattr(node, "end_lineno", None)
+        if lineno is not None and end_lineno is not None:
+            return "\n".join(lines[lineno - 1 : end_lineno])
+        return ast.unparse(node)
+
+    def _is_gpu_mark_expr(node: ast.AST) -> bool:
+        cur = node.func if isinstance(node, ast.Call) else node
+        if isinstance(cur, ast.Attribute) and cur.attr in _GPU_MARKER_NAMES:
+            if isinstance(cur.value, ast.Attribute) and cur.value.attr == "mark":
+                return True
+            if isinstance(cur.value, ast.Name) and cur.value.id == "mark":
+                return True
+        return False
+
+    def _is_skipif_gpu(node: ast.AST) -> bool:
+        if not isinstance(node, ast.Call):
+            return False
+        fn = node.func
+        is_skipif = (isinstance(fn, ast.Attribute) and fn.attr == "skipif") or (
+            isinstance(fn, ast.Name) and fn.id == "skipif"
+        )
+        return is_skipif and bool(_GPU_SKIP_REASON_RE.search(_node_text(node)))
+
+    def _scan_decorators(decs: Sequence[ast.expr]) -> None:
+        nonlocal has_marker, has_guard
+        for d in decs:
+            if _is_gpu_mark_expr(d):
+                has_marker = True
+            if _is_skipif_gpu(d):
+                has_guard = True
+
+    for node in getattr(tree, "body", ()):
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            if any(isinstance(t, ast.Name) and t.id == "pytestmark" for t in targets) and node.value is not None:
+                for sub in ast.walk(node.value):
+                    if _is_gpu_mark_expr(sub):
+                        has_marker = True
+                    if _is_skipif_gpu(sub):
+                        has_guard = True
+
+    def _walk(node: ast.AST, in_monkeypatched_fn: bool = False) -> None:
+        nonlocal has_guard
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            _scan_decorators(node.decorator_list)
+            uses_mp = in_monkeypatched_fn
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                arg_names = [a.arg for a in (*node.args.args, *node.args.kwonlyargs)]
+                uses_mp = uses_mp or ("monkeypatch" in arg_names)
+            for child in ast.iter_child_nodes(node):
+                if child not in node.decorator_list:
+                    _walk(child, uses_mp)
+            return
+        if isinstance(node, ast.Call):
+            fn = node.func
+            if (
+                not in_monkeypatched_fn
+                and isinstance(fn, ast.Attribute)
+                and fn.attr == "skip"
+                and isinstance(fn.value, ast.Name)
+                and fn.value.id == "pytest"
+                and _GPU_SKIP_REASON_RE.search(_node_text(node))
+            ):
+                has_guard = True
+            callee = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else "")
+            if not in_monkeypatched_fn and _REQUIRE_GPU_CALL_RE.match(callee):
+                has_guard = True
+            if _is_skipif_gpu(node):
+                has_guard = True
+        for child in ast.iter_child_nodes(node):
+            _walk(child, in_monkeypatched_fn)
+
+    _walk(tree)
+    return has_marker, has_guard
+
+
+def _explicit_arch_backends(changed_files: Sequence[str]) -> set[str]:
+    """Return architecture queues explicitly named in changed non-contract file paths."""
+    explicit: set[str] = set()
+    for rel in changed_files:
+        norm = rel.lstrip("./")
+        if norm.startswith("tests/contracts/"):
+            continue
+        stem = Path(norm).name
+        if _SM90_PATH_RE.search(stem):
+            explicit.add("sm90")
+        elif _SM103_PATH_RE.search(stem):
+            explicit.add("sm103")
+        elif _SM100_PATH_RE.search(stem):
+            explicit.update(("sm100", "sm103"))
+    return explicit
 
 
 def infer_target_backends(
     changed_files: Sequence[str],
     *,
     requires_gpu_regression: bool,
+    repo_root: Path | None = None,
 ) -> tuple[str, ...]:
     """Infer minimal hardware backend queues to trigger for a diff.
 
     - Hopper-only ``sm90*`` (e.g. ``arch_profiles/sm90.py``, ``sm90_<op>.py``) → ``('sm90',)``.
     - SM103-only ``sm103*`` (e.g. ``arch_profiles/sm103.py``, ``sm103_<op>.py``) → ``('sm103',)``.
-    - SM100 ``sm100*`` (shared by SM103 via fallback) → ``('sm100', 'sm103')``.
-    - Shared base / arch / ops / integration edits → all ``('sm100', 'sm103', 'sm90')``.
+    - SM100 ``sm100*`` (shared by SM103 via fallback) → ``('sm100', 'sm103')``, or all
+      queues if the file itself carries SM90/Hopper dispatch logic.
+    - Shared base / arch / ops / integration edits → all ``('sm100', 'sm103', 'sm90')``
+      (later intersected with ``MODEL_SUPPORT_MATRIX`` inside ``analyze_impact``).
     - Non-GPU diffs → ``()``.
     """
     if not requires_gpu_regression:
@@ -285,6 +419,7 @@ def infer_target_backends(
             or norm.startswith("tests/")
             or norm.startswith("configs/rl/")
             or norm.startswith("tools/kernel_benchmark/")
+            or norm == "tools/precompile_kernels.py"
         ):
             continue
         if norm.startswith("tests/contracts/"):
@@ -296,6 +431,14 @@ def infer_target_backends(
             selected.add("sm103")
         elif _SM100_PATH_RE.search(stem):
             selected.update(("sm100", "sm103"))
+            if repo_root is not None:
+                fpath = repo_root / norm
+                if fpath.is_file():
+                    try:
+                        if _SM90_SOURCE_RE.search(fpath.read_text(encoding="utf-8", errors="ignore")):
+                            selected.add("sm90")
+                    except OSError:
+                        pass
         else:
             return BACKEND_QUEUES
     if not selected:
@@ -551,11 +694,13 @@ def _extract_pkg_imports(
     current_module: str | None,
     is_package_init: bool,
     known_modules: set[str],
+    tree: ast.AST | None = None,
 ) -> set[str]:
-    try:
-        tree = ast.parse(source)
-    except SyntaxError:
-        return set()
+    if tree is None:
+        try:
+            tree = ast.parse(source)
+        except SyntaxError:
+            return set()
 
     pkg_parts: list[str] = []
     if current_module:
@@ -602,6 +747,37 @@ def _extract_pkg_imports(
                 if resolved is not None:
                     targets.add(resolved)
     return targets
+
+
+def _extract_shared_test_imports(source: str, *, tree: ast.AST | None = None) -> set[str]:
+    """Return ``_shared.<mod>`` stems imported by a test file."""
+    if "_shared" not in source:
+        return set()
+    if tree is None:
+        try:
+            tree = ast.parse(source)
+        except SyntaxError:
+            return set()
+    stems: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                name = alias.name
+                if name.startswith("_shared."):
+                    stems.add(name.split(".", 2)[1])
+                elif name.startswith("tests._shared."):
+                    stems.add(name.split(".", 3)[2])
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            mod = node.module
+            if mod in ("_shared", "tests._shared"):
+                for alias in node.names:
+                    if alias.name != "*":
+                        stems.add(alias.name)
+            elif mod.startswith("_shared."):
+                stems.add(mod.split(".", 2)[1])
+            elif mod.startswith("tests._shared."):
+                stems.add(mod.split(".", 3)[2])
+    return stems
 
 
 def _load_expected_gpu_skip_files(repo_root: Path) -> set[str]:
@@ -679,10 +855,10 @@ def analyze_impact(
                 rev_src[target].add(mod)
                 fwd_src[mod].add(target)
 
-    # Link convention-routed arch backends (<pkg>.<op>_sm<XX> or legacy <pkg>.sm<XX>_<op>)
+    # Link convention-routed arch backends (<pkg>.<op>_sm<XX> or legacy/private <pkg>._?sm<XX>_<op>)
     # to their sibling <pkg>.<op> entrypoint, and arch_profiles.sm* plugins to arch_profiles.
     arch_profiles_pkg = "invariant_kernel.kernels.common.arch_profiles"
-    conv_prefix_re = re.compile(r"^sm\d+_(.+)$")
+    conv_prefix_re = re.compile(r"^_?sm\d+_(.+)$")
     conv_suffix_re = re.compile(r"^(.+)_sm\d+$")
     for mod in known_modules:
         if mod.startswith(f"{arch_profiles_pkg}.sm") and arch_profiles_pkg in known_modules:
@@ -700,17 +876,23 @@ def analyze_impact(
 
     expected_gpu_skips = _load_expected_gpu_skip_files(root)
     mod_to_tests: dict[str, set[str]] = defaultdict(set)
+    shared_to_tests: dict[str, set[str]] = defaultdict(set)
     test_meta: dict[str, _TestFileMeta] = {}
     for p in _walk_py_files(root / "tests"):
         rel = p.relative_to(root).as_posix()
         if not p.name.startswith("test_"):
             continue
         source = p.read_text(encoding="utf-8", errors="ignore")
+        try:
+            test_tree: ast.AST | None = ast.parse(source)
+        except SyntaxError:
+            test_tree = None
+        has_gpu_marker, has_ast_cuda_guard = _inspect_test_gpu_flags(source, tree=test_tree)
         meta = _TestFileMeta(
             relpath=rel,
             boundary=_test_boundary(rel),
-            has_gpu_marker=bool(_GPU_MARKER_RE.search(source)),
-            has_cuda_guard=(rel in expected_gpu_skips) or bool(_CUDA_GUARD_RE.search(source)),
+            has_gpu_marker=has_gpu_marker,
+            has_cuda_guard=(rel in expected_gpu_skips) or has_ast_cuda_guard,
         )
         test_meta[rel] = meta
         for target in _extract_pkg_imports(
@@ -718,8 +900,11 @@ def analyze_impact(
             current_module=None,
             is_package_init=False,
             known_modules=known_modules,
+            tree=test_tree,
         ):
             mod_to_tests[target].add(rel)
+        for shared_mod in _extract_shared_test_imports(source, tree=test_tree):
+            shared_to_tests[shared_mod].add(rel)
 
     # 3. Seed reverse BFS from changed src/ files and direct test/config/campaign matches.
     seed_mods: set[str] = set()
@@ -731,6 +916,7 @@ def analyze_impact(
     touched_vllm = False
     touched_trainer_integrations = False
     touched_rl = False
+    touched_precompile = False
     touched_campaign_models: set[str] = set()
 
     for rel in normalized:
@@ -794,6 +980,32 @@ def analyze_impact(
             for m in _infer_models_from_text(rel):
                 touched_campaign_models.add(m)
                 affected_models_set.add(m)
+        elif rel.startswith("tools/kernel_benchmark/") and rel.endswith(".py"):
+            kb_models = _infer_models_from_text(rel)
+            if kb_models:
+                touched_campaign_models.update(kb_models)
+                affected_models_set.update(kb_models)
+            else:
+                touched_campaign_models.update(MODEL_FAMILIES)
+                affected_models_set.update(MODEL_FAMILIES)
+        elif rel == "tools/precompile_kernels.py":
+            touched_precompile = True
+            if "tests/kernels/test_precompile_kernels_cli.py" in test_meta:
+                impacted_tests.add("tests/kernels/test_precompile_kernels_cli.py")
+        elif rel.startswith("tests/_shared/") and rel.endswith(".py"):
+            shared_stem = Path(rel).stem
+            if shared_stem == "__init__":
+                for tset in shared_to_tests.values():
+                    impacted_tests.update(tset)
+            else:
+                impacted_tests.update(shared_to_tests.get(shared_stem, ()))
+        elif rel == "tests/conftest.py":
+            for rel_t in (
+                "tests/contracts/test_conftest_xdist_contract.py",
+                "tests/contracts/test_arch_support_contracts.py",
+            ):
+                if rel_t in test_meta:
+                    impacted_tests.add(rel_t)
 
         parsed = _src_relpath_to_module(rel)
         if parsed is not None:
@@ -887,7 +1099,7 @@ def analyze_impact(
                 for rel, meta in test_meta.items():
                     if meta.boundary == "trainer" and meta.is_gpu:
                         impacted_tests.add(rel)
-            if mod == "invariant_kernel.integrations.verl.gate1":
+            if mod in ("invariant_kernel.support", "invariant_kernel.integrations.verl.gate1"):
                 for rel, meta in test_meta.items():
                     if meta.boundary == "verl" and meta.is_gpu:
                         impacted_tests.add(rel)
@@ -962,13 +1174,30 @@ def analyze_impact(
         touched_kernels
         or touched_integrations
         or touched_rl
+        or touched_precompile
         or bool(layer1_gpu_frozen)
         or bool(layer2_campaigns)
     )
     status = "GPU_REGRESSION_REQUIRED" if requires_gpu else "CPU_ONLY_SUFFICIENT"
-    target_backends = infer_target_backends(
-        normalized, requires_gpu_regression=requires_gpu
+    raw_backends = infer_target_backends(
+        normalized, requires_gpu_regression=requires_gpu, repo_root=root
     )
+    supported_by_model = _load_model_supported_backends(root)
+    model_backend_matrix = compute_model_backend_matrix(
+        affected_models, raw_backends, supported_by_model
+    )
+    if not requires_gpu:
+        target_backends: tuple[str, ...] = ()
+    else:
+        explicit_arch = _explicit_arch_backends(normalized)
+        if model_backend_matrix:
+            active_supported = {b for bs in model_backend_matrix.values() for b in bs}
+        elif supported_by_model:
+            active_supported = {b for bs in supported_by_model.values() for b in bs}
+        else:
+            active_supported = set(BACKEND_QUEUES)
+        narrowed = (set(raw_backends) & active_supported) | (set(raw_backends) & explicit_arch)
+        target_backends = tuple(b for b in BACKEND_QUEUES if b in narrowed) or raw_backends
     arch_flag = f" --arch {target_backends[0]}" if len(target_backends) == 1 else " --arch auto"
 
     commands: dict[str, tuple[str, ...]] = {}
@@ -987,6 +1216,9 @@ def analyze_impact(
             l2_cmds.append(f"python -m tools.kernel_benchmark campaign --config {cfg} --canary-plus1")
         commands["layer2_kernel_benchmark"] = tuple(l2_cmds)
 
+    if touched_precompile:
+        commands["layer2_precompile"] = ("python tools/precompile_kernels.py",)
+
     l3_cmds = _build_layer3_standalone_commands(
         layer3_vllm_models, layer3_sft_models, gpus_per_node=gpus_per_node
     )
@@ -1000,11 +1232,6 @@ def analyze_impact(
         commands["layer4_rl_validate"] = l4_val_cmds
         if l4_smoke_cmds:
             commands["layer4_rl_smoke"] = l4_smoke_cmds
-
-    supported_by_model = _load_model_supported_backends(root)
-    model_backend_matrix = compute_model_backend_matrix(
-        affected_models, target_backends, supported_by_model
-    )
 
     return ImpactReport(
         base=base,
@@ -1052,8 +1279,8 @@ def analyze_all_models(
         if not p.name.startswith("test_"):
             continue
         source = p.read_text(encoding="utf-8", errors="ignore")
-        has_gpu_marker = bool(_GPU_MARKER_RE.search(source))
-        has_cuda_guard = (rel in expected_gpu_skips) or bool(_CUDA_GUARD_RE.search(source))
+        has_gpu_marker, has_ast_cuda_guard = _inspect_test_gpu_flags(source)
+        has_cuda_guard = (rel in expected_gpu_skips) or has_ast_cuda_guard
         if not (has_gpu_marker or has_cuda_guard):
             continue
         layer1_gpu[_test_boundary(rel)].append(rel)
@@ -1078,17 +1305,25 @@ def analyze_all_models(
         else ()
     )
 
+    supported_by_model = _load_model_supported_backends(root)
+    active_all = (
+        tuple(b for b in BACKEND_QUEUES if any(b in bs for bs in supported_by_model.values()))
+        if supported_by_model
+        else BACKEND_QUEUES
+    ) or BACKEND_QUEUES
+    arch_flag = f" --arch {active_all[0]}" if len(active_all) == 1 else " --arch auto"
+
     commands: dict[str, tuple[str, ...]] = {}
     l1_cmds: list[str] = []
     non_lifecycle_marked = [
         f for f in marked_gpu_sorted if f != "tests/verl/test_e2e_tiny_model_lifecycle.py"
     ]
     if non_lifecycle_marked:
-        l1_cmds.append('pytest -m "gpu and not full and not e2e" ' + " ".join(non_lifecycle_marked))
+        l1_cmds.append(f'pytest -m "gpu and not full and not e2e"{arch_flag} ' + " ".join(non_lifecycle_marked))
     if cuda_guarded_sorted:
-        l1_cmds.append('pytest -m "not full and not e2e" ' + " ".join(cuda_guarded_sorted))
+        l1_cmds.append(f'pytest -m "not full and not e2e"{arch_flag} ' + " ".join(cuda_guarded_sorted))
     if "tests/verl/test_e2e_tiny_model_lifecycle.py" in marked_gpu_sorted:
-        l1_cmds.append('pytest -m "gpu and full" tests/verl/test_e2e_tiny_model_lifecycle.py')
+        l1_cmds.append(f'pytest -m "gpu and full"{arch_flag} tests/verl/test_e2e_tiny_model_lifecycle.py')
     if l1_cmds:
         commands["layer1_gpu_pytest"] = tuple(l1_cmds)
 
@@ -1111,9 +1346,8 @@ def analyze_all_models(
         if l4_smoke_cmds:
             commands["layer4_rl_smoke"] = l4_smoke_cmds
 
-    supported_by_model = _load_model_supported_backends(root)
     model_backend_matrix = compute_model_backend_matrix(
-        MODEL_FAMILIES, BACKEND_QUEUES, supported_by_model
+        MODEL_FAMILIES, active_all, supported_by_model
     )
 
     return ImpactReport(
@@ -1138,7 +1372,7 @@ def analyze_all_models(
         layer3_sft_models=MODEL_FAMILIES,
         layer4_rl_recipes=layer4_rl_recipes,
         commands=commands,
-        target_backends=BACKEND_QUEUES,
+        target_backends=active_all,
         gpus_per_node=gpus_per_node,
         model_backend_matrix=model_backend_matrix,
     )
@@ -1186,9 +1420,11 @@ def format_text_report(report: ImpactReport, *, commands_only: bool = False) -> 
         out.append("  (none)")
 
     out.append("\n[Layer 2] Kernel benchmark (--tier fast / --canary-plus1):")
-    if report.layer2_campaigns:
+    if report.layer2_campaigns or "layer2_precompile" in report.commands:
         for cfg in report.layer2_campaigns:
             out.append(f"  - {cfg}")
+        for cmd in report.commands.get("layer2_precompile", ()):
+            out.append(f"  $ {cmd}")
     else:
         out.append("  (none)")
 

@@ -254,17 +254,29 @@ def test_p2_7_impact_selector_all_models_uses_exact_arms_32g_topology_and_real_r
 
 
 @pytest.mark.contract
-def test_impact_selector_multi_arch_target_backends_guards_and_gb300_4gpu_topology() -> None:
-    """Multi-arch triggers isolate sm90 vs Blackwell, recognize new guards, and scale 4-GPU/node commands."""
+def test_impact_selector_multi_arch_target_backends_guards_and_gb300_4gpu_topology(
+    tmp_path: Path,
+) -> None:
+    """Multi-arch triggers isolate sm90 vs Blackwell, avoid string-literal false positives, and scale 4-GPU/node."""
     from tools import impact_test_selector as its
 
-    # 1. Multi-arch markers and guards are recognized as GPU-gated.
-    for marker in ("@pytest.mark.sm103", "@pytest.mark.sm90", "@pytest.mark.gpu"):
-        assert its._GPU_MARKER_RE.search(marker)
-    for guard in ("require_sm103()", "require_sm90()", "require_supported_gpu()"):
-        assert its._CUDA_GUARD_RE.search(guard)
+    # 1. AST-based GPU marker/guard detector catches real decorators/calls and ignores string literals.
+    assert its._inspect_test_gpu_flags("import pytest\n@pytest.mark.sm103\ndef test_x(): pass\n") == (True, False)
+    assert its._inspect_test_gpu_flags("def test_x(): require_supported_gpu()\n") == (False, True)
+    assert its._inspect_test_gpu_flags('def test_x(): s = "@pytest.mark.sm90 require_sm103()"\n') == (False, False)
 
-    # 2. Target backend inference: Blackwell-only vs Hopper-only vs shared base vs docs-only.
+    # Pure-CPU contract files mentioning GPU markers in strings must never trigger GPU regression.
+    for cpu_contract in (
+        "tests/contracts/test_arch_support_contracts.py",
+        "tests/contracts/test_impact_test_selector.py",
+        "tests/contracts/test_sm103_base_contracts.py",
+    ):
+        rep_cpu = analyze_impact(REPO_ROOT, [cpu_contract])
+        assert rep_cpu.requires_gpu_regression is False, cpu_contract
+        assert rep_cpu.layer1_gpu_tests == {}, cpu_contract
+
+    # 2. Target backend inference: narrowed by active MODEL_SUPPORT_MATRIX (no phantom sm90 in PR-1),
+    # while explicit sm90 paths still trigger ('sm90',) for Hopper bringup.
     bw_report = analyze_impact(REPO_ROOT, ["src/invariant_kernel/kernels/common/moe/sm100_ep_ce.py"])
     assert bw_report.target_backends == ("sm100", "sm103")
 
@@ -274,13 +286,58 @@ def test_impact_selector_multi_arch_target_backends_guards_and_gb300_4gpu_topolo
     ) == ("sm90",)
 
     shared_report = analyze_impact(REPO_ROOT, ["src/invariant_kernel/kernels/common/arch.py"])
-    assert shared_report.target_backends == ("sm100", "sm103", "sm90")
+    assert shared_report.target_backends == ("sm100", "sm103")
 
     docs_report = analyze_impact(REPO_ROOT, ["docs/testing.md"])
     assert docs_report.target_backends == ()
 
-    # 3. GB300 NVL72 (--gpus-per-node 4) converts 1x8 SFT to 2x4 and 4x8 to 8x4.
+    # 3. Tools & _shared helpers trigger GPU regression surgically (no silent CPU_ONLY_SUFFICIENT).
+    precomp_report = analyze_impact(REPO_ROOT, ["tools/precompile_kernels.py"])
+    assert precomp_report.requires_gpu_regression is True
+    assert "layer2_precompile" in precomp_report.commands
+
+    kb_report = analyze_impact(REPO_ROOT, ["tools/kernel_benchmark/deepseek_v41_head.py"])
+    assert kb_report.requires_gpu_regression is True
+    assert kb_report.affected_models == ("deepseek_v41",)
+    assert kb_report.layer2_campaigns == ("tools/kernel_benchmark/campaigns/deepseek_v41.toml",)
+
+    shared_refs_report = analyze_impact(REPO_ROOT, ["tests/_shared/refs.py"])
+    assert shared_refs_report.requires_gpu_regression is True
+    assert len(shared_refs_report.layer1_gpu_tests.get("kernels", ())) >= 3
+
+    # 4. Private `_sm90_<op>.py` dynamic backend & `sm100_*.py` with SM90 branches both route cleanly.
+    for sub in ("src/invariant_kernel/kernels/common/demo", "src/invariant_kernel/kernels/qwen35", "tests/kernels"):
+        (tmp_path / sub).mkdir(parents=True)
+    (tmp_path / "src/invariant_kernel/__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "src/invariant_kernel/kernels/common/demo/__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "src/invariant_kernel/kernels/common/demo/p2p.py").write_text(
+        "from invariant_kernel.kernels.common.arch import resolve_backend\ndef run(): return resolve_backend(__package__, 'p2p')\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "src/invariant_kernel/kernels/common/demo/_sm90_p2p.py").write_text("def run(): return 90\n", encoding="utf-8")
+    (tmp_path / "src/invariant_kernel/kernels/common/demo/sm100_shared.py").write_text(
+        "def run():\n    if is_sm90():\n        return 90\n    return 100\n", encoding="utf-8"
+    )
+    (tmp_path / "src/invariant_kernel/kernels/qwen35/blk.py").write_text(
+        "from invariant_kernel.kernels.common.demo import p2p\n", encoding="utf-8"
+    )
+    (tmp_path / "tests/kernels/test_qwen35_p2p.py").write_text(
+        "import pytest\nfrom invariant_kernel.kernels.qwen35 import blk\n@pytest.mark.sm90\ndef test_p2p(): assert blk\n",
+        encoding="utf-8",
+    )
+    priv_rep = analyze_impact(tmp_path, ["src/invariant_kernel/kernels/common/demo/_sm90_p2p.py"])
+    assert "invariant_kernel.kernels.common.demo.p2p" in priv_rep.reachable_src_modules
+    assert priv_rep.affected_models == ("qwen35",)
+    assert priv_rep.target_backends == ("sm90",)
+    assert its.infer_target_backends(
+        ["src/invariant_kernel/kernels/common/demo/sm100_shared.py"],
+        requires_gpu_regression=True,
+        repo_root=tmp_path,
+    ) == ("sm100", "sm103", "sm90")
+
+    # 5. GB300 NVL72 (--gpus-per-node 4) converts 1x8 SFT to 2x4 and 4x8 to 8x4.
     gb300_all = its.analyze_all_models(REPO_ROOT, gpus_per_node=4)
+    assert gb300_all.target_backends == ("sm100", "sm103")
     l3_gb300 = gb300_all.commands["layer3_standalone"]
     q35_sft = [c for c in l3_gb300 if "bench_veomni_train_standalone.py" in c and "--model-profile qwen35" in c]
     assert len(q35_sft) == 1
