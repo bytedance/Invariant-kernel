@@ -239,6 +239,7 @@ class TestDeviceGuardReachabilityAndPytestArch:
             f"{ARCH_PROFILES_PKG}.sm103": "",
             "invariant_kernel.kernels.common.demo.ep": "resolve_backend(__package__, 'ep')",
             "invariant_kernel.kernels.common.demo.ep_sm90": "",
+            "invariant_kernel.kernels.common.demo._sm90_ep": "",
             "invariant_kernel.kernels.common.demo.sm100_ep": "",
             "invariant_kernel.kernels.common.demo.static_only": "def f(): pass",
             "invariant_kernel.kernels.common.demo.static_only_sm90": "",
@@ -248,6 +249,7 @@ class TestDeviceGuardReachabilityAndPytestArch:
         assert (ARCH_PROFILES_PKG, f"{ARCH_PROFILES_PKG}.sm100") in edges
         assert (ARCH_PROFILES_PKG, f"{ARCH_PROFILES_PKG}.sm103") in edges
         assert ("invariant_kernel.kernels.common.demo.ep", "invariant_kernel.kernels.common.demo.ep_sm90") in edges
+        assert ("invariant_kernel.kernels.common.demo.ep", "invariant_kernel.kernels.common.demo._sm90_ep") in edges
         assert ("invariant_kernel.kernels.common.demo.ep", "invariant_kernel.kernels.common.demo.sm100_ep") in edges
         assert all("static_only_sm90" not in c and "orphan" not in c for _, c in edges)
 
@@ -271,13 +273,21 @@ class TestDeviceGuardReachabilityAndPytestArch:
             def names(self) -> set[str]:
                 return {m.name for m in self._marks}
 
-        for m in ("sm90", "sm100", "sm103"):
+        for m in ("blackwell", "hopper", "sm90", "sm100", "sm100_only", "sm103"):
             it = _Item(f"test_{m}_demo", (m,))
             tests_conftest.pytest_collection_modifyitems(None, [it])
             assert {"gpu", "kernel"} <= it.names
 
         def _filter(arch_opt: str) -> tuple[list[str], list[str]]:
-            items = [_Item("generic", ("gpu",)), _Item("b200", ("sm100",)), _Item("b300", ("sm103",)), _Item("hopper", ("sm90",))]
+            items = [
+                _Item("generic", ("gpu",)),
+                _Item("bw", ("blackwell",)),
+                _Item("b200", ("sm100",)),
+                _Item("b200_strict", ("sm100_only",)),
+                _Item("b300", ("sm103",)),
+                _Item("hp", ("hopper",)),
+                _Item("sm90", ("sm90",)),
+            ]
             des: list[str] = []
             cfg = SimpleNamespace(
                 getoption=lambda k, default=None: arch_opt if k == "--arch" else default,
@@ -286,10 +296,26 @@ class TestDeviceGuardReachabilityAndPytestArch:
             tests_conftest.pytest_collection_modifyitems(cfg, items)
             return [i.name for i in items], des
 
-        assert _filter("sm103") == (["generic", "b200", "b300"], ["hopper"])
-        assert _filter("sm100") == (["generic", "b200"], ["b300", "hopper"])
-        assert _filter("sm90") == (["generic", "hopper"], ["b200", "b300"])
+        assert _filter("sm103") == (["generic", "bw", "b200", "b300"], ["b200_strict", "hp", "sm90"])
+        assert _filter("sm100") == (["generic", "bw", "b200", "b200_strict"], ["b300", "hp", "sm90"])
+        assert _filter("sm90") == (["generic", "hp", "sm90"], ["bw", "b200", "b200_strict", "b300"])
         assert _filter("all")[1] == []
+
+    def test_require_model_supported_and_multi_gpu_guards(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from _shared import cuda as shared_cuda
+        from invariant_kernel import support
+
+        monkeypatch.setattr(shared_cuda.torch.cuda, "is_available", lambda: True)
+        monkeypatch.setattr(support, "detect_current_sm", lambda device=None: 103)
+        assert shared_cuda.has_model_support("qwen35") is True
+        shared_cuda.require_model_supported("qwen35")
+
+        monkeypatch.setattr(support, "detect_current_sm", lambda device=None: 90)
+        assert shared_cuda.has_model_support("qwen35") is False
+        with pytest.raises(pytest.skip.Exception, match="sm_90"):
+            shared_cuda.require_model_supported("qwen35")
 
 
 @pytest.mark.contract

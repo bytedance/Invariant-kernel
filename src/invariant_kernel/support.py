@@ -55,6 +55,18 @@ class SupportReport:
     missing_ops: tuple[str, ...]
     reason: str
 
+    def to_fallback_dict(self) -> dict[str, Any]:
+        """Return canonical no-op fallback payload for HF/VeOmni apply helpers."""
+        return {
+            "applied": False,
+            "fallback": True,
+            "profile": self.profile,
+            "current_sm": self.current_sm,
+            "supported_sms": self.supported_sms,
+            "missing_ops": self.missing_ops,
+            "reason": self.reason,
+        }
+
 
 # All 7 Blackwell model families support both B200 (SM100) and B300/GB300 (SM103);
 # Hopper (SM90) is added per model in PR-2 once its kernels/<model>/ passes SM90 gates.

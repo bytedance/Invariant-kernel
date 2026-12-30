@@ -137,10 +137,19 @@ BOUNDARY_MARKERS: frozenset[str] = frozenset({
 })
 
 ARCH_GPU_MARKERS: frozenset[str] = frozenset({
+    "blackwell",
+    "hopper",
     "sm90",
     "sm100",
+    "sm100_only",
     "sm103",
 })
+
+_SM_TO_FAMILY_MARKER: dict[int, str] = {
+    90: "hopper",
+    100: "blackwell",
+    103: "blackwell",
+}
 
 # Regex patterns matched against the test module stem (filename without `.py`).
 # A module may match multiple boundaries when it verifies a cross-boundary seam.
@@ -293,7 +302,13 @@ def _resolve_applicable_arch_markers(arch_opt: str) -> frozenset[str] | None:
     except Exception:
         chain = ()
     effective = chain if chain else (target_sm,)
-    return frozenset(f"sm{s}" for s in effective)
+    markers = {f"sm{s}" for s in effective}
+    if target_sm == 100:
+        markers.add("sm100_only")
+    fam = _SM_TO_FAMILY_MARKER.get(target_sm)
+    if fam is not None:
+        markers.add(fam)
+    return frozenset(markers)
 
 
 @pytest.hookimpl(tryfirst=True)

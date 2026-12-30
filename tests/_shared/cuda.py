@@ -9,12 +9,16 @@ import pytest
 import torch
 
 _BLACKWELL_CAPS = ((10, 0), (10, 3))
-_SUPPORTED_CAPS = ((9, 0), (10, 0), (10, 3))
 
 
 def has_sm100() -> bool:
     """Return True when CUDA is available and device 0 is SM100-family Blackwell (B200/GB300)."""
     return torch.cuda.is_available() and torch.cuda.get_device_capability(0) in _BLACKWELL_CAPS
+
+
+def has_sm100_only() -> bool:
+    """Return True when CUDA is available and device 0 is strictly SM100 (B200)."""
+    return torch.cuda.is_available() and torch.cuda.get_device_capability(0) == (10, 0)
 
 
 def has_sm103() -> bool:
@@ -28,8 +32,23 @@ def has_sm90() -> bool:
 
 
 def has_supported_gpu() -> bool:
-    """Return True when CUDA device 0 matches any supported architecture (SM90/SM100/SM103)."""
-    return torch.cuda.is_available() and torch.cuda.get_device_capability(0) in _SUPPORTED_CAPS
+    """Return True when CUDA device 0 matches any registered arch profile (or SM90 transition)."""
+    if not torch.cuda.is_available():
+        return False
+    from invariant_kernel.kernels.common.arch import registered_sms
+
+    major, minor = torch.cuda.get_device_capability(0)
+    sm = int(major) * 10 + int(minor)
+    return sm in (registered_sms() | {90})
+
+
+def has_model_support(profile: str) -> bool:
+    """Return True when CUDA is available and ``support.check_support(profile)`` passes on device 0."""
+    if not torch.cuda.is_available():
+        return False
+    from invariant_kernel.support import check_support
+
+    return check_support(profile).supported
 
 
 def require_sm100(reason: str = "SM100 CUDA required", *, allow_newer: bool = False) -> None:
@@ -39,6 +58,12 @@ def require_sm100(reason: str = "SM100 CUDA required", *, allow_newer: bool = Fa
     major, minor = torch.cuda.get_device_capability(0)
     ok = major >= 10 if allow_newer else (major, minor) in _BLACKWELL_CAPS
     if not ok:
+        pytest.skip(reason)
+
+
+def require_sm100_only(reason: str = "Strict SM100 (B200) CUDA required") -> None:
+    """Skip the active test unless CUDA device 0 is strictly SM100 (B200)."""
+    if not has_sm100_only():
         pytest.skip(reason)
 
 
@@ -58,6 +83,17 @@ def require_supported_gpu(reason: str = "Supported CUDA GPU (SM90/SM100/SM103) r
     """Skip the active test unless CUDA device 0 is a supported architecture."""
     if not has_supported_gpu():
         pytest.skip(reason)
+
+
+def require_model_supported(profile: str, *, reason: str | None = None) -> None:
+    """Skip the active test unless ``support.check_support(profile)`` passes on the active GPU."""
+    if not torch.cuda.is_available():
+        pytest.skip(reason or f"CUDA required for model {profile!r}")
+    from invariant_kernel.support import check_support
+
+    report = check_support(profile)
+    if not report.supported:
+        pytest.skip(reason or f"Model {profile!r} unsupported on sm_{report.current_sm}: {report.reason}")
 
 
 def make_paged_kv(

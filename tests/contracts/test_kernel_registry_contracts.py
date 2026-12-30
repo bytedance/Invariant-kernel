@@ -289,7 +289,10 @@ class TestBoundaryMarkerTaxonomyContract:
         raw_markers = data["tool"]["pytest"]["ini_options"]["markers"]
         registered = {entry.split(":", 1)[0].strip() for entry in raw_markers}
         required_boundaries = {"kernel", "trainer", "vllm", "verl", "contract"}
-        required_existing = {"gpu", "sm100", "sm103", "sm90", "stack", "gate1", "gate2", "tools", "full", "e2e"}
+        required_existing = {
+            "gpu", "blackwell", "hopper", "sm100", "sm100_only", "sm103", "sm90",
+            "stack", "gate1", "gate2", "tools", "full", "e2e",
+        }
         assert required_boundaries <= registered, (
             f"Missing boundary marker(s) in pyproject.toml: {sorted(required_boundaries - registered)}"
         )

@@ -11,7 +11,7 @@ from pathlib import Path
 import re
 
 ARCH_PROFILES_PKG = "invariant_kernel.kernels.common.arch_profiles"
-_CONV_PREFIX_RE = re.compile(r"^sm\d+_(.+)$")
+_CONV_PREFIX_RE = re.compile(r"^_?sm\d+_(.+)$")
 _CONV_SUFFIX_RE = re.compile(r"^(.+)_sm\d+$")
 
 

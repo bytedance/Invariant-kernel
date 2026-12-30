@@ -960,16 +960,6 @@ def vllm_serve_args(
         on_unsupported=on_unsupported,
         **probe_overrides,
     )
-    if "compilation_config" not in engine_cfg:
-        # Native fallback path: do not export invariant VLLM_PLUGINS or compilation_config.
-        fallback_cmd: list[str] = ["vllm", "serve", model_str]
-        if not _argv_has_flag(extra, "--dtype"):
-            fallback_cmd.extend(["--dtype", str(engine_cfg["dtype"])])
-        tp_val_fb = int(engine_cfg["tensor_parallel_size"])
-        if (tp_val_fb > 1 or tensor_parallel_size is not None) and argv_tp is None:
-            fallback_cmd.extend(["--tensor-parallel-size", str(tp_val_fb)])
-        fallback_cmd.extend(extra)
-        return {}, fallback_cmd
 
     cmd: list[str] = ["vllm", "serve", model_str]
     if engine_cfg.get("trust_remote_code") and not _argv_has_flag(extra, "--trust-remote-code"):

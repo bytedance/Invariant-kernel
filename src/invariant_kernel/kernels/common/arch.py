@@ -39,6 +39,22 @@ _SM103_FAST_KEY: tuple[Any, Any, Any] | None = None
 _SM103_FAST_CACHE: dict[int, bool] = {}
 
 
+def _resolve_cuda_device(device: Any, torch_mod: Any) -> tuple[bool, int | None, Any]:
+    """Normalize ``device`` into ``(is_cuda_target, index_or_none, target_arg)``."""
+    if isinstance(device, torch_mod.Tensor):
+        device = device.device
+    if isinstance(device, torch_mod.device):
+        return (False, None, None) if device.type != "cuda" else (True, device.index, device)
+    if isinstance(device, str):
+        dev = torch_mod.device(device)
+        return (False, None, None) if dev.type != "cuda" else (True, dev.index, dev)
+    if isinstance(device, int):
+        return (True, device, device)
+    if device is None:
+        return (True, None, None)
+    return (False, None, None)
+
+
 def sm_capability(device: Any = None) -> tuple[int, int]:
     """Return cached ``(major, minor)`` SM capability, or ``(0, 0)`` on CPU/unavailable CUDA."""
     global _TORCH_CUDA, _TORCH_DEVICE_TYPE
@@ -48,29 +64,8 @@ def sm_capability(device: Any = None) -> tuple[int, int]:
         _TORCH_CUDA = torch.cuda
         _TORCH_DEVICE_TYPE = torch.device
 
-    if isinstance(device, torch.Tensor):
-        device = device.device
-    if isinstance(device, torch.device):
-        if device.type != "cuda":
-            return (0, 0)
-        idx: int | None = device.index
-        target: Any = device
-    elif isinstance(device, str):
-        dev = torch.device(device)
-        if dev.type != "cuda":
-            return (0, 0)
-        idx = dev.index
-        target = dev
-    elif isinstance(device, int):
-        idx = device
-        target = device
-    elif device is None:
-        idx = None
-        target = None
-    else:
-        return (0, 0)
-
-    if not torch.cuda.is_available():
+    is_cuda_target, idx, target = _resolve_cuda_device(device, torch)
+    if not is_cuda_target or not torch.cuda.is_available():
         return (0, 0)
 
     cap_fn = torch.cuda.get_device_capability
@@ -97,25 +92,8 @@ def sm_count(device: Any = None) -> int:
     """Return cached SM (multiprocessor) count for a CUDA device, or ``0`` on CPU/unavailable CUDA."""
     import torch
 
-    if isinstance(device, torch.Tensor):
-        device = device.device
-    if isinstance(device, torch.device):
-        if device.type != "cuda":
-            return 0
-        idx: int | None = device.index
-    elif isinstance(device, str):
-        dev = torch.device(device)
-        if dev.type != "cuda":
-            return 0
-        idx = dev.index
-    elif isinstance(device, int):
-        idx = device
-    elif device is None:
-        idx = None
-    else:
-        return 0
-
-    if not torch.cuda.is_available():
+    is_cuda_target, idx, _ = _resolve_cuda_device(device, torch)
+    if not is_cuda_target or not torch.cuda.is_available():
         return 0
     if idx is None:
         idx = int(torch.cuda.current_device())
@@ -335,21 +313,10 @@ def resolve_sm103_triton_4elem_sum_mode(device: Any = None) -> str:
         return "scalar"
     import torch
 
-    if isinstance(device, torch.Tensor):
-        device = device.device
-    if isinstance(device, torch.device):
-        if device.type != "cuda":
-            return "triton"
-        dev_idx = int(torch.cuda.current_device()) if device.index is None else int(device.index)
-    elif isinstance(device, int):
-        dev_idx = int(device)
-    elif device is None:
-        dev_idx = int(torch.cuda.current_device())
-    else:
-        dev = torch.device(device)
-        if dev.type != "cuda":
-            return "triton"
-        dev_idx = int(torch.cuda.current_device()) if dev.index is None else int(dev.index)
+    is_cuda_target, idx, _ = _resolve_cuda_device(device, torch)
+    if not is_cuda_target:
+        return "triton"
+    dev_idx = int(torch.cuda.current_device()) if idx is None else int(idx)
     cached = _SM103_4ELEM_SUM_MODE_CACHE.get(dev_idx)
     if cached is not None:
         return cached

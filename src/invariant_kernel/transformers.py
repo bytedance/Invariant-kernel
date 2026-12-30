@@ -278,15 +278,7 @@ def _check_direct_hf_support(
 
     report = enforce_model_support(model, profile=profile, on_unsupported=on_unsupported)
     if report is not None and not report.supported:
-        return {
-            "applied": False,
-            "fallback": True,
-            "profile": profile,
-            "current_sm": report.current_sm,
-            "supported_sms": report.supported_sms,
-            "missing_ops": report.missing_ops,
-            "reason": report.reason,
-        }
+        return report.to_fallback_dict()
     return None
 
 
@@ -846,21 +838,9 @@ def apply_invariant_kernel(
         )
 
     profile = resolve_model_profile(model)
-    from invariant_kernel.support import enforce_model_support
-
-    support_report = enforce_model_support(
-        model, profile=profile, on_unsupported=on_unsupported
-    )
-    if support_report is not None and not support_report.supported:
-        return {
-            "applied": False,
-            "fallback": True,
-            "profile": profile,
-            "current_sm": support_report.current_sm,
-            "supported_sms": support_report.supported_sms,
-            "missing_ops": support_report.missing_ops,
-            "reason": support_report.reason,
-        }
+    fallback = _check_direct_hf_support(model, profile, on_unsupported)
+    if fallback is not None:
+        return fallback
     dispatch = {
         "qwen35": apply_invariant_kernel_to_qwen35,
         "gemma4": apply_invariant_kernel_to_gemma4,

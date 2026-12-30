@@ -20,7 +20,7 @@ Importing this module is CPU-only and imports no torch (torch is imported inside
 """
 from __future__ import annotations
 
-from ._bases import HEAD_CONTROLS, QUACK_FUSED_CE_BASELINE, HeadFamilyBase
+from ._bases import QUACK_FUSED_CE_BASELINE, HeadFamilyBase
 from .contract import MODES, TRAINING_MODES, case_rows
 
 CANDIDATE = "dsv41_selected_head"

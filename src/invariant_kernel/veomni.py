@@ -175,15 +175,7 @@ def apply_invariant_kernel_to_veomni(
         model, profile=profile, on_unsupported=on_unsupported
     )
     if support_report is not None and not support_report.supported:
-        return {
-            "applied": False,
-            "fallback": True,
-            "profile": profile,
-            "current_sm": support_report.current_sm,
-            "supported_sms": support_report.supported_sms,
-            "missing_ops": support_report.missing_ops,
-            "reason": support_report.reason,
-        }
+        return support_report.to_fallback_dict()
 
     from invariant_kernel.integrations.transformers.gemma4._installation import (
         modules_before_fsdp,

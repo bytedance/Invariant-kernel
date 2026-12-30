@@ -20,13 +20,42 @@ from .loaders import free_port
 from .numerics import assert_zero_ulp
 
 
-def has_sm100_multi_gpu(min_gpus: int = 2) -> bool:
-    """Return True when CUDA + NCCL are available with ``>= min_gpus`` SM100 GPUs."""
+def has_multi_gpu(
+    min_gpus: int = 2,
+    *,
+    allowed_sms: frozenset[int] | tuple[int, ...] | None = None,
+) -> bool:
+    """Return True when CUDA + NCCL have ``>= min_gpus`` devices matching ``allowed_sms``."""
     if not torch.cuda.is_available() or not dist.is_nccl_available():
         return False
     if torch.cuda.device_count() < min_gpus:
         return False
-    return all(torch.cuda.get_device_capability(idx) in ((10, 0), (10, 3)) for idx in range(min_gpus))
+    if allowed_sms is None:
+        from invariant_kernel.kernels.common.arch import registered_sms
+
+        target_sms: frozenset[int] = registered_sms() | {90}
+    else:
+        target_sms = frozenset(int(s) for s in allowed_sms)
+    return all(
+        (int(cap[0]) * 10 + int(cap[1])) in target_sms
+        for cap in (torch.cuda.get_device_capability(idx) for idx in range(min_gpus))
+    )
+
+
+def require_multi_gpu(
+    min_gpus: int = 2,
+    *,
+    allowed_sms: frozenset[int] | tuple[int, ...] | None = None,
+    reason: str = "Multi-GPU CUDA (NCCL) required",
+) -> None:
+    """Skip unless ``>= min_gpus`` NCCL-capable devices matching ``allowed_sms`` are present."""
+    if not has_multi_gpu(min_gpus, allowed_sms=allowed_sms):
+        pytest.skip(reason)
+
+
+def has_sm100_multi_gpu(min_gpus: int = 2) -> bool:
+    """Return True when CUDA + NCCL are available with ``>= min_gpus`` SM100-family GPUs."""
+    return has_multi_gpu(min_gpus, allowed_sms=(100, 103))
 
 
 def require_sm100_multi_gpu(
@@ -34,13 +63,10 @@ def require_sm100_multi_gpu(
     *,
     reason: str = "SM100 CUDA required",
 ) -> None:
-    """Skip the active test unless ``>= min_gpus`` SM100 GPUs and NCCL are available."""
+    """Skip the active test unless ``>= min_gpus`` SM100-family GPUs and NCCL are available."""
     require_sm100(reason)
-    if torch.cuda.device_count() < min_gpus or not dist.is_nccl_available():
+    if not has_sm100_multi_gpu(min_gpus):
         pytest.skip(reason)
-    for idx in range(min_gpus):
-        if torch.cuda.get_device_capability(idx) not in ((10, 0), (10, 3)):
-            pytest.skip(reason)
 
 
 def scrub_gib_nccl_env() -> None:
@@ -164,8 +190,10 @@ def assert_p2p_vs_single_gpu_0ulp(
 
 __all__ = [
     "assert_p2p_vs_single_gpu_0ulp",
+    "has_multi_gpu",
     "has_sm100_multi_gpu",
     "init_nccl_worker",
+    "require_multi_gpu",
     "require_sm100_multi_gpu",
     "run_nccl_mp",
     "scrub_gib_nccl_env",

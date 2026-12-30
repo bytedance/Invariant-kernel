@@ -246,10 +246,10 @@ _SKIP_DIRS: frozenset[str] = frozenset(
 )
 _BOUNDARY_ORDER: tuple[str, ...] = ("kernels", "trainer", "vllm", "verl", "contracts")
 BACKEND_QUEUES: tuple[str, ...] = ("sm100", "sm103", "sm90")
-_GPU_MARKER_RE = re.compile(r"\bpytest\.mark\.(?:gpu|sm90|sm100|sm103)\b")
+_GPU_MARKER_RE = re.compile(r"\bpytest\.mark\.(?:gpu|blackwell|hopper|sm90|sm100|sm100_only|sm103)\b")
 _CUDA_GUARD_RE = re.compile(
-    r"skipif\([^\n]*(?:cuda|sm90|sm100|sm103|supported_gpu)"
-    r"|(?:^|[^\w.])_?require_(?:sm90|sm100|sm103|supported_gpu|cuda)\s*\("
+    r"skipif\([^\n]*(?:cuda|sm90|sm100|sm103|supported_gpu|model_support|multi_gpu)"
+    r"|(?:^|[^\w.])_?require_(?:sm90|sm100|sm100_only|sm103|supported_gpu|model_supported|multi_gpu|cuda)\s*\("
     r"|pytest\.skip\([^\n]*(?:cuda|sm90|sm100|sm103|b200|b300|gb300|hopper)",
     re.IGNORECASE | re.MULTILINE,
 )

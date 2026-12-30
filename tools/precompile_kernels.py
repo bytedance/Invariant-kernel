@@ -345,19 +345,7 @@ def _warm_linear_dispatch_tables(
     from invariant_kernel.kernels.common.arch import is_sm103
 
     if is_sm103(device):
-        from invariant_kernel.kernels.common.linear.sm100_core import (
-            _select_deep_gemm_fallback_spec,
-            _sm103_deep_gemm_fallback_probe_ms,
-        )
-
-        # SM103 bypasses DeepGEMM BF16; precompile the calibrated 0-ULP QuACK/Lean fallback specs.
-        seen_fb: set[str] = set()
-        for n, _k in dg_shapes:
-            for pm in _sm103_deep_gemm_fallback_probe_ms(n):
-                fb = _select_deep_gemm_fallback_spec(pm, n)
-                if fb not in seen_fb:
-                    seen_fb.add(fb)
-                    _get_runner(fb, load_deep_gemm)
+        _warm_sm103_bf16_fallbacks(dg_shapes, load_deep_gemm)
     else:
         dg = load_deep_gemm()
         for n, k in dg_shapes:
@@ -368,6 +356,26 @@ def _warm_linear_dispatch_tables(
             del x, w, out
 
     return unique_specs, custom_specs, dg_shapes
+
+
+def _warm_sm103_bf16_fallbacks(
+    bf16_shapes: Sequence[tuple[int, int]],
+    load_deep_gemm_fn: Callable[[], Any],
+) -> None:
+    """Precompile calibrated 0-ULP QuACK/Lean fallback specs for BF16 shapes on SM103."""
+    from invariant_kernel.kernels.common.linear.sm100_core import (
+        _get_runner,
+        _select_deep_gemm_fallback_spec,
+        _sm103_deep_gemm_fallback_probe_ms,
+    )
+
+    seen_fb: set[str] = set()
+    for n_out, _k_in in bf16_shapes:
+        for pm in _sm103_deep_gemm_fallback_probe_ms(n_out):
+            fb = _select_deep_gemm_fallback_spec(pm, n_out)
+            if fb not in seen_fb:
+                seen_fb.add(fb)
+                _get_runner(fb, load_deep_gemm_fn)
 
 
 def _warm_bf16_shapes_for_device(
@@ -385,19 +393,7 @@ def _warm_bf16_shapes_for_device(
     from invariant_kernel.kernels.common.linear.deep_gemm_loader import load_deep_gemm
 
     if is_sm103(device):
-        from invariant_kernel.kernels.common.linear.sm100_core import (
-            _get_runner,
-            _select_deep_gemm_fallback_spec,
-            _sm103_deep_gemm_fallback_probe_ms,
-        )
-
-        seen_fb: set[str] = set()
-        for n_out, _k_in in bf16_shapes:
-            for pm in _sm103_deep_gemm_fallback_probe_ms(n_out):
-                fb = _select_deep_gemm_fallback_spec(pm, n_out)
-                if fb not in seen_fb:
-                    seen_fb.add(fb)
-                    _get_runner(fb, load_deep_gemm)
+        _warm_sm103_bf16_fallbacks(bf16_shapes, load_deep_gemm)
         return
 
     dg = load_deep_gemm(
@@ -1929,36 +1925,21 @@ def _precompile_qwen38_linear(
     seen_dg = set(dg_shapes)
     if is_q4:
         assert profile is not None
-        from invariant_kernel.kernels.common.arch import is_sm103
+        q4_extra_shapes = [s for s in profile.q4_dg_shapes if s not in seen_dg]
+        if q4_extra_shapes:
+            from invariant_kernel.kernels.common.arch import is_sm103
 
-        if is_sm103(device):
-            from invariant_kernel.kernels.common.linear.sm100_core import (
-                _get_runner,
-                _select_deep_gemm_fallback_spec,
-                _sm103_deep_gemm_fallback_probe_ms,
-            )
-
-            seen_fb: set[str] = set()
-            for n, k in profile.q4_dg_shapes:
-                if (n, k) in seen_dg:
-                    continue
-                for pm in _sm103_deep_gemm_fallback_probe_ms(n):
-                    fb = _select_deep_gemm_fallback_spec(pm, n)
-                    if fb not in seen_fb:
-                        seen_fb.add(fb)
-                        _get_runner(fb, _load_deep_gemm)
-                seen_dg.add((n, k))
-        else:
-            dg = _load_deep_gemm()
-            for n, k in profile.q4_dg_shapes:
-                if (n, k) in seen_dg:
-                    continue
-                x = _bf16_randn(device, (64, k))
-                w = _bf16_randn(device, (n, k))
-                out = torch.empty((64, n), dtype=torch.bfloat16, device=device)
-                dg.bf16_gemm_nt(x, w, out, compiled_dims="nk")
-                del x, w, out
-                seen_dg.add((n, k))
+            if is_sm103(device):
+                _warm_sm103_bf16_fallbacks(q4_extra_shapes, _load_deep_gemm)
+            else:
+                dg = _load_deep_gemm()
+                for n, k in q4_extra_shapes:
+                    x = _bf16_randn(device, (64, k))
+                    w = _bf16_randn(device, (n, k))
+                    out = torch.empty((64, n), dtype=torch.bfloat16, device=device)
+                    dg.bf16_gemm_nt(x, w, out, compiled_dims="nk")
+                    del x, w, out
+            seen_dg.update(q4_extra_shapes)
 
     h_n1 = profile.spec.hidden_size if (is_q4 and profile is not None) else 2560
     n1_key = (1, h_n1) if (is_q4 and (1, h_n1) in QWEN38_N1_SM100_DISPATCH) else (1, 2560)
