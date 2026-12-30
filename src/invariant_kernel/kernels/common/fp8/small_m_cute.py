@@ -3238,8 +3238,7 @@ def select_fp8_small_m_schedule(
         if avg <= 96.0:
             return (32, 5, True)
         return None
-    # avg <= 8.0 keeps bn=8 (double active tiles across 148/152 SMs, ab_stage=6) over bn=16 (-2..-3% on B200/GB300).
-    if avg <= 8.0:
+    if avg <= 1.5:
         return (8, 6, True)
     if avg <= 12.0:
         return (16, 6, True)

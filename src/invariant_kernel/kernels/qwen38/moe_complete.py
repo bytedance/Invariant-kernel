@@ -31,7 +31,7 @@ from .linear_sm100 import (
     QWEN38_MOE_SHARED_SM100_DISPATCH as _QWEN38_MOE_SHARED_SM100_DISPATCH,
     QWEN4_FAMILY_MOE_SHARED_SM100_DISPATCH as _QWEN4_FAMILY_MOE_SHARED_SM100_DISPATCH,
     run_qwen38_n1_sm100_linear_into,
-    run_qwen38_sm100_spec_into,
+    run_qwen38_sm100_spec_into as run_sm100_spec_into,
 )
 from .moe import (
     QWEN38_MOE_STRUCTURAL_MAX_TOKENS,
@@ -207,7 +207,7 @@ def qwen38_moe_linear(x, weight, *, output: torch.Tensor | None = None):
         and (weight.stride(0) * weight.element_size()) % 16 == 0
     ):
         spec = select_bucket_spec(x.shape[0], n, k, _QWEN4_FAMILY_MOE_SHARED_SM100_DISPATCH)
-        run_qwen38_sm100_spec_into(x, weight, output, spec=spec, load_deep_gemm_fn=_load_deep_gemm)
+        run_sm100_spec_into(x, weight, output, spec=spec, load_deep_gemm_fn=_load_deep_gemm)
         return output
     run_deepgemm_nt_into(x, weight, output, load_deep_gemm_fn=_load_deep_gemm, compiled_dims="nk")
     return output

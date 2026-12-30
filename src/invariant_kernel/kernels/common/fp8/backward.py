@@ -95,7 +95,13 @@ def _get_fp8_bwd_deepgemm_ops() -> tuple[Any, Any, Any, Any, Any]:
     """Return cached ``(fp8_gemm_nt, fp8_gemm_nn, fp8_gemm_tn, get_pdl, set_pdl)``."""
     global _CACHED_DG_MOD, _CACHED_DG_BWD_OPS
     mod = _CACHED_DG_MOD
-    if mod is not None and sys.modules.get("deep_gemm") is mod and _CACHED_DG_BWD_OPS is not None:
+    mod_name = getattr(mod, "__name__", None) if mod is not None else None
+    if (
+        mod is not None
+        and mod_name is not None
+        and sys.modules.get(mod_name) is mod
+        and _CACHED_DG_BWD_OPS is not None
+    ):
         return _CACHED_DG_BWD_OPS
     mod = _load_fp8_deep_gemm()
     ops = (

@@ -35,7 +35,7 @@ def _gemma4_swa_bwd_config(
 ) -> fa4_config.BwdConfig:
     """Build the validated SM100 2-CTA pack_factor=2 BwdConfig for Gemma 4 SWA D=256."""
     cap = sm_capability(torch.device("cuda", device_index))
-    arch_int = cap[0] * 10 + cap[1] if cap is not None else 100
+    arch_int = cap[0] * 10 + cap[1] if cap != (0, 0) else 100
     base_inputs = fa4._get_bwd_inputs(
         arch=arch_int,
         device_index=device_index,

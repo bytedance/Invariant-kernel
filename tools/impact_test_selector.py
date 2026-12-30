@@ -33,7 +33,6 @@ import os
 from pathlib import Path
 import re
 import subprocess
-import sys
 from typing import Any, Sequence
 
 MODEL_FAMILIES: tuple[str, ...] = (
@@ -628,12 +627,12 @@ def _test_boundary(relpath: str) -> str:
 
 
 def git_changed_files(repo_root: Path, base: str, head: str = "HEAD") -> list[str]:
-    """Return sorted POSIX paths changed between ``base`` and ``head``."""
-    cmd = ["git", "-C", str(repo_root), "diff", "--name-only", f"{base}..{head}"]
+    """Return sorted POSIX paths changed between ``base`` and ``head`` (merge-base 3-dot diff)."""
+    cmd = ["git", "-C", str(repo_root), "diff", "--name-only", f"{base}...{head}"]
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         raise RuntimeError(
-            f"git diff failed (rc={proc.returncode}) for {base}..{head}: {proc.stderr.strip()}"
+            f"git diff failed (rc={proc.returncode}) for {base}...{head}: {proc.stderr.strip()}"
         )
     return sorted({line.strip().replace("\\", "/") for line in proc.stdout.splitlines() if line.strip()})
 

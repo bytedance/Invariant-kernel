@@ -151,6 +151,7 @@ def test_qwen38_attention_projection_uses_vllm_vendored_deep_gemm_fallback(
         raise AssertionError(name)
 
     qwen38_linear._load_deep_gemm.cache_clear()
+    monkeypatch.setattr(qwen38_linear, "is_sm103", lambda _d=None: False)
     monkeypatch.setattr(importlib, "import_module", import_module)
     try:
         assert qwen38_linear._load_deep_gemm() is fake

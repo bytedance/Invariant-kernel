@@ -621,7 +621,6 @@ def test_qwen35_n1025_pdf_0ulp_and_sm100_backward(monkeypatch) -> None:
                 key_parts=("qwen35_n1025_pdf_smoke_fa4_hd256_bwd_v2", type(obj).__name__, obj_attrs),
                 source_files=(fa_cute_interface.__file__,),
                 compile_options="--enable-tvm-ffi",
-                cuda_arch="sm_100a",
                 enable_tvm_ffi=True,
                 build_fn=lambda: orig_cute_compile(*c_args, **c_kwargs),
             )

@@ -59,9 +59,14 @@ def namespace(capability=(10, 0)):
         "torch": SimpleNamespace(
             float32="fp32",
             bfloat16="bf16",
+            device=lambda *args: SimpleNamespace(
+                type=args[0] if args else "cuda",
+                index=args[1] if len(args) > 1 else 0,
+            ),
             cuda=SimpleNamespace(get_device_capability=lambda device: capability),
         ),
-        "is_sm100": lambda device=None: capability == (10, 0),
+        "is_sm100": lambda device=None: capability in ((10, 0), (10, 3)),
+        "sm_capability": lambda device=None: capability,
         "replace": replace,
         "lru_cache": lru_cache,
         "fa4": SimpleNamespace(_get_bwd_inputs=_get_bwd_inputs),

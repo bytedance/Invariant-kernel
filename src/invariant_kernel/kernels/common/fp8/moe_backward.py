@@ -2815,7 +2815,7 @@ def _run_dswiglu_step(
                 NEED_DFC1_COL=need_dfc1_col,
                 NEED_POSTACT_COL=need_postact_col,
                 NEED_DSCORE=need_dscore,
-                BM_STRIP=32,
+                BM_STRIP=16,
                 GATE_SOFTCAP=float(gate_softcap),
                 UP_SOFTCAP=float(up_softcap),
                 SWIGLU_LIMIT=float(swiglu_limit),

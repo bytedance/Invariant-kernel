@@ -1035,7 +1035,7 @@ def test_qwen35_gdn_plus1_route_and_parity(monkeypatch, seq_len: int) -> None:
 @pytest.mark.parametrize("seq_len", _PLUS1_LENGTHS_TIERED)
 def test_qwen35_linear_plus1_route_and_parity(monkeypatch, seq_len: int) -> None:
     """Qwen3.5 dense BF16 linear routes through SM100 dispatcher (not fixed_matmul) with 0-ULP parity."""
-    deep_gemm = pytest.importorskip("deep_gemm")
+    from _shared.refs import deepgemm_nk_ref
     from invariant_kernel.kernels.qwen35 import linear as q35_linear
     from invariant_kernel.kernels.qwen35 import linear_sm100 as q35_linear_sm100
 
@@ -1060,8 +1060,7 @@ def test_qwen35_linear_plus1_route_and_parity(monkeypatch, seq_len: int) -> None
         x = (torch.randn((seq_len, k), generator=gen, dtype=torch.float32) * 0.5).bfloat16().to(device)
         w = (torch.randn((n, k), generator=gen, dtype=torch.float32) * 0.05).bfloat16().to(device)
         cand = q35_linear.qwen35_bf16_linear_forward(x, w)
-        ref = torch.empty_like(cand)
-        deep_gemm.bf16_gemm_nt(x, w, ref, compiled_dims="nk")
+        ref = deepgemm_nk_ref(x, w)
         torch.cuda.synchronize()
         assert _diff_bits(cand, ref) == 0, f"Qwen3.5 linear 0-ULP mismatch at ({n},{k}), M={seq_len}"
     assert sm100_calls == len(shapes)
@@ -2099,7 +2098,7 @@ def test_qwen38_complete_moe_512e_plus1_cutoff_route_and_parity(monkeypatch, seq
 @pytest.mark.parametrize("seq_len", _PLUS1_LENGTHS_TIERED)
 def test_qwen38_linear_plus1_route_and_parity(monkeypatch, seq_len: int) -> None:
     """Qwen3.8 dense/strided linear & MoE shared linear stay on SM100 dispatcher (no _fixed_matmul) at 0-ULP."""
-    deep_gemm = pytest.importorskip("deep_gemm")
+    from _shared.refs import deepgemm_nk_ref
     from invariant_kernel.kernels.qwen38 import (
         linear as q38_linear,
         linear_sm100 as q38_linear_sm100,
@@ -2135,8 +2134,7 @@ def test_qwen38_linear_plus1_route_and_parity(monkeypatch, seq_len: int) -> None
         x = (torch.randn((seq_len, k), generator=gen, dtype=torch.float32) * 0.5).bfloat16().to(device)
         w = (torch.randn((n, k), generator=gen, dtype=torch.float32) * 0.05).bfloat16().to(device)
         cand = q38_linear.qwen38_bf16_linear_forward(x, w)
-        ref = torch.empty_like(cand)
-        deep_gemm.bf16_gemm_nt(x, w, ref, compiled_dims="nk")
+        ref = deepgemm_nk_ref(x, w)
         torch.cuda.synchronize()
         assert _diff_bits(cand, ref) == 0, f"Qwen3.8 linear 0-ULP mismatch at ({n},{k}), M={seq_len}"
 
@@ -2145,8 +2143,7 @@ def test_qwen38_linear_plus1_route_and_parity(monkeypatch, seq_len: int) -> None
     x_kview = full_x[:, 1536:3072]
     w_kview = full_w[:, 1536:3072]
     cand_kv = q38_linear.qwen38_bf16_linear_forward(x_kview, w_kview)
-    ref_kv = torch.empty_like(cand_kv)
-    deep_gemm.bf16_gemm_nt(x_kview, w_kview, ref_kv, compiled_dims="nk")
+    ref_kv = deepgemm_nk_ref(x_kview, w_kview)
     torch.cuda.synchronize()
     assert _diff_bits(cand_kv, ref_kv) == 0, f"Qwen3.8 strided K-view 0-ULP mismatch at M={seq_len}"
     assert attn_calls == len(attn_shapes) + 1
@@ -2156,8 +2153,7 @@ def test_qwen38_linear_plus1_route_and_parity(monkeypatch, seq_len: int) -> None
         x = (torch.randn((seq_len, k), generator=gen, dtype=torch.float32) * 0.5).bfloat16().to(device)
         w = (torch.randn((n, k), generator=gen, dtype=torch.float32) * 0.05).bfloat16().to(device)
         cand = q38_moe.qwen38_moe_linear(x, w)
-        ref = torch.empty_like(cand)
-        deep_gemm.bf16_gemm_nt(x, w, ref, compiled_dims="nk")
+        ref = deepgemm_nk_ref(x, w)
         torch.cuda.synchronize()
         assert _diff_bits(cand, ref) == 0, f"Qwen3.8 moe_linear 0-ULP mismatch at ({n},{k}), M={seq_len}"
     assert moe_calls == len(moe_shapes)
@@ -2166,18 +2162,16 @@ def test_qwen38_linear_plus1_route_and_parity(monkeypatch, seq_len: int) -> None
     x_ple = (torch.randn((seq_len, 2560), generator=gen, dtype=torch.float32) * 0.5).bfloat16().to(device)
     w_ple = (torch.randn((2560, 2560), generator=gen, dtype=torch.float32) * 0.05).bfloat16().to(device)
     cand_ple = torch.empty((seq_len, 2560), dtype=torch.bfloat16, device=device)
-    ref_ple = torch.empty_like(cand_ple)
     q38_linear_sm100.run_qwen38_ple_value_sm100_linear_into(x_ple, w_ple, cand_ple)
-    deep_gemm.bf16_gemm_nt(x_ple, w_ple, ref_ple, compiled_dims="nk")
+    ref_ple = deepgemm_nk_ref(x_ple, w_ple)
     torch.cuda.synchronize()
     assert _diff_bits(cand_ple, ref_ple) == 0, f"Qwen3.8 PLE value_proj 0-ULP mismatch at M={seq_len}"
     del w_ple, cand_ple, ref_ple
 
     w_tp4 = (torch.randn((62080, 2560), generator=gen, dtype=torch.float32) * 0.02).bfloat16().to(device)
     cand_tp4 = torch.empty((seq_len, 62080), dtype=torch.bfloat16, device=device)
-    ref_tp4 = torch.empty_like(cand_tp4)
     q38_linear_sm100.run_qwen38_tp4_head_sm100_linear_into(x_ple, w_tp4, cand_tp4)
-    deep_gemm.bf16_gemm_nt(x_ple, w_tp4, ref_tp4, compiled_dims="nk")
+    ref_tp4 = deepgemm_nk_ref(x_ple, w_tp4)
     torch.cuda.synchronize()
     assert _diff_bits(cand_tp4, ref_tp4) == 0, f"Qwen3.8 TP4 lm_head 0-ULP mismatch at M={seq_len}"
     del x_ple, w_tp4, cand_tp4, ref_tp4
@@ -2615,7 +2609,7 @@ def test_gemma4_moe_plus1_route_and_parity(monkeypatch, seq_len: int) -> None:
 @pytest.mark.parametrize("seq_len", _PLUS1_LENGTHS_TIERED)
 def test_gemma4_linear_plus1_route_and_parity(monkeypatch, seq_len: int) -> None:
     """Gemma 4 dense BF16 linear routes through SM100 dispatcher (never F.linear) at 0-ULP parity."""
-    deep_gemm = pytest.importorskip("deep_gemm")
+    from _shared.refs import deepgemm_nk_ref
     from invariant_kernel.kernels.gemma4 import (
         linear as g4_linear,
         linear_sm100 as g4_linear_sm100,
@@ -2644,8 +2638,7 @@ def test_gemma4_linear_plus1_route_and_parity(monkeypatch, seq_len: int) -> None
         x = (torch.randn((seq_len, k), generator=gen, dtype=torch.float32) * 0.5).bfloat16().to(device)
         w = (torch.randn((n, k), generator=gen, dtype=torch.float32) * 0.05).bfloat16().to(device)
         cand = g4_linear.gemma4_26b_a4b_deepgemm_linear_forward(x, w)
-        ref = torch.empty_like(cand)
-        deep_gemm.bf16_gemm_nt(x, w, ref, compiled_dims="nk")
+        ref = deepgemm_nk_ref(x, w)
         cand_tail = g4_linear.gemma4_26b_a4b_deepgemm_linear_forward(x[-4:].contiguous(), w)
         torch.cuda.synchronize()
         assert _diff_bits(cand, ref) == 0, f"Gemma 4 linear 0-ULP mismatch at ({n},{k}), M={seq_len}"
@@ -2835,7 +2828,7 @@ def test_inkling2_sconv_and_attn_res_plus1_route_and_parity(monkeypatch, seq_len
 @pytest.mark.parametrize("seq_len", _tier_lengths((193, 513, 1025, 8193), (193, 1025)))
 def test_inkling2_router_lm_head_and_linear_plus1_route_and_parity(monkeypatch, seq_len: int) -> None:
     """Inkling-2 router, unpadded V=200,058 LM head, and N=48 sink_proj stay on SM100 CuTe/DeepGEMM at 0-ULP."""
-    deep_gemm = pytest.importorskip("deep_gemm")
+    from _shared.refs import deepgemm_nk_ref
     from invariant_kernel.kernels.common.linear import fixed_matmul
     from invariant_kernel.kernels.inkling2 import router
 
@@ -2875,8 +2868,7 @@ def test_inkling2_router_lm_head_and_linear_plus1_route_and_parity(monkeypatch, 
         n_pad = ((n + 63) // 64) * 64
         w_ref = torch.zeros((n_pad, 4608), dtype=torch.bfloat16, device=device)
         w_ref[:n].copy_(w_l)
-        ref = torch.empty((seq_len, n_pad), dtype=torch.bfloat16, device=device)
-        deep_gemm.bf16_gemm_nt(x, w_ref, ref, compiled_dims="nk")
+        ref = deepgemm_nk_ref(x, w_ref)
         torch.cuda.synchronize()
         assert _diff_bits(cand, ref[:, :n].contiguous()) == 0
         assert _diff_bits(cand[-4:], cand_tail) == 0

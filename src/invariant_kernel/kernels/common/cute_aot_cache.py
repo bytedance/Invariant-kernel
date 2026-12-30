@@ -433,7 +433,6 @@ def make_fake_1d(dtype: Any, *, assumed_align: int = 4, compact: bool = False) -
 
 __all__ = [
     "DEFAULT_CUTE_AOT_DIR",
-    "ENV_CUTE_AOT_DIR",
     "is_aligned_16b",
     "load_or_compile_cute_aot",
     "make_fake_1d",

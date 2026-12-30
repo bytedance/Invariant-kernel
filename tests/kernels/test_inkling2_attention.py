@@ -430,7 +430,7 @@ class TestInkling2AttentionHygieneContract:
             cute_path = INKLING2_KERNELS_DIR / fname
             src = cute_path.read_text()
             assert "load_or_compile_cute_aot" in src
-            assert 'cuda_arch="sm_100a"' in src
+            assert 'cuda_arch="sm_100a"' not in src
             assert "enable_tvm_ffi=True" in src
             assert "use_tvm_ffi_env_stream=True" in src
             assert "Int64(" in src

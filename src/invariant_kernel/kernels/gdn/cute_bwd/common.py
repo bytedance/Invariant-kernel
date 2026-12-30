@@ -161,14 +161,7 @@ def _tma_g2s_3d_at_row(
 
 
 @cute.jit
-def _tma_s2g_3d_at_row(
-    tma_atom,
-    m_tma,
-    s_tile_2d,
-    row_start: Int32,
-    head_idx: Int32,
-    evict_first: cutlass.Constexpr[bool] = True,
-):
+def _tma_s2g_3d_at_row(tma_atom, m_tma, s_tile_2d, row_start: Int32, head_idx: Int32):
     """TMA S2G store of a 2D (64, C) tile starting at arbitrary token row ``row_start``."""
     g_slice = m_tma[None, None, head_idx]
     g_shifted = cute.domain_offset((row_start, Int32(0)), g_slice)
@@ -180,10 +173,7 @@ def _tma_s2g_3d_at_row(
         cute.group_modes(s_tile_2d, 0, 2),
         cute.group_modes(g_tile, 0, 2),
     )
-    if cutlass.const_expr(evict_first):
-        cute.copy(tma_atom, tSs, tSg, cache_policy=Int64(_EVICT_FIRST))
-    else:
-        cute.copy(tma_atom, tSs, tSg)
+    cute.copy(tma_atom, tSs, tSg, cache_policy=Int64(_EVICT_FIRST))
 
 
 @cute.jit
@@ -202,14 +192,7 @@ def _tma_g2s_h_tile(tma_atom, m_tma, s_tile_2d, chunk_idx: Int32, head_idx: Int3
 
 
 @cute.jit
-def _tma_s2g_h_tile(
-    tma_atom,
-    m_tma,
-    s_tile_2d,
-    chunk_idx: Int32,
-    head_idx: Int32,
-    evict_first: cutlass.Constexpr[bool] = True,
-):
+def _tma_s2g_h_tile(tma_atom, m_tma, s_tile_2d, chunk_idx: Int32, head_idx: Int32):
     """TMA S2G store of a (128, 128) BF16 state tile into ``h[chunk_idx, head_idx]``."""
     g_slice = m_tma[None, None, head_idx, chunk_idx]
     g_tile = cute.local_tile(g_slice, (128, 128), (0, 0))
@@ -220,10 +203,7 @@ def _tma_s2g_h_tile(
         cute.group_modes(s_tile_2d, 0, 2),
         cute.group_modes(g_tile, 0, 2),
     )
-    if cutlass.const_expr(evict_first):
-        cute.copy(tma_atom, tSs, tSg, cache_policy=Int64(_EVICT_FIRST))
-    else:
-        cute.copy(tma_atom, tSs, tSg)
+    cute.copy(tma_atom, tSs, tSg, cache_policy=Int64(_EVICT_FIRST))
 
 
 @cute.jit

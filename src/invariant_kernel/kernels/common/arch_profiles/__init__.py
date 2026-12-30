@@ -14,7 +14,6 @@ from collections.abc import Callable
 from dataclasses import dataclass
 import importlib
 import pkgutil
-from typing import Any
 
 
 class UnsupportedArchitectureError(RuntimeError):

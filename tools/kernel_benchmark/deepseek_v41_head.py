@@ -51,6 +51,7 @@ HEAD_SHAPES = {
 
 _CAND_MODS = (
     "invariant_kernel.integrations.transformers._chunked_output_base",
+    "invariant_kernel.integrations.transformers.deepseek_v41.modeling",
     "invariant_kernel.kernels.common.logprob.sm100_selected",
     "invariant_kernel.kernels.common.logprob.softmax_backward",
     "invariant_kernel.kernels.common.logprob.softmax_split",
@@ -134,18 +135,14 @@ def _bind_candidate(torch, mode, named, d, route):
         wire = lambda: w.to(torch.bfloat16)
 
     base_mod = named["_chunked_output_base"]
-    dg_mod = named["deep_gemm"]
-
-    def _dsv41_bf16_linear_into(inp, weight_bf16, out):
-        dg_mod.bf16_gemm_nt(inp.contiguous(), weight_bf16.contiguous(), out, compiled_dims="nk")
-        return out
+    modeling_mod = named["modeling"]
 
     spec = base_mod.FusedSelectedHeadSpec(
         vocab_size=V,
         hidden_size=H,
         error_prefix="DeepSeek-V4.1",
         max_contiguous_4=True,
-        linear_into=_dsv41_bf16_linear_into,
+        linear_into=modeling_mod.deepseek_v41_bf16_linear_into,
     )
     fwd_fn = base_mod.fused_selected_head_forward
     bwd_fn = base_mod.fused_selected_head_backward

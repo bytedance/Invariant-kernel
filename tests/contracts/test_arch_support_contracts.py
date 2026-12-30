@@ -165,10 +165,11 @@ class TestModelSupportPreflightAndPolicies:
             config=SimpleNamespace(model_type="qwen3_5_moe", architectures=["Qwen3_5MoeForCausalLM"]),
             modules=lambda: (),
         )
-        # vLLM, Transformers, and VeOmni facades all enforce strict by default and warn+bypass on fallback.
+        # vLLM, VeRL, Transformers, and VeOmni facades all enforce strict by default and warn+bypass on fallback.
         for fn in (
             lambda **kw: ik_vllm.vllm_engine_kwargs("Qwen/Qwen3.5-35B-A3B", configure_env=False, **kw),
             lambda **kw: ik_vllm.vllm_serve_args("Qwen/Qwen3.5-35B-A3B", **kw),
+            lambda **kw: ik_vllm.verl_hydra_overrides("qwen35", **kw),
             lambda **kw: ik_tf.apply_invariant_kernel(fake_hf, backend="transformers", **kw),
             lambda **kw: ik_tf.apply_invariant_kernel_to_qwen35(fake_hf, **kw),
             lambda **kw: ik_veomni.apply_invariant_kernel_to_veomni(fake_hf, **kw),
@@ -181,9 +182,31 @@ class TestModelSupportPreflightAndPolicies:
             assert any("non-0-ULP" in str(x.message) for x in wf)
             if isinstance(res, dict):
                 assert res.get("applied") is False or "compilation_config" not in res
+            elif isinstance(res, list):
+                assert res == []
             else:
                 env_fb, cmd_fb = res
                 assert env_fb == {} and "--compilation-config" not in cmd_fb
+
+        # Fallback preserves native caller flags (including --enforce-eager & --kernel-config) verbatim.
+        with warnings.catch_warnings(record=True) as w_fb_flags:
+            warnings.simplefilter("always")
+            env_fb, cmd_fb = ik_vllm.vllm_serve_args(
+                "Qwen/Qwen3.5-35B-A3B",
+                extra_argv=("--enforce-eager", "--kernel-config", '{"foo":1}'),
+                on_unsupported="fallback",
+            )
+        assert env_fb == {} and "--enforce-eager" in cmd_fb and "--kernel-config" in cmd_fb
+        assert '{"foo":1}' in cmd_fb and any("non-0-ULP" in str(x.message) for x in w_fb_flags)
+
+        # CLI forwards --on-unsupported for both serve and verl-args.
+        with pytest.raises(support.UnsupportedArchitectureError):
+            ik_vllm.cli_main(["verl-args", "qwen35"])
+        with warnings.catch_warnings(record=True) as w_cli:
+            warnings.simplefilter("always")
+            assert ik_vllm.cli_main(["verl-args", "qwen35", "--on-unsupported", "fallback"]) == 0
+            assert ik_vllm.cli_main(["serve", "Qwen/Qwen3.5-35B-A3B", "--print-cmd", "--on-unsupported", "fallback"]) == 0
+        assert len(w_cli) >= 2
 
 
 @pytest.mark.contract

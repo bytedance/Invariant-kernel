@@ -868,17 +868,6 @@ def vllm_serve_args(
             f"vllm_serve_args requires model to be a str or PathLike, got {type(model).__name__}"
         )
     extra = list(extra_argv)
-    if _argv_has_flag(extra, "--enforce-eager", "--enforce_eager"):
-        raise ValueError(
-            "Invariant rollout requires VLLM_COMPILE (mode=3) + CUDA Graphs and rejects --enforce-eager."
-        )
-    if _argv_has_flag(extra, "--compilation-config", "-cc", "-O") or any(
-        tok.startswith("-O") and tok[2:].isdigit() for tok in extra
-    ):
-        raise ValueError(
-            "vllm_serve_args owns --compilation-config to enforce the qualified mode=3 + CUDA Graph policy."
-        )
-
     argv_tp = _extract_argv_int(extra, "--tensor-parallel-size", "-tp")
     if argv_tp is not None:
         if tensor_parallel_size is not None and int(tensor_parallel_size) != argv_tp:
@@ -891,6 +880,39 @@ def vllm_serve_args(
 
     model_str = os.fspath(model).strip()
     resolved = resolve_model_profile(model_str, profile=profile)
+    from invariant_kernel.support import enforce_model_support
+
+    support_report = enforce_model_support(
+        model_str, profile=resolved, on_unsupported=on_unsupported
+    )
+    if support_report is not None and not support_report.supported:
+        # Native fallback path: preserve all caller CLI flags verbatim without invariant validation/mutating.
+        ckpt_info = _inspect_local_checkpoint(model_str)
+        is_shallow_local = ckpt_info.is_shallow_for(resolved)
+        tp_val_fb = (
+            int(effective_tp)
+            if effective_tp is not None
+            else int(resolve_default_tp_size(resolved, strict=not is_shallow_local))
+        )
+        fallback_cmd: list[str] = ["vllm", "serve", model_str]
+        if not _argv_has_flag(extra, "--dtype"):
+            fallback_cmd.extend(["--dtype", "bfloat16"])
+        if (tp_val_fb > 1 or tensor_parallel_size is not None) and argv_tp is None:
+            fallback_cmd.extend(["--tensor-parallel-size", str(tp_val_fb)])
+        fallback_cmd.extend(extra)
+        return {}, fallback_cmd
+
+    if _argv_has_flag(extra, "--enforce-eager", "--enforce_eager"):
+        raise ValueError(
+            "Invariant rollout requires VLLM_COMPILE (mode=3) + CUDA Graphs and rejects --enforce-eager."
+        )
+    if _argv_has_flag(extra, "--compilation-config", "-cc", "-O") or any(
+        tok.startswith("-O") and tok[2:].isdigit() for tok in extra
+    ):
+        raise ValueError(
+            "vllm_serve_args owns --compilation-config to enforce the qualified mode=3 + CUDA Graph policy."
+        )
+
     runtime_env = vllm_runtime_env(model_str, profile=resolved)
 
     cli_kernel_cfgs = _pop_argv_json_dicts(extra, "--kernel-config")
@@ -1031,6 +1053,7 @@ def verl_hydra_overrides(
     *,
     profile: str = "auto",
     fp8_w8a8: bool = False,
+    on_unsupported: str | None = None,
 ) -> list[str]:
     """Return transparent VeRL 0.10.0 Hydra ``key=value`` overrides for 0-ULP on-policy RL.
 
@@ -1046,11 +1069,21 @@ def verl_hydra_overrides(
         fp8_w8a8: Enable 0-ULP SM100 FP8 W8A8 rollout + training forward (BF16 KV cache;
             supported on ``qwen35``, ``qwen38``, ``qwen4_35b``, ``glm5``, ``inkling2``,
             ``deepseek_v41``).
+        on_unsupported: Policy when running on an unsupported GPU architecture
+            (``"strict"`` raises, ``"fallback"`` warns and returns ``[]`` so native
+            non-0-ULP VeRL launches cleanly).
 
     Returns:
         Ordered list of Hydra override tokens ready to pass to ``verl.trainer.main_ppo``.
     """
     resolved = resolve_model_profile(model, profile=profile)
+    from invariant_kernel.support import enforce_model_support
+
+    support_report = enforce_model_support(
+        model, profile=resolved, on_unsupported=on_unsupported
+    )
+    if support_report is not None and not support_report.supported:
+        return []
     _validate_fp8_support(resolved, fp8_w8a8)
 
     if resolved == "gemma4":
@@ -1273,6 +1306,12 @@ def _build_cli_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Print the exact shell-quoted 'VLLM_BATCH_INVARIANT=1 ... vllm serve ...' command and exit 0.",
     )
+    serve.add_argument(
+        "--on-unsupported",
+        default=None,
+        choices=("strict", "fallback"),
+        help="Action on unsupported GPU architectures (default: strict, or INVARIANT_KERNEL_ON_UNSUPPORTED).",
+    )
 
     verl_args = subparsers.add_parser(
         "verl-args",
@@ -1311,6 +1350,12 @@ def _build_cli_parser() -> argparse.ArgumentParser:
             "or 'shell' (single-line shlex-quoted tokens for copy-pasting)."
         ),
     )
+    verl_args.add_argument(
+        "--on-unsupported",
+        default=None,
+        choices=("strict", "fallback"),
+        help="Action on unsupported GPU architectures (default: strict, or INVARIANT_KERNEL_ON_UNSUPPORTED).",
+    )
     return parser
 
 
@@ -1328,6 +1373,7 @@ def cli_main(argv: Sequence[str] | None = None) -> int:
                 args.model,
                 profile=args.profile,
                 fp8_w8a8=bool(args.fp8_w8a8),
+                on_unsupported=args.on_unsupported,
             )
         except ValueError as exc:
             parser.error(str(exc))
@@ -1347,6 +1393,7 @@ def cli_main(argv: Sequence[str] | None = None) -> int:
             fp8_w8a8=bool(args.fp8_w8a8),
             cudagraph_mode=args.cudagraph_mode,
             extra_argv=extra_argv,
+            on_unsupported=args.on_unsupported,
         )
     except ValueError as exc:
         parser.error(str(exc))
