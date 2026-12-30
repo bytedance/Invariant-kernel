@@ -5,6 +5,10 @@
 # Delegates all Python/CUDA dependency locking to pyproject.toml, uv.lock, and
 # tools/init_rl_node.sh so this Dockerfile never drifts from the repository pins.
 #
+# Quick build knobs:
+#   - BASE_IMAGE: default official nvidia/cuda (override with any cluster base image)
+#   - VLLM_SOURCE_BUILD=1 (default, R580 / CUDA <13.2 drivers) | 0 (R590+ ~3 min fast path)
+#   - KERNELS_ONLY=1 (standalone kernels + DeepGEMM only, skips vLLM/VeRL/VeOmni)
 # Everything is installed under ${INSTALL_PREFIX} (/opt/invariant-kernel) so custom
 # cluster base images can reuse the exact verified runtime via multi-stage COPY --from.
 
@@ -33,7 +37,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PATH="${INSTALL_PREFIX}/venv/bin:/usr/local/cuda/bin:/usr/local/bin:${PATH}"
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      git curl ca-certificates build-essential ninja-build pkg-config ccache \
+      git curl ca-certificates build-essential ninja-build pkg-config ccache libdw-dev libnuma-dev \
     && rm -rf /var/lib/apt/lists/* \
     && curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh \
     && uv --version

@@ -22,7 +22,7 @@ an existing virtualenv, or any file outside the repository checkout.
 | Python | 3.12 (`>=3.12,<3.13`), including headers | CPython 3.12.16 |
 | uv | on `PATH` | 0.12.18 |
 | CUDA toolkit | complete toolkit with `nvcc`; the runtime alone is not enough | 13.1, `nvcc` V13.1.115, at `/usr/local/cuda-13.1` |
-| Other tools | `git`, `curl`, `bash`, `sha256sum`, `realpath` | Debian packages |
+| Other tools | `git`, `curl`, `bash`, `sha256sum`, `realpath`, `libdw-dev` (for vLLM source builds) | Debian packages |
 | Network | pypi.org / files.pythonhosted.org, github.com | |
 | Disk | local disk for the environment, downloads, builds and JIT caches | about 22 GB after the build; JIT caches grow on first use |
 
