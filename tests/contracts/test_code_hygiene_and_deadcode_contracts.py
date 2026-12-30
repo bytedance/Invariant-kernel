@@ -827,9 +827,10 @@ def find_orphan_src_modules(
         else:
             roots.update(refs)
 
-    # Self-registered architecture profile plugins and convention-routed sm<XX>_<op> backends.
+    # Self-registered architecture profile plugins and convention-routed <op>_sm<XX> / sm<XX>_<op> backends.
     arch_profiles_pkg = "invariant_kernel.kernels.common.arch_profiles"
-    conv_backend_re = re.compile(r"^sm\d+_(.+)$")
+    conv_prefix_re = re.compile(r"^sm\d+_(.+)$")
+    conv_suffix_re = re.compile(r"^(.+)_sm\d+$")
     if arch_profiles_pkg in all_src_mods:
         prefix = f"{arch_profiles_pkg}.sm"
         for mod_name in all_src_mods:
@@ -839,7 +840,7 @@ def find_orphan_src_modules(
         if "." not in mod_name:
             continue
         pkg, leaf = mod_name.rsplit(".", 1)
-        m = conv_backend_re.match(leaf)
+        m = conv_suffix_re.match(leaf) or conv_prefix_re.match(leaf)
         if m:
             parent_op = f"{pkg}.{m.group(1)}"
             if parent_op in all_src_mods and parent_op != mod_name:
@@ -1249,9 +1250,10 @@ def find_runtime_unreachable_src_modules(
         for stmt in tree.body:
             _visit(stmt, (), False)
 
-    # Self-registered architecture profile plugins and convention-routed sm<XX>_<op> backends.
+    # Self-registered architecture profile plugins and convention-routed <op>_sm<XX> / sm<XX>_<op> backends.
     arch_profiles_pkg = "invariant_kernel.kernels.common.arch_profiles"
-    conv_backend_re = re.compile(r"^sm\d+_(.+)$")
+    conv_prefix_re = re.compile(r"^sm\d+_(.+)$")
+    conv_suffix_re = re.compile(r"^(.+)_sm\d+$")
     if arch_profiles_pkg in all_src_mods:
         prefix = f"{arch_profiles_pkg}.sm"
         for mod_name in all_src_mods:
@@ -1261,7 +1263,7 @@ def find_runtime_unreachable_src_modules(
         if "." not in mod_name:
             continue
         pkg, leaf = mod_name.rsplit(".", 1)
-        m = conv_backend_re.match(leaf)
+        m = conv_suffix_re.match(leaf) or conv_prefix_re.match(leaf)
         if m:
             parent_op = f"{pkg}.{m.group(1)}"
             if parent_op in all_src_mods and parent_op != mod_name:

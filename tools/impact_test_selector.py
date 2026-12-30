@@ -681,10 +681,11 @@ def analyze_impact(
                 rev_src[target].add(mod)
                 fwd_src[mod].add(target)
 
-    # Link convention-routed arch backends (<pkg>.sm<XX>_<op>) to their sibling <pkg>.<op>
-    # entrypoint, and self-registered arch_profiles.sm* plugins to arch_profiles.
+    # Link convention-routed arch backends (<pkg>.<op>_sm<XX> or legacy <pkg>.sm<XX>_<op>)
+    # to their sibling <pkg>.<op> entrypoint, and arch_profiles.sm* plugins to arch_profiles.
     arch_profiles_pkg = "invariant_kernel.kernels.common.arch_profiles"
-    conv_backend_re = re.compile(r"^sm\d+_(.+)$")
+    conv_prefix_re = re.compile(r"^sm\d+_(.+)$")
+    conv_suffix_re = re.compile(r"^(.+)_sm\d+$")
     for mod in known_modules:
         if mod.startswith(f"{arch_profiles_pkg}.sm") and arch_profiles_pkg in known_modules:
             rev_src[mod].add(arch_profiles_pkg)
@@ -692,7 +693,7 @@ def analyze_impact(
         if "." not in mod:
             continue
         pkg, leaf = mod.rsplit(".", 1)
-        m = conv_backend_re.match(leaf)
+        m = conv_suffix_re.match(leaf) or conv_prefix_re.match(leaf)
         if m:
             parent_op = f"{pkg}.{m.group(1)}"
             if parent_op in known_modules and parent_op != mod:

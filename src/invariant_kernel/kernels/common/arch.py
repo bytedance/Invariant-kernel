@@ -238,6 +238,11 @@ def gpu_profile(device: Any = None) -> str:
     return "unknown"
 
 
+def _backend_module_candidates(package: str, op: str, sm: int) -> tuple[str, str]:
+    """Preferred suffix ``<op>_sm<XX>`` first, then legacy prefix ``sm<XX>_<op>``."""
+    return (f"{package}.{op}_sm{sm}", f"{package}.sm{sm}_{op}")
+
+
 def probe_backend_sms(package: str, op: str) -> frozenset[int]:
     """Statically probe which registered SMs have a convention-routed backend for ``package.op``.
 
@@ -246,7 +251,10 @@ def probe_backend_sms(package: str, op: str) -> frozenset[int]:
     supported: set[int] = set()
     for sm in discover_arch_profiles():
         for cand in fallback_chain(sm):
-            if importlib.util.find_spec(f"{package}.sm{cand}_{op}") is not None:
+            if any(
+                importlib.util.find_spec(mod_name) is not None
+                for mod_name in _backend_module_candidates(package, op, cand)
+            ):
                 supported.add(sm)
                 break
     return frozenset(supported)
@@ -259,7 +267,7 @@ def resolve_backend(
     *,
     sm: int | None = None,
 ) -> ModuleType:
-    """Resolve ``<package>.sm<XX>_<op>`` along the registered ``fallback_sm`` chain.
+    """Resolve ``<package>.<op>_sm<XX>`` (or legacy ``sm<XX>_<op>``) along ``fallback_sm``.
 
     Allows shared ``<op>.py`` entrypoints to dispatch across architectures with
     zero architecture-specific ``if`` branches; fails closed with
@@ -277,11 +285,11 @@ def resolve_backend(
         return cached
 
     for cand in fallback_chain(resolved_sm):
-        mod_name = f"{package}.sm{cand}_{op}"
-        if importlib.util.find_spec(mod_name) is not None:
-            mod = importlib.import_module(mod_name)
-            _BACKEND_CACHE[cache_key] = mod
-            return mod
+        for mod_name in _backend_module_candidates(package, op, cand):
+            if importlib.util.find_spec(mod_name) is not None:
+                mod = importlib.import_module(mod_name)
+                _BACKEND_CACHE[cache_key] = mod
+                return mod
 
     avail = tuple(sorted(probe_backend_sms(package, op)))
     raise UnsupportedArchitectureError(

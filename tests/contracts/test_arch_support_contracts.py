@@ -260,12 +260,12 @@ def test_impact_selector_convention_backend_propagates_without_static_import(tmp
 
     (tmp_path / "src/invariant_kernel/__init__.py").write_text("", encoding="utf-8")
     (tmp_path / "src/invariant_kernel/kernels/common/demo/__init__.py").write_text("", encoding="utf-8")
-    # Public OP entrypoint has NO static import of sm90_ep (uses dynamic resolve_backend).
+    # Public OP entrypoint has NO static import of ep_sm90 (uses dynamic resolve_backend).
     (tmp_path / "src/invariant_kernel/kernels/common/demo/ep.py").write_text(
         "def run():\n    return None\n",
         encoding="utf-8",
     )
-    (tmp_path / "src/invariant_kernel/kernels/common/demo/sm90_ep.py").write_text(
+    (tmp_path / "src/invariant_kernel/kernels/common/demo/ep_sm90.py").write_text(
         "def run():\n    return 90\n",
         encoding="utf-8",
     )
@@ -281,7 +281,7 @@ def test_impact_selector_convention_backend_propagates_without_static_import(tmp
 
     rep = its.analyze_impact(
         tmp_path,
-        ["src/invariant_kernel/kernels/common/demo/sm90_ep.py"],
+        ["src/invariant_kernel/kernels/common/demo/ep_sm90.py"],
     )
     assert "invariant_kernel.kernels.common.demo.ep" in rep.reachable_src_modules
     assert "invariant_kernel.kernels.qwen35.moe_block" in rep.reachable_src_modules
@@ -363,16 +363,17 @@ def test_adversarial_p0_p1_fixes_regression(monkeypatch: pytest.MonkeyPatch) -> 
     finally:
         arch.unregister_arch_profile(90)
 
-    # 5. P1 (#2): Gate C2 recognizes convention-routed sm90_<op>.py when sibling <op>.py uses resolve_backend.
+    # 5. P1 (#2): Gate C2 recognizes both suffix (<op>_sm90.py) and legacy prefix (sm90_<op>.py).
     synth_files = {
         "src/invariant_kernel/__init__.py": "from .kernels.common.demo import ep\n",
         "src/invariant_kernel/kernels/common/demo/__init__.py": "",
         "src/invariant_kernel/kernels/common/demo/ep.py": (
             "def run():\n    return resolve_backend(__package__, 'ep')\n"
         ),
-        "src/invariant_kernel/kernels/common/demo/sm90_ep.py": "def run():\n    return 90\n",
+        "src/invariant_kernel/kernels/common/demo/ep_sm90.py": "def run():\n    return 90\n",
+        "src/invariant_kernel/kernels/common/demo/sm100_ep.py": "def run():\n    return 100\n",
         "src/invariant_kernel/kernels/common/demo/orphan.py": "def unused():\n    return 0\n",
     }
     orphans = hygiene.find_runtime_unreachable_src_modules(synth_files)
-    assert not any("sm90_ep" in v for v in orphans), orphans
+    assert not any("ep_sm90" in v or "sm100_ep" in v for v in orphans), orphans
     assert any("orphan" in v for v in orphans), orphans
