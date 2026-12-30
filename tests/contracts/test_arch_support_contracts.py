@@ -239,3 +239,52 @@ def test_impact_selector_arch_profiles_and_model_backend_matrix() -> None:
         {"qwen35": ("sm100", "sm103"), "community_b200_only": ("sm100",)},
     )
     assert matrix == {"qwen35": ("sm100", "sm103"), "community_b200_only": ("sm100",)}
+
+    # Convention-routed backend (<pkg>.sm90_opx) propagates upward to <pkg>.opx callers
+    # even when opx.py resolves it dynamically without a static `import sm90_opx`.
+    rep_bw = its.analyze_impact(
+        REPO_ROOT,
+        ["src/invariant_kernel/kernels/common/moe/sm100_swiglu.py"],
+    )
+    assert len(rep_bw.affected_models) > 0
+    assert rep_bw.target_backends == ("sm100", "sm103")
+
+
+@pytest.mark.contract
+def test_impact_selector_convention_backend_propagates_without_static_import(tmp_path: Path) -> None:
+    from tools import impact_test_selector as its
+
+    (tmp_path / "src/invariant_kernel/kernels/common/demo").mkdir(parents=True)
+    (tmp_path / "src/invariant_kernel/kernels/qwen35").mkdir(parents=True)
+    (tmp_path / "tests/kernels").mkdir(parents=True)
+
+    (tmp_path / "src/invariant_kernel/__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "src/invariant_kernel/kernels/common/demo/__init__.py").write_text("", encoding="utf-8")
+    # Public OP entrypoint has NO static import of sm90_ep (uses dynamic resolve_backend).
+    (tmp_path / "src/invariant_kernel/kernels/common/demo/ep.py").write_text(
+        "def run():\n    return None\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "src/invariant_kernel/kernels/common/demo/sm90_ep.py").write_text(
+        "def run():\n    return 90\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "src/invariant_kernel/kernels/qwen35/moe_block.py").write_text(
+        "from invariant_kernel.kernels.common.demo import ep\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "tests/kernels/test_qwen35_demo_ep.py").write_text(
+        "import pytest\nfrom invariant_kernel.kernels.qwen35 import moe_block\n"
+        "@pytest.mark.sm90\ndef test_ep():\n    assert moe_block\n",
+        encoding="utf-8",
+    )
+
+    rep = its.analyze_impact(
+        tmp_path,
+        ["src/invariant_kernel/kernels/common/demo/sm90_ep.py"],
+    )
+    assert "invariant_kernel.kernels.common.demo.ep" in rep.reachable_src_modules
+    assert "invariant_kernel.kernels.qwen35.moe_block" in rep.reachable_src_modules
+    assert "qwen35" in rep.affected_models
+    assert "tests/kernels/test_qwen35_demo_ep.py" in rep.layer1_marked_gpu_files
+    assert rep.target_backends == ("sm90",)

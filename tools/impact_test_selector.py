@@ -678,6 +678,20 @@ def analyze_impact(
                 rev_src[target].add(mod)
                 fwd_src[mod].add(target)
 
+    # Link convention-routed arch backends (<pkg>.sm<XX>_<op>) to their sibling <pkg>.<op>
+    # entrypoint so editing a dynamically resolved sm90_/sm103_ file propagates to callers.
+    conv_backend_re = re.compile(r"^sm\d+_(.+)$")
+    for mod in known_modules:
+        if "." not in mod:
+            continue
+        pkg, leaf = mod.rsplit(".", 1)
+        m = conv_backend_re.match(leaf)
+        if m:
+            parent_op = f"{pkg}.{m.group(1)}"
+            if parent_op in known_modules and parent_op != mod:
+                rev_src[mod].add(parent_op)
+                fwd_src[parent_op].add(mod)
+
     expected_gpu_skips = _load_expected_gpu_skip_files(root)
     mod_to_tests: dict[str, set[str]] = defaultdict(set)
     test_meta: dict[str, _TestFileMeta] = {}
