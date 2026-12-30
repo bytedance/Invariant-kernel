@@ -177,11 +177,11 @@ class InvariantLinear(nn.Module):
 
 
 class InvariantTPRowParallelLinear(nn.Module):
-    """Topology-invariant SM100 `0-ULP` row-parallel BF16 linear (`TP=1 == TP=2 == TP=4 == TP=8`).
+    """Topology-invariant BF16 linear within SM90 (TP=1/2) or SM100 (TP=1/2/4/8).
 
     Stores the local shard ``self.weight [out_features, in_features_local]`` and reduces across
-    ``group`` via a fixed ``num_leaves``-leaf BF16 binary tree (`SymmetricMemory` NVLink P2P
-    with NCCL fallback).
+    ``group`` via a fixed ``num_leaves``-leaf BF16 binary tree (NCCL gather on SM90,
+    ``SymmetricMemory`` NVLink P2P with NCCL fallback on SM100).
     """
 
     def __init__(

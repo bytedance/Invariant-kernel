@@ -8,7 +8,7 @@ K-slices using a fixed BF16 binary reduction tree:
 
     node(left, right) = (left.to(float32) + right.to(float32)).to(bfloat16)
 
-Each leaf ``X_l @ W_l^T`` executes through :mod:`.sm100_core` (0-ULP bitwise
+On SM100 each leaf executes through :mod:`.sm100_core` (0-ULP bitwise
 identical to ``deep_gemm.bf16_gemm_nt(..., compiled_dims="nk")``). Every rank
 ``r in [0, tp_size)`` owns ``leaves_per_rank = num_leaves // tp_size``
 contiguous leaves, reduces its local subtree in canonical binary order, and
@@ -20,6 +20,9 @@ memory is unavailable).
 Because the tree topology and every BF16 rounding boundary depend solely on
 ``num_leaves`` (not ``tp_size``), ``TP=1 == TP=2 == TP=4 == TP=8`` to exact
 0-ULP (``diff_bits == 0``) with zero ``tbik_nvshmem`` C++ build dependency.
+
+SM90 supports TP=1/2 with the fixed Triton matmul and bounded NCCL gather.
+Parity is within one architecture at a fixed leaf count.
 
 Communication memory stays bounded across token counts:
 - NVLink P2P primary path: reusable 3-slot symmetric staging buffer via
@@ -40,7 +43,8 @@ from typing import Any
 import torch
 import torch.distributed as dist
 
-from ..arch import is_sm100
+from ..arch import is_sm90, is_sm100
+from .fixed_matmul import _fixed_matmul
 from ..dist_p2p import (
     DEFAULT_MAX_CHUNK_ROWS,
     DEFAULT_MAX_COMM_BYTES,
@@ -301,8 +305,8 @@ def _validate_local_inputs(
         raise RuntimeError(f"tp_row_parallel_linear requires N > 0 and N % 8 == 0, got N={n}")
     if not x_local.is_cuda or x_local.device != w_local.device:
         raise RuntimeError("tp_row_parallel_linear requires tensors on one CUDA device")
-    if not is_sm100(x_local.device):
-        raise RuntimeError("tp_row_parallel_linear supports only B200/SM100")
+    if not (is_sm100(x_local.device) or is_sm90(x_local.device)):
+        raise RuntimeError("tp_row_parallel_linear requires SM90 or SM100")
 
     def _aligned_row_major(t: torch.Tensor) -> bool:
         return (
@@ -338,7 +342,11 @@ def _run_local_forward_unchecked(
     k_leaf: int,
     dg_loader: Callable[[], Any],
 ) -> None:
+    sm100 = is_sm100(x_local.device)
     if leaves_per_rank == 1:
+        if not sm100:
+            _fixed_matmul(x_local, w_local, output_dtype=torch.bfloat16, output=output)
+            return
         spec = _select_leaf_sm100_spec(m, n, k_leaf)
         run_sm100_spec_into(
             x_local,
@@ -354,14 +362,19 @@ def _run_local_forward_unchecked(
     )
 
     needed_elems = leaves_per_rank * gemm_chunk_rows * n
-    leaves_flat = _get_local_leaf_scratch(x_local.device, needed_elems)
+    # Keep SM90 scratch private to the caller's stream and graph memory pool.
+    leaves_flat = (
+        _get_local_leaf_scratch(x_local.device, needed_elems)
+        if sm100 else x_local.new_empty((needed_elems,))
+    )
     leaves_buf = leaves_flat.view(leaves_per_rank, gemm_chunk_rows, n)
     w_slices = [w_local[:, l * k_leaf : (l + 1) * k_leaf] for l in range(leaves_per_rank)]
 
     for r0 in range(0, m, gemm_chunk_rows):
         r1 = min(m, r0 + gemm_chunk_rows)
         chunk_m = r1 - r0
-        spec = _select_leaf_sm100_spec(chunk_m, n, k_leaf)
+        if sm100:
+            spec = _select_leaf_sm100_spec(chunk_m, n, k_leaf)
         if chunk_m == gemm_chunk_rows:
             chunk_leaves = leaves_buf
         else:
@@ -370,6 +383,9 @@ def _run_local_forward_unchecked(
             )
         for l in range(leaves_per_rank):
             x_slice = x_local[r0:r1, l * k_leaf : (l + 1) * k_leaf]
+            if not sm100:
+                _fixed_matmul(x_slice, w_slices[l], output_dtype=torch.bfloat16, output=chunk_leaves[l])
+                continue
             run_sm100_spec_into(
                 x_slice,
                 w_slices[l],
@@ -391,18 +407,20 @@ def tp_row_parallel_linear_local_forward(
 ) -> torch.Tensor:
     """Compute a single rank's canonical binary-tree partial sum ``[M, N]`` in BF16.
 
-    When ``leaves_per_rank == 1``, computes one SM100 GEMM directly into ``output``.
-    When ``leaves_per_rank > 1``, computes each K-leaf via :func:`.sm100_core.run_sm100_spec_into`
+    When ``leaves_per_rank == 1``, computes one GEMM directly into ``output``.
+    When ``leaves_per_rank > 1``, computes each K-leaf with the architecture's GEMM
     and reduces the local leaves in canonical binary-tree order, chunking along ``M``
     when leaf scratch would exceed the HBM-derived :func:`effective_max_leaf_bytes`
     budget (falling back to :data:`DEFAULT_MAX_LEAF_BYTES` when total HBM is unavailable).
     """
     m, n, k_local = _validate_local_inputs(x_local, w_local, output)
-    _, leaves_per_rank, k_leaf = resolve_tp_tree_geometry(
+    resolved_tp, leaves_per_rank, k_leaf = resolve_tp_tree_geometry(
         k_local,
         num_leaves=num_leaves,
         tp_size=tp_size,
     )
+    if resolved_tp > 2 and is_sm90(x_local.device):
+        raise ValueError("SM90 tp_row_parallel_linear supports only TP=1 or TP=2")
     if output is None:
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("tp_row_parallel_linear output must be preallocated during graph capture")
@@ -464,7 +482,7 @@ def tp_row_parallel_linear_forward(
     Accepts 2D ``[M, K_local]`` or ND ``[..., K_local]`` BF16 ``x_local`` and
     2D ``[N, K_local]`` BF16 ``w_local``. When ``residual`` is provided, fuses
     exact ``out = bf16(tree_reduce(x @ w^T) + residual)`` directly into the
-    P2P AllReduce epilogue while preserving 0-ULP ``TP=1 == TP=2 == TP=4 == TP=8``.
+    SM100 P2P epilogue. The NCCL path adds it after the final tree reduction.
     """
     input_shape = x_local.shape
     if x_local.ndim < 2:
@@ -500,6 +518,11 @@ def tp_row_parallel_linear_forward(
         group=group,
     )
 
+    sm100 = is_sm100(x_2d.device)
+    if not sm100 and resolved_tp > 2:
+        raise ValueError("SM90 tp_row_parallel_linear supports only TP=1 or TP=2")
+    if not sm100 and resolved_tp == 2 and group is None and dist.get_world_size() != resolved_tp:
+        raise ValueError("SM90 TP=2 requires a matching process group")
     is_capturing = torch.cuda.is_current_stream_capturing()
     if output is None:
         if is_capturing:
@@ -531,7 +554,7 @@ def tp_row_parallel_linear_forward(
 
     symm_chunk_rows = compute_symm_chunk_rows(n, chunk_rows=chunk_rows)
     ring: SymmSlotRing | None = None
-    if symm_chunk_rows > 0:
+    if symm_chunk_rows > 0 and sm100:
         ring = _get_tp_symm_ring(
             group,
             x_2d.device,

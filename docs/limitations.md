@@ -8,6 +8,15 @@ selected-token log-probability recorded by vLLM rollout is bitwise equal to the
 one the HuggingFace/VeRL training forward computes. Backward produces
 mathematically correct gradients, not bitwise-reproducible ones.
 
+## Standalone BF16 TP linear on Hopper
+
+On SM90, `ops.tp_row_parallel_linear` and `nn.InvariantTPRowParallelLinear` support
+TP=1 and TP=2 with fixed-tile Triton GEMMs and a bounded NCCL gather for TP=2.
+Keep the leaf count fixed across comparisons. Use equal, contiguous K partitions
+in rank order and the matching NCCL group. Compare within one architecture and
+software stack. Graph capture requires the low-level forward with preallocated
+output. This scope excludes full model integration, FP8 and SM90-to-SM100 parity.
+
 ## Tested configurations
 
 Each configuration below was run as RL on 8 B200 GPUs (FSDP, rollout TP1), and

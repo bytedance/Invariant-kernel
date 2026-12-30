@@ -59,10 +59,14 @@ def _fixed_matmul(
     weight: torch.Tensor,
     *,
     output_dtype: torch.dtype,
+    output: torch.Tensor | None = None,
 ) -> torch.Tensor:
     m, k = hidden_states.shape
     n = weight.shape[0]
-    output = torch.empty((m, n), device=hidden_states.device, dtype=output_dtype)
+    if output is None:
+        output = torch.empty((m, n), device=hidden_states.device, dtype=output_dtype)
+    elif output.shape != (m, n) or output.dtype != output_dtype or output.device != hidden_states.device:
+        raise ValueError("fixed matmul output shape, dtype or device mismatch")
     if hidden_states.dtype is torch.float32:
         block_m, block_n, block_k, warps, stages = 64, 16, 32, 4, 4
     elif n == 1:

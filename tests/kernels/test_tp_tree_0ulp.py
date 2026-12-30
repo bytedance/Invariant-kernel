@@ -286,6 +286,120 @@ def _make_full_inputs(
     return x_cpu.to(device=device), w_cpu.to(device=device)
 
 
+@pytest.mark.parametrize("sm100", [False, True])
+def test_tp_tree_local_dispatch_cpu(monkeypatch: pytest.MonkeyPatch, sm100: bool) -> None:
+    calls = []
+
+    def gemm(x, w, output, **kwargs):
+        calls.append("spec" in kwargs)
+        output.copy_(x.float() @ w.float().T)
+
+    def reduce(leaves, output):
+        while len(leaves) > 1:
+            leaves = (leaves[::2].float() + leaves[1::2].float()).bfloat16()
+        output.copy_(leaves[0])
+
+    monkeypatch.setattr(tp_tree, "is_sm100", lambda device: sm100)
+    monkeypatch.setattr(tp_tree, "_fixed_matmul", gemm)
+    monkeypatch.setattr(tp_tree, "run_sm100_spec_into", gemm)
+    monkeypatch.setattr(tp_tree, "_launch_tree_reduce", reduce)
+    monkeypatch.setattr(tp_tree, "_get_local_leaf_scratch", lambda d, n: torch.empty(n, dtype=torch.bfloat16))
+    monkeypatch.setattr(tp_tree, "compute_local_leaf_chunk_rows", lambda *args: 2)
+    x = torch.zeros(3, 64, dtype=torch.bfloat16)
+    x[:, ::16] = torch.tensor([256, 1, -256, 0], dtype=x.dtype)
+    x[:, 49] = torch.arange(3, dtype=x.dtype)
+    w = torch.ones(8, 64, dtype=x.dtype)
+    for leaves in (1, 4):
+        out = torch.empty(3, 8, dtype=x.dtype)
+        tp_tree._run_local_forward_unchecked(
+            x, w, out, m=3, n=8, leaves_per_rank=leaves, k_leaf=64 // leaves,
+            dg_loader=lambda: pytest.fail("unexpected DeepGEMM load"),
+        )
+        # Each subtree rounds before the last add, unlike a single FP32 reduction.
+        expected = [1, 2, 3] if leaves == 1 else [0, 1, 2]
+        assert_zero_ulp(out, torch.tensor(expected, dtype=x.dtype)[:, None].expand_as(out))
+    assert calls == [sm100] * 9
+
+
+def test_sm90_topology_and_collective_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(tp_tree, "is_sm100", lambda device: False)
+    monkeypatch.setattr(tp_tree, "is_sm90", lambda device: True)
+    monkeypatch.setattr(tp_tree, "_validate_local_inputs", lambda x, w, out: (3, 8, 64))
+    monkeypatch.setattr(tp_tree, "_ensure_cuda_device", lambda device: None)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(dist, "get_world_size", lambda group=None: 2)
+    monkeypatch.setattr(tp_tree, "_get_tp_symm_ring", lambda *args: pytest.fail("SM100 ring on SM90"))
+    monkeypatch.setattr(tp_tree, "_run_local_forward_unchecked", lambda x, w, out, **kw: out.fill_(1))
+    monkeypatch.setattr(tp_tree, "_all_gather_fallback", lambda out, **kw: out.add_(2))
+    x = torch.ones(3, 64, dtype=torch.bfloat16)
+    w = torch.ones(8, 64, dtype=x.dtype)
+    residual = torch.ones(3, 8, dtype=x.dtype)
+    y = tp_row_parallel_linear_forward(x, w, tp_size=2, residual=residual)
+    assert_zero_ulp(y, 4 * residual)
+    for fn in (tp_row_parallel_linear_forward, tp_row_parallel_linear_local_forward):
+        with pytest.raises(ValueError, match="SM90"):
+            fn(x, w, tp_size=4)
+
+
+def _sm90_tp2_worker(rank: int, world_size: int, k: int, leaves: int) -> None:
+    from invariant_kernel import ops
+
+    device = torch.device("cuda", rank)
+    group = dist.group.WORLD
+    x, w = _make_full_inputs(1025, k, 5120, seed=k + leaves, device=device)
+    x_local = x.chunk(world_size, dim=1)[rank]
+    w_local = w.chunk(world_size, dim=1)[rank]
+    ref = ops.tp_row_parallel_linear(x, w, tp_size=1, num_leaves=leaves)
+    assert torch.isfinite(ref).all()
+    expected = x[:17].float() @ w.float().T
+    assert (ref[:17].float() - expected).norm() < 0.01 * expected.norm()
+    assert not torch.equal(ref[:17], ref[17:34])
+    for m in (0, 1, 2, 15, 16, 17, 63, 64, 65, 256, 257, 941, 1024, 1025):
+        y = tp_row_parallel_linear_forward(
+            x_local[:m], w_local, group=group, num_leaves=leaves, chunk_rows=128
+        )
+        assert_zero_ulp(y, ref[:m], label=f"strided TP2 K={k} M={m}")
+    a = x_local[:17].contiguous().requires_grad_()
+    b = w_local.contiguous().requires_grad_()
+    y = ops.tp_row_parallel_linear(a, b, group=group, num_leaves=leaves)
+    assert_zero_ulp(y, ref[:17], label="public TP2")
+    grad = torch.ones_like(y)
+    dx, dw = torch.autograd.grad(y, (a, b), grad)
+    torch.testing.assert_close(dx, grad @ b.detach())
+    torch.testing.assert_close(dw, grad.T @ a.detach())
+
+    # Preallocate and warm on a side stream before capturing NCCL collectives.
+    static = x_local[:17].contiguous()
+    out = torch.empty_like(ref[:17])
+
+    def forward():
+        tp_row_parallel_linear_forward(static, w_local, group=group, num_leaves=leaves, output=out)
+
+    stream = torch.cuda.Stream(device=device)
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for _ in range(3):
+            forward()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        forward()
+    for start in (0, 17, 0):
+        static.copy_(x_local[start:start + 17])
+        graph.replay()
+        assert_zero_ulp(out, ref[start:start + 17], label="SM90 graph replay")
+
+
+@pytest.mark.gpu
+@pytest.mark.gate1
+@pytest.mark.parametrize("k,leaves", [(6144, 2), (6144, 4), (17408, 4), (17408, 8)])
+def test_tp_tree_sm90_nccl_tp2(k: int, leaves: int) -> None:
+    if (not dist.is_nccl_available() or torch.cuda.device_count() < 2
+            or any(torch.cuda.get_device_capability(i) != (9, 0) for i in range(2))):
+        pytest.skip("Two SM90 GPUs and NCCL required")
+    run_nccl_mp(_sm90_tp2_worker, 2, k, leaves)
+
+
 def _parity_and_backward_worker(rank: int, world_size: int) -> None:
     device = torch.device(f"cuda:{rank}")
     shapes = (
