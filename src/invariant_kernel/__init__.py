@@ -32,12 +32,19 @@ __version__ = "0.2.0"
 _LAZY_SUBMODULES: dict[str, str] = {
     "nn": "invariant_kernel.nn",
     "ops": "invariant_kernel.ops",
+    "support": "invariant_kernel.support",
     "transformers": "invariant_kernel.transformers",
     "veomni": "invariant_kernel.veomni",
     "vllm": "invariant_kernel.vllm",
 }
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    # Architecture capability preflight & policy
+    "ModelSupportSpec": ("invariant_kernel.support", "ModelSupportSpec"),
+    "SupportReport": ("invariant_kernel.support", "SupportReport"),
+    "UnsupportedArchitectureError": ("invariant_kernel.support", "UnsupportedArchitectureError"),
+    "check_support": ("invariant_kernel.support", "check_support"),
+    "register_model_support": ("invariant_kernel.support", "register_model_support"),
     # Scenario 1A: vLLM & VeRL drop-in serving, LLM, and Hydra override helpers
     "create_vllm_llm": ("invariant_kernel.vllm", "create_vllm_llm"),
     "resolve_model_profile": ("invariant_kernel.vllm", "resolve_model_profile"),
@@ -73,7 +80,14 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
 }
 
 if TYPE_CHECKING:
-    from . import nn, ops, transformers, veomni, vllm
+    from . import nn, ops, support, transformers, veomni, vllm
+    from .support import (
+        ModelSupportSpec,
+        SupportReport,
+        UnsupportedArchitectureError,
+        check_support,
+        register_model_support,
+    )
     from .transformers import (
         AutoInvariantModelForCausalLM,
         AutoInvariantModelForConditionalGeneration,
@@ -94,14 +108,20 @@ if TYPE_CHECKING:
 __all__ = [
     "AutoInvariantModelForCausalLM",
     "AutoInvariantModelForConditionalGeneration",
+    "ModelSupportSpec",
+    "SupportReport",
+    "UnsupportedArchitectureError",
     "apply_invariant_kernel",
     "apply_invariant_kernel_to_veomni",
+    "check_support",
     "compute_token_logprobs",
     "create_vllm_llm",
     "nn",
     "ops",
     "prepare_invariant_hf_load",
+    "register_model_support",
     "resolve_model_profile",
+    "support",
     "transformers",
     "veomni",
     "verl_hydra_overrides",

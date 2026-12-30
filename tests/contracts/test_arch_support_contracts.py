@@ -1,0 +1,241 @@
+# Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
+# SPDX-License-Identifier: MIT
+
+"""Pure-CPU contracts for arch_profiles plugins, resolve_backend(), check_support(), and CI matrix."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+import warnings
+
+import pytest
+
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+@pytest.mark.contract
+class TestArchProfilesAndConventionRouting:
+    def test_arch_profiles_auto_discovers_sm100_and_sm103(self) -> None:
+        from invariant_kernel.kernels.common import arch
+
+        profiles = arch.discover_arch_profiles(refresh=True)
+        assert {100, 103} <= set(profiles.keys())
+        assert profiles[100].arch_tag == "sm_100a"
+        assert profiles[100].fallback_sm is None
+        assert profiles[103].arch_tag == "sm_103a"
+        assert profiles[103].fallback_sm == 100
+        assert arch.fallback_chain(103) == (103, 100)
+        assert arch.fallback_chain(100) == (100,)
+        assert arch.fallback_chain(80) == ()
+
+    def test_probe_backend_sms_and_resolve_backend_fallback_chain(self) -> None:
+        from invariant_kernel.kernels.common import arch
+
+        avail = arch.probe_backend_sms("invariant_kernel.kernels.common.moe", "ep_ce")
+        assert {100, 103} <= set(avail)
+
+        # Registering a new arch plugin (e.g. SM90) requires zero edits to arch.py / device.py.
+        sm90_prof = arch.ArchProfile(
+            sm=90,
+            capability=(9, 0),
+            arch_tag="sm_90a",
+            fallback_sm=None,
+            label="Hopper/SM90",
+            sku_resolver=lambda name, sms: "h20" if ("h20" in name and "h200" not in name and 0 < sms <= 96) else "h100",
+        )
+        arch.register_arch_profile(sm90_prof)
+        try:
+            assert 90 in arch.registered_sms()
+            # Without sm90_ep_ce.py, SM90 is not reported as supported and resolve_backend fails closed.
+            assert 90 not in arch.probe_backend_sms("invariant_kernel.kernels.common.moe", "ep_ce")
+            with pytest.raises(arch.UnsupportedArchitectureError) as exc_info:
+                arch.resolve_backend("invariant_kernel.kernels.common.moe", "ep_ce", sm=90)
+            assert exc_info.value.current_sm == 90
+            assert 100 in exc_info.value.supported_sms
+            assert 103 in exc_info.value.supported_sms
+        finally:
+            arch.unregister_arch_profile(90)
+            arch._BACKEND_CACHE.pop(("invariant_kernel.kernels.common.moe", "ep_ce", 90), None)
+
+    def test_resolve_backend_resolves_pure_python_convention_module(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from invariant_kernel.kernels.common import arch
+
+        # Probe an actual repo convention module with mocked import_module so zero CUDA is touched.
+        imported: list[str] = []
+        sentinel = SimpleNamespace(tag="sm100_ep_ce_sentinel")
+
+        def _fake_import(name: str) -> Any:
+            imported.append(name)
+            return sentinel
+
+        arch._BACKEND_CACHE.pop(("invariant_kernel.kernels.common.moe", "ep_ce", 103), None)
+        monkeypatch.setattr(arch.importlib, "import_module", _fake_import)
+        try:
+            mod = arch.resolve_backend("invariant_kernel.kernels.common.moe", "ep_ce", sm=103)
+            assert mod is sentinel
+            assert imported == ["invariant_kernel.kernels.common.moe.sm100_ep_ce"]
+        finally:
+            arch._BACKEND_CACHE.pop(("invariant_kernel.kernels.common.moe", "ep_ce", 103), None)
+
+
+@pytest.mark.contract
+class TestModelSupportPreflightAndPolicies:
+    def test_model_support_matrix_matches_profiles_and_ops_anti_drift(self) -> None:
+        from invariant_kernel import support
+        from invariant_kernel.kernels.common.arch import probe_backend_sms
+        from invariant_kernel.vllm import VALID_MODEL_PROFILES
+
+        assert set(support.MODEL_SUPPORT_MATRIX.keys()) == set(VALID_MODEL_PROFILES)
+        for profile, spec in support.MODEL_SUPPORT_MATRIX.items():
+            assert spec.profile == profile
+            for pkg, op in spec.required_ops:
+                actual_sms = probe_backend_sms(pkg, op)
+                assert spec.supported_sms <= actual_sms, (
+                    f"Drift: {profile} declares supported_sms={spec.supported_sms} "
+                    f"but {pkg}.{op} only provides {actual_sms}"
+                )
+
+    def test_check_support_offline_and_b200_only_community_model(self) -> None:
+        import invariant_kernel as ik
+        from invariant_kernel import support
+
+        ok_b200 = ik.check_support("qwen35", sm=100)
+        assert ok_b200.supported is True
+        assert ok_b200.missing_ops == ()
+
+        ok_b300 = ik.check_support("Qwen/Qwen3.5-35B-A3B", sm=103)
+        assert ok_b300.supported is True
+
+        no_hopper = ik.check_support("qwen35", sm=90)
+        assert no_hopper.supported is False
+        assert no_hopper.current_sm == 90
+        assert no_hopper.supported_sms == (100, 103)
+        assert len(no_hopper.missing_ops) > 0
+
+        # Simulate a community-contributed model supporting only B200 (SM100).
+        b200_only = support.ModelSupportSpec(
+            profile="community_b200_only",
+            supported_sms=frozenset({100}),
+            required_ops=(("invariant_kernel.kernels.common.linear", "core"),),
+        )
+        ik.register_model_support("community_b200_only", b200_only)
+        try:
+            assert ik.check_support("community_b200_only", sm=100).supported is True
+            r103 = ik.check_support("community_b200_only", sm=103)
+            assert r103.supported is False
+            assert r103.supported_sms == (100,)
+            assert r103.missing_ops == ()
+            assert "supported_sms=(100,)" in r103.reason
+        finally:
+            support.unregister_model_support("community_b200_only")
+
+    def test_enforce_model_support_strict_vs_fallback_and_env_var(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from invariant_kernel import support
+
+        # Default strict fails closed with structured error.
+        monkeypatch.delenv(support.ON_UNSUPPORTED_ENV_VAR, raising=False)
+        with pytest.raises(support.UnsupportedArchitectureError) as exc_info:
+            support.enforce_model_support("qwen35", sm=90)
+        assert isinstance(exc_info.value, RuntimeError)
+        assert exc_info.value.profile == "qwen35"
+        assert exc_info.value.current_sm == 90
+        assert "on_unsupported='fallback'" in str(exc_info.value)
+
+        # Explicit fallback warns loudly and returns unsupported report.
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            rep = support.enforce_model_support("qwen35", sm=90, on_unsupported="fallback")
+        assert rep is not None and rep.supported is False
+        assert any("non-0-ULP" in str(w.message) for w in caught)
+
+        # Env var fallback applies when explicit arg is omitted, but explicit strict wins.
+        monkeypatch.setenv(support.ON_UNSUPPORTED_ENV_VAR, "fallback")
+        with warnings.catch_warnings(record=True) as caught_env:
+            warnings.simplefilter("always")
+            rep2 = support.enforce_model_support("qwen35", sm=90)
+        assert rep2 is not None and rep2.supported is False
+        assert len(caught_env) == 1
+
+        with pytest.raises(support.UnsupportedArchitectureError):
+            support.enforce_model_support("qwen35", sm=90, on_unsupported="strict")
+
+    def test_facades_wire_on_unsupported_strict_and_fallback(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from invariant_kernel import support, transformers as ik_tf, veomni as ik_veomni, vllm as ik_vllm
+
+        # Simulate running on an unsupported SM90 GPU without needing real CUDA.
+        monkeypatch.setattr(support, "detect_current_sm", lambda device=None: 90)
+        monkeypatch.delenv(support.ON_UNSUPPORTED_ENV_VAR, raising=False)
+
+        # 1. vllm_engine_kwargs: strict raises before setting env; fallback returns clean native kwargs.
+        with pytest.raises(support.UnsupportedArchitectureError):
+            ik_vllm.vllm_engine_kwargs("Qwen/Qwen3.5-35B-A3B", configure_env=False)
+        with warnings.catch_warnings(record=True) as w_vllm:
+            warnings.simplefilter("always")
+            kw = ik_vllm.vllm_engine_kwargs(
+                "Qwen/Qwen3.5-35B-A3B", configure_env=False, on_unsupported="fallback"
+            )
+        assert kw["model"] == "Qwen/Qwen3.5-35B-A3B"
+        assert "compilation_config" not in kw
+        assert any("non-0-ULP" in str(w.message) for w in w_vllm)
+
+        # 2. transformers.apply_invariant_kernel: strict raises; fallback skips patch cleanly.
+        fake_hf = SimpleNamespace(
+            config=SimpleNamespace(model_type="qwen3_5_moe", architectures=["Qwen3_5MoeForCausalLM"]),
+            modules=lambda: (),
+        )
+        with pytest.raises(support.UnsupportedArchitectureError):
+            ik_tf.apply_invariant_kernel(fake_hf, backend="transformers")
+        with warnings.catch_warnings(record=True):
+            warnings.simplefilter("always")
+            res_tf = ik_tf.apply_invariant_kernel(
+                fake_hf, backend="transformers", on_unsupported="fallback"
+            )
+        assert res_tf["applied"] is False
+        assert res_tf["fallback"] is True
+        assert res_tf["current_sm"] == 90
+
+        # 3. veomni.apply_invariant_kernel_to_veomni: strict raises; fallback skips patch cleanly.
+        with pytest.raises(support.UnsupportedArchitectureError):
+            ik_veomni.apply_invariant_kernel_to_veomni(fake_hf)
+        with warnings.catch_warnings(record=True):
+            warnings.simplefilter("always")
+            res_ve = ik_veomni.apply_invariant_kernel_to_veomni(fake_hf, on_unsupported="fallback")
+        assert res_ve["applied"] is False
+        assert res_ve["fallback"] is True
+
+
+@pytest.mark.contract
+def test_impact_selector_arch_profiles_and_model_backend_matrix() -> None:
+    from tools import impact_test_selector as its
+
+    assert its.infer_target_backends(
+        ["src/invariant_kernel/kernels/common/arch_profiles/sm90.py"],
+        requires_gpu_regression=True,
+    ) == ("sm90",)
+    assert its.infer_target_backends(
+        ["src/invariant_kernel/kernels/common/arch_profiles/sm103.py"],
+        requires_gpu_regression=True,
+    ) == ("sm103",)
+    assert its.infer_target_backends(
+        ["src/invariant_kernel/kernels/common/arch_profiles/sm100.py"],
+        requires_gpu_regression=True,
+    ) == ("sm100", "sm103")
+
+    supported = its._load_model_supported_backends(REPO_ROOT)
+    assert set(supported.keys()) == set(its.MODEL_FAMILIES)
+    assert supported["qwen35"] == ("sm100", "sm103")
+
+    # Intersecting with a B200-only model keeps only sm100 even when all backends are targeted.
+    matrix = its.compute_model_backend_matrix(
+        ("qwen35", "community_b200_only"),
+        its.BACKEND_QUEUES,
+        {"qwen35": ("sm100", "sm103"), "community_b200_only": ("sm100",)},
+    )
+    assert matrix == {"qwen35": ("sm100", "sm103"), "community_b200_only": ("sm100",)}

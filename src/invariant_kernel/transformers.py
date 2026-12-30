@@ -137,6 +137,7 @@ def prepare_invariant_hf_load(
     model_or_type: str | os.PathLike[str] | Any,
     *,
     profile: str = "auto",
+    on_unsupported: str | None = None,
 ) -> str:
     """Install pre-``from_pretrained`` FP32 preservation and architecture bridges.
 
@@ -149,6 +150,13 @@ def prepare_invariant_hf_load(
         Canonical resolved model profile string in :data:`VALID_MODEL_PROFILES`.
     """
     resolved = resolve_model_profile(model_or_type, profile=profile)
+    from invariant_kernel.support import enforce_model_support
+
+    support_report = enforce_model_support(
+        model_or_type, profile=resolved, on_unsupported=on_unsupported
+    )
+    if support_report is not None and not support_report.supported:
+        return resolved
     if resolved == "qwen35":
         from invariant_kernel.integrations.transformers.qwen3_5.modeling import (
             prepare_qwen35_hf_load,
@@ -766,6 +774,7 @@ def apply_invariant_kernel(
     strict: bool | None = True,
     tp_size: int | None = None,
     install_vision: bool = True,
+    on_unsupported: str | None = None,
 ) -> dict[str, Any]:
     """Install the complete qualified 0-ULP invariant operator bundle onto ``model``.
 
@@ -784,9 +793,25 @@ def apply_invariant_kernel(
             strict=strict,
             tp_size=tp_size,
             install_vision=install_vision,
+            on_unsupported=on_unsupported,
         )
 
     profile = resolve_model_profile(model)
+    from invariant_kernel.support import enforce_model_support
+
+    support_report = enforce_model_support(
+        model, profile=profile, on_unsupported=on_unsupported
+    )
+    if support_report is not None and not support_report.supported:
+        return {
+            "applied": False,
+            "fallback": True,
+            "profile": profile,
+            "current_sm": support_report.current_sm,
+            "supported_sms": support_report.supported_sms,
+            "missing_ops": support_report.missing_ops,
+            "reason": support_report.reason,
+        }
     dispatch = {
         "qwen35": apply_invariant_kernel_to_qwen35,
         "gemma4": apply_invariant_kernel_to_gemma4,
@@ -1262,13 +1287,29 @@ def _load_invariant_hf_model(
     strict: bool | None = None,
     tp_size: int | None = None,
     install_vision: bool | None = None,
+    on_unsupported: str | None = None,
     **from_pretrained_kwargs: Any,
 ) -> Any:
     import torch
     from transformers import AutoConfig
 
     path_str = os.fspath(pretrained_model_name_or_path)
-    resolved = prepare_invariant_hf_load(path_str, profile=profile)
+    resolved_profile = resolve_model_profile(path_str, profile=profile)
+    from invariant_kernel.support import enforce_model_support
+
+    support_report = enforce_model_support(
+        path_str, profile=resolved_profile, on_unsupported=on_unsupported
+    )
+    if support_report is not None and not support_report.supported:
+        from transformers import (
+            AutoModelForCausalLM,
+            AutoModelForImageTextToText,
+        )
+
+        auto_cls = AutoModelForImageTextToText if multimodal else AutoModelForCausalLM
+        return auto_cls.from_pretrained(path_str, **from_pretrained_kwargs)
+
+    resolved = prepare_invariant_hf_load(path_str, profile=resolved_profile)
     _validate_fp8_flag(resolved, fp8_w8a8)
 
     kwargs = dict(from_pretrained_kwargs)
@@ -1546,6 +1587,7 @@ class AutoInvariantModelForCausalLM:
         strict: bool | None = None,
         tp_size: int | None = None,
         install_vision: bool = False,
+        on_unsupported: str | None = None,
         **kwargs: Any,
     ) -> Any:
         """Load a text causal-LM checkpoint in BF16 (keeping FP32 params exact) with invariant kernels."""
@@ -1557,6 +1599,7 @@ class AutoInvariantModelForCausalLM:
             strict=strict,
             tp_size=tp_size,
             install_vision=install_vision,
+            on_unsupported=on_unsupported,
             **kwargs,
         )
 
@@ -1580,6 +1623,7 @@ class AutoInvariantModelForConditionalGeneration:
         strict: bool | None = None,
         tp_size: int | None = None,
         install_vision: bool = True,
+        on_unsupported: str | None = None,
         **kwargs: Any,
     ) -> Any:
         """Load a multimodal checkpoint in BF16 (keeping FP32 params exact) with invariant kernels."""
@@ -1591,6 +1635,7 @@ class AutoInvariantModelForConditionalGeneration:
             strict=strict,
             tp_size=tp_size,
             install_vision=install_vision,
+            on_unsupported=on_unsupported,
             **kwargs,
         )
 

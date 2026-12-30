@@ -4,7 +4,12 @@
 """Fail-closed CUDA capability checks for the public kernel package."""
 
 from __future__ import annotations
-from invariant_kernel.kernels.common.arch import sm_capability
+from invariant_kernel.kernels.common.arch import (
+    UnsupportedArchitectureError,
+    get_arch_profile,
+    registered_sms,
+    sm_capability,
+)
 
 from typing import Any
 
@@ -12,7 +17,7 @@ import torch
 
 
 TARGET_CUDA_SM = 100
-SUPPORTED_CUDA_SMS: frozenset[int] = frozenset({100, 103})
+SUPPORTED_CUDA_SMS: frozenset[int] = registered_sms()
 
 
 def _device_index(device: torch.device | str | int | None = None) -> int:
@@ -41,14 +46,17 @@ def effective_cuda_sm(device: torch.device | str | int | None = None) -> int:
 def require_supported_cuda_device(
     device: torch.device | str | int | None = None,
 ) -> dict[str, Any]:
-    """Return actual device identity or reject anything outside the target SM."""
+    """Return actual device identity or reject anything outside registered SMs."""
     index = _device_index(device)
     sm = effective_cuda_sm(index)
-    if sm not in SUPPORTED_CUDA_SMS:
-        raise RuntimeError(
-            "invariant kernels support only Blackwell B200/GB300 "
-            "(CUDA compute capability sm_100 or sm_103); "
-            f"detected cuda:{index} ({torch.cuda.get_device_name(index)}, sm_{sm})"
+    allowed = registered_sms()
+    if sm not in allowed:
+        labels = ", ".join(f"sm_{s}" for s in sorted(allowed))
+        raise UnsupportedArchitectureError(
+            f"invariant kernels support only registered CUDA architectures ({labels}); "
+            f"detected cuda:{index} ({torch.cuda.get_device_name(index)}, sm_{sm})",
+            current_sm=sm,
+            supported_sms=tuple(sorted(allowed)),
         )
     return {
         "index": index,
@@ -86,11 +94,12 @@ def select_gqa_kernel_config(
             f"shapes, got D={D}, H_Q={H_Q}, H_KV={H_KV}"
         )
 
+    prof = get_arch_profile(sm)
     config: dict[str, Any] = {
         "phase": phase,
         "sm": sm,
         "arch": f"sm_{sm}",
-        "architecture": "Blackwell/GB300" if sm == 103 else "Blackwell/B200",
+        "architecture": prof.label if prof is not None else f"sm_{sm}",
         "head_dim": D,
         "n_q_heads": H_Q,
         "n_kv_heads": H_KV,

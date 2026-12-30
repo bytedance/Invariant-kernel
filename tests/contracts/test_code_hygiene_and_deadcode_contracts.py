@@ -827,6 +827,14 @@ def find_orphan_src_modules(
         else:
             roots.update(refs)
 
+    # Self-registered architecture profile plugins discovered via pkgutil.iter_modules.
+    arch_profiles_pkg = "invariant_kernel.kernels.common.arch_profiles"
+    if arch_profiles_pkg in all_src_mods:
+        prefix = f"{arch_profiles_pkg}.sm"
+        for mod_name in all_src_mods:
+            if mod_name.startswith(prefix):
+                edges[arch_profiles_pkg].add(mod_name)
+
     visited: set[str] = set()
     queue: deque[str] = deque()
 
@@ -1228,6 +1236,14 @@ def find_runtime_unreachable_src_modules(
 
         for stmt in tree.body:
             _visit(stmt, (), False)
+
+    # Self-registered architecture profile plugins discovered via pkgutil.iter_modules.
+    arch_profiles_pkg = "invariant_kernel.kernels.common.arch_profiles"
+    if arch_profiles_pkg in all_src_mods:
+        prefix = f"{arch_profiles_pkg}.sm"
+        for mod_name in all_src_mods:
+            if mod_name.startswith(prefix):
+                live_edges[arch_profiles_pkg].add(mod_name)
 
     # 4. Strict runtime BFS from runtime-only roots over live edges.
     visited: set[str] = set()

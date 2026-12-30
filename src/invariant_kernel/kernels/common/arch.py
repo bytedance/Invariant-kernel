@@ -5,7 +5,21 @@
 
 from __future__ import annotations
 
+import importlib
+import importlib.util
+from types import ModuleType
 from typing import Any
+
+from .arch_profiles import (
+    ArchProfile,
+    UnsupportedArchitectureError,
+    discover_arch_profiles,
+    fallback_chain,
+    get_arch_profile,
+    register_arch_profile,
+    registered_sms,
+    unregister_arch_profile,
+)
 
 SM90: tuple[int, int] = (9, 0)
 SM100: tuple[int, int] = (10, 0)
@@ -16,6 +30,7 @@ SUPPORTED_CUTE_DSL_VERSIONS: frozenset[str] = frozenset({"4.6.2", "4.7.1", "4.8.
 
 _SM_COUNTS: dict[int, int] = {}
 _SM_CAPABILITIES: dict[int, tuple[Any, tuple[int, int]]] = {}
+_BACKEND_CACHE: dict[tuple[str, str, int], ModuleType] = {}
 _TORCH_CUDA: Any = None
 _TORCH_DEVICE_TYPE: type | None = None
 _SM100_FAST_KEY: tuple[Any, Any, Any] | None = None
@@ -160,8 +175,11 @@ def is_sm103(device: Any = None) -> bool:
 def cute_arch_tag(device: Any = None) -> str:
     """Return the active architecture-accelerated PTX/CuTe arch tag (``sm_90a``/``sm_100a``/``sm_103a``)."""
     cap = sm_capability(device)
-    if cap in BLACKWELL_SM100_FAMILY or cap == SM90:
-        return f"sm_{cap[0]}{cap[1]}a"
+    prof = get_arch_profile(cap)
+    if prof is not None:
+        return prof.arch_tag
+    if cap == SM90:
+        return "sm_90a"
     return "sm_100a"
 
 
@@ -199,15 +217,13 @@ def _device_name_lower(device: Any = None) -> str:
 def gpu_profile(device: Any = None) -> str:
     """Return hardware SKU profile via capability + device name + SM count (MIG-safe).
 
-    Returns ``'gb300'`` / ``'b200'`` / ``'h20'`` / ``'h800'`` / ``'h100'`` / ``'sm90'`` / ``'unknown'``.
-    On SM90, requires both H20 name match (excluding H200) and ``sm_count <= 96`` so MIG-sliced
-    H100 instances are never misclassified as H20.
+    Delegates registered SMs to ``arch_profiles``; falls back to MIG-safe SM90
+    classification so H100 MIG instances are never misclassified as H20.
     """
     cap = sm_capability(device)
-    if cap == SM103:
-        return "gb300"
-    if cap == SM100:
-        return "b200"
+    prof = get_arch_profile(cap)
+    if prof is not None:
+        return prof.sku_resolver(_device_name_lower(device), sm_count(device))
     if cap == SM90:
         name = _device_name_lower(device)
         sms = sm_count(device)
@@ -220,6 +236,60 @@ def gpu_profile(device: Any = None) -> str:
             return "h100"
         return "sm90"
     return "unknown"
+
+
+def probe_backend_sms(package: str, op: str) -> frozenset[int]:
+    """Statically probe which registered SMs have a convention-routed backend for ``package.op``.
+
+    Uses ``importlib.util.find_spec`` only (zero CUDA, zero module import side effects).
+    """
+    supported: set[int] = set()
+    for sm in discover_arch_profiles():
+        for cand in fallback_chain(sm):
+            if importlib.util.find_spec(f"{package}.sm{cand}_{op}") is not None:
+                supported.add(sm)
+                break
+    return frozenset(supported)
+
+
+def resolve_backend(
+    package: str,
+    op: str,
+    device: Any = None,
+    *,
+    sm: int | None = None,
+) -> ModuleType:
+    """Resolve ``<package>.sm<XX>_<op>`` along the registered ``fallback_sm`` chain.
+
+    Allows shared ``<op>.py`` entrypoints to dispatch across architectures with
+    zero architecture-specific ``if`` branches; fails closed with
+    :class:`UnsupportedArchitectureError` when no matching backend exists.
+    """
+    if sm is None:
+        cap = sm_capability(device)
+        resolved_sm = cap[0] * 10 + cap[1]
+    else:
+        resolved_sm = int(sm)
+
+    cache_key = (package, op, resolved_sm)
+    cached = _BACKEND_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    for cand in fallback_chain(resolved_sm):
+        mod_name = f"{package}.sm{cand}_{op}"
+        if importlib.util.find_spec(mod_name) is not None:
+            mod = importlib.import_module(mod_name)
+            _BACKEND_CACHE[cache_key] = mod
+            return mod
+
+    avail = tuple(sorted(probe_backend_sms(package, op)))
+    raise UnsupportedArchitectureError(
+        op=f"{package}.{op}",
+        current_sm=resolved_sm,
+        supported_sms=avail,
+        missing_ops=(f"{package}.{op}",),
+    )
 
 
 _SM103_4ELEM_SUM_MODE_CACHE: dict[int, str] = {}
@@ -308,19 +378,29 @@ def resolve_sm103_triton_4elem_sum_mode(device: Any = None) -> str:
 
 
 __all__ = [
+    "ArchProfile",
     "BLACKWELL_SM100_FAMILY",
     "SM90",
     "SM100",
     "SM103",
     "SUPPORTED_CUTE_DSL_VERSIONS",
+    "UnsupportedArchitectureError",
     "_classify_triton_4elem_sum_ptx",
     "cute_arch_tag",
     "cute_compile_options",
+    "discover_arch_profiles",
+    "fallback_chain",
+    "get_arch_profile",
     "gpu_profile",
     "is_sm90",
     "is_sm100",
     "is_sm103",
+    "probe_backend_sms",
+    "register_arch_profile",
+    "registered_sms",
+    "resolve_backend",
     "resolve_sm103_triton_4elem_sum_mode",
     "sm_capability",
     "sm_count",
+    "unregister_arch_profile",
 ]

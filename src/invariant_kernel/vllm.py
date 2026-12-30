@@ -540,6 +540,7 @@ def vllm_engine_kwargs(
     tensor_parallel_size: int | None = None,
     cudagraph_mode: str = "FULL_AND_PIECEWISE",
     configure_env: bool = True,
+    on_unsupported: str | None = None,
     **overrides: Any,
 ) -> dict[str, Any]:
     """Build ready-to-splat ``vllm.LLM(**kwargs)`` arguments for 0-ULP batch-invariant serving.
@@ -561,6 +562,32 @@ def vllm_engine_kwargs(
         )
     model_str = os.fspath(model).strip()
     resolved = resolve_model_profile(model_str, profile=profile)
+    from invariant_kernel.support import enforce_model_support
+
+    support_report = enforce_model_support(
+        model_str, profile=resolved, on_unsupported=on_unsupported
+    )
+    if support_report is not None and not support_report.supported:
+        fallback_overrides = dict(overrides)
+        ckpt_info = _inspect_local_checkpoint(model_str)
+        is_shallow_local = ckpt_info.is_shallow_for(resolved)
+        tp_fallback = (
+            int(tensor_parallel_size)
+            if tensor_parallel_size is not None
+            else int(
+                fallback_overrides.pop(
+                    "tensor_parallel_size",
+                    resolve_default_tp_size(resolved, strict=not is_shallow_local),
+                )
+            )
+        )
+        fallback_kwargs: dict[str, Any] = {
+            "model": model_str,
+            "dtype": "bfloat16",
+            "tensor_parallel_size": tp_fallback,
+        }
+        fallback_kwargs.update(fallback_overrides)
+        return fallback_kwargs
     _validate_fp8_support(resolved, fp8_w8a8)
 
     caller_overrides = dict(overrides)
@@ -733,6 +760,7 @@ def create_vllm_llm(
     *,
     profile: str = "auto",
     fp8_w8a8: bool = False,
+    on_unsupported: str | None = None,
     **kwargs: Any,
 ) -> Any:
     """Configure the invariant runtime environment and construct ``vllm.LLM`` in one call.
@@ -746,6 +774,7 @@ def create_vllm_llm(
         profile=profile,
         fp8_w8a8=fp8_w8a8,
         configure_env=True,
+        on_unsupported=on_unsupported,
         **kwargs,
     )
     from vllm import LLM

@@ -156,6 +156,7 @@ def apply_invariant_kernel_to_veomni(
     strict: bool | None = None,
     tp_size: int | None = None,
     install_vision: bool = False,
+    on_unsupported: str | None = None,
 ) -> dict[str, Any]:
     """Install the complete 0-ULP invariant operator bundle onto a VeOmni foundation model.
 
@@ -167,13 +168,29 @@ def apply_invariant_kernel_to_veomni(
     if not isinstance(fp8_w8a8, bool):
         raise TypeError(f"fp8_w8a8 must be a bool, got {type(fp8_w8a8).__name__}")
 
+    profile = resolve_model_profile(model)
+    from invariant_kernel.support import enforce_model_support
+
+    support_report = enforce_model_support(
+        model, profile=profile, on_unsupported=on_unsupported
+    )
+    if support_report is not None and not support_report.supported:
+        return {
+            "applied": False,
+            "fallback": True,
+            "profile": profile,
+            "current_sm": support_report.current_sm,
+            "supported_sms": support_report.supported_sms,
+            "missing_ops": support_report.missing_ops,
+            "reason": support_report.reason,
+        }
+
     from invariant_kernel.integrations.transformers.gemma4._installation import (
         modules_before_fsdp,
     )
     from invariant_kernel.integrations.veomni._common import ensure_meta_a_log_fp32
     from invariant_kernel.integrations.veomni.compat import install_veomni_verl_compat
 
-    profile = resolve_model_profile(model)
     if profile == "gemma4":
         raise ValueError(
             "Gemma 4 is not supported by pinned VeOmni 0.1.15 (no 'gemma4' foundation-model "

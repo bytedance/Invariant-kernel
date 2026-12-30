@@ -27,7 +27,7 @@ from __future__ import annotations
 import argparse
 import ast
 from collections import defaultdict, deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path
@@ -270,10 +270,11 @@ def infer_target_backends(
 ) -> tuple[str, ...]:
     """Infer minimal hardware backend queues to trigger for a diff.
 
-    - Hopper-only ``sm90_*`` edits trigger ``('sm90',)``.
-    - Blackwell-only ``sm100_*`` / ``sm103_*`` edits trigger ``('sm100', 'sm103')``.
-    - Shared base / arch / ops / integration edits trigger all ``('sm100', 'sm103', 'sm90')``.
-    - Non-GPU diffs trigger ``()``.
+    - Hopper-only ``sm90*`` (e.g. ``arch_profiles/sm90.py``, ``sm90_<op>.py``) → ``('sm90',)``.
+    - SM103-only ``sm103*`` (e.g. ``arch_profiles/sm103.py``, ``sm103_<op>.py``) → ``('sm103',)``.
+    - SM100 ``sm100*`` (shared by SM103 via fallback) → ``('sm100', 'sm103')``.
+    - Shared base / arch / ops / integration edits → all ``('sm100', 'sm103', 'sm90')``.
+    - Non-GPU diffs → ``()``.
     """
     if not requires_gpu_regression:
         return ()
@@ -292,13 +293,80 @@ def infer_target_backends(
         stem = Path(norm).name
         if _SM90_PATH_RE.search(stem):
             selected.add("sm90")
-        elif _SM103_PATH_RE.search(stem) or _SM100_PATH_RE.search(stem):
+        elif _SM103_PATH_RE.search(stem):
+            selected.add("sm103")
+        elif _SM100_PATH_RE.search(stem):
             selected.update(("sm100", "sm103"))
         else:
             return BACKEND_QUEUES
     if not selected:
         return BACKEND_QUEUES
     return tuple(b for b in BACKEND_QUEUES if b in selected)
+
+
+_PROFILE_TO_FAMILY: dict[str, str] = {v: k for k, v in _MODEL_PROFILE_MAP.items()}
+
+
+def _load_model_supported_backends(repo_root: Path) -> dict[str, tuple[str, ...]]:
+    """AST-extract per-model ``supported_sms`` from ``src/invariant_kernel/support.py``."""
+    support_path = repo_root / "src" / "invariant_kernel" / "support.py"
+    if not support_path.is_file():
+        return {}
+    try:
+        tree = ast.parse(support_path.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError):
+        return {}
+
+    result: dict[str, tuple[str, ...]] = {}
+    for node in tree.body:
+        val = None
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            if node.target.id == "MODEL_SUPPORT_MATRIX":
+                val = node.value
+        elif isinstance(node, ast.Assign):
+            if any(isinstance(t, ast.Name) and t.id == "MODEL_SUPPORT_MATRIX" for t in node.targets):
+                val = node.value
+        if not isinstance(val, ast.Dict):
+            continue
+        for k_node, v_node in zip(val.keys, val.values):
+            if not (isinstance(k_node, ast.Constant) and isinstance(k_node.value, str)):
+                continue
+            if not isinstance(v_node, ast.Call):
+                continue
+            sms_node = v_node.args[1] if len(v_node.args) >= 2 else None
+            if sms_node is None:
+                for kw in v_node.keywords:
+                    if kw.arg == "supported_sms":
+                        sms_node = kw.value
+                        break
+            sms: set[int] = set()
+            if isinstance(sms_node, ast.Call) and sms_node.args:
+                container = sms_node.args[0]
+                if isinstance(container, (ast.Set, ast.Tuple, ast.List)):
+                    for elt in container.elts:
+                        if isinstance(elt, ast.Constant) and isinstance(elt.value, int):
+                            sms.add(int(elt.value))
+            if sms:
+                fam = _PROFILE_TO_FAMILY.get(k_node.value, k_node.value)
+                backends = tuple(b for b in BACKEND_QUEUES if int(b[2:]) in sms)
+                result[fam] = backends
+    return result
+
+
+def compute_model_backend_matrix(
+    models: Sequence[str],
+    target_backends: Sequence[str],
+    supported_by_model: dict[str, tuple[str, ...]],
+) -> dict[str, tuple[str, ...]]:
+    """Intersect ``models × target_backends`` with each model's declared ``supported_sms``."""
+    target_set = set(target_backends)
+    matrix: dict[str, tuple[str, ...]] = {}
+    for model in models:
+        allowed = supported_by_model.get(model, BACKEND_QUEUES)
+        matched = tuple(b for b in BACKEND_QUEUES if b in target_set and b in allowed)
+        if matched:
+            matrix[model] = matched
+    return matrix
 _PKG_PREFIX = "invariant_kernel"
 _SRC_PREFIX = "src/invariant_kernel/"
 _MULTI_MODEL_BARREL_INITS: frozenset[str] = frozenset(
@@ -378,6 +446,7 @@ class ImpactReport:
     commands: dict[str, tuple[str, ...]]
     target_backends: tuple[str, ...] = ()
     gpus_per_node: int = 8
+    model_backend_matrix: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -387,6 +456,7 @@ class ImpactReport:
             "requires_gpu_regression": self.requires_gpu_regression,
             "target_backends": list(self.target_backends),
             "gpus_per_node": self.gpus_per_node,
+            "model_backend_matrix": {k: list(v) for k, v in self.model_backend_matrix.items()},
             "touched": {
                 "kernels": self.touched_kernels,
                 "integrations": self.touched_integrations,
@@ -900,6 +970,10 @@ def analyze_impact(
     target_backends = infer_target_backends(
         normalized, requires_gpu_regression=requires_gpu
     )
+    supported_by_model = _load_model_supported_backends(root)
+    model_backend_matrix = compute_model_backend_matrix(
+        affected_models, target_backends, supported_by_model
+    )
 
     return ImpactReport(
         base=base,
@@ -925,6 +999,7 @@ def analyze_impact(
         commands=commands,
         target_backends=target_backends,
         gpus_per_node=gpus_per_node,
+        model_backend_matrix=model_backend_matrix,
     )
 
 
@@ -1005,6 +1080,11 @@ def analyze_all_models(
         if l4_smoke_cmds:
             commands["layer4_rl_smoke"] = l4_smoke_cmds
 
+    supported_by_model = _load_model_supported_backends(root)
+    model_backend_matrix = compute_model_backend_matrix(
+        MODEL_FAMILIES, BACKEND_QUEUES, supported_by_model
+    )
+
     return ImpactReport(
         base="<all-models>",
         head=head,
@@ -1029,6 +1109,7 @@ def analyze_all_models(
         commands=commands,
         target_backends=BACKEND_QUEUES,
         gpus_per_node=gpus_per_node,
+        model_backend_matrix=model_backend_matrix,
     )
 
 
