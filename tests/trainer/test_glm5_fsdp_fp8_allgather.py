@@ -2990,8 +2990,18 @@ def test_bf16_grad_offloader_small_slot_isolation_and_persistent_buf_lifecycle()
     assert fp8_ag.mark_persistent_bf16_grad_buf_free(b1) is True
     b2 = fp8_ag._acquire_persistent_bf16_grad_buf(p, p.shape, None)
     assert b2.data_ptr() == b1.data_ptr()
+    # Switching an idle slot from BF16 to FP32 cleanly detaches the old buffer and reuses FP32.
+    assert fp8_ag.mark_persistent_bf16_grad_buf_free(b2) is True
+    f1 = fp8_ag._acquire_persistent_bf16_grad_buf(p, p.shape, None, dtype=torch.float32)
+    assert f1.dtype is torch.float32 and f1.shape == p.shape
+    assert not hasattr(b2, "_fsdp2_cpu_bf16_grad_slot")
+    f_busy = fp8_ag._acquire_persistent_bf16_grad_buf(p, p.shape, None, dtype=torch.float32)
+    assert f_busy.dtype is torch.float32 and f_busy.data_ptr() != f1.data_ptr()
+    assert fp8_ag.mark_persistent_bf16_grad_buf_free(f1) is True
+    f2 = fp8_ag._acquire_persistent_bf16_grad_buf(p, p.shape, None, dtype=torch.float32)
+    assert f2.data_ptr() == f1.data_ptr()
     freed = fp8_ag.release_persistent_bf16_grad_buffers()
-    assert freed == 32 * 16 * 2
+    assert freed == 32 * 16 * 4
     assert not hasattr(p, "_fsdp2_cpu_bf16_grad_slot")
     empty_fp8_stats = glm5_fp8_cache_stats(nn.Linear(4, 4))
     assert empty_fp8_stats["gpu_l2_slab_bytes"] == 0
@@ -4163,6 +4173,140 @@ def test_fp8_shard_layout_estimator_and_validator_agree_on_2d_and_3d_eligibility
         expected_ep_aligned + fp8_ag._align_up_bytes(q_d) + tw_d
     )
     assert est_ep8_both == expected_both
+
+
+@pytest.mark.trainer
+@pytest.mark.contract
+def test_post_reduce_bf16_d2h_offload_ga2_multistep_0ulp_reuse_and_no_leak(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """End-to-end ga=2 _post_reduce_bf16_d2h_offload across Step 1..3 (step + abort) with 0-ULP parity."""
+    import os
+    from types import SimpleNamespace
+
+    class _FakeDTensor(torch.Tensor):
+        _local_tensor: torch.Tensor
+
+        @staticmethod
+        def __new__(cls, local: torch.Tensor) -> _FakeDTensor:
+            obj = torch.Tensor._make_subclass(cls, local, require_grad=False)
+            obj._local_tensor = local
+            return obj
+
+    class _FakeEvent:
+        def synchronize(self) -> None:
+            return None
+
+    class _FakeStream:
+        def record_event(self) -> _FakeEvent:
+            return _FakeEvent()
+
+    offload_opt.install_fsdp2_cpu_offload_opt()
+    cpu_off = fp8_ag._AsyncBf16GradOffloader(
+        pool_size=2, queue_maxsize=2, pin_memory=False, num_threads=2
+    )
+    monkeypatch.setattr(fp8_ag, "_GLOBAL_BF16_D2H", cpu_off)
+    monkeypatch.setattr(fp8_ag, "_GLOBAL_BF16_D2H_PID", os.getpid())
+    monkeypatch.setattr(fp8_ag, "DTensor", _FakeDTensor)
+    monkeypatch.setattr(offload_opt, "DTensor", _FakeDTensor)
+
+    torch.manual_seed(1234)
+    p = torch.nn.Parameter(torch.randn((64, 128), dtype=torch.float32))
+    fp = SimpleNamespace(
+        offload_to_cpu=True,
+        pin_memory=False,
+        sharded_param=p,
+        sharded_size=p.shape,
+        contiguous_sharded_stride=p.stride(),
+        grad_offload_event=None,
+        to_sharded_dtensor=lambda local: _FakeDTensor(local),
+    )
+    opt = torch.optim.AdamW([p], lr=1e-3, foreach=True)
+    offload_opt.configure_cpu_offload_adamw(
+        opt, forward_pipelined_step=True, state_dtype=torch.bfloat16
+    )
+    # ga > 1 setup (after configure_cpu_offload_adamw): disable direct BF16 grad
+    # so MB1 acquires a persistent FP32 slot for in-place MB2+ accumulation.
+    p._fsdp2_cpu_offload_bf16_grad_ok = False  # type: ignore[attr-defined]
+    ex = getattr(opt, "_cpu_offload_fwd_pipelined_executor", None)
+    if ex is not None:
+        ex._num_threads = 2
+
+    def _run_mb(g_bf16: torch.Tensor) -> None:
+        fp8_ag._post_reduce_bf16_d2h_offload(
+            g_bf16.reshape(-1),
+            [p.shape],
+            [fp],
+            1,
+            _FakeStream(),
+            grad_dtype=torch.bfloat16,
+            orig_dtype=torch.float32,
+        )
+        fp8_ag.drain_bf16_grad_d2h()
+
+    try:
+        # Step 1: MB1 acquires persistent FP32 slot; MB2 accumulates 0-ULP in-place.
+        g1_a = torch.randn(p.shape, dtype=torch.bfloat16)
+        g1_b = torch.randn(p.shape, dtype=torch.bfloat16)
+        _run_mb(g1_a)
+        assert isinstance(p.grad, _FakeDTensor)
+        assert p.grad._local_tensor.dtype is torch.float32
+        slot_ptr = p.grad._local_tensor.data_ptr()
+        assert torch.equal(p.grad._local_tensor, g1_a.to(torch.float32))
+        assert offload_opt.lookup_cpu_grad_l2_sum_sq(p.grad._local_tensor) is None
+
+        _run_mb(g1_b)
+        assert p.grad._local_tensor.data_ptr() == slot_ptr
+        expected_s1 = g1_a.to(torch.float32) + g1_b.to(torch.float32)
+        assert torch.equal(p.grad._local_tensor, expected_s1)
+        cached_sq_s1 = offload_opt.lookup_cpu_grad_l2_sum_sq(p.grad._local_tensor)
+        if offload_opt._get_avx512_cpu_offload_lib() is not None:
+            assert cached_sq_s1 is not None
+            assert cached_sq_s1[0] == pytest.approx(
+                float(expected_s1.to(torch.float64).pow(2).sum().item()), rel=1e-5
+            )
+
+        # Optimizer step + zero_grad releases slot & invalidates L2 sum_sq cache.
+        opt.step()
+        opt.zero_grad(set_to_none=True)
+        offload_opt.drain_forward_pipelined_cpu_adamw(opt)
+        assert p.grad is None
+        slot = getattr(p, "_fsdp2_cpu_bf16_grad_slot")
+        assert slot[1] is False
+        assert offload_opt.lookup_cpu_grad_l2_sum_sq(slot[0]) is None
+
+        # Step 2: MB1 reuses exact FP32 slot (zero stale Step-1 grad leak); MB2 accumulates 0-ULP.
+        g2_a = torch.randn(p.shape, dtype=torch.bfloat16) * 2.5
+        g2_b = torch.randn(p.shape, dtype=torch.bfloat16) * -1.75
+        _run_mb(g2_a)
+        assert p.grad._local_tensor.data_ptr() == slot_ptr
+        assert torch.equal(p.grad._local_tensor, g2_a.to(torch.float32))
+        assert offload_opt.lookup_cpu_grad_l2_sum_sq(p.grad._local_tensor) is None
+        _run_mb(g2_b)
+        assert p.grad._local_tensor.data_ptr() == slot_ptr
+        assert torch.equal(p.grad._local_tensor, g2_a.to(torch.float32) + g2_b.to(torch.float32))
+
+        # Simulate non-finite abort + zero_grad (no optimizer.step): slot must release cleanly!
+        offload_opt.abort_speculative_backward_cpu_adamw(opt, invalidate_fp8=True)
+        opt.zero_grad(set_to_none=True)
+        assert p.grad is None
+        assert slot[1] is False
+        assert offload_opt.lookup_cpu_grad_l2_sum_sq(slot[0]) is None
+
+        # Step 3: Post-abort recovery reuses exact FP32 slot with zero stale Step-2 leak!
+        g3_a = torch.randn(p.shape, dtype=torch.bfloat16) * 0.5
+        g3_b = torch.randn(p.shape, dtype=torch.bfloat16) * 0.25
+        _run_mb(g3_a)
+        assert p.grad._local_tensor.data_ptr() == slot_ptr
+        assert torch.equal(p.grad._local_tensor, g3_a.to(torch.float32))
+        _run_mb(g3_b)
+        assert p.grad._local_tensor.data_ptr() == slot_ptr
+        assert torch.equal(p.grad._local_tensor, g3_a.to(torch.float32) + g3_b.to(torch.float32))
+    finally:
+        if ex is not None:
+            ex.shutdown()
+        cpu_off.release_idle_buffers()
+        fp8_ag.release_persistent_bf16_grad_buffers()
 
 
 @pytest.mark.full
