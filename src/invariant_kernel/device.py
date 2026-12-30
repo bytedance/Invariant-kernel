@@ -17,6 +17,7 @@ import torch
 
 
 TARGET_CUDA_SM = 100
+BLACKWELL_CUDA_SMS: frozenset[int] = frozenset({100, 103})
 SUPPORTED_CUDA_SMS: frozenset[int] = registered_sms()
 
 
@@ -45,15 +46,27 @@ def effective_cuda_sm(device: torch.device | str | int | None = None) -> int:
 
 def require_supported_cuda_device(
     device: torch.device | str | int | None = None,
+    *,
+    allowed_sms: frozenset[int] | tuple[int, ...] | None = None,
 ) -> dict[str, Any]:
-    """Return actual device identity or reject anything outside registered SMs."""
+    """Return actual device identity or reject anything outside ``allowed_sms``.
+
+    Defaults to Blackwell SM100/SM103 (intersected with registered profiles) so
+    registering a new architecture plugin (e.g. SM90) never silently bypasses
+    fail-closed guards in SM100-only kernels. Multi-arch callers can pass
+    ``allowed_sms=registered_sms()`` explicitly.
+    """
     index = _device_index(device)
     sm = effective_cuda_sm(index)
-    allowed = registered_sms()
+    allowed = (
+        frozenset(int(s) for s in allowed_sms)
+        if allowed_sms is not None
+        else (BLACKWELL_CUDA_SMS & registered_sms())
+    )
     if sm not in allowed:
         labels = ", ".join(f"sm_{s}" for s in sorted(allowed))
         raise UnsupportedArchitectureError(
-            f"invariant kernels support only registered CUDA architectures ({labels}); "
+            f"invariant kernels support only CUDA architectures ({labels}); "
             f"detected cuda:{index} ({torch.cuda.get_device_name(index)}, sm_{sm})",
             current_sm=sm,
             supported_sms=tuple(sorted(allowed)),
@@ -172,6 +185,7 @@ def select_gqa_kernel_config(
 
 
 __all__ = [
+    "BLACKWELL_CUDA_SMS",
     "SUPPORTED_CUDA_SMS",
     "TARGET_CUDA_SM",
     "effective_cuda_sm",

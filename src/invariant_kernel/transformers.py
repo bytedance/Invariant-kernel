@@ -269,6 +269,27 @@ def _preserve_qwen_a_log_and_rope_fp32(model: Any) -> Any:
     )
 
 
+def _check_direct_hf_support(
+    model: Any,
+    profile: str,
+    on_unsupported: str | None,
+) -> dict[str, Any] | None:
+    from invariant_kernel.support import enforce_model_support
+
+    report = enforce_model_support(model, profile=profile, on_unsupported=on_unsupported)
+    if report is not None and not report.supported:
+        return {
+            "applied": False,
+            "fallback": True,
+            "profile": profile,
+            "current_sm": report.current_sm,
+            "supported_sms": report.supported_sms,
+            "missing_ops": report.missing_ops,
+            "reason": report.reason,
+        }
+    return None
+
+
 def apply_invariant_kernel_to_qwen35(
     model: Any,
     *,
@@ -276,8 +297,12 @@ def apply_invariant_kernel_to_qwen35(
     strict: bool | None = True,
     tp_size: int | None = None,
     install_vision: bool = True,
+    on_unsupported: str | None = None,
 ) -> dict[str, Any]:
     """Install the complete 0-ULP Qwen3.5 invariant operator bundle onto an HF model."""
+    fallback = _check_direct_hf_support(model, "qwen35", on_unsupported)
+    if fallback is not None:
+        return fallback
     _validate_fp8_flag("qwen35", fp8_w8a8)
     if tp_size not in (None, 1):
         raise ValueError(f"Qwen3.5 invariant HF forward requires tp_size=1, got {tp_size!r}")
@@ -341,8 +366,12 @@ def apply_invariant_kernel_to_gemma4(
     strict: bool | None = True,
     tp_size: int | None = None,
     install_vision: bool = True,
+    on_unsupported: str | None = None,
 ) -> dict[str, Any]:
     """Install the complete 0-ULP Gemma 4 invariant operator bundle onto an HF model."""
+    fallback = _check_direct_hf_support(model, "gemma4", on_unsupported)
+    if fallback is not None:
+        return fallback
     _validate_fp8_flag("gemma4", fp8_w8a8)
     if tp_size not in (None, 1):
         raise ValueError(f"Gemma 4 invariant HF forward requires tp_size=1, got {tp_size!r}")
@@ -560,8 +589,12 @@ def apply_invariant_kernel_to_qwen38(
     strict: bool | None = True,
     tp_size: int | None = None,
     install_vision: bool = True,
+    on_unsupported: str | None = None,
 ) -> dict[str, Any]:
     """Install the complete 0-ULP Qwen3.8 invariant operator bundle onto an HF model."""
+    fallback = _check_direct_hf_support(model, "qwen38", on_unsupported)
+    if fallback is not None:
+        return fallback
     return _apply_qwen4_family_hf(
         model,
         profile="qwen38",
@@ -579,8 +612,12 @@ def apply_invariant_kernel_to_qwen4_35b(
     strict: bool | None = True,
     tp_size: int | None = None,
     install_vision: bool = True,
+    on_unsupported: str | None = None,
 ) -> dict[str, Any]:
     """Install the complete 0-ULP Qwen4-35B-A3B invariant operator bundle onto an HF model."""
+    fallback = _check_direct_hf_support(model, "qwen4_35b", on_unsupported)
+    if fallback is not None:
+        return fallback
     return _apply_qwen4_family_hf(
         model,
         profile="qwen4_35b",
@@ -598,9 +635,13 @@ def apply_invariant_kernel_to_glm5(
     strict: bool | None = True,
     tp_size: int | None = None,
     install_vision: bool = False,
+    on_unsupported: str | None = None,
 ) -> dict[str, Any]:
     """Install the complete 0-ULP GLM-5.3 invariant operator bundle onto an HF model."""
     del install_vision
+    fallback = _check_direct_hf_support(model, "glm5", on_unsupported)
+    if fallback is not None:
+        return fallback
     _validate_fp8_flag("glm5", fp8_w8a8)
     _assert_before_fsdp(model, "GLM-5.3")
     effective_strict = _resolve_effective_strict(model, profile="glm5", strict=strict)
@@ -648,9 +689,13 @@ def apply_invariant_kernel_to_inkling2(
     strict: bool | None = True,
     tp_size: int | None = None,
     install_vision: bool = False,
+    on_unsupported: str | None = None,
 ) -> dict[str, Any]:
     """Install the complete 0-ULP Inkling-2 invariant operator bundle onto an HF model."""
     del install_vision
+    fallback = _check_direct_hf_support(model, "inkling2", on_unsupported)
+    if fallback is not None:
+        return fallback
     _validate_fp8_flag("inkling2", fp8_w8a8)
     _assert_before_fsdp(model, "Inkling-2")
     effective_strict = _resolve_effective_strict(model, profile="inkling2", strict=strict)
@@ -700,9 +745,13 @@ def apply_invariant_kernel_to_deepseek_v41(
     strict: bool | None = True,
     tp_size: int | None = None,
     install_vision: bool = False,
+    on_unsupported: str | None = None,
 ) -> dict[str, Any]:
     """Install the complete 0-ULP DeepSeek-V4.1 invariant operator bundle onto an HF model."""
     del install_vision
+    fallback = _check_direct_hf_support(model, "deepseek_v41", on_unsupported)
+    if fallback is not None:
+        return fallback
     _validate_fp8_flag("deepseek_v41", fp8_w8a8)
     _assert_before_fsdp(model, "DeepSeek-V4.1")
     effective_strict = _resolve_effective_strict(model, profile="deepseek_v41", strict=strict)

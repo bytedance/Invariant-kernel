@@ -288,3 +288,91 @@ def test_impact_selector_convention_backend_propagates_without_static_import(tmp
     assert "qwen35" in rep.affected_models
     assert "tests/kernels/test_qwen35_demo_ep.py" in rep.layer1_marked_gpu_files
     assert rep.target_backends == ("sm90",)
+
+
+@pytest.mark.contract
+def test_adversarial_p0_p1_fixes_regression(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Anti-regression for all 5 P0/P1 findings from the adversarial architecture audit."""
+    from invariant_kernel import device as dev_mod, support, transformers as ik_tf, vllm as ik_vllm
+    from invariant_kernel.kernels.common import arch
+    from tests.contracts import test_code_hygiene_and_deadcode_contracts as hygiene
+    from tools import impact_test_selector as its
+
+    # 1. P0 (#3): arch_profiles/sm103.py & support.py propagate upward to models & GPU tests.
+    rep_sm103 = its.analyze_impact(
+        REPO_ROOT, ["src/invariant_kernel/kernels/common/arch_profiles/sm103.py"]
+    )
+    assert len(rep_sm103.affected_models) == len(its.MODEL_FAMILIES)
+    assert rep_sm103.target_backends == ("sm103",)
+    assert len(rep_sm103.layer1_gpu_tests) > 0
+
+    rep_sup = its.analyze_impact(REPO_ROOT, ["src/invariant_kernel/support.py"])
+    assert set(rep_sup.affected_models) == set(its.MODEL_FAMILIES)
+    assert rep_sup.touched_vllm is True
+    assert rep_sup.touched_trainer_integrations is True
+    assert "layer3_standalone" in rep_sup.commands
+    txt = its.format_text_report(rep_sup)
+    assert "Model-backend matrix:" in txt
+
+    # 2. P1 (Blind Spot 1): vllm_serve_args fallback never KeyErrors and clears runtime_env.
+    monkeypatch.setattr(support, "detect_current_sm", lambda device=None: 90)
+    monkeypatch.delenv(support.ON_UNSUPPORTED_ENV_VAR, raising=False)
+    with pytest.raises(support.UnsupportedArchitectureError):
+        ik_vllm.vllm_serve_args("Qwen/Qwen3.5-35B-A3B")
+    with warnings.catch_warnings(record=True) as w_serve:
+        warnings.simplefilter("always")
+        env_fb, cmd_fb = ik_vllm.vllm_serve_args(
+            "Qwen/Qwen3.5-35B-A3B", on_unsupported="fallback"
+        )
+    assert env_fb == {}
+    assert "--compilation-config" not in cmd_fb
+    assert cmd_fb[:3] == ["vllm", "serve", "Qwen/Qwen3.5-35B-A3B"]
+    assert any("non-0-ULP" in str(w.message) for w in w_serve)
+
+    # 3. P1 (#5): direct apply_invariant_kernel_to_<model> enforces preflight.
+    fake_hf = SimpleNamespace(
+        config=SimpleNamespace(model_type="qwen3_5_moe", architectures=["Qwen3_5MoeForCausalLM"]),
+        modules=lambda: (),
+    )
+    with pytest.raises(support.UnsupportedArchitectureError):
+        ik_tf.apply_invariant_kernel_to_qwen35(fake_hf)
+    with warnings.catch_warnings(record=True):
+        warnings.simplefilter("always")
+        res_direct = ik_tf.apply_invariant_kernel_to_qwen35(fake_hf, on_unsupported="fallback")
+    assert res_direct["applied"] is False and res_direct["fallback"] is True
+
+    # 4. P1 (Blind Spot 2): require_supported_cuda_device still blocks SM90 by default
+    # even when SM90 is dynamically registered, while explicit allowed_sms allows it.
+    sm90_prof = arch.ArchProfile(
+        sm=90,
+        capability=(9, 0),
+        arch_tag="sm_90a",
+        fallback_sm=None,
+        label="Hopper/SM90",
+        sku_resolver=lambda name, sms: "h100",
+    )
+    arch.register_arch_profile(sm90_prof)
+    monkeypatch.setattr(dev_mod, "_device_index", lambda device=None: 0)
+    monkeypatch.setattr(dev_mod, "effective_cuda_sm", lambda index=0: 90)
+    monkeypatch.setattr(dev_mod.torch.cuda, "get_device_name", lambda index=0: "NVIDIA H100")
+    try:
+        with pytest.raises(arch.UnsupportedArchitectureError):
+            dev_mod.require_supported_cuda_device()
+        ok_multi = dev_mod.require_supported_cuda_device(allowed_sms=arch.registered_sms())
+        assert ok_multi["sm"] == 90
+    finally:
+        arch.unregister_arch_profile(90)
+
+    # 5. P1 (#2): Gate C2 recognizes convention-routed sm90_<op>.py when sibling <op>.py uses resolve_backend.
+    synth_files = {
+        "src/invariant_kernel/__init__.py": "from .kernels.common.demo import ep\n",
+        "src/invariant_kernel/kernels/common/demo/__init__.py": "",
+        "src/invariant_kernel/kernels/common/demo/ep.py": (
+            "def run():\n    return resolve_backend(__package__, 'ep')\n"
+        ),
+        "src/invariant_kernel/kernels/common/demo/sm90_ep.py": "def run():\n    return 90\n",
+        "src/invariant_kernel/kernels/common/demo/orphan.py": "def unused():\n    return 0\n",
+    }
+    orphans = hygiene.find_runtime_unreachable_src_modules(synth_files)
+    assert not any("sm90_ep" in v for v in orphans), orphans
+    assert any("orphan" in v for v in orphans), orphans

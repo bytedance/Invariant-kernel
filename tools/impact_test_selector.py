@@ -388,6 +388,7 @@ _NON_SPREADING_HUBS: frozenset[str] = _MULTI_MODEL_BARREL_INITS | frozenset(
         "invariant_kernel.integrations.vllm.contract",
         "invariant_kernel.integrations.veomni.main_ppo",
         "invariant_kernel.integrations.verl.gate1",
+        "invariant_kernel.support",
         "invariant_kernel.vllm",
         "invariant_kernel.transformers",
         "invariant_kernel.veomni",
@@ -396,8 +397,10 @@ _NON_SPREADING_HUBS: frozenset[str] = _MULTI_MODEL_BARREL_INITS | frozenset(
 _ALL_MODEL_HUBS: frozenset[str] = frozenset(
     {
         "invariant_kernel",
+        "invariant_kernel.support",
         "invariant_kernel.ops",
         "invariant_kernel.nn",
+        "invariant_kernel.support",
         "invariant_kernel.vllm",
         "invariant_kernel.transformers",
         "invariant_kernel.veomni",
@@ -679,9 +682,13 @@ def analyze_impact(
                 fwd_src[mod].add(target)
 
     # Link convention-routed arch backends (<pkg>.sm<XX>_<op>) to their sibling <pkg>.<op>
-    # entrypoint so editing a dynamically resolved sm90_/sm103_ file propagates to callers.
+    # entrypoint, and self-registered arch_profiles.sm* plugins to arch_profiles.
+    arch_profiles_pkg = "invariant_kernel.kernels.common.arch_profiles"
     conv_backend_re = re.compile(r"^sm\d+_(.+)$")
     for mod in known_modules:
+        if mod.startswith(f"{arch_profiles_pkg}.sm") and arch_profiles_pkg in known_modules:
+            rev_src[mod].add(arch_profiles_pkg)
+            fwd_src[arch_profiles_pkg].add(mod)
         if "." not in mod:
             continue
         pkg, leaf = mod.rsplit(".", 1)
@@ -739,6 +746,7 @@ def analyze_impact(
         if rel.startswith(
             (
                 "src/invariant_kernel/integrations/",
+                "src/invariant_kernel/support.py",
                 "src/invariant_kernel/vllm.py",
                 "src/invariant_kernel/transformers.py",
                 "src/invariant_kernel/veomni.py",
@@ -747,7 +755,12 @@ def analyze_impact(
             touched_integrations = True
         if (
             rel.startswith("src/invariant_kernel/integrations/vllm/")
-            or rel in ("src/invariant_kernel/vllm.py", "tools/bench_vllm_standalone.py")
+            or rel
+            in (
+                "src/invariant_kernel/support.py",
+                "src/invariant_kernel/vllm.py",
+                "tools/bench_vllm_standalone.py",
+            )
         ):
             touched_vllm = True
             if "tests/vllm/test_bench_vllm_standalone.py" in test_meta:
@@ -757,6 +770,7 @@ def analyze_impact(
             or rel.startswith("src/invariant_kernel/integrations/transformers/")
             or rel
             in (
+                "src/invariant_kernel/support.py",
                 "src/invariant_kernel/transformers.py",
                 "src/invariant_kernel/veomni.py",
                 "tools/bench_veomni_train_standalone.py",
@@ -857,7 +871,8 @@ def analyze_impact(
             if mod in _ALL_MODEL_HUBS:
                 affected_models_set.update(MODEL_FAMILIES)
             if mod in (
-                "invariant_kernel.vllm",
+                "invariant_kernel.support",
+        "invariant_kernel.vllm",
                 "invariant_kernel.integrations.vllm.plugin",
                 "invariant_kernel.integrations.vllm.contract",
             ):
@@ -1147,6 +1162,11 @@ def format_text_report(report: ImpactReport, *, commands_only: bool = False) -> 
         + (", ".join(report.target_backends) if report.target_backends else "none (CPU only)")
         + f" (gpus_per_node={report.gpus_per_node})",
     ]
+    if report.model_backend_matrix:
+        pairs = ", ".join(
+            f"{m}=[{','.join(bs)}]" for m, bs in report.model_backend_matrix.items()
+        )
+        out.append(f"Model-backend matrix: {pairs}")
     if report.requires_gpu_regression:
         out.append(
             "NOTE: CPU-only `pytest --contract` skips GPU tests; execute required rungs on target backends below."
