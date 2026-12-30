@@ -33,7 +33,7 @@ requests, chunk splits, page layout, or KV length):
 Memory & CUDA Graph guarantees:
 
 * When ``return_scores=False``, scoring and 11-11-10 bit Radix-Select run in
-  L2-resident query slabs bounded to ``<= 232 MiB`` workspace so ``T_kv >= 32768``
+  L2-resident query slabs bounded to ``<= 80 MiB`` workspace so ``T_kv >= 32768``
   (up to ``1M``) fits cleanly without ``O(L^2)`` materialization.
 * Zero host synchronizations (``.item()`` / ``.cpu()``) on all ``return_scores=False``
   and paged decode paths; 100% CUDA Graph capture and changed-input replay safe.
@@ -69,24 +69,17 @@ try:
     from ..common import cute_ptx_math as _ptx_math
     from ..common import cute_ptx_mem as _ptx_mem
     from ..common.cute_ptx_math import (
-        _add_rn,
         _bitcast_f32_to_i32,
         _fma_rn,
         _max_f32,
         _mul_rn,
         _shfl_up_s32,
+        f32_to_ordered_u32 as _f32_to_ordered_u32,
     )
     from ..common.cute_ptx_mem import (
         ld_global_v4_f32,
         ld_shared_v4_u32,
-        st_global_cs_v4_u32,
         st_global_v4_u32,
-    )
-    from . import _l2_ptx as _l2_ptx_mod
-    from ._l2_ptx import (
-        f32_to_ordered_u32_canon as _f32_to_ordered_u32_canon,
-        f32_to_ordered_u32_poszero as _f32_to_ordered_u32_poszero,
-        ld_global_cs_v4_f32,
     )
 
     _HAS_SM100_CUTE = True
@@ -94,7 +87,6 @@ try:
         Path(__file__).resolve(),
         Path(_ptx_math.__file__).resolve(),
         Path(_ptx_mem.__file__).resolve(),
-        Path(_l2_ptx_mod.__file__).resolve(),
     )
 except Exception:  # pragma: no cover - CPU / non-CuTe environments
     _HAS_SM100_CUTE = False
@@ -112,9 +104,7 @@ GLM5_INDEXER_UINT16_MAX_SEQ_LEN: int = 65535
 # 208 MiB FP32 transient slab cap: fills a full 148-SM BQ=8 wave (1,184 rows, num_k_splits=1)
 # at 32K context while keeping 32K+1 peak memory delta < 470 MiB (< 512 MiB contract) and
 # cutting 65536-token packed launches by ~4x-5x.
-_SCORE_SLAB_MAX_ELEMS: int = 58 * 1024 * 1024
-_EVICT_FIRST: int = 0x12F0000000000000
-_EVICT_LAST: int = 0x14F0000000000000
+_SCORE_SLAB_MAX_ELEMS: int = 52 * 1024 * 1024
 _CUTE_COMPILE_OPTS: str = "--opt-level 3 --enable-tvm-ffi"
 
 _CACHE_LOCK, _COMPILED_CACHE = make_compiled_cache()
@@ -921,7 +911,7 @@ if _HAS_SM100_CUTE:
                         cute.group_modes(sQ[None, None, None, 0], 0, 3),
                         cute.group_modes(tQgQ, 0, 3),
                     )
-                    cute.copy(tma_q, tQgQ_tma, tQsQ, tma_bar_ptr=q_mbar, cache_policy=Int64(_EVICT_FIRST))
+                    cute.copy(tma_q, tQgQ_tma, tQsQ, tma_bar_ptr=q_mbar)
                     q_pipe.producer_commit(q_prod)
 
                     k_prod = pipeline.make_pipeline_state(
@@ -1099,7 +1089,7 @@ if _HAS_SM100_CUTE:
                                                 acc_sc = _fma_rn(sW[en, h], act, acc_sc)
                                             mScores[
                                                 Int64(q_local_base + en), Int64(j)
-                                            ] = _add_rn(acc_sc, zero_f)
+                                            ] = acc_sc
                                 cute.arch.fence_view_async_tmem_load()
                                 acc_pipe.consumer_release(acc_cons)
                                 acc_cons.advance()
@@ -1394,7 +1384,7 @@ if _HAS_SM100_CUTE:
                         cute.group_modes(sQ[None, None, None, 0], 0, 3),
                         cute.group_modes(tQgQ, 0, 3),
                     )
-                    cute.copy(tma_q, tQgQ_tma, tQsQ, tma_bar_ptr=q_mbar, cache_policy=Int64(_EVICT_FIRST))
+                    cute.copy(tma_q, tQgQ_tma, tQsQ, tma_bar_ptr=q_mbar)
                     q_pipe.producer_commit(q_prod)
 
                     k_prod = pipeline.make_pipeline_state(
@@ -1609,13 +1599,12 @@ if _HAS_SM100_CUTE:
         while ``256`` threads maximize multi-CTA occupancy on large prefill/training slabs.
         """
 
-        def __init__(self, num_threads: int = 256, canon_zero: bool = True):
+        def __init__(self, num_threads: int = 256):
             assert num_threads in (256, 512)
             self.num_threads = num_threads
             self.num_warps = num_threads // 32
             self.hist_per_thr_2048 = 2048 // num_threads
             self.hist_per_thr_1024 = 1024 // num_threads
-            self.canon_zero = bool(canon_zero)
 
         @cute.jit
         def __call__(
@@ -1702,29 +1691,29 @@ if _HAS_SM100_CUTE:
                     addr = row_base_addr + Int64(vi) * Int64(16)
                     f0, f1, f2, f3 = ld_global_v4_f32(addr)
                     cute.arch.atomic_add(
-                        s_hist.iterator + Int32(_f32_to_ordered_u32(f0, self.canon_zero) >> Uint32(21)),
+                        s_hist.iterator + Int32(_f32_to_ordered_u32(f0) >> Uint32(21)),
                         Int32(1),
                         scope="cta",
                     )
                     cute.arch.atomic_add(
-                        s_hist.iterator + Int32(_f32_to_ordered_u32(f1, self.canon_zero) >> Uint32(21)),
+                        s_hist.iterator + Int32(_f32_to_ordered_u32(f1) >> Uint32(21)),
                         Int32(1),
                         scope="cta",
                     )
                     cute.arch.atomic_add(
-                        s_hist.iterator + Int32(_f32_to_ordered_u32(f2, self.canon_zero) >> Uint32(21)),
+                        s_hist.iterator + Int32(_f32_to_ordered_u32(f2) >> Uint32(21)),
                         Int32(1),
                         scope="cta",
                     )
                     cute.arch.atomic_add(
-                        s_hist.iterator + Int32(_f32_to_ordered_u32(f3, self.canon_zero) >> Uint32(21)),
+                        s_hist.iterator + Int32(_f32_to_ordered_u32(f3) >> Uint32(21)),
                         Int32(1),
                         scope="cta",
                     )
                     vi = vi + Int32(self.num_threads)
                 j = tail_start + tidx
                 while j < n_vis:
-                    u = _f32_to_ordered_u32(mScores[row_local, Int64(j)], self.canon_zero)
+                    u = _f32_to_ordered_u32(mScores[row_local, Int64(j)])
                     cute.arch.atomic_add(
                         s_hist.iterator + Int32(u >> Uint32(21)), Int32(1), scope="cta"
                     )
@@ -1806,7 +1795,7 @@ if _HAS_SM100_CUTE:
                         addr = row_base_addr + Int64(vi) * Int64(16)
                         f0, f1, f2, f3 = ld_global_v4_f32(addr)
                         for fv in (f0, f1, f2, f3):
-                            u = _f32_to_ordered_u32(fv, self.canon_zero)
+                            u = _f32_to_ordered_u32(fv)
                             if Int32(u >> Uint32(21)) == b1:
                                 b = Int32((u >> Uint32(10)) & Uint32(0x7FF))
                                 cute.arch.atomic_add(s_hist.iterator + b, Int32(1), scope="cta")
@@ -1820,7 +1809,7 @@ if _HAS_SM100_CUTE:
                         vi = vi + Int32(self.num_threads)
                     j = tail_start + tidx
                     while j < n_vis:
-                        u = _f32_to_ordered_u32(mScores[row_local, Int64(j)], self.canon_zero)
+                        u = _f32_to_ordered_u32(mScores[row_local, Int64(j)])
                         if Int32(u >> Uint32(21)) == b1:
                             b = Int32((u >> Uint32(10)) & Uint32(0x7FF))
                             cute.arch.atomic_add(s_hist.iterator + b, Int32(1), scope="cta")
@@ -1917,7 +1906,7 @@ if _HAS_SM100_CUTE:
                             addr = row_base_addr + Int64(vi) * Int64(16)
                             f0, f1, f2, f3 = ld_global_v4_f32(addr)
                             for fv in (f0, f1, f2, f3):
-                                u = _f32_to_ordered_u32(fv, self.canon_zero)
+                                u = _f32_to_ordered_u32(fv)
                                 if (u >> Uint32(10)) == prefix22:
                                     cute.arch.atomic_add(
                                         s_hist.iterator + Int32(u & Uint32(0x3FF)),
@@ -1927,7 +1916,7 @@ if _HAS_SM100_CUTE:
                             vi = vi + Int32(self.num_threads)
                         j = tail_start + tidx
                         while j < n_vis:
-                            u = _f32_to_ordered_u32(mScores[row_local, Int64(j)], self.canon_zero)
+                            u = _f32_to_ordered_u32(mScores[row_local, Int64(j)])
                             if (u >> Uint32(10)) == prefix22:
                                 cute.arch.atomic_add(
                                     s_hist.iterator + Int32(u & Uint32(0x3FF)),
@@ -2011,7 +2000,7 @@ if _HAS_SM100_CUTE:
                         gt3 = Int32(0)
                         if vi < n_vec4:
                             addr = row_base_addr + Int64(vi) * Int64(16)
-                            f0, f1, f2, f3 = ld_global_cs_v4_f32(addr)
+                            f0, f1, f2, f3 = ld_global_v4_f32(addr)
                             if is_pos_tau:
                                 gt0 = Int32(1) if _bitcast_f32_to_i32(f0) > tau_s32 else Int32(0)
                                 gt1 = Int32(1) if _bitcast_f32_to_i32(f1) > tau_s32 else Int32(0)
@@ -2077,7 +2066,7 @@ if _HAS_SM100_CUTE:
                         if j < n_vis:
                             my_gt = (
                                 Int32(1)
-                                if _f32_to_ordered_u32(mScores[row_local, Int64(j)], self.canon_zero) > tau
+                                if _f32_to_ordered_u32(mScores[row_local, Int64(j)]) > tau
                                 else Int32(0)
                             )
                         w_scan = my_gt
@@ -2117,7 +2106,7 @@ if _HAS_SM100_CUTE:
                                 u0, u1, u2, u3 = ld_shared_v4_u32(
                                     s_cand_u32 + Uint32(oi * Int32(16))
                                 )
-                                st_global_cs_v4_u32(
+                                st_global_v4_u32(
                                     out_row_addr + Int64(oi) * Int64(16), u0, u1, u2, u3
                                 )
                                 oi = oi + Int32(self.num_threads)
@@ -2146,11 +2135,11 @@ if _HAS_SM100_CUTE:
                         eq3 = Int32(0)
                         if vi < n_vec4:
                             addr = row_base_addr + Int64(vi) * Int64(16)
-                            f0, f1, f2, f3 = ld_global_cs_v4_f32(addr)
-                            u0 = _f32_to_ordered_u32(f0, self.canon_zero)
-                            u1 = _f32_to_ordered_u32(f1, self.canon_zero)
-                            u2 = _f32_to_ordered_u32(f2, self.canon_zero)
-                            u3 = _f32_to_ordered_u32(f3, self.canon_zero)
+                            f0, f1, f2, f3 = ld_global_v4_f32(addr)
+                            u0 = _f32_to_ordered_u32(f0)
+                            u1 = _f32_to_ordered_u32(f1)
+                            u2 = _f32_to_ordered_u32(f2)
+                            u3 = _f32_to_ordered_u32(f3)
                             gt0 = Int32(1) if u0 > tau else Int32(0)
                             gt1 = Int32(1) if u1 > tau else Int32(0)
                             gt2 = Int32(1) if u2 > tau else Int32(0)
@@ -2215,7 +2204,7 @@ if _HAS_SM100_CUTE:
                         my_gt = Int32(0)
                         my_eq = Int32(0)
                         if j < n_vis:
-                            u = _f32_to_ordered_u32(mScores[row_local, Int64(j)], self.canon_zero)
+                            u = _f32_to_ordered_u32(mScores[row_local, Int64(j)])
                             my_gt = Int32(1) if u > tau else Int32(0)
                             my_eq = Int32(1) if u == tau else Int32(0)
                         packed = (my_gt << Int32(16)) | my_eq
@@ -2332,7 +2321,7 @@ def _get_contig_score_sm100(block_q: int = 8) -> Any:
 
 
 def _get_paged_score_sm100(mode: str) -> Any:
-    key = ("glm5_indexer_score_paged_sm100_v3", str(mode))
+    key = ("glm5_indexer_score_paged_sm100_v2", str(mode))
     cached = _COMPILED_CACHE.get(key)
     if cached is not None:
         return cached
@@ -2448,7 +2437,7 @@ def _get_radix_topk_sm100(num_threads: int = 256) -> Any:
                 assumed_align=4,
             )
             return cute.compile(
-                _Glm5RadixTopkSm100(num_threads, canon_zero),
+                _Glm5RadixTopkSm100(num_threads),
                 fake_sc,
                 fake_nv,
                 fake_out,
@@ -2603,15 +2592,13 @@ def _run_radix_topk(
     m_slab: int,
     top_k: int,
     max_n_vis: int = 0,
-    *,
-    canon_zero: bool = True,
 ) -> None:
     if m_slab <= 0:
         return
     if _HAS_SM100_CUTE and is_sm100(scores_slab.device):
         n_sm = max(1, sm_count(scores_slab.device))
         num_threads = 512 if m_slab <= n_sm else 256
-        fn = _get_radix_topk_sm100(num_threads=num_threads, canon_zero=canon_zero)
+        fn = _get_radix_topk_sm100(num_threads=num_threads)
         fn(scores_slab, n_vis, out, q_start, m_slab, int(scores_slab.stride(0)), top_k, max_n_vis)
     else:
         _deterministic_topk_torch_fallback(scores_slab, n_vis, out, q_start, m_slab, top_k)
@@ -2619,68 +2606,6 @@ def _run_radix_topk(
 
 def _next_pow2(x: int) -> int:
     return 1 << (max(1, int(x)) - 1).bit_length()
-
-
-def _select_contig_slab_q(
-    rem_q: int,
-    kv_stride: int,
-    n_sm: int,
-    *,
-    use_sm100_cute: bool,
-    max_elems: int = _SCORE_SLAB_MAX_ELEMS,
-) -> int:
-    """Choose L2-resident query slab size aligned to full SM waves for BQ=8 or BQ=4."""
-    max_slab_q = max(1, max_elems // max(1, kv_stride))
-    if rem_q <= max_slab_q:
-        return rem_q
-    if use_sm100_cute:
-        sm = max(1, int(n_sm))
-        wave_bq8 = sm * 8
-        wave_bq4 = sm * 4
-        if max_slab_q >= wave_bq8:
-            return (max_slab_q // wave_bq8) * wave_bq8
-        if max_slab_q >= wave_bq4:
-            # Align BQ=4 slabs to an exact 1-wave SM grid (e.g. 608->152 CTAs on GB300,
-            # avoiding 640->160 CTAs = 152+8 2-wave tail stall at L=32K).
-            return (max_slab_q // wave_bq4) * wave_bq4
-        if max_slab_q >= 4:
-            return (max_slab_q // 4) * 4
-        return max_slab_q
-    return (max_slab_q // 8) * 8 if max_slab_q >= 8 else max_slab_q
-
-
-def _select_causal_step_q(
-    q0: int,
-    t_q: int,
-    t_kv: int,
-    buf_elems: int,
-    default_slab_q: int,
-    n_sm: int,
-    *,
-    use_sm100_cute: bool,
-) -> int:
-    """Pick the largest wave-aligned causal slab fitting inside ``buf_elems`` (zero extra HBM)."""
-    rem_q = t_q - q0
-    if not use_sm100_cute or rem_q <= default_slab_q:
-        return min(rem_q, default_slab_q)
-
-    def _fits(m: int) -> bool:
-        stride = ((min(t_kv, q0 + m) + 3) // 4) * 4
-        return m * stride <= buf_elems
-
-    sm = max(1, int(n_sm))
-    for wave_unit in (sm * 8, sm * 4):
-        if wave_unit > rem_q or not _fits(wave_unit):
-            continue
-        k = min(rem_q // wave_unit, buf_elems // max(1, wave_unit * max(4, min(t_kv, q0 + wave_unit))))
-        k = max(1, k)
-        while k > 1 and not _fits(k * wave_unit):
-            k -= 1
-        while (k + 1) * wave_unit <= rem_q and _fits((k + 1) * wave_unit):
-            k += 1
-        return k * wave_unit
-
-    return min(rem_q, default_slab_q)
 
 
 def _validate_common_inputs(

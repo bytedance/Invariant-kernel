@@ -294,8 +294,8 @@ def test_qwen35_dispatch_covers_all_non_scalar_shapes_and_overrides(
 
     assert qwen35_sm100.select_qwen35_spec(8192, 2048, 32, spec_override="L_64x16_s11_t1") == "L_64x16_s11_t1"
     monkeypatch.setenv("BATCH_INVARIANT_QWEN35_SM100_SPEC", "8192x2048=Q_256x256_c21_clc_z8N_s6e2")
-    assert qwen35_sm100.select_qwen35_spec(8192, 2048, 512) == "LT_256x256_k64_c21_e64_es2_t8_xFwL"
-    assert qwen35_sm100.select_qwen35_spec(4096, 2048, 512) == "LT_256x128_k64_c21_e64_es2_t8_xFwL"
+    assert qwen35_sm100.select_qwen35_spec(8192, 2048, 512) == "deep_gemm"
+    assert qwen35_sm100.select_qwen35_spec(4096, 2048, 512) == "Q_256x128_k64_c21_np_s8e2_wLast"
 
     with pytest.raises(ValueError, match="unsupported Qwen3.5"):
         qwen35_sm100.select_qwen35_spec(1, 2048, 16)

@@ -32,7 +32,6 @@ _COMMON_DENSE_OPS: tuple[tuple[str, str], ...] = (
 _COMMON_MOE_OPS: tuple[tuple[str, str], ...] = _COMMON_DENSE_OPS + (
     ("invariant_kernel.kernels.common.moe", "routing"),
     ("invariant_kernel.kernels.common.moe", "swiglu"),
-    ("invariant_kernel.kernels.common.moe", "ep_ce"),
 )
 
 

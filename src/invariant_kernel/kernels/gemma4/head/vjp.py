@@ -18,7 +18,6 @@ from triton.language.extra.cuda import libdevice
 from .selected import selected_forward
 from .auxiliary import prepare_head_auxiliary
 from .logsumexp import head_logsumexp
-from ._vjp_cute_sm100 import try_launch_gemma4_scoring_vjp_cute
 
 
 @triton.jit
@@ -185,12 +184,6 @@ def _fast_scoring_vjp(logits, labels, temperatures, fast_cap, gs, output, row_ch
     y = labels.contiguous()
     t = temperatures.contiguous()
     g = gs.contiguous()
-    t_f32 = t if t.dtype is torch.float32 else t.float().contiguous()
-    g_f32 = g if g.dtype is torch.float32 else g.float().contiguous()
-    if try_launch_gemma4_scoring_vjp_cute(
-        logits, y, t_f32, fast_cap, g_f32, output, workspace, _vjp_ws
-    ):
-        return output
     n_ctas = 16
     tile = 262144 // n_ctas
     sub = min(rows, row_chunk)

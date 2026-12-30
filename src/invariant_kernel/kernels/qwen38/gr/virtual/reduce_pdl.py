@@ -337,52 +337,6 @@ def _compile_gr_split_k_reduce_pdl(
     )
 
 
-def _run_split_k_reduce_compiled(
-    ws: Tensor,
-    out: Tensor,
-    split_k: int,
-    add_to_output: bool,
-    alpha: float,
-    alpha_t: Optional[Tensor],
-    beta: float,
-    beta_t: Optional[Tensor],
-    C: Optional[Tensor],
-    rowvec_bias: Optional[Tensor],
-    colvec_bias: Optional[Tensor],
-) -> None:
-    out_dtype = torch2cute_dtype_map[out.dtype]
-    # Vectors must not straddle the N boundary (predicate granularity is per vector); a
-    # non-N-contiguous C cannot be vector-loaded with the shared column predicate.
-    vec_elems = math.gcd(out.shape[-1], 4)
-    if C is not None and C.stride(-1) != 1:
-        vec_elems = 1
-    alpha_mode = 2 if alpha_t is not None else (1 if alpha != 1.0 else 0)
-    beta_mode = 2 if beta_t is not None else (1 if beta != 1.0 else 0)
-    compiled_fn = _compile_gr_split_k_reduce_pdl(
-        out_dtype,
-        split_k,
-        add_to_output,
-        vec_elems,
-        alpha_mode,
-        beta_mode,
-        torch2cute_dtype_map[C.dtype] if C is not None else None,
-        torch2cute_dtype_map[rowvec_bias.dtype] if rowvec_bias is not None else None,
-        torch2cute_dtype_map[colvec_bias.dtype] if colvec_bias is not None else None,
-    )
-    alpha_arg = None if alpha_mode == 0 else (Float32(alpha) if alpha_mode == 1 else alpha_t.data_ptr())
-    beta_arg = None if beta_mode == 0 else (Float32(beta) if beta_mode == 1 else beta_t.data_ptr())
-    # Kernel-facing layouts are (M, N, L) / (N, L) / (M, L): permute the torch views.
-    compiled_fn(
-        ws.permute(1, 2, 0),
-        out.permute(1, 2, 0),
-        C.permute(1, 2, 0) if C is not None else None,
-        rowvec_bias.permute(1, 0) if rowvec_bias is not None else None,
-        colvec_bias.permute(1, 0) if colvec_bias is not None else None,
-        alpha_arg,
-        beta_arg,
-    )
-
-
 @cute_op(
     "invariant_kernel::qwen38_gr_split_k_reduce_pdl_out",
     mutates_args=("out",),
@@ -402,8 +356,43 @@ def _split_k_reduce_out(
     colvec_bias: Optional[Tensor],
 ) -> None:
     """out[l] = convert(alpha * sum_s ws[l*split_k+s] + beta*C + rowvec + colvec (+ out))."""
-    _run_split_k_reduce_compiled(
-        ws, out, split_k, add_to_output, alpha, alpha_t, beta, beta_t, C, rowvec_bias, colvec_bias
+    out_dtype = torch2cute_dtype_map[out.dtype]
+    # Vectors must not straddle the N boundary (predicate granularity is per vector); a
+    # non-N-contiguous C cannot be vector-loaded with the shared column predicate.
+    vec_elems = math.gcd(out.shape[-1], 4)
+    if C is not None and C.stride(-1) != 1:
+        vec_elems = 1
+    alpha_mode = 2 if alpha_t is not None else (1 if alpha != 1.0 else 0)
+    beta_mode = 2 if beta_t is not None else (1 if beta != 1.0 else 0)
+    compiled_fn = _compile_gr_split_k_reduce_pdl(
+        out_dtype,
+        split_k,
+        add_to_output,
+        vec_elems,
+        alpha_mode,
+        beta_mode,
+        torch2cute_dtype_map[C.dtype] if C is not None else None,
+        torch2cute_dtype_map[rowvec_bias.dtype] if rowvec_bias is not None else None,
+        torch2cute_dtype_map[colvec_bias.dtype] if colvec_bias is not None else None,
+    )
+
+    def scalar_arg(mode, imm, tens):
+        if mode == 0:
+            return None
+        elif mode == 1:
+            return Float32(imm)
+        else:
+            return tens.data_ptr()
+
+    # Kernel-facing layouts are (M, N, L) / (N, L) / (M, L): permute the torch views.
+    compiled_fn(
+        ws.permute(1, 2, 0),
+        out.permute(1, 2, 0),
+        C.permute(1, 2, 0) if C is not None else None,
+        rowvec_bias.permute(1, 0) if rowvec_bias is not None else None,
+        colvec_bias.permute(1, 0) if colvec_bias is not None else None,
+        scalar_arg(alpha_mode, alpha, alpha_t),
+        scalar_arg(beta_mode, beta, beta_t),
     )
 
 
@@ -425,43 +414,6 @@ def split_k_reduce(
     torch.cuda.set_device(ws.device)
     alpha_t = alpha if isinstance(alpha, Tensor) else None
     beta_t = beta if isinstance(beta, Tensor) else None
-    # Bypass @cute_op dispatcher overhead in eager/CUDA Graph mode while preserving
-    # custom-op tracing for torch.compile.
-    if not torch.compiler.is_compiling():
-        out_dtype = torch2cute_dtype_map.get(out.dtype)
-        if out_dtype is None or ws.dtype != torch.float32:
-            raise ValueError("split_k_reduce requires FP32 workspace and supported output dtype")
-        if not ws.is_cuda or not out.is_cuda or ws.device != out.device:
-            raise ValueError("split_k_reduce requires CUDA tensors on the same device")
-        out_align = 128 // out_dtype.width
-        if (
-            ws.stride(-1) != 1 or out.stride(-1) != 1
-            or ws.stride(1) % 4 != 0 or ws.data_ptr() % 16 != 0
-            or out.stride(1) % out_align != 0 or out.data_ptr() % 16 != 0
-        ):
-            raise ValueError("split_k_reduce requires N-contiguous, aligned ws/out rows")
-        if C is not None and (
-            not C.is_cuda or C.device != out.device or C.dtype not in torch2cute_dtype_map
-            or (C.stride(-1) == 1 and C.stride(1) % math.gcd(out.shape[-1], 4) != 0)
-        ):
-            raise ValueError("split_k_reduce invalid C tensor metadata")
-        if rowvec_bias is not None and (
-            not rowvec_bias.is_cuda or rowvec_bias.device != out.device
-            or rowvec_bias.dtype not in torch2cute_dtype_map or rowvec_bias.stride(-1) != 1
-        ):
-            raise ValueError("split_k_reduce invalid rowvec_bias tensor metadata")
-        if colvec_bias is not None and (
-            not colvec_bias.is_cuda or colvec_bias.device != out.device
-            or colvec_bias.dtype not in torch2cute_dtype_map or colvec_bias.stride(-1) != 1
-        ):
-            raise ValueError("split_k_reduce invalid colvec_bias tensor metadata")
-        _run_split_k_reduce_compiled(
-            ws, out, split_k, add_to_output,
-            alpha if alpha_t is None else 1.0, alpha_t,
-            beta if beta_t is None else 1.0, beta_t,
-            C, rowvec_bias, colvec_bias,
-        )
-        return
     # Dispatch through the cute_op so torch.compile sees a registered custom op (the
     # fake is a pure no-op; compilation is owned by jit_cache + the async compile pool).
     _split_k_reduce_out(

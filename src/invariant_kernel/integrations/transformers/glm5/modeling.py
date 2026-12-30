@@ -33,13 +33,11 @@ sibling ``integrations.transformers`` modules (never ``veomni``/``verl``/``vllm`
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from functools import partial, wraps
-from pathlib import Path
 import sys
 import threading
 from types import MethodType
-from typing import Any, NamedTuple, Optional
+from typing import Any
 import weakref
 
 import torch
@@ -51,7 +49,6 @@ from invariant_kernel.kernels.common.arch import is_sm100, is_sm103
 from invariant_kernel.kernels.common.checkpoint_frame import (
     active_checkpoint_frame as _active_checkpoint_frame,
 )
-from invariant_kernel.kernels.common.cute_aot_cache import load_or_compile_cute_aot
 from invariant_kernel.kernels.common.fp8.backward import (
     sm100_fp8_linear_backward,
     sm100_fp8_swiglu_mlp_backward,
@@ -72,12 +69,7 @@ from invariant_kernel.kernels.common.linear.deep_gemm_loader import (
     make_deep_gemm_loader,
 )
 from invariant_kernel.kernels.common.linear.fixed_matmul import _fixed_matmul
-from invariant_kernel.kernels.common.linear.sm100_core import (
-    _EVICT_POLICY_HINTS,
-    _compile_quack_module,
-    run_deepgemm_nt_into,
-    run_sm100_spec_into,
-)
+from invariant_kernel.kernels.common.linear.sm100_core import run_deepgemm_nt_into
 from invariant_kernel.kernels.common.moe.pointwise import bf16_silu_mul
 from invariant_kernel.kernels.common.moe.sm100_swiglu import (
     infer_geometry,
@@ -104,13 +96,6 @@ from .._rms_norm_base import make_sm100_rms_norm_fns
 from ..controlled_linear import controlled_linear
 
 GLM5_VOCAB_SIZE = 154_880
-_GLM5_HEAD_QUACK_SPEC = "Q_256x256_c21_clc_z16M_s6e1_wLast"
-_GLM5_HEAD_ROWMAX_TILE_N = 256
-_GLM5_HEAD_ROWMAX_NTILES = GLM5_VOCAB_SIZE // _GLM5_HEAD_ROWMAX_TILE_N  # 605 exact
-_GLM5_HEAD_ROWMAX_LOCK = threading.Lock()
-_GLM5_HEAD_ROWMAX_RUNNER: (
-    Callable[[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor], None] | None
-) = None
 GLM5_FULL_LAYERS = 78
 GLM5_FULL_DENSE_LAYERS = 3
 GLM5_FULL_SPARSE_LAYERS = 75
@@ -446,25 +431,7 @@ def glm5_bf16_linear_into(
     dev = x_c.device
     dev_idx = dev.index
     need_ctx = dev_idx is not None and dev_idx != torch.cuda.current_device()
-    if n == GLM5_VOCAB_SIZE and k == GLM5_HIDDEN_SIZE and m >= 256 and m % 256 == 0:
-        if need_ctx:
-            with torch.cuda.device(dev):
-                run_sm100_spec_into(
-                    x_c,
-                    w_c,
-                    out_c,
-                    spec=_GLM5_HEAD_QUACK_SPEC,
-                    load_deep_gemm_fn=_load_glm5_deep_gemm,
-                )
-        else:
-            run_sm100_spec_into(
-                x_c,
-                w_c,
-                out_c,
-                spec=_GLM5_HEAD_QUACK_SPEC,
-                load_deep_gemm_fn=_load_glm5_deep_gemm,
-            )
-    elif k % 64 == 0 and n >= 64 and n % 64 == 0:
+    if k % 64 == 0 and n >= 64 and n % 64 == 0:
         if is_sm103(dev):
             run_deepgemm_nt_into(
                 x_c,
@@ -487,100 +454,6 @@ def glm5_bf16_linear_into(
     if out_c is not out:
         out.copy_(out_c)
     return out
-
-
-from invariant_kernel.kernels.glm5.head_rowmax_gemm import (
-    _get_glm5_head_rowmax_runner,
-)
-
-
-def glm5_head_sm100_linear_with_rowmax_into(
-    hidden_states: torch.Tensor,
-    weight: torch.Tensor,
-    output: torch.Tensor,
-    row_max_out: torch.Tensor,
-    *,
-    workspace: dict | None = None,
-) -> None:
-    """Execute 0-ULP SM100 GLM-5.3 LM-head ``(154880, 6144)`` GEMM with fused BF16-rounded rowmax.
-
-    Requires ``M % 256 == 0`` (exact 605 N-tiles of 256 -> zero OOB for ``ColVecReduce(check_oob=False)``).
-    """
-    if hidden_states.ndim != 2 or weight.ndim != 2 or output.ndim != 2:
-        raise ValueError(
-            f"glm5_head_sm100_linear_with_rowmax_into expects 2D tensors, got "
-            f"x={tuple(hidden_states.shape)} w={tuple(weight.shape)} out={tuple(output.shape)}"
-        )
-    m, k = int(hidden_states.shape[0]), int(hidden_states.shape[1])
-    n, k_w = int(weight.shape[0]), int(weight.shape[1])
-    if (
-        n != GLM5_VOCAB_SIZE
-        or k != GLM5_HIDDEN_SIZE
-        or k_w != GLM5_HIDDEN_SIZE
-        or tuple(output.shape) != (m, n)
-    ):
-        raise ValueError(
-            f"GLM-5.3 LM head rowmax expects (M, {GLM5_HIDDEN_SIZE}) x ({GLM5_VOCAB_SIZE}, {GLM5_HIDDEN_SIZE}), "
-            f"got x={tuple(hidden_states.shape)} w={tuple(weight.shape)} out={tuple(output.shape)}"
-        )
-    if m == 0:
-        return
-    if m % 256 != 0:
-        raise ValueError(
-            f"GLM-5.3 LM head rowmax requires M % 256 == 0 for check_oob=False, got M={m}"
-        )
-    if (
-        tuple(row_max_out.shape) != (m,)
-        or row_max_out.dtype is not torch.float32
-        or not row_max_out.is_cuda
-        or row_max_out.device != hidden_states.device
-    ):
-        raise RuntimeError(
-            f"GLM-5.3 LM head row_max_out must be CUDA FP32 shape {(m,)} on input device, "
-            f"got shape={tuple(row_max_out.shape)} dtype={row_max_out.dtype}"
-        )
-    if not hidden_states.is_cuda or not is_sm100(hidden_states.device):
-        raise RuntimeError("GLM-5.3 LM head rowmax requires NVIDIA B200/GB300 SM100 CUDA tensors")
-
-    x_c = (
-        hidden_states
-        if (hidden_states.dtype is torch.bfloat16 and hidden_states.is_contiguous())
-        else hidden_states.to(torch.bfloat16).contiguous()
-    )
-    w_c = (
-        weight
-        if (weight.dtype is torch.bfloat16 and weight.is_contiguous())
-        else weight.to(device=hidden_states.device, dtype=torch.bfloat16).contiguous()
-    )
-    out_c = (
-        output
-        if (output.dtype is torch.bfloat16 and output.is_contiguous())
-        else torch.empty((m, n), device=hidden_states.device, dtype=torch.bfloat16)
-    )
-    with torch.cuda.device(x_c.device):
-        if workspace is None:
-            pmax = torch.empty(
-                (m, _GLM5_HEAD_ROWMAX_NTILES), dtype=torch.float32, device=x_c.device
-            )
-        else:
-            buf = workspace.get("head_rowmax_pmax")
-            if (
-                buf is None
-                or buf.device != x_c.device
-                or buf.dtype != torch.float32
-                or buf.shape[1] != _GLM5_HEAD_ROWMAX_NTILES
-                or buf.shape[0] < m
-            ):
-                buf = torch.empty(
-                    (m, _GLM5_HEAD_ROWMAX_NTILES), dtype=torch.float32, device=x_c.device
-                )
-                workspace["head_rowmax_pmax"] = buf
-            pmax = buf[:m]
-        runner = _get_glm5_head_rowmax_runner()
-        runner(x_c, w_c, out_c, pmax)
-        torch.amax(pmax, dim=1, out=row_max_out)
-    if out_c is not output:
-        output.copy_(out_c)
 
 
 def glm5_bf16_linear_forward(
@@ -2128,9 +2001,8 @@ def glm5_fp8_ep_all2all_moe(
     )
 
     leaves = int(ep_tree_leaves)
-    native_ep_tree_leaves = leaves if leaves in (4, 8) else 0
     combine_fn = None
-    if leaves > 0 and native_ep_tree_leaves == 0:
+    if leaves > 0:
         from invariant_kernel.kernels.glm5.ep_tree import glm5_combine_k8_ep_tree
 
         combine_fn = partial(glm5_combine_k8_ep_tree, ep_tree_leaves=leaves)
@@ -2237,7 +2109,7 @@ def glm5_fp8_ep_all2all_moe(
             ids_i32,
             ep_group=ep_group,
             use_symm_p2p=bool(use_symm_p2p),
-            ep_tree_leaves=native_ep_tree_leaves,
+            ep_tree_leaves=0,
             shared_bwd_vjp_fn=shared_bwd_vjp_fn,
             shared_bwd_overlap_ctx=shared_bwd_overlap_ctx,
             shared_bwd_params=shared_bwd_params,
@@ -2256,7 +2128,7 @@ def glm5_fp8_ep_all2all_moe(
             ids_i32,
             ep_group=ep_group,
             use_symm_p2p=bool(use_symm_p2p),
-            ep_tree_leaves=native_ep_tree_leaves,
+            ep_tree_leaves=0,
             fp8_w8a8=True,
             fp8_use_ue8m0=bool(use_ue8m0),
             combine_fn=combine_fn,
@@ -2355,9 +2227,8 @@ def _glm5_experts_forward(
             ep_all2all_moe_forward,
         )
 
-        native_ep_tree_leaves = ep_tree_leaves if ep_tree_leaves in (4, 8) else 0
         bf16_combine_fn = None
-        if ep_tree_leaves > 1 and native_ep_tree_leaves == 0:
+        if ep_tree_leaves > 1:
             from invariant_kernel.kernels.glm5.ep_tree import glm5_combine_k8_ep_tree
 
             bf16_combine_fn = partial(glm5_combine_k8_ep_tree, ep_tree_leaves=ep_tree_leaves)
@@ -2376,7 +2247,7 @@ def _glm5_experts_forward(
                 topk_ids,
                 ep_group=active_group,
                 use_symm_p2p=True,
-                ep_tree_leaves=native_ep_tree_leaves,
+                ep_tree_leaves=0,
                 shared_leaves=None,
                 combine_fn=bf16_combine_fn,
             )
@@ -2388,7 +2259,7 @@ def _glm5_experts_forward(
             topk_ids,
             ep_group=active_group,
             use_symm_p2p=True,
-            ep_tree_leaves=native_ep_tree_leaves,
+            ep_tree_leaves=0,
             shared_leaves=None,
             combine_fn=bf16_combine_fn,
         )
@@ -2751,7 +2622,6 @@ __all__ = [
     "glm5_bf16_linear_into",
     "glm5_fp32_parameters",
     "glm5_fp8_ep_all2all_moe",
-    "glm5_head_sm100_linear_with_rowmax_into",
     "glm5_is_fp8_linear_name",
     "glm5_right_padded_lengths",
     "glm5_text_model",

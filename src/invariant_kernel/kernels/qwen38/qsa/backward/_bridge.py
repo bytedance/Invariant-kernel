@@ -50,10 +50,8 @@ def _qsa_bwd_compile_opts() -> str:
 _AOT_KEY_PREFIX = "qwen38_qsa_d256_sm100_bwd_v2"
 
 
-def _aot_sources() -> tuple[str, Path, Path]:
-    qsa_path = Path(_qsa_d256_mod.__file__).resolve()
-    ptx_math_path = qsa_path.parents[3] / "common" / "cute_ptx_math.py"
-    return (__file__, qsa_path, ptx_math_path)
+def _aot_sources() -> tuple[str, Path]:
+    return (__file__, Path(_qsa_d256_mod.__file__).resolve())
 
 
 @lru_cache(maxsize=8)
@@ -173,7 +171,7 @@ def _compile_v2_dq_dense(num_q_heads: int = 24, num_kv_heads: int = 2):
         )
 
     return load_or_compile_cute_aot(
-        key_parts=(_AOT_KEY_PREFIX, "dq_dense_v2", hq, hkv),
+        key_parts=(_AOT_KEY_PREFIX, "dq_dense", hq, hkv),
         source_files=_aot_sources(),
         compile_options=_qsa_bwd_compile_opts(),
         enable_tvm_ffi=True,
@@ -275,7 +273,7 @@ def _compile_v2_dkv(num_q_heads: int = 24, num_kv_heads: int = 2):
         )
 
     return load_or_compile_cute_aot(
-        key_parts=(_AOT_KEY_PREFIX, "dkv_kv_outer_v2", hq, hkv),
+        key_parts=(_AOT_KEY_PREFIX, "dkv_kv_outer", hq, hkv),
         source_files=_aot_sources(),
         compile_options=_qsa_bwd_compile_opts(),
         enable_tvm_ffi=True,

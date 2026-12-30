@@ -21,17 +21,11 @@ import triton
 import triton.language as tl
 
 from ...spec import ALL_QWEN4_SPECS
-from ....common.arch import sm_count
 
 _PLANS: dict = {}
 _LEAN_S10_RUNNERS: dict = {}
 _LEAN_S10_WORKSPACES: dict = {}
-_LEAN_S10_FAST_CACHE: dict = {}
-_LEAN_N4_FAST_CACHE: dict = {}
 _LEAN_S10_CLS: type | None = None
-_SPLIT_K_REDUCE = None
-_GET_RAW_STREAM = None
-_GET_REDUCE_PDL_LAUNCHER = None
 _LEAN_S10_LOCK = threading.Lock()
 _LEAN_S10_MAX_M = 384
 _LEAN_WIDE_NS: frozenset[int] = frozenset(
@@ -550,115 +544,69 @@ def _get_lean_s10_runner(
         return compiled
 
 
-def _select_lean_s10_config(m: int, n: int, device):
-    """Select tile/cluster/stage configuration for Lean SM100 split-K GEMM."""
-    if n == 256:
-        # S8 BK64/UMMA_K16 DAG: keep 1-wave occupancy across 148/152 SMs.
-        if m <= 4:
-            return (64, 64, 64, 12, 2, 1, 1, None, None)
-        if m <= 128:
-            return (64, 32, 128, 8, 2, 1, 1, None, None)
-        if m <= 256:
-            return (64, 64, 64, 12, 2, 1, 1, None, None)
-        return (256, 64, 64, None, 4, 2, 1, "last", "first")
-    if n == 320 and m > 256:
-        # 128x64x64 c11 gives 150 CTAs on 152-SM GB300; 148-SM B200 stays on 256x128x64 c21.
-        if sm_count(device) >= 150:
-            return (128, 64, 64, None, 4, 1, 1, None, None)
-        return (256, 128, 64, None, 4, 2, 1, "last", "first")
-    if m <= 4:
-        return (64, 64, 64, 12, 2, 1, 1, None, None)
-    if m <= 64:
-        return (64, 32, 128, 8, 2, 1, 1, None, None)
-    if m <= 128:
-        return (64, 64, 64, 12, 2, 1, 1, None, None)
-    if m <= 256:
-        return (256, 64, 64, None, 4, 2, 1, "last", "first")
-    return (256, 128, 64, None, 4, 2, 1, "last", "first")
-
-
-def _explicit_gemm_pdl_validated(x, weight, out, m, n, k):
-    """Internal fast path for callers that already validated operands, set device, and patched QuACK."""
-    global _SPLIT_K_REDUCE, _GET_RAW_STREAM, _GET_REDUCE_PDL_LAUNCHER
+def explicit_gemm_pdl(x, weight, out):
     import torch
+    from ....common.moe.sm100_swiglu import _patch_quack_sm100
+    from . import _validate_operands
+    from .reduce_pdl import split_k_reduce
 
+    m, n = _validate_operands(x, weight, out)
+    k = int(x.shape[1])
     split_k = k // 1024
-    dev_idx = x.device.index
-    if dev_idx is None:
-        dev_idx = torch.cuda.current_device()
-    compiling = torch.compiler.is_compiling()
+    torch.cuda.set_device(x.device)
+    _patch_quack_sm100()
 
     # Decode / small-M Lean SM100 split-K + PDL reducer with reusable scratch workspace.
     if n == 4 and m <= 128:
-        fast_key = (dev_idx, m, k)
-        entry = None if compiling else _LEAN_N4_FAST_CACHE.get(fast_key)
-        if entry is None:
-            ws = _get_lean_s10_workspace(m, n, x.device, split_k=split_k)
-            runner = _get_lean_s10_runner(64, 8, 128, 8, 2, n, x.device, k=k)
-            grid_m = (m + 15) >> 4
-            if not compiling and not torch.cuda.is_current_stream_capturing():
-                _LEAN_N4_FAST_CACHE[fast_key] = (ws, runner, grid_m)
-        else:
-            ws, runner, grid_m = entry
+        ws = _get_lean_s10_workspace(m, n, x.device, split_k=split_k)
+        runner = _get_lean_s10_runner(64, 8, 128, 8, 2, n, x.device, k=k)
         runner(x, weight, ws)
-        _tiny_reduce_s10_n4_pdl[(grid_m,)](
-            ws, out, m, out.stride(0), SPLIT_K=split_k, num_warps=1, launch_pdl=True
-        )
+        with torch.cuda.device(x.device):
+            _tiny_reduce_s10_n4_pdl[(triton.cdiv(m, 16),)](
+                ws, out, m, out.stride(0), SPLIT_K=split_k, num_warps=1, launch_pdl=True
+            )
         return out
 
     if n in _LEAN_WIDE_NS and m <= _LEAN_S10_MAX_M:
-        fast_key = (dev_idx, m, n, k)
-        entry = None if compiling else _LEAN_S10_FAST_CACHE.get(fast_key)
-        if entry is not None:
-            ws, ws_ptr, runner, reduce_fn = entry
-            runner(x, weight, ws)
-            if reduce_fn is not None and reduce_fn(
-                ws_ptr, out.data_ptr(), m, n, out.stride(0), split_k, _GET_RAW_STREAM(dev_idx)
-            ) == 0:
-                return out
-            if _SPLIT_K_REDUCE is None:
-                from .reduce_pdl import split_k_reduce
-                _SPLIT_K_REDUCE = split_k_reduce
-            _SPLIT_K_REDUCE(ws, out.unsqueeze(0), split_k)
-            return out
-
         ws = _get_lean_s10_workspace(m, n, x.device, split_k=split_k)
-        tile_m, tile_n, tile_k, ab_stage, early_pdl_tail, cluster_m, cluster_n, evict_a, evict_b = (
-            _select_lean_s10_config(m, n, x.device)
-        )
-        runner = _get_lean_s10_runner(
-            tile_m,
-            tile_n,
-            tile_k,
-            ab_stage,
-            early_pdl_tail,
-            n,
-            x.device,
-            cluster_m=cluster_m,
-            cluster_n=cluster_n,
-            evict_a=evict_a,
-            evict_b=evict_b,
-            k=k,
-        )
-        reduce_fn = None
-        if not compiling and split_k in (8, 10) and (n & 3) == 0 and out.is_cuda:
-            if _GET_RAW_STREAM is None:
-                _GET_RAW_STREAM = torch._C._cuda_getCurrentRawStream
-            if _GET_REDUCE_PDL_LAUNCHER is None:
-                from .reduce_pdl_host import get_reduce_pdl_launcher
-                _GET_REDUCE_PDL_LAUNCHER = get_reduce_pdl_launcher
-            reduce_fn = _GET_REDUCE_PDL_LAUNCHER(dev_idx)
-        if not compiling and not torch.cuda.is_current_stream_capturing() and out.is_cuda:
-            _LEAN_S10_FAST_CACHE[fast_key] = (ws, ws.data_ptr(), runner, reduce_fn)
+        if m <= 4:
+            runner = _get_lean_s10_runner(64, 64, 64, 12, 2, n, x.device, k=k)
+        elif m <= 64:
+            runner = _get_lean_s10_runner(64, 32, 128, 8, 2, n, x.device, k=k)
+        elif m <= 128:
+            runner = _get_lean_s10_runner(64, 64, 64, 12, 2, n, x.device, k=k)
+        elif m <= 256:
+            runner = _get_lean_s10_runner(
+                256,
+                64,
+                64,
+                None,
+                4,
+                n,
+                x.device,
+                cluster_m=2,
+                cluster_n=1,
+                evict_a="last",
+                evict_b="first",
+                k=k,
+            )
+        else:
+            runner = _get_lean_s10_runner(
+                256,
+                128,
+                64,
+                None,
+                4,
+                n,
+                x.device,
+                cluster_m=2,
+                cluster_n=1,
+                evict_a="last",
+                evict_b="first",
+                k=k,
+            )
         runner(x, weight, ws)
-        if reduce_fn is not None and reduce_fn(
-            ws.data_ptr(), out.data_ptr(), m, n, out.stride(0), split_k, _GET_RAW_STREAM(dev_idx)
-        ) == 0:
-            return out
-        if _SPLIT_K_REDUCE is None:
-            from .reduce_pdl import split_k_reduce
-            _SPLIT_K_REDUCE = split_k_reduce
-        _SPLIT_K_REDUCE(ws, out.unsqueeze(0), split_k)
+        split_k_reduce(ws, out.unsqueeze(0), split_k)
         return out
 
     from quack.gemm import gemm, _staged_split_k_workspace
@@ -685,22 +633,5 @@ def _explicit_gemm_pdl_validated(x, weight, out, m, n, k):
     sched = plan_scheduler_args(plan, None, None, None, A=a)
     launch_gemm(plan, a, b, workspace, None, plan.epi_static, sched,
                 make_varlen_args(None, None, None), None, None)
-    if _SPLIT_K_REDUCE is None:
-        from .reduce_pdl import split_k_reduce
-        _SPLIT_K_REDUCE = split_k_reduce
-    _SPLIT_K_REDUCE(workspace, d, split_k)
+    split_k_reduce(workspace, d, split_k)
     return out
-
-
-def explicit_gemm_pdl(x, weight, out):
-    import torch
-    from . import _ensure_quack_patched, _validate_operands
-
-    m, n = _validate_operands(x, weight, out)
-    k = int(x.shape[1])
-    torch.cuda.set_device(x.device)
-    _ensure_quack_patched()
-    return _explicit_gemm_pdl_validated(x, weight, out, m, n, k)
-
-
-_ORIG_EXPLICIT_GEMM_PDL = explicit_gemm_pdl

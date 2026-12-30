@@ -784,7 +784,7 @@ def test_cute_rms_norm_bwd_eligibility_cpu() -> None:
         is_sm100_cute_rms_norm_bwd_eligible,
     )
 
-    assert SM100_CUTE_RMS_NORM_BWD_WIDTHS == (256, 512, 2048, 2560, 2816, 6144)
+    assert SM100_CUTE_RMS_NORM_BWD_WIDTHS == (256, 512, 2048, 2560, 2816)
     x = torch.zeros((4, 2816), dtype=torch.bfloat16)
     g = torch.zeros((4, 2816), dtype=torch.bfloat16)
     w_f32 = torch.zeros((2816,), dtype=torch.float32)
@@ -1410,8 +1410,24 @@ def test_sm100_cute_rms_norm_4608_eligibility_and_hygiene_cpu() -> None:
 
 
 @_REQUIRE_SM100
-def test_sm100_cute_rms_norm_4608_route_zero_ulp_and_cudagraph() -> None:
-    """Verify H=4608 forward & fused-add match 0-ULP P-D-F, 320K int64, and CUDA Graph on the Triton w4 route."""
+def test_sm100_cute_rms_norm_4608_route_zero_ulp_and_cudagraph(monkeypatch) -> None:
+    """Verify H=4608 CuTe forward & fused-add route natively, match 0-ULP P-D-F, 320K int64, and CUDA Graph."""
+    from invariant_kernel.kernels.common import rms_norm as common_rms
+
+    orig_triton_fwd = common_rms._sm100_rms_norm_resident_fast
+    orig_triton_fa = common_rms._sm100_fused_add_rms_norm_resident_fast
+
+    def _forbid_triton_fwd(*args, **kwargs):
+        raise AssertionError("Unexpected fallback to Triton _sm100_rms_norm_resident_fast on aligned H=4608")
+
+    def _forbid_triton_fa(*args, **kwargs):
+        raise AssertionError(
+            "Unexpected fallback to Triton _sm100_fused_add_rms_norm_resident_fast on aligned H=4608"
+        )
+
+    monkeypatch.setattr(common_rms, "_sm100_rms_norm_resident_fast", _forbid_triton_fwd)
+    monkeypatch.setattr(common_rms, "_sm100_fused_add_rms_norm_resident_fast", _forbid_triton_fa)
+
     torch.manual_seed(913)
     eps = 1e-6
     width = 4608
@@ -1514,9 +1530,9 @@ def test_sm100_cute_rms_norm_4608_route_zero_ulp_and_cudagraph() -> None:
     assert _diff_bits(sm100_rms_norm_forward(x_320k[-16:].contiguous(), w_bf16, eps), y_320k[-16:]) == 0
     del x_320k, y_320k
 
-    # 6. Verify unaligned offset fallback + direct parity vs Triton 3.8+ reference schedule.
-    from invariant_kernel.kernels.common import rms_norm as common_rms
-
+    # 6. Restore Triton fallback: verify unaligned offset fallback + direct parity vs Triton 3.8+.
+    monkeypatch.setattr(common_rms, "_sm100_rms_norm_resident_fast", orig_triton_fwd)
+    monkeypatch.setattr(common_rms, "_sm100_fused_add_rms_norm_resident_fast", orig_triton_fa)
     x_unaligned = b_2d[:, 1 : 1 + width]
     y_u = sm100_rms_norm_forward(x_unaligned, w_bf16, eps)
     xf_u = x_unaligned.float()
@@ -1524,12 +1540,18 @@ def test_sm100_cute_rms_norm_4608_route_zero_ulp_and_cudagraph() -> None:
     assert _metrics(y_u, y_u_ref)[2] >= 0.99999
 
     x_cmp = x_full[:64].contiguous()
-    y_out = sm100_rms_norm_forward(x_cmp, w_bf16, eps)
+    y_cute = sm100_rms_norm_forward(x_cmp, w_bf16, eps)
     y_triton = torch.empty_like(x_cmp)
-    common_rms._sm100_rms_norm_resident_fast[(64,)](
+    orig_triton_fwd[(64,)](
         x_cmp, w_bf16, y_triton, float(eps), width, 0,
         H=width, HAS_WEIGHT=True, B=8192, ZERO_CENTERED=False,
         USE_RSQRT=True, USE_GEMMA_SUM=True, IS_CONTIG=True,
-        HEADS=0, USE_INT32=True, EVICT_W=False, num_warps=4,
+        HEADS=0, USE_INT32=True, EVICT_W=False, num_warps=8,
     )
-    assert _diff_bits(y_out, y_triton) == 0, "H=4608 forward must match Triton w4 at 0-ULP"
+    triton_ver = tuple(int(p) for p in triton.__version__.split(".")[:2])
+    if triton_ver >= (3, 8):
+        assert _diff_bits(y_cute, y_triton) == 0, "H=4608 CuTe must match Triton 3.8+ 5-slice tree at 0-ULP"
+    else:
+        assert _metrics(y_cute, y_triton)[2] >= 0.999999
+        max_ulp = int((y_cute.view(torch.int16).int() - y_triton.view(torch.int16).int()).abs().max().item())
+        assert max_ulp <= 1, f"H=4608 CuTe vs Triton 3.7 max_ulp={max_ulp}"

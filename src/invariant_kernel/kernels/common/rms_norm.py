@@ -204,8 +204,7 @@ def _sm100_rms_norm_resident_fast(
         base = r * rs
 
     if B == H:
-        c = tl.max_contiguous(c, 16)
-        v = tl.load(X + base + c, eviction_policy="evict_first").to(tl.float32)
+        v = tl.load(X + base + c).to(tl.float32)
         if HAS_WEIGHT:
             if EVICT_W:
                 w = tl.load(W + c, eviction_policy="evict_last").to(tl.float32)
@@ -219,8 +218,7 @@ def _sm100_rms_norm_resident_fast(
         tl.store(Y + r * H + c, y)
     else:
         ok = c < H
-        c = tl.max_contiguous(c, 16)
-        v = tl.load(X + base + c, ok, 0, eviction_policy="evict_first").to(tl.float32)
+        v = tl.load(X + base + c, ok, 0).to(tl.float32)
         if HAS_WEIGHT:
             if EVICT_W:
                 w = tl.load(W + c, ok, 1, eviction_policy="evict_last").to(tl.float32)
@@ -269,9 +267,8 @@ def _sm100_fused_add_rms_norm_resident_fast(
         e_base = out_base if E_CONTIG else r * (e_row_stride if USE_INT32 else e_row_stride.to(tl.int64))
 
     if B == H:
-        c = tl.max_contiguous(c, 16)
-        x_raw = tl.load(X + x_base + c, eviction_policy="evict_first")
-        res_raw = tl.load(R + r_base + c, eviction_policy="evict_first")
+        x_raw = tl.load(X + x_base + c)
+        res_raw = tl.load(R + r_base + c)
         if HAS_WEIGHT:
             if EVICT_W:
                 w = tl.load(W + c, eviction_policy="evict_last").to(tl.float32)
@@ -279,7 +276,7 @@ def _sm100_fused_add_rms_norm_resident_fast(
                 w = tl.load(W + c).to(tl.float32)
         if HAS_EXTRA:
             # Native BF16 add rounds to nearest-even BF16 identically to (x.f32 + extra.f32).bf16.
-            x_raw = x_raw + tl.load(E + e_base + c, eviction_policy="evict_first")
+            x_raw = x_raw + tl.load(E + e_base + c)
         added = x_raw + res_raw
         tl.store(ADDED + out_base + c, added)
         v = added.to(tl.float32)
@@ -291,16 +288,15 @@ def _sm100_fused_add_rms_norm_resident_fast(
         tl.store(Y + out_base + c, y)
     else:
         ok = c < H
-        c = tl.max_contiguous(c, 16)
-        x_raw = tl.load(X + x_base + c, ok, 0, eviction_policy="evict_first")
-        res_raw = tl.load(R + r_base + c, ok, 0, eviction_policy="evict_first")
+        x_raw = tl.load(X + x_base + c, ok, 0)
+        res_raw = tl.load(R + r_base + c, ok, 0)
         if HAS_WEIGHT:
             if EVICT_W:
                 w = tl.load(W + c, ok, 1, eviction_policy="evict_last").to(tl.float32)
             else:
                 w = tl.load(W + c, ok, 1).to(tl.float32)
         if HAS_EXTRA:
-            x_raw = x_raw + tl.load(E + e_base + c, ok, 0, eviction_policy="evict_first")
+            x_raw = x_raw + tl.load(E + e_base + c, ok, 0)
         added = x_raw + res_raw
         tl.store(ADDED + out_base + c, added, ok)
         v = added.to(tl.float32)
@@ -1116,47 +1112,22 @@ def _build_cute_4608_fwd_classes() -> tuple[type, type]:
             ap = add_base + (row64 * Int64(4608) + col0) * Int64(2)
             sp = sx_base + Uint32(col0_i32 * Int32(2))
 
-            def _add_pair_sum(k0_idx, k1_idx):
-                o0 = Int64(k0_idx * 1024)
-                o1 = Int64(k1_idx * 1024)
-                u0 = Uint32(k0_idx * 1024)
-                u1 = Uint32(k1_idx * 1024)
-                x0, x1, x2, x3 = ld_global_cs_v4_u32(xp + o0)
-                r0, r1, r2, r3 = ld_global_cs_v4_u32(rp + o0)
-                y0, y1, y2, y3 = ld_global_cs_v4_u32(xp + o1)
-                q0, q1, q2, q3 = ld_global_cs_v4_u32(rp + o1)
-                if cutlass.const_expr(self.has_extra):
-                    e0, e1, e2, e3 = ld_global_cs_v4_u32(ep + o0)
-                    f0, f1, f2, f3 = ld_global_cs_v4_u32(ep + o1)
-                    x0 = _bf16x2_add_rn(x0, e0)
-                    x1 = _bf16x2_add_rn(x1, e1)
-                    x2 = _bf16x2_add_rn(x2, e2)
-                    x3 = _bf16x2_add_rn(x3, e3)
-                    y0 = _bf16x2_add_rn(y0, f0)
-                    y1 = _bf16x2_add_rn(y1, f1)
-                    y2 = _bf16x2_add_rn(y2, f2)
-                    y3 = _bf16x2_add_rn(y3, f3)
-                a0 = _bf16x2_add_rn(x0, r0)
-                a1 = _bf16x2_add_rn(x1, r1)
-                a2 = _bf16x2_add_rn(x2, r2)
-                a3 = _bf16x2_add_rn(x3, r3)
-                b0 = _bf16x2_add_rn(y0, q0)
-                b1 = _bf16x2_add_rn(y1, q1)
-                b2 = _bf16x2_add_rn(y2, q2)
-                b3 = _bf16x2_add_rn(y3, q3)
-                st_global_cs_v4_u32(ap + o0, a0, a1, a2, a3)
-                st_shared_v4_u32(sp + u0, a0, a1, a2, a3)
-                st_global_cs_v4_u32(ap + o1, b0, b1, b2, b3)
-                st_shared_v4_u32(sp + u1, b0, b1, b2, b3)
-                return _add_rn(
-                    _warp_sum_f32(_chunk_sum_sq(a0, a1, a2, a3)),
-                    _warp_sum_f32(_chunk_sum_sq(b0, b1, b2, b3)),
-                )
-
-            p0 = _add_pair_sum(0, 1)
-            p1 = _add_pair_sum(2, 3)
-            p2 = _add_pair_sum(4, 5)
-            p3 = _add_pair_sum(6, 7)
+            p0 = _add_rn(
+                _add_store_sum_chunk(xp, rp, ep, ap, sp, 0, self.has_extra),
+                _add_store_sum_chunk(xp, rp, ep, ap, sp, 1, self.has_extra),
+            )
+            p1 = _add_rn(
+                _add_store_sum_chunk(xp, rp, ep, ap, sp, 2, self.has_extra),
+                _add_store_sum_chunk(xp, rp, ep, ap, sp, 3, self.has_extra),
+            )
+            p2 = _add_rn(
+                _add_store_sum_chunk(xp, rp, ep, ap, sp, 4, self.has_extra),
+                _add_store_sum_chunk(xp, rp, ep, ap, sp, 5, self.has_extra),
+            )
+            p3 = _add_rn(
+                _add_store_sum_chunk(xp, rp, ep, ap, sp, 6, self.has_extra),
+                _add_store_sum_chunk(xp, rp, ep, ap, sp, 7, self.has_extra),
+            )
             p4 = _add_store_sum_chunk(xp, rp, ep, ap, sp, 8, self.has_extra)
 
             inv = _finish_5slice_inv(sr_base, wid, lane, p0, p1, p2, p3, p4, eps)
@@ -1377,15 +1348,43 @@ def sm100_rms_norm_forward(
 
     evict_w = rows > 256
     with torch.cuda.device(x.device):
-        # Triton num_warps=4 matches H=4608 P-D-F 0-ULP and beats the 2-warp CuTe 4608 fwd schedule
-        # on both B200 (36.91->34.80us) and GB300 (36.00->33.89us); fused-add also uses Triton for 0-ULP parity.
+        if is_sm100_cute_rms_norm_4608_eligible(
+            width,
+            x,
+            w if has_weight else None,
+            out,
+            use_rsqrt=use_rsqrt,
+            use_gemma_sum=use_gemma_sum,
+            heads=heads,
+            row_stride=row_stride,
+            token_stride=token_stride,
+        ):
+            x_base = _as_base_2d_view_4608(x)
+            y_base = _as_base_2d_view_4608(out)
+            w_arg = w if has_weight else x_base[0]
+            w_is_fp32 = bool(has_weight and w.dtype is torch.float32)
+            runner = _get_cute_4608_fwd_runner(
+                has_weight, w_is_fp32, zero_centered, heads != 0
+            )
+            runner(
+                x_base,
+                w_arg,
+                y_base,
+                int(rows),
+                int(row_stride),
+                int(token_stride),
+                int(heads),
+                float(eps),
+            )
+            return out
+
         if width > 1024:
             if width <= 4096:
                 block_size = 2048 if (width == 2048 and use_rsqrt) else 4096
                 num_warps = 8 if (block_size == 2048 and use_gemma_sum and rows <= 256) else 4
             elif width <= 8192:
                 block_size = 8192
-                num_warps = 4
+                num_warps = 8
             else:
                 raise ValueError(f"unsupported SM100 RMSNorm width: {width}")
             if width > block_size:
@@ -1590,7 +1589,7 @@ def sm100_fused_add_rms_norm_forward(
     if width > 4096:
         if width <= 8192:
             block_size = 8192
-            num_warps = 4
+            num_warps = 8
             num_stages = 1
         else:
             raise ValueError(f"unsupported SM100 fused-add RMSNorm width: {width}")
@@ -1629,8 +1628,45 @@ def sm100_fused_add_rms_norm_forward(
 
     evict_w = rows > 256
     with torch.cuda.device(x.device):
-        # Triton num_warps=4 matches sm100_rms_norm_forward(added) at 0-ULP and beats CuTe fused-add 4608
-        # by -12.3us B200 / -12.5us GB300 (54.29/50.56us vs 66.61/63.10us) via evict_first + max_contiguous(16).
+        if is_sm100_cute_fused_add_rms_norm_4608_eligible(
+            width,
+            x,
+            r,
+            w if has_weight else None,
+            e if has_extra else None,
+            out,
+            added,
+            use_rsqrt=use_rsqrt,
+            use_gemma_sum=use_gemma_sum,
+            x_rs=x_rs,
+            r_rs=r_rs,
+            e_rs=e_rs,
+        ):
+            x_base = _as_base_2d_view_4608(x)
+            r_base = _as_base_2d_view_4608(r)
+            w_arg = w if has_weight else x_base[0]
+            e_arg = _as_base_2d_view_4608(e) if has_extra else x_base
+            y_base = _as_base_2d_view_4608(out)
+            add_base = _as_base_2d_view_4608(added)
+            w_is_fp32 = bool(has_weight and w.dtype is torch.float32)
+            runner = _get_cute_4608_fused_add_runner(
+                has_weight, w_is_fp32, zero_centered, has_extra
+            )
+            runner(
+                x_base,
+                r_base,
+                w_arg,
+                e_arg,
+                y_base,
+                add_base,
+                int(rows),
+                int(x_rs),
+                int(r_rs),
+                int(e_rs),
+                float(eps),
+            )
+            return out, added
+
         _sm100_fused_add_rms_norm_resident_fast[(rows,)](
             x,
             r,
@@ -1672,7 +1708,6 @@ def sm100_rms_norm_backward(
     round_weight_to_input: bool = False,
     cast_dw_to_input_dtype: bool = False,
     wide_schedule: str = "fast",
-    grad_added: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
     """Execute dynamic fused SM100 RMSNorm backward on contiguous or 3D strided views.
 
@@ -1703,7 +1738,6 @@ def sm100_rms_norm_backward(
     dx_ptr = x if dx is None else dx
 
     sm_count = _arch_sm_count(x.device)
-    grad_added_fused = False
     with torch.cuda.device(x.device):
         if is_sm100_cute_rms_norm_bwd_eligible(
             width,
@@ -1743,7 +1777,7 @@ def sm100_rms_norm_backward(
                     need_dw=need_dw,
                 )
             else:
-                grad_added_fused = sm100_cute_rms_norm_backward_wide(
+                sm100_cute_rms_norm_backward_wide(
                     x,
                     g,
                     w if has_weight else None,
@@ -1762,10 +1796,7 @@ def sm100_rms_norm_backward(
                     cast_dw_to_input_dtype=cast_dw_to_input_dtype,
                     need_dx=need_dx,
                     need_dw=need_dw,
-                    grad_added=grad_added,
                 )
-            if need_dx and dx is not None and grad_added is not None and not grad_added_fused:
-                dx.add_(grad_added)
             return dx, dw
         elif width <= 512:
             if rows <= 256:
@@ -1885,8 +1916,6 @@ def sm100_rms_norm_backward(
                 num_warps=4,
                 enable_fp_fusion=False,
             )
-    if need_dx and dx is not None and grad_added is not None and not grad_added_fused:
-        dx.add_(grad_added)
     return dx, dw
 
 

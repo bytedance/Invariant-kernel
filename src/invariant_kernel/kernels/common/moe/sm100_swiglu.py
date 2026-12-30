@@ -10,7 +10,7 @@ without altering Gemma 4's GeGLU modules.
 """
 
 from __future__ import annotations
-from ..arch import DEFAULT_BLACKWELL_SM_COUNT, is_sm100, sm_count as _arch_sm_count
+from ..arch import is_sm100
 
 import math
 from dataclasses import dataclass
@@ -36,7 +36,6 @@ from .triton_sort import (
     _fast_wsum_k8_kernel,
     _sm100_sort_v2_scan_cu,
     _wcomb_k8_1d_kernel,
-    _wcomb_k8_b512_ef_kernel,
     fused_moe_w2_fast_kernel,
     gemma4_fwd_padded_starts_kernel,
     gemma4_fwd_sort_scan_experts_kernel,
@@ -1943,14 +1942,14 @@ def _quack_sm100_config(
             if is_q38:
                 if m <= 1536:
                     return _QuackGemmConfig(
-                        tile_m=128, tile_n=256, pingpong=False, is_dynamic_persistent=True,
+                        tile_m=128, tile_n=128, pingpong=False, is_dynamic_persistent=False,
                         cluster_m=1, cluster_n=1, max_swizzle_size=8, device_capacity=10,
                         use_tma_gather=False,
                     )
                 if m <= 4096:
                     return _QuackGemmConfig(
-                        tile_m=256, tile_n=256, pingpong=False, is_dynamic_persistent=True,
-                        cluster_m=2, cluster_n=1, max_swizzle_size=8, device_capacity=10,
+                        tile_m=128, tile_n=256, pingpong=False, is_dynamic_persistent=True,
+                        cluster_m=1, cluster_n=1, max_swizzle_size=8, device_capacity=10,
                         use_tma_gather=False,
                     )
                 return _QuackGemmConfig(
@@ -2006,15 +2005,9 @@ def _quack_sm100_config(
                     cluster_m=1, cluster_n=1, max_swizzle_size=8, device_capacity=10,
                     use_tma_gather=True,
                 )
-            if m <= 24576:
-                return _QuackGemmConfig(
-                    tile_m=128, tile_n=256, pingpong=False, is_dynamic_persistent=True,
-                    cluster_m=1, cluster_n=1, max_swizzle_size=8,
-                    device_capacity=10, use_tma_gather=True,
-                )
             return _QuackGemmConfig(
-                tile_m=256, tile_n=256, pingpong=False, is_dynamic_persistent=True,
-                cluster_m=2, cluster_n=1, max_swizzle_size=8,
+                tile_m=128, tile_n=256, pingpong=False, is_dynamic_persistent=True,
+                cluster_m=1, cluster_n=1, max_swizzle_size=8,
                 device_capacity=10, use_tma_gather=True,
             )
         if m <= 4096:
@@ -2051,22 +2044,22 @@ def _quack_sm100_config(
                 cluster_m=1, cluster_n=2, max_swizzle_size=8, device_capacity=10,
             )
         return _QuackGemmConfig(
-            tile_m=256, tile_n=256, pingpong=False, is_dynamic_persistent=True,
+            tile_m=256, tile_n=256, pingpong=False, is_dynamic_persistent=False,
             cluster_m=2, cluster_n=1, max_swizzle_size=8, device_capacity=10,
         )
     if is_q38:
+        if m <= 1536:
+            return _QuackGemmConfig(
+                tile_m=128, tile_n=128, pingpong=False, is_dynamic_persistent=True,
+                cluster_m=1, cluster_n=1, max_swizzle_size=8, device_capacity=10,
+            )
         if m <= 4096:
             return _QuackGemmConfig(
-                tile_m=256, tile_n=256, pingpong=False, is_dynamic_persistent=True,
-                cluster_m=2, cluster_n=1, max_swizzle_size=8, device_capacity=10,
-            )
-        if m <= 24576:
-            return _QuackGemmConfig(
-                tile_m=256, tile_n=256, pingpong=False, is_dynamic_persistent=False,
-                cluster_m=2, cluster_n=1, max_swizzle_size=8, device_capacity=10,
+                tile_m=128, tile_n=256, pingpong=False, is_dynamic_persistent=False,
+                cluster_m=1, cluster_n=2, max_swizzle_size=8, device_capacity=10,
             )
         return _QuackGemmConfig(
-            tile_m=256, tile_n=256, pingpong=False, is_dynamic_persistent=True,
+            tile_m=256, tile_n=256, pingpong=False, is_dynamic_persistent=False,
             cluster_m=2, cluster_n=1, max_swizzle_size=8, device_capacity=10,
         )
     if m <= 2048:
@@ -2151,9 +2144,8 @@ def _validate_ep_tree_combine_args(
     device: torch.device,
     dtype: torch.dtype,
     require_cuda: bool = False,
-    supported_top_k: tuple[int, ...] = (8, 10),
+    supported_top_k: tuple[int, ...] = (10,),
     allow_expert_offset: bool = False,
-    allow_two_leaves_k8: bool = False,
 ) -> int:
     leaves = _validate_ep_tree_leaves(ep_tree_leaves)
     if shared_leaves is not None and leaves == 0:
@@ -2161,8 +2153,6 @@ def _validate_ep_tree_combine_args(
     if leaves > 0:
         if top_k == 10 and leaves not in (4, 8):
             raise ValueError(f"top_k=10 ep_tree_leaves must be in (0, 4, 8), got {leaves!r}")
-        if top_k == 8 and leaves not in ((2, 4, 8) if allow_two_leaves_k8 else (4, 8)):
-            raise ValueError(f"top_k=8 ep_tree_leaves must be in (0, 4, 8), got {leaves!r}")
         if (
             top_k not in supported_top_k
             or (not allow_expert_offset and expert_offset != 0)
@@ -2236,53 +2226,6 @@ def _resolve_ep_tree_leaves(
 _PREGATHER_MAX_X_BYTES = 96 * 1024 * 1024  # Pin X in B200 126 MiB L2 during sorted pre-gather.
 _PREGATHER_EVICT_OUT_BYTES = 110 * 1024 * 1024  # Keep Out warm in L2 for W13 when <= 110 MiB.
 _PREGATHER_Q35_MAX_OUT_BYTES = 136 * 1024 * 1024  # Q35 (H=2048, K=8): cap pre-gather at M<=4096 (Out<=128 MiB).
-
-
-@triton.jit(do_not_specialize=["M"])
-def _scatter_x_by_token_k8_kernel(
-    X,
-    Inverse,
-    Out,
-    M,
-    H: tl.constexpr,
-    BLOCK_H: tl.constexpr,
-    UNMASKED_H: tl.constexpr,
-):
-    tok = tl.program_id(0).to(tl.int64)
-    inv_base = tok * 8
-    d0 = tl.load(Inverse + inv_base + 0).to(tl.int64)
-    d1 = tl.load(Inverse + inv_base + 1).to(tl.int64)
-    d2 = tl.load(Inverse + inv_base + 2).to(tl.int64)
-    d3 = tl.load(Inverse + inv_base + 3).to(tl.int64)
-    d4 = tl.load(Inverse + inv_base + 4).to(tl.int64)
-    d5 = tl.load(Inverse + inv_base + 5).to(tl.int64)
-    d6 = tl.load(Inverse + inv_base + 6).to(tl.int64)
-    d7 = tl.load(Inverse + inv_base + 7).to(tl.int64)
-    offs = tl.arange(0, BLOCK_H).to(tl.int64)
-    xb = X + tok * H
-    for h0 in tl.static_range(0, H, BLOCK_H):
-        col = h0 + offs
-        if UNMASKED_H:
-            v = tl.load(xb + col, eviction_policy="evict_first")
-            if d0 >= 0: tl.store(Out + d0 * H + col, v)
-            if d1 >= 0: tl.store(Out + d1 * H + col, v)
-            if d2 >= 0: tl.store(Out + d2 * H + col, v)
-            if d3 >= 0: tl.store(Out + d3 * H + col, v)
-            if d4 >= 0: tl.store(Out + d4 * H + col, v)
-            if d5 >= 0: tl.store(Out + d5 * H + col, v)
-            if d6 >= 0: tl.store(Out + d6 * H + col, v)
-            if d7 >= 0: tl.store(Out + d7 * H + col, v)
-        else:
-            mk = col < H
-            v = tl.load(xb + col, mask=mk, eviction_policy="evict_first")
-            if d0 >= 0: tl.store(Out + d0 * H + col, v, mask=mk)
-            if d1 >= 0: tl.store(Out + d1 * H + col, v, mask=mk)
-            if d2 >= 0: tl.store(Out + d2 * H + col, v, mask=mk)
-            if d3 >= 0: tl.store(Out + d3 * H + col, v, mask=mk)
-            if d4 >= 0: tl.store(Out + d4 * H + col, v, mask=mk)
-            if d5 >= 0: tl.store(Out + d5 * H + col, v, mask=mk)
-            if d6 >= 0: tl.store(Out + d6 * H + col, v, mask=mk)
-            if d7 >= 0: tl.store(Out + d7 * H + col, v, mask=mk)
 
 
 @triton.jit(do_not_specialize=["M"])
@@ -2517,7 +2460,7 @@ def _triton_small_m_routed(
     persistent = (256 <= m < 1024) and geom.local_experts < 512
     group_m = 1 if (geom.local_experts >= 512 and m >= 512) else 8
     grid_w13 = (
-        (8 * (_arch_sm_count(dev) or DEFAULT_BLACKWELL_SM_COUNT),) if persistent
+        (1184,) if persistent
         else (triton.cdiv(max_padded, bm) * (geom.intermediate // 64),)
     )
     softcap_kw = (
@@ -2585,7 +2528,6 @@ def sm100_swiglu_moe_combine_slots(
         dtype=routed.dtype,
         supported_top_k=(8, 10),
         allow_expert_offset=(top_k == 8),
-        allow_two_leaves_k8=True,
     )
     out_buf = (
         torch.empty((m, hidden), dtype=routed.dtype, device=routed.device)
@@ -2832,33 +2774,21 @@ def _quack_sm100_sorted_outputs(
     )
     if use_pregather:
         sorted_out = torch.empty((total_routes, geom.hidden), dtype=hidden_states.dtype, device=dev)
-        if geom.top_k == 8 and m <= 1024 and geom.hidden >= 1024:
-            _scatter_x_by_token_k8_kernel[(m,)](
-                hidden_states,
-                inverse,
-                sorted_out,
-                m,
-                H=geom.hidden,
-                BLOCK_H=1024,
-                UNMASKED_H=(geom.hidden % 1024 == 0),
-                num_warps=4,
-            )
-        else:
-            gh_block = 512 if geom.hidden >= 512 else max(16, triton.next_power_of_2(geom.hidden))
-            evict_out = (total_routes * geom.hidden * hidden_states.element_size()) > _PREGATHER_EVICT_OUT_BYTES
-            _gather_x_by_sorted_row_kernel[(total_routes,)](
-                hidden_states,
-                rows,
-                cu,
-                sorted_out,
-                m,
-                H=geom.hidden,
-                E=geom.local_experts,
-                BLOCK_H=gh_block,
-                UNMASKED_H=(geom.hidden % gh_block == 0),
-                EVICT_OUT=evict_out,
-                num_warps=2,
-            )
+        gh_block = 512 if geom.hidden >= 512 else max(16, triton.next_power_of_2(geom.hidden))
+        evict_out = (total_routes * geom.hidden * hidden_states.element_size()) > _PREGATHER_EVICT_OUT_BYTES
+        _gather_x_by_sorted_row_kernel[(total_routes,)](
+            hidden_states,
+            rows,
+            cu,
+            sorted_out,
+            m,
+            H=geom.hidden,
+            E=geom.local_experts,
+            BLOCK_H=gh_block,
+            UNMASKED_H=(geom.hidden % gh_block == 0),
+            EVICT_OUT=evict_out,
+            num_warps=2,
+        )
         w13_a = sorted_out
         w13_a_idx = None
     else:
@@ -2953,19 +2883,13 @@ def _quack_sm100_forward_impl(
         sm100_swiglu_moe_combine_slots(
             sorted_out, topk_weights, topk_ids, geom.local_experts,
             expert_offset=expert_offset, inverse=inverse, out=out_buf,
-            ep_tree_leaves=ep_tree_leaves, shared_leaves=shared_leaves,
+            ep_tree_leaves=ep_tree_leaves,
         )
     elif geom.top_k == 8:
-        if geom.hidden % 512 == 0 and m >= 1536:
-            _wcomb_k8_b512_ef_kernel[(m,)](
-                sorted_out, inverse, topk_weights, out_buf,
-                geom.hidden, 512, num_warps=2, enable_fp_fusion=False,
-            )
-        else:
-            _wcomb_k8_1d_kernel[(m,)](
-                sorted_out, inverse, topk_weights, out_buf,
-                geom.hidden, block_h, num_warps=4, enable_fp_fusion=False,
-            )
+        _wcomb_k8_1d_kernel[(m,)](
+            sorted_out, inverse, topk_weights, out_buf,
+            geom.hidden, block_h, num_warps=4, enable_fp_fusion=False,
+        )
     elif geom.top_k == 10 and ep_tree_leaves > 0:
         ep_block_h, ep_warps, unmasked_h = _ep_tree_1d_launch_cfg(m, geom.hidden, block_h, ep_tree_leaves)
         _wcomb_k10_ep_tree_1d_kernel[(m,)](

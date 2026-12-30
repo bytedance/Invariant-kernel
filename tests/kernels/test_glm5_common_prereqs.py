@@ -123,10 +123,10 @@ def _native_tempered_vjp_fp64(
 def test_rms_norm_widths_and_fail_closed_validation_cpu() -> None:
     assert {128, 256, 512, 1280, 2048, 2560, 2816, 4608, 5120, 6144} <= set(SM100_RMS_NORM_WIDTHS)
 
-    # D=6144 uses the 12-warp SM100 CuTe wide backward schedule when 16B-aligned.
+    # D=6144 must NOT claim CuTe SM100 backward eligibility (falls back cleanly to Triton).
     x6144 = torch.zeros((4, 6144), dtype=torch.bfloat16)
     w6144 = torch.zeros((6144,), dtype=torch.float32)
-    assert is_sm100_cute_rms_norm_bwd_eligible(
+    assert not is_sm100_cute_rms_norm_bwd_eligible(
         6144, x6144, x6144, w6144, x6144, w6144, x_heads=0, g_heads=0, x_rs=6144, g_rs=6144
     )
 

@@ -47,7 +47,6 @@ from ..dist_p2p import (
     DEFAULT_SYMM_MAX_BYTES,
     SMALL_M_THRESHOLD,
     SYMM_NUM_SLOTS,
-    SYMM_P3_2SLOT_MAX_SLOT_BYTES,
     SYMM_SIG_BYTES,
     SYMM_SLOT_ALIGN_BYTES,
     SymmP2PPool,
@@ -57,11 +56,8 @@ from ..dist_p2p import (
     canonical_bf16_tree_reduce,
     compute_bounded_comm_chunk_rows,
     compute_symm_chunk_rows,
-    get_p2p_2slot_ring,
     launch_tree_reduce as _launch_tree_reduce,
-    p2p_allreduce_2slot_1tile_into,
     p2p_allreduce_into,
-    p2p_allreduce_residual_rmsnorm_into,
     p2p_reduce_slot_into,
 )
 from .sm100_core import run_sm100_spec_into
@@ -461,9 +457,6 @@ def tp_row_parallel_linear_forward(
     chunk_rows: int | None = None,
     output: torch.Tensor | None = None,
     residual: torch.Tensor | None = None,
-    norm_weight: torch.Tensor | None = None,
-    norm_eps: float = 1e-6,
-    norm_zero_centered: bool = False,
     load_deep_gemm_fn: Callable[[], Any] | None = None,
 ) -> torch.Tensor:
     """Execute topology-invariant hybrid TP row-parallel linear forward.
@@ -557,64 +550,19 @@ def tp_row_parallel_linear_forward(
             k_leaf=k_leaf,
             dg_loader=dg_loader,
         )
-        n_bytes = m * n * 2
-        rows_per_rk = (m + resolved_tp - 1) // resolved_tp
-        use_fused_rn = (
-            norm_weight is not None
-            and n % 8 == 0
-            and n <= 8192
-        )
-        is_cross_host = bool(getattr(ring.pool, "is_cross_host", False))
-        if (
-            resolved_tp in (4, 8)
-            and is_sm100(x_2d.device)
-            and (use_fused_rn or not is_cross_host)
-            and n_bytes > 13 * 1024 * 1024
-            and (rows_per_rk * n * 2 * (resolved_tp - 1)) <= (SYMM_P3_2SLOT_MAX_SLOT_BYTES - 256)
-        ):
-            ring_2s = get_p2p_2slot_ring(
-                group, x_2d.device, resolved_tp,
-                tag=(f"tp_2s_rn_h{n}" if use_fused_rn else "tp_2s"),
-            )
-            if ring_2s is not None:
-                if use_fused_rn:
-                    p2p_allreduce_residual_rmsnorm_into(
-                        ring_2s,
-                        out_2d,
-                        out_2d,
-                        norm_weight,
-                        residual=res_2d,
-                        eps=float(norm_eps),
-                        zero_centered=norm_zero_centered,
-                    )
-                    return out_2d.view(*input_shape[:-1], n)
-                p2p_allreduce_2slot_1tile_into(
-                    ring_2s, out_2d, out_2d, m * n, residual=res_2d,
-                )
-                if norm_weight is not None:
-                    from ..rms_norm import sm100_rms_norm_forward
-                    normed = sm100_rms_norm_forward(out_2d, norm_weight, float(norm_eps), zero_centered=norm_zero_centered)
-                    return normed.view(*input_shape[:-1], n)
-                return out_2d.view(*input_shape[:-1], n)
         if m <= symm_chunk_rows or (
             ring.meta_ptrs_dev is not None
             and ring.epoch_dev is not None
             and is_sm100(x_2d.device)
         ):
-            out_1d = out_2d.view(-1)
-            res_1d = None if res_2d is None else res_2d.view(-1)
             p2p_allreduce_into(
                 ring,
-                out_1d,
-                out_1d,
+                out_2d,
+                out_2d,
                 m * n,
                 is_capturing=is_capturing,
-                residual=res_1d,
+                residual=res_2d,
             )
-            if norm_weight is not None:
-                from ..rms_norm import sm100_rms_norm_forward
-                normed = sm100_rms_norm_forward(out_2d, norm_weight, float(norm_eps), zero_centered=norm_zero_centered)
-                return normed.view(*input_shape[:-1], n)
             return out_2d.view(*input_shape[:-1], n)
 
         # Large M > symm_chunk_rows: chunked 1-launch NVLink P2P tree reduction
@@ -622,15 +570,15 @@ def tp_row_parallel_linear_forward(
         for r0 in range(0, m, symm_chunk_rows):
             r1 = min(m, r0 + symm_chunk_rows)
             chunk_m = r1 - r0
-            out_chunk_1d = out_2d[r0:r1].view(-1)
-            res_chunk_1d = None if res_2d is None else res_2d[r0:r1].view(-1)
+            out_chunk = out_2d[r0:r1]
+            res_chunk = None if res_2d is None else res_2d[r0:r1]
             p2p_allreduce_into(
                 ring,
-                out_chunk_1d,
-                out_chunk_1d,
+                out_chunk,
+                out_chunk,
                 chunk_m * n,
                 is_capturing=is_capturing,
-                residual=res_chunk_1d,
+                residual=res_chunk,
             )
         return out_2d.view(*input_shape[:-1], n)
 

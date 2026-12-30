@@ -63,10 +63,6 @@ def plan_head_chunks(
     return chunks
 
 
-# BF16 in-place dW accumulation cap: <=16 chunks bounds random-walk drift (1-cos <= 1.5e-5) while saving 3.0+ GiB HBM.
-_MAX_BF16_DW_CHUNKS = 16
-
-
 def entropy_from_logits(logits: torch.Tensor) -> torch.Tensor:
     """Compute Shannon entropy from logits in pure PyTorch without ``0 * -inf`` NaNs."""
     probabilities = torch.nn.functional.softmax(logits, dim=-1)
@@ -398,12 +394,7 @@ def fused_selected_head_forward(
     vocabulary_mask: torch.Tensor | None = None,
     calculate_entropy: bool = False,
     calculate_sum_pi_squared: bool = False,
-    return_bwd_stats: bool = False,
-) -> (
-    torch.Tensor
-    | tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]
-    | tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor | None] | None]
-):
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """0-ULP SM100 chunked selected-logprob forward parameterized by ``spec``.
 
     With ``calculate_entropy`` and/or ``calculate_sum_pi_squared`` the exp-sum pass also
@@ -411,8 +402,6 @@ def fused_selected_head_forward(
     sum_pi_squared | None)``; the selected log-probabilities keep their bits.
     """
     from invariant_kernel.kernels.common.logprob.sm100_selected import (
-        DEFAULT_SPLIT_MAX_ROWS,
-        _SPLIT_TILE_CONFIGS,
         launch_sm100_selected_logprobs,
         launch_sm100_tempered_selected_logprobs,
     )
@@ -432,9 +421,7 @@ def fused_selected_head_forward(
         else None
     )
     if rows == 0:
-        if with_aux:
-            return (selected_out, entropy_out, sq_out)
-        return (selected_out, None) if return_bwd_stats else selected_out
+        return (selected_out, entropy_out, sq_out) if with_aux else selected_out
 
     h_contig = hidden if hidden.is_contiguous() else hidden.contiguous()
     w_contig = weight_bf16 if weight_bf16.is_contiguous() else weight_bf16.contiguous()
@@ -466,30 +453,11 @@ def fused_selected_head_forward(
     h_pad: torch.Tensor | None = None
     ws: dict[str, torch.Tensor] = {}
 
-    split_cfg = _SPLIT_TILE_CONFIGS.get(spec.vocab_size)
-    collect_stats = (
-        return_bwd_stats
-        and split_cfg is not None
-        and max_span <= DEFAULT_SPLIT_MAX_ROWS
-    )
-    stat_a: torch.Tensor | None = None
-    stat_b: torch.Tensor | None = None
-    num_tiles = split_cfg[0] if split_cfg is not None else 0
-    if collect_stats:
-        from invariant_kernel.kernels.common.logprob.softmax_backward import (
-            fold_forward_lse_stats,
-        )
-
-        stat_a = torch.empty((rows,), device=hidden.device, dtype=torch.float32)
-        if temps_c is not None:
-            stat_b = torch.empty((rows,), device=hidden.device, dtype=torch.float32)
-
     with torch.cuda.device(hidden.device):
         for (start, stop), gemm_m in zip(chunks, chunk_gemm_ms):
             n = stop - start
             h_slice = h_contig[start:stop]
             l_slice = logits_buf[:n]
-            used_rowmax_epilogue = False
             if (
                 temps_c is None
                 and mask_c is None
@@ -497,7 +465,6 @@ def fused_selected_head_forward(
                 and n >= 512
                 and n % 256 == 0
             ):
-                used_rowmax_epilogue = True
                 if row_max_buf is None:
                     row_max_buf = torch.empty(
                         (max_span,), device=hidden.device, dtype=torch.float32
@@ -571,22 +538,7 @@ def fused_selected_head_forward(
                         selected_out[start:stop],
                         workspace=ws,
                     )
-            if collect_stats and not with_aux and stat_a is not None:
-                # L2-hot workspace fold: 128 KB/256 KB per step, zero impact on 0-ULP forward output.
-                rm_src = row_max_buf[:n] if (used_rowmax_epilogue and row_max_buf is not None) else ws["lp_rmax"][:n]
-                psum_t = ws["lp_psum_t"][: num_tiles * n]
-                fold_forward_lse_stats(
-                    rm_src,
-                    psum_t,
-                    stat_a[start:stop],
-                    num_tiles=num_tiles,
-                    out_b=None if stat_b is None else stat_b[start:stop],
-                )
-    if with_aux:
-        return (selected_out, entropy_out, sq_out)
-    if return_bwd_stats:
-        return selected_out, ((stat_a, stat_b) if (collect_stats and stat_a is not None) else None)
-    return selected_out
+    return (selected_out, entropy_out, sq_out) if with_aux else selected_out
 
 
 def fused_selected_head_backward(
@@ -605,12 +557,8 @@ def fused_selected_head_backward(
     grad_entropy: torch.Tensor | None = None,
     sum_pi_squared: torch.Tensor | None = None,
     grad_sum_pi_squared: torch.Tensor | None = None,
-    precomputed_lse_log2: torch.Tensor | None = None,
-    precomputed_rmax: torch.Tensor | None = None,
-    precomputed_log2_l: torch.Tensor | None = None,
-    dw_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-    """SM100 chunked selected-logprob backward with in-place online VJP and FP32/BF16 ``dW``.
+    """SM100 chunked selected-logprob backward with in-place online VJP and FP32 ``dW``.
 
     Passing the forward ``entropy`` and/or ``sum_pi_squared`` of the same rows switches to the
     joint VJP, which adds ``grad_entropy`` / ``grad_sum_pi_squared`` (``None`` means zero) to
@@ -625,7 +573,6 @@ def fused_selected_head_backward(
         selected_logprob_tempered_vjp_fast,
     )
 
-    eff_dw_dtype = torch.float32 if dw_dtype is None else dw_dtype
     rows = int(hidden.shape[0])
     dh = torch.empty_like(hidden) if need_h else None
     if rows == 0:
@@ -633,7 +580,7 @@ def fused_selected_head_backward(
             torch.zeros(
                 (spec.vocab_size, spec.hidden_size),
                 device=hidden.device,
-                dtype=eff_dw_dtype,
+                dtype=torch.float32,
             )
             if need_w
             else None
@@ -654,9 +601,6 @@ def fused_selected_head_backward(
         else temperatures.reshape(-1).to(device=hidden.device, dtype=torch.float32).contiguous()
     )
     mask_c = ensure_device_contiguous(vocabulary_mask, hidden.device)
-    lse_c = ensure_device_contiguous(precomputed_lse_log2, hidden.device)
-    rmax_c = ensure_device_contiguous(precomputed_rmax, hidden.device)
-    log2_l_c = ensure_device_contiguous(precomputed_log2_l, hidden.device)
 
     def _fp32_rows(value: torch.Tensor | None) -> torch.Tensor:
         if value is None:
@@ -688,7 +632,7 @@ def fused_selected_head_backward(
         torch.empty(
             (spec.vocab_size, spec.hidden_size),
             device=hidden.device,
-            dtype=eff_dw_dtype,
+            dtype=torch.float32,
         )
         if need_w
         else None
@@ -736,7 +680,6 @@ def fused_selected_head_backward(
                     grad_c[start:stop],
                     out=l_slice,
                     workspace=vjp_ws,
-                    precomputed_lse_log2=None if lse_c is None else lse_c[start:stop],
                 )
             else:
                 dz = selected_logprob_tempered_vjp_fast(
@@ -746,40 +689,30 @@ def fused_selected_head_backward(
                     temps_c[start:stop],
                     out=l_slice,
                     workspace=vjp_ws,
-                    precomputed_rmax=None if rmax_c is None else rmax_c[start:stop],
-                    precomputed_log2_l=None if log2_l_c is None else log2_l_c[start:stop],
                 )
-
             if need_h and dh is not None:
                 torch.mm(dz, w_contig, out=dh[start:stop])
             if need_w and dw is not None:
-                if eff_dw_dtype == torch.bfloat16:
-                    # BF16 in-place accumulation halves dW HBM traffic and drops the 3.63 GiB FP32 buffer.
-                    if idx == 0:
-                        torch.mm(dz.t(), h_slice, out=dw)
-                    else:
-                        torch.addmm(dw, dz.t(), h_slice, beta=1, out=dw)
-                else:
-                    torch.addmm(
-                        dw,
-                        dz.t(),
-                        h_slice,
-                        beta=0 if idx == 0 else 1,
-                        out_dtype=torch.float32,
-                        out=dw,
-                    )
-
+                torch.addmm(
+                    dw,
+                    dz.t(),
+                    h_slice,
+                    beta=0 if idx == 0 else 1,
+                    out_dtype=torch.float32,
+                    out=dw,
+                )
     return dh, dw
 
 
 class _FusedSelectedHead(torch.autograd.Function):
     @staticmethod
     def forward(ctx, hidden, weight, labels, temperatures, vocabulary_mask, chunk_size, spec):
+        ctx.save_for_backward(hidden, weight, labels, temperatures, vocabulary_mask)
         ctx.chunk_size = int(chunk_size)
         ctx.spec = spec
         ctx.set_materialize_grads(False)
         w_bf16 = ensure_head_weight_dtype(weight, device=hidden.device, dtype=torch.bfloat16)
-        out, bwd_stats = fused_selected_head_forward(
+        return fused_selected_head_forward(
             hidden,
             w_bf16,
             labels,
@@ -787,15 +720,11 @@ class _FusedSelectedHead(torch.autograd.Function):
             temperatures=temperatures,
             chunk_size=ctx.chunk_size,
             vocabulary_mask=vocabulary_mask,
-            return_bwd_stats=True,
         )
-        stat_a, stat_b = bwd_stats if bwd_stats is not None else (None, None)
-        ctx.save_for_backward(hidden, weight, labels, temperatures, vocabulary_mask, stat_a, stat_b)
-        return out
 
     @staticmethod
     def backward(ctx, grad_output):
-        hidden, weight, labels, temperatures, vocabulary_mask, stat_a, stat_b = ctx.saved_tensors
+        hidden, weight, labels, temperatures, vocabulary_mask = ctx.saved_tensors
         need_h, need_w = ctx.needs_input_grad[:2]
         if grad_output is None:
             return (
@@ -808,22 +737,7 @@ class _FusedSelectedHead(torch.autograd.Function):
                 None,
             )
         w_bf16 = ensure_head_weight_dtype(weight, device=hidden.device, dtype=torch.bfloat16)
-        rows = int(hidden.shape[0])
-        num_chunks = (
-            len(
-                plan_head_chunks(
-                    rows, ctx.chunk_size, mode="backward", error_prefix=ctx.spec.error_prefix
-                )
-            )
-            if rows > 0
-            else 0
-        )
-        dw_dtype = (
-            torch.bfloat16
-            if (weight.dtype == torch.bfloat16 and num_chunks <= _MAX_BF16_DW_CHUNKS)
-            else torch.float32
-        )
-        dh, dw = fused_selected_head_backward(
+        dh, dw_fp32 = fused_selected_head_backward(
             hidden,
             w_bf16,
             labels,
@@ -834,16 +748,8 @@ class _FusedSelectedHead(torch.autograd.Function):
             vocabulary_mask=vocabulary_mask,
             need_h=need_h,
             need_w=need_w,
-            precomputed_lse_log2=stat_a if temperatures is None else None,
-            precomputed_rmax=stat_a if temperatures is not None else None,
-            precomputed_log2_l=stat_b if temperatures is not None else None,
-            dw_dtype=dw_dtype,
         )
-        dw_out = (
-            None
-            if (not need_w or dw is None)
-            else (dw if dw.dtype == weight.dtype else dw.to(weight.dtype))
-        )
+        dw_out = dw_fp32.to(weight.dtype) if (need_w and dw_fp32 is not None) else None
         return dh, dw_out, None, None, None, None, None
 
 

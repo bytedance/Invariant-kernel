@@ -254,32 +254,32 @@ def test_stage2_bv_hardware_dispatch_and_zero_env_switches(monkeypatch):
     from invariant_kernel.kernels.gdn import causal_wy_prefill as pref
 
     dev = torch.device("cpu")
-    # B200 (148 SMs): BV=32 runs 2 CTAs/SM with ns=2, so 4*N*Hv <= 2*nsm fits 1 wave.
+    # B200 (148 SMs)
     monkeypatch.setattr(pref, "sm_count", lambda _d: 148)
     assert _select_stage2_bv(1, 32, dev) == 32   # Q35 B=1 -> 128 CTAs
-    assert _select_stage2_bv(2, 32, dev) == 32   # Q35 B=2 -> 256 CTAs (<= 2*148)
+    assert _select_stage2_bv(2, 32, dev) == 64   # Q35 B=2 -> 128 CTAs
     assert _select_stage2_bv(3, 32, dev) == 128  # Q35 B=3 -> 96 CTAs
     assert _select_stage2_bv(1, 12, dev) == 32   # Q38 TP4 B=1 -> 48 CTAs
     assert _select_stage2_bv(3, 12, dev) == 32   # Q38 TP4 B=3 -> 144 CTAs
-    assert _select_stage2_bv(4, 12, dev) == 32   # Q38 TP4 B=4 -> 192 CTAs (<= 2*148)
-    assert _select_stage2_bv(6, 12, dev) == 32   # Q38 TP4 B=6 -> 288 CTAs (<= 2*148)
+    assert _select_stage2_bv(4, 12, dev) == 64   # Q38 TP4 B=4 -> 96 CTAs
+    assert _select_stage2_bv(6, 12, dev) == 64   # Q38 TP4 B=6 -> 144 CTAs
     assert _select_stage2_bv(7, 12, dev) == 128  # Q38 TP4 B=7 -> 84 CTAs
-    assert _select_stage2_bv(1, 48, dev) == 32   # Q38 train B=1 -> 192 CTAs (<= 2*148)
+    assert _select_stage2_bv(1, 48, dev) == 64   # Q38 train B=1 -> 96 CTAs
     assert _select_stage2_bv(2, 48, dev) == 128  # Q38 train B=2 -> 96 CTAs
 
     # Smaller SM counts scale down gracefully
     monkeypatch.setattr(pref, "sm_count", lambda _d: 64)
-    assert _select_stage2_bv(1, 12, dev) == 32   # 48 <= 128
-    assert _select_stage2_bv(1, 32, dev) == 32   # 128 <= 128
-    assert _select_stage2_bv(2, 32, dev) == 128  # 256 > 128
+    assert _select_stage2_bv(1, 12, dev) == 32   # 48 <= 64
+    assert _select_stage2_bv(1, 32, dev) == 64   # 64 <= 64
+    assert _select_stage2_bv(2, 32, dev) == 128  # 128 > 64
 
     # Stage 2 parameterization invariants (SMEM/TMEM/register schedules)
     op128 = CausalWyStage2Sm100(16, 32, bv=128)
     assert (op128.BV, op128.n_v, op128.num_stages, op128.tmem_cols, op128.reg_wg0, op128.reg_wg1, op128.reg_wg2) == (128, 1, 2, 256, 232, 192, 40)
     op64 = CausalWyStage2Sm100(16, 48, bv=64)
-    assert (op64.BV, op64.n_v, op64.num_stages, op64.tmem_cols, op64.reg_wg0, op64.reg_wg1, op64.reg_wg2) == (64, 2, 4, 128, 208, 176, 48)
+    assert (op64.BV, op64.n_v, op64.num_stages, op64.tmem_cols, op64.reg_wg0, op64.reg_wg1, op64.reg_wg2) == (64, 2, 3, 128, 200, 176, 64)
     op32 = CausalWyStage2Sm100(16, 32, bv=32)
-    assert (op32.BV, op32.n_v, op32.num_stages, op32.tmem_cols, op32.reg_wg0, op32.reg_wg1, op32.reg_wg2) == (32, 4, 2, 64, 104, 96, 40)
+    assert (op32.BV, op32.n_v, op32.num_stages, op32.tmem_cols, op32.reg_wg0, op32.reg_wg1, op32.reg_wg2) == (32, 4, 3, 64, 176, 168, 64)
     with pytest.raises(ValueError, match="Unsupported Stage 2 V-split BV"):
         CausalWyStage2Sm100(16, 32, bv=16)
 
@@ -305,10 +305,10 @@ def test_packed_slab_group_planner_and_stage2_vsplit_contracts():
                 chunks = sum((sl + 63) // 64 for sl in lens[sa:sb])
                 assert chunks <= max_chunks
 
-    # Static contract checks: AOT v3 key, evict_first=True on tma_W (H2 streaming), workspace reuse helper
+    # Static contract checks: AOT v2 key, evict_first=False on tma_W, workspace reuse helper
     pref_src = (KERNELS_DIR / "causal_wy_prefill.py").read_text(encoding="utf-8")
-    assert '"gdn_causal_wy_stage2_sm100_v3"' in pref_src
-    assert "_tma_g2s_3d_at_row(tma_W, mW_tma, sW[None, None, st], tma_row, i_hv, mbar_dr + st, True)" in pref_src
+    assert '"gdn_causal_wy_stage2_sm100_v2"' in pref_src
+    assert "_tma_g2s_3d_at_row(tma_W, mW_tma, sW[None, None, st], tma_row, i_hv, mbar_dr + st, False)" in pref_src
     assert "_alloc_prefill_workspace(" in pref_src
 
 

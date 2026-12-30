@@ -128,11 +128,7 @@ def test_qwen4_35b_gr_linear_moe_cpu_contracts() -> None:
     for k, n_vals in ((8192, (4, 256, 272)), (10240, (4, 320, 336))):
         assert gr_virtual._ALLOWED_N_BY_K[k] == n_vals
         for n in n_vals:
-            assert gr_virtual._selected_virtual_config(64, n, k) is None
-            if n == 4:
-                assert gr_virtual._selected_virtual_config(128, n, k) is None
-            else:
-                assert gr_virtual._selected_virtual_config(128, n, k) is None
+            assert gr_virtual._selected_virtual_config(128, n, k) is None
             assert gr_virtual._selected_virtual_config(4096, n, k) is not None
             assert gr_virtual._selected_virtual_config(32768, n, k) is not None
 

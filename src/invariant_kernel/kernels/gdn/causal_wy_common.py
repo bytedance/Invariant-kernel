@@ -97,7 +97,21 @@ def _rsqrt_ftz(a: Float32, *, loc=None, ip=None) -> Float32:
     )
 
 
-from ..common.cute_ptx_math import _neg_f32
+@dsl_user_op
+def _neg_f32(a: Float32, *, loc=None, ip=None) -> Float32:
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [a.ir_value(loc=loc, ip=ip)],
+            "neg.f32 $0, $1;",
+            "=f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
 
 
 @dsl_user_op
@@ -227,7 +241,29 @@ def _st_global_cs_v2_f32(
     )
 
 
-from ..common.cute_ptx_mem import st_shared_v4_u32 as _st_shared_v4_u32
+@dsl_user_op
+def _st_shared_v4_u32(
+    smem_addr, v0, v1, v2, v3, *, loc=None, ip=None
+) -> None:
+    from cutlass.cute.typing import Uint32
+
+    llvm.inline_asm(
+        None,
+        [
+            Uint32(smem_addr).ir_value(loc=loc, ip=ip),
+            Uint32(v0).ir_value(loc=loc, ip=ip),
+            Uint32(v1).ir_value(loc=loc, ip=ip),
+            Uint32(v2).ir_value(loc=loc, ip=ip),
+            Uint32(v3).ir_value(loc=loc, ip=ip),
+        ],
+        "st.shared.v4.u32 [$0], {$1,$2,$3,$4};",
+        "r,r,r,r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -387,7 +423,6 @@ def _tma_s2g_3d_at_row_col(
     row_start: Int32,
     col_start: Int32,
     head_idx: Int32,
-    evict_first: cutlass.Constexpr[bool] = True,
 ):
     """TMA S2G store of a 2D (64, BV) tile at ``(row_start, col_start, head_idx)``."""
     g_slice = m_tma[None, None, head_idx]
@@ -400,10 +435,7 @@ def _tma_s2g_3d_at_row_col(
         cute.group_modes(s_tile_2d, 0, 2),
         cute.group_modes(g_tile, 0, 2),
     )
-    if cutlass.const_expr(evict_first):
-        cute.copy(tma_atom, tSs, tSg, cache_policy=Int64(_EVICT_FIRST))
-    else:
-        cute.copy(tma_atom, tSs, tSg)
+    cute.copy(tma_atom, tSs, tSg, cache_policy=Int64(_EVICT_FIRST))
 
 
 @cute.jit
@@ -414,7 +446,6 @@ def _tma_s2g_h_tile_v(
     chunk_idx: Int32,
     head_idx: Int32,
     v_start: Int32,
-    evict_first: cutlass.Constexpr[bool] = True,
 ):
     """TMA S2G store of a (BV, 128) BF16 state tile into ``h[chunk_idx, head_idx, v_start:v_start+BV, :]``."""
     g_slice = m_tma[None, None, head_idx, chunk_idx]
@@ -427,10 +458,7 @@ def _tma_s2g_h_tile_v(
         cute.group_modes(s_tile_2d, 0, 2),
         cute.group_modes(g_tile, 0, 2),
     )
-    if cutlass.const_expr(evict_first):
-        cute.copy(tma_atom, tSs, tSg, cache_policy=Int64(_EVICT_FIRST))
-    else:
-        cute.copy(tma_atom, tSs, tSg)
+    cute.copy(tma_atom, tSs, tSg, cache_policy=Int64(_EVICT_FIRST))
 
 
 def _make_pitched_e_fake(Hv: int):

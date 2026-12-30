@@ -29,12 +29,6 @@ import cutlass.pipeline as pipeline
 import cutlass.utils as utils
 import cutlass.utils.blackwell_helpers as sm100_utils
 
-from ....common.cute_ptx_math import (
-    _add_rn_f32x2,
-    _fma_rn_f32x2,
-    _mul_rn_f32x2,
-    _pack_bf16x2,
-)
 from .._cute_common import QWEN38_QSA_SUPPORTED_HEAD_PAIRS
 
 
@@ -2152,18 +2146,12 @@ class QsaBwdDqDenseTileSm100:
 
         smem_bytes = SharedStorage.size_in_bytes()
         self.shared_storage = SharedStorage
-        # GQA Head-Fast grid (group_size, num_qb, num_kv_heads) keeps K/V/masks L2-hot
-        # across all Q heads in the same KV group; fall back if num_qb > 65535.
-        head_fast = Int32(1) if num_qb <= Int32(65535) else Int32(0)
-        grid_x = Int32(self.group_size) if head_fast != Int32(0) else num_qb
-        grid_y = num_qb if head_fast != Int32(0) else Int32(self.num_q_heads)
-        grid_z = Int32(self.num_kv_heads) if head_fast != Int32(0) else Int32(1)
         self.kernel(
-            seqlen, num_qb, head_fast, mUseDense, QK_tiled_mma, dQ_tiled_mma,
+            seqlen, num_qb, mUseDense, QK_tiled_mma, dQ_tiled_mma,
             mQ, mK, mV, mdO, mLseOdO, mQbOffs, mTileKvb, mMasks, mdQ, softmax_scale,
             Q_smem_layout, dO_smem_layout, K_smem_layout, V_smem_layout, dS_smem_layout, KT_smem_layout,
         ).launch(
-            grid=(grid_x, grid_y, grid_z),
+            grid=(num_qb, self.num_q_heads, 1),
             block=(self.threads_per_cta, 1, 1),
             smem=smem_bytes,
             stream=stream,
@@ -2175,7 +2163,6 @@ class QsaBwdDqDenseTileSm100:
         self,
         seqlen: Int32,
         num_qb: Int32,
-        head_fast: Int32,
         mUseDense: cute.Tensor,
         QK_tiled_mma: cute.TiledMma,
         dQ_tiled_mma: cute.TiledMma,
@@ -2199,14 +2186,7 @@ class QsaBwdDqDenseTileSm100:
         if mUseDense[0] == Int32(0):
             cute.arch.nvvm.exit()
 
-        bidx, bidy, bidz = cute.arch.block_idx()
-        qb = bidx
-        q_head = bidy
-        kv_head = q_head // Int32(self.group_size)
-        if head_fast != Int32(0):
-            qb = bidy
-            kv_head = bidz
-            q_head = kv_head * Int32(self.group_size) + bidx
+        qb, q_head, _ = cute.arch.block_idx()
         tidx, _, _ = cute.arch.thread_idx()
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
 
@@ -2231,6 +2211,7 @@ class QsaBwdDqDenseTileSm100:
                             cute.autovec_copy(rZ, g8[None, ks * 8 + l8])
             cute.arch.nvvm.exit()
 
+        kv_head = q_head // Int32(self.group_size)
         smem = utils.SmemAllocator()
         storage = smem.allocate(self.shared_storage)
         n_load_thr = self.num_load_warps * 32
@@ -2493,7 +2474,6 @@ class QsaBwdDqDenseTileSm100:
             rP = cute.make_rmem_tensor((64,), self.acc_dtype)
             rChunk = cute.make_rmem_tensor(tTR_cS[None, None, 0].shape, self.acc_dtype)
             rVec8 = cute.make_rmem_tensor((8,), self.element_dtype)
-            rVec4 = cute.recast_tensor(rVec8, Uint32)
 
             sdS_2d = cute.composition(sdS[None, 0, None, 0], cute.make_layout((128, 64)))
             sdS_row_8 = cute.flat_divide(sdS_2d[tidx, None], (8,))
@@ -2521,49 +2501,29 @@ class QsaBwdDqDenseTileSm100:
                     cute.copy(tiled_t2r, tTR_tS[None, None, ch], rChunk)
                     cute.arch.fence_view_async_tmem_load()
                     mask_w = m_lo if ch == 0 else m_hi
-                    for p in cutlass.range_constexpr(16):
-                        j0 = p * 2
-                        j1 = j0 + 1
-                        s0, s1 = _fma_rn_f32x2(
-                            rChunk[(j0, 0), 0],
-                            rChunk[(j1, 0), 0],
-                            scale_log2,
-                            scale_log2,
-                            lse_i,
-                            lse_i,
+                    for j_loc in cutlass.range_constexpr(32):
+                        bit_ok = ((mask_w >> Uint32(j_loc)) & Uint32(1)) != Uint32(0)
+                        rP[ch * 32 + j_loc] = (
+                            cute.math.exp2(rChunk[(j_loc, 0), 0] * scale_log2 + lse_i, fastmath=True)
+                            if bit_ok
+                            else Float32(0.0)
                         )
-                        bit_ok0 = ((mask_w >> Uint32(j0)) & Uint32(1)) != Uint32(0)
-                        bit_ok1 = ((mask_w >> Uint32(j1)) & Uint32(1)) != Uint32(0)
-                        rP[ch * 32 + j0] = cute.math.exp2(s0, fastmath=True) if bit_ok0 else Float32(0.0)
-                        rP[ch * 32 + j1] = cute.math.exp2(s1, fastmath=True) if bit_ok1 else Float32(0.0)
                 self.compute_sync_barrier.arrive_and_wait()
                 s_pipe.consumer_release(s_cs)
                 s_cs.advance()
 
                 # dP is ALREADY ready in TMEM (computed BEFORE S)!
-                # Keep add.rn.f32x2 + mul.rn.f32x2 + mul.rn.f32x2 uncontracted (never FMA) for 0-ULP dQ.
                 dp_pipe.consumer_wait(dp_cs)
                 ds_pipe.producer_acquire(ds_ps)
                 for ch in cutlass.range_constexpr(2):
                     cute.copy(tiled_t2r, tTR_tdP[None, None, ch], rChunk)
                     cute.arch.fence_view_async_tmem_load()
                     for sub in cutlass.range_constexpr(4):
-                        for p in cutlass.range_constexpr(4):
-                            j0 = sub * 8 + p * 2
-                            j1 = j0 + 1
-                            d0, d1 = _add_rn_f32x2(
-                                rChunk[(j0, 0), 0],
-                                rChunk[(j1, 0), 0],
-                                odo_i,
-                                odo_i,
+                        for k in cutlass.range_constexpr(8):
+                            j_loc = sub * 8 + k
+                            rVec8[k] = self.element_dtype(
+                                rP[ch * 32 + j_loc] * (rChunk[(j_loc, 0), 0] + odo_i) * softmax_scale
                             )
-                            d0, d1 = _mul_rn_f32x2(rP[ch * 32 + j0], rP[ch * 32 + j1], d0, d1)
-                            d0, d1 = _mul_rn_f32x2(d0, d1, softmax_scale, softmax_scale)
-                            if cutlass.const_expr(self.element_dtype == cutlass.BFloat16):
-                                rVec4[p] = _pack_bf16x2(d0, d1)
-                            else:
-                                rVec8[p * 2] = self.element_dtype(d0)
-                                rVec8[p * 2 + 1] = self.element_dtype(d1)
                         cute.autovec_copy(rVec8, sdS_row_8[None, ch * 4 + sub])
                 cute.arch.fence_proxy("async.shared", space="cta")
                 self.compute_sync_barrier.arrive_and_wait()
@@ -2590,26 +2550,16 @@ class QsaBwdDqDenseTileSm100:
                 cute.arch.fence_view_async_tmem_load()
                 if qr_ok:
                     for sub in cutlass.range_constexpr(4):
-                        if cutlass.const_expr(self.element_dtype == cutlass.BFloat16):
-                            for p in cutlass.range_constexpr(4):
-                                j0 = sub * 8 + p * 2
-                                rVec4[p] = _pack_bf16x2(rChunk[(j0, 0), 0], rChunk[(j0 + 1, 0), 0])
-                        else:
-                            for k in cutlass.range_constexpr(8):
-                                rVec8[k] = self.element_dtype(rChunk[(sub * 8 + k, 0), 0])
+                        for k in cutlass.range_constexpr(8):
+                            rVec8[k] = self.element_dtype(rChunk[(sub * 8 + k, 0), 0])
                         cute.autovec_copy(rVec8, g_dq8[None, ch * 4 + sub])
             for ch in cutlass.range_constexpr(4):
                 cute.copy(tiled_t2r_dq, tTR_dq1[None, None, ch], rChunk)
                 cute.arch.fence_view_async_tmem_load()
                 if qr_ok:
                     for sub in cutlass.range_constexpr(4):
-                        if cutlass.const_expr(self.element_dtype == cutlass.BFloat16):
-                            for p in cutlass.range_constexpr(4):
-                                j0 = sub * 8 + p * 2
-                                rVec4[p] = _pack_bf16x2(rChunk[(j0, 0), 0], rChunk[(j0 + 1, 0), 0])
-                        else:
-                            for k in cutlass.range_constexpr(8):
-                                rVec8[k] = self.element_dtype(rChunk[(sub * 8 + k, 0), 0])
+                        for k in cutlass.range_constexpr(8):
+                            rVec8[k] = self.element_dtype(rChunk[(sub * 8 + k, 0), 0])
                         cute.autovec_copy(rVec8, g_dq8[None, 16 + ch * 4 + sub])
             self.compute_sync_barrier.arrive_and_wait()
             dq_pipe.consumer_release(dq_cs)
@@ -3359,18 +3309,12 @@ class QsaBwdDkvKvOuterSm100:
 
         smem_bytes = SharedStorage.size_in_bytes()
         self.shared_storage = SharedStorage
-        # GQA Head-Fast grid (group_size, num_kv_blks, num_kv_heads) keeps K/V/CSR L2-hot
-        # across all Q heads in the same KV group; fall back if num_kv_blks > 65535.
-        head_fast = Int32(1) if num_kv_blks <= Int32(65535) else Int32(0)
-        grid_x = Int32(self.group_size) if head_fast != Int32(0) else num_kv_blks
-        grid_y = num_kv_blks if head_fast != Int32(0) else Int32(self.num_q_heads)
-        grid_z = Int32(self.num_kv_heads) if head_fast != Int32(0) else Int32(1)
         self.kernel(
-            seqlen, num_kv_blks, head_fast, QK_tiled_mma, dOP_tiled_mma,
+            seqlen, num_kv_blks, QK_tiled_mma, dOP_tiled_mma,
             mQ, mK, mV, mdO, mLseOdO, mKvOffs, mCsrQ, mCsrMask, mdKV_acc, softmax_scale,
             Q_half_layout, QT_half_layout, K_half_layout, V_half_layout, P_smem_layout, dS_smem_layout,
         ).launch(
-            grid=(grid_x, grid_y, grid_z),
+            grid=(num_kv_blks, self.num_q_heads, 1),
             block=(self.threads_per_cta, 1, 1),
             smem=smem_bytes,
             stream=stream,
@@ -3400,7 +3344,6 @@ class QsaBwdDkvKvOuterSm100:
         self,
         seqlen: Int32,
         num_kv_blks: Int32,
-        head_fast: Int32,
         QK_tiled_mma: cute.TiledMma,
         dOP_tiled_mma: cute.TiledMma,
         mQ: cute.Tensor,
@@ -3420,14 +3363,7 @@ class QsaBwdDkvKvOuterSm100:
         P_smem_layout: cute.ComposedLayout,
         dS_smem_layout: cute.ComposedLayout,
     ):
-        bidx, bidy, bidz = cute.arch.block_idx()
-        kv_blk = bidx
-        q_head = bidy
-        kv_head = q_head // Int32(self.group_size)
-        if head_fast != Int32(0):
-            kv_blk = bidy
-            kv_head = bidz
-            q_head = kv_head * Int32(self.group_size) + bidx
+        kv_blk, q_head, _ = cute.arch.block_idx()
         tidx, _, _ = cute.arch.thread_idx()
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
 
@@ -3437,6 +3373,7 @@ class QsaBwdDkvKvOuterSm100:
         if n_edges <= Int32(0):
             cute.arch.nvvm.exit()
 
+        kv_head = q_head // Int32(self.group_size)
         kv_base = kv_blk * Int32(64)
         num_q_tiles = (n_edges + Int32(127)) // Int32(128)
 
@@ -3593,20 +3530,6 @@ class QsaBwdDkvKvOuterSm100:
             qt = Int32(0)
             is_first = True
             while qt < num_q_tiles:
-                # MMA order S -> dP -> dV -> dK overlaps 64x exp2(S) with dP MMA while
-                # Load warps stay strictly do0 -> do1 -> q0 -> q1 to match dV0 -> dV1 -> dK0 -> dK1 releases.
-                q0_pipe.consumer_wait(q0_cs)
-                s_pipe.producer_acquire(s_ps)
-                QK_tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
-                for kb in cutlass.range(0, cute.size(tSrQ0, mode=[2]), unroll=4):
-                    cute.gemm(QK_tiled_mma, tStS, tSrQ0[None, None, kb, 0], tSrK[None, None, kb, 0], tStS)
-                    QK_tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
-                q1_pipe.consumer_wait(q1_cs)
-                for kb in cutlass.range(0, cute.size(tSrQ1, mode=[2]), unroll=4):
-                    cute.gemm(QK_tiled_mma, tStS, tSrQ1[None, None, kb, 0], tSrK[None, None, kb, 1], tStS)
-                s_pipe.producer_commit(s_ps)
-                s_ps.advance()
-
                 do0_pipe.consumer_wait(do0_cs)
                 dp_pipe.producer_acquire(dp_ps)
                 QK_tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
@@ -3618,6 +3541,18 @@ class QsaBwdDkvKvOuterSm100:
                     cute.gemm(QK_tiled_mma, tdPtdP, tdPrdO1[None, None, kb, 0], tdPrV[None, None, kb, 1], tdPtdP)
                 dp_pipe.producer_commit(dp_ps)
                 dp_ps.advance()
+
+                q0_pipe.consumer_wait(q0_cs)
+                s_pipe.producer_acquire(s_ps)
+                QK_tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
+                for kb in cutlass.range(0, cute.size(tSrQ0, mode=[2]), unroll=4):
+                    cute.gemm(QK_tiled_mma, tStS, tSrQ0[None, None, kb, 0], tSrK[None, None, kb, 0], tStS)
+                    QK_tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
+                q1_pipe.consumer_wait(q1_cs)
+                for kb in cutlass.range(0, cute.size(tSrQ1, mode=[2]), unroll=4):
+                    cute.gemm(QK_tiled_mma, tStS, tSrQ1[None, None, kb, 0], tSrK[None, None, kb, 1], tStS)
+                s_pipe.producer_commit(s_ps)
+                s_ps.advance()
 
                 p_pipe.consumer_wait(p_cs)
                 dOP_tiled_mma.set(tcgen05.Field.ACCUMULATE, not is_first)
@@ -3757,7 +3692,6 @@ class QsaBwdDkvKvOuterSm100:
             rP = cute.make_rmem_tensor((64,), self.acc_dtype)
             rChunk = cute.make_rmem_tensor(tTR_cS[None, None, 0].shape, self.acc_dtype)
             rVec8 = cute.make_rmem_tensor((8,), self.element_dtype)
-            rVec4 = cute.recast_tensor(rVec8, Uint32)
 
             sP_nk = cute.composition(sP[None, 0, None, 0], cute.make_layout((64, 128)))
             sdS_nk = cute.composition(sdS[None, 0, None, 0], cute.make_layout((64, 128)))
@@ -3787,28 +3721,16 @@ class QsaBwdDkvKvOuterSm100:
                     cute.arch.fence_view_async_tmem_load()
                     mask_w = m_lo if ch == 0 else m_hi
                     for sub in cutlass.range_constexpr(4):
-                        for p in cutlass.range_constexpr(4):
-                            j0 = sub * 8 + p * 2
-                            j1 = j0 + 1
-                            s0, s1 = _fma_rn_f32x2(
-                                rChunk[(j0, 0), 0],
-                                rChunk[(j1, 0), 0],
-                                scale_log2,
-                                scale_log2,
-                                lse_i,
-                                lse_i,
+                        for k in cutlass.range_constexpr(8):
+                            j_loc = sub * 8 + k
+                            bit_ok = ((mask_w >> Uint32(j_loc)) & Uint32(1)) != Uint32(0)
+                            pv = (
+                                cute.math.exp2(rChunk[(j_loc, 0), 0] * scale_log2 + lse_i, fastmath=True)
+                                if bit_ok
+                                else Float32(0.0)
                             )
-                            bit_ok0 = ((mask_w >> Uint32(j0)) & Uint32(1)) != Uint32(0)
-                            bit_ok1 = ((mask_w >> Uint32(j1)) & Uint32(1)) != Uint32(0)
-                            pv0 = cute.math.exp2(s0, fastmath=True) if bit_ok0 else Float32(0.0)
-                            pv1 = cute.math.exp2(s1, fastmath=True) if bit_ok1 else Float32(0.0)
-                            rP[ch * 32 + j0] = pv0
-                            rP[ch * 32 + j1] = pv1
-                            if cutlass.const_expr(self.element_dtype == cutlass.BFloat16):
-                                rVec4[p] = _pack_bf16x2(pv0, pv1)
-                            else:
-                                rVec8[p * 2] = self.element_dtype(pv0)
-                                rVec8[p * 2 + 1] = self.element_dtype(pv1)
+                            rP[ch * 32 + j_loc] = pv
+                            rVec8[k] = self.element_dtype(pv)
                         cute.autovec_copy(rVec8, sP_row_8[None, ch * 4 + sub])
                 cute.arch.fence_proxy("async.shared", space="cta")
                 self.compute_sync_barrier.arrive_and_wait()
@@ -3817,29 +3739,17 @@ class QsaBwdDkvKvOuterSm100:
                 s_pipe.consumer_release(s_cs)
                 s_cs.advance()
 
-                # Keep add.rn.f32x2 + mul.rn.f32x2 + mul.rn.f32x2 uncontracted (never FMA).
                 dp_pipe.consumer_wait(dp_cs)
                 ds_pipe.producer_acquire(ds_ps)
                 for ch in cutlass.range_constexpr(2):
                     cute.copy(tiled_t2r, tTR_tdP[None, None, ch], rChunk)
                     cute.arch.fence_view_async_tmem_load()
                     for sub in cutlass.range_constexpr(4):
-                        for p in cutlass.range_constexpr(4):
-                            j0 = sub * 8 + p * 2
-                            j1 = j0 + 1
-                            d0, d1 = _add_rn_f32x2(
-                                rChunk[(j0, 0), 0],
-                                rChunk[(j1, 0), 0],
-                                odo_i,
-                                odo_i,
+                        for k in cutlass.range_constexpr(8):
+                            j_loc = sub * 8 + k
+                            rVec8[k] = self.element_dtype(
+                                rP[ch * 32 + j_loc] * (rChunk[(j_loc, 0), 0] + odo_i) * softmax_scale
                             )
-                            d0, d1 = _mul_rn_f32x2(rP[ch * 32 + j0], rP[ch * 32 + j1], d0, d1)
-                            d0, d1 = _mul_rn_f32x2(d0, d1, softmax_scale, softmax_scale)
-                            if cutlass.const_expr(self.element_dtype == cutlass.BFloat16):
-                                rVec4[p] = _pack_bf16x2(d0, d1)
-                            else:
-                                rVec8[p * 2] = self.element_dtype(d0)
-                                rVec8[p * 2 + 1] = self.element_dtype(d1)
                         cute.autovec_copy(rVec8, sdS_row_8[None, ch * 4 + sub])
                 cute.arch.fence_proxy("async.shared", space="cta")
                 self.compute_sync_barrier.arrive_and_wait()

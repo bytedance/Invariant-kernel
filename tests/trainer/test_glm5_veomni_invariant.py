@@ -974,7 +974,7 @@ def test_glm5_experts_forward_ep_tree_leaves_routing_and_fail_closed_cpu() -> No
     ids = _FakeCudaTensor((4, 8), dtype=torch.int32)
     w = _FakeCudaTensor((4, 8), dtype=torch.float32)
 
-    # Case 1a: BF16 EP > 1 with ep_tree_leaves=8 routes native ep_tree_leaves=8 (unlocks K=8 remote leaf combine).
+    # Case 1: BF16 EP > 1 with ep_tree_leaves=8 routes canonical glm5_combine_k8_ep_tree via combine_fn.
     captured: dict[str, Any] = {}
 
     def _fake_ep_fwd(*args: Any, **kwargs: Any) -> str:
@@ -996,33 +996,11 @@ def test_glm5_experts_forward_ep_tree_leaves_routing_and_fail_closed_cpu() -> No
         ),
     ):
         assert _glm5_experts_forward(fake_self, x, ids, w) == "ok_bf16_ep8"
-    assert captured["kwargs"]["ep_tree_leaves"] == 8
-    assert captured["kwargs"]["combine_fn"] is None
-
-    # Case 1b: BF16 EP > 1 with ep_tree_leaves=2 still routes canonical glm5_combine_k8_ep_tree via combine_fn.
-    fake_self._glm5_ep_tree_leaves = 2
-    captured.clear()
-    with (
-        patch(
-            "invariant_kernel.integrations.transformers.glm5.modeling.resolve_ep_state",
-            return_value=(2, 0, object()),
-        ),
-        patch(
-            "invariant_kernel.integrations.transformers.glm5.modeling.local_expert_bf16",
-            side_effect=lambda t: t,
-        ),
-        patch(
-            "invariant_kernel.kernels.common.moe.ep_all2all.ep_all2all_moe_forward",
-            side_effect=_fake_ep_fwd,
-        ),
-    ):
-        assert _glm5_experts_forward(fake_self, x, ids, w) == "ok_bf16_ep8"
     assert captured["kwargs"]["ep_tree_leaves"] == 0
     combine_fn = captured["kwargs"]["combine_fn"]
     assert isinstance(combine_fn, partial)
     assert combine_fn.func is glm5_combine_k8_ep_tree
-    assert combine_fn.keywords == {"ep_tree_leaves": 2}
-    fake_self._glm5_ep_tree_leaves = 8
+    assert combine_fn.keywords == {"ep_tree_leaves": 8}
 
     # Case 2: EP == 1 (FP8 or BF16) with ep_tree_leaves=8 must fail closed.
     fake_self._glm5_fp8_w8a8 = True

@@ -15,13 +15,6 @@ import cutlass
 import cutlass.cute as cute
 from cutlass import Float32, Int32, Int64, const_expr
 
-from ..cute_ptx_math import pack_bf16x2, unpack_bf16x2
-from ..cute_ptx_mem import (
-    ld_global_cs_v4_f32,
-    ld_global_cs_v4_u32,
-    st_global_cs_v4_u32,
-)
-
 
 @cute.kernel
 def ordered_merge_kernel(partial: cute.Tensor, partial_lse: cute.Tensor,
@@ -83,50 +76,6 @@ def ordered_merge(partial: cute.Tensor, partial_lse: cute.Tensor,
         grid=(output.shape[0], 1, 1), block=(128, 1, 1), stream=stream,
     )
 
-@cute.jit
-def _ordered_merge_fold_one(
-    prefixes: cute.Tensor | None,
-    row,
-    col0,
-    lane_raw,
-    log2e,
-    neg_inf,
-    region,
-    local_lse,
-    v0, v1, v2, v3, v4, v5, v6, v7,
-    maximum,
-    denominator,
-    a0, a1, a2, a3, a4, a5, a6, a7,
-):
-    if local_lse != neg_inf:
-        new_maximum = cutlass.max(maximum, local_lse)
-        old_scale = cute.math.exp2((maximum - new_maximum) * log2e)
-        new_scale = cute.math.exp2((local_lse - new_maximum) * log2e)
-        a0 = a0 * old_scale + v0 * new_scale
-        a1 = a1 * old_scale + v1 * new_scale
-        a2 = a2 * old_scale + v2 * new_scale
-        a3 = a3 * old_scale + v3 * new_scale
-        a4 = a4 * old_scale + v4 * new_scale
-        a5 = a5 * old_scale + v5 * new_scale
-        a6 = a6 * old_scale + v6 * new_scale
-        a7 = a7 * old_scale + v7 * new_scale
-        denominator = denominator * old_scale + new_scale
-        maximum = new_maximum
-    if const_expr(prefixes is not None):
-        prefixes[region, row, col0 + Int64(0)] = a0
-        prefixes[region, row, col0 + Int64(1)] = a1
-        prefixes[region, row, col0 + Int64(2)] = a2
-        prefixes[region, row, col0 + Int64(3)] = a3
-        prefixes[region, row, col0 + Int64(4)] = a4
-        prefixes[region, row, col0 + Int64(5)] = a5
-        prefixes[region, row, col0 + Int64(6)] = a6
-        prefixes[region, row, col0 + Int64(7)] = a7
-        if lane_raw == 0:
-            prefixes[region, row, Int64(256)] = maximum
-            prefixes[region, row, Int64(257)] = denominator
-    return maximum, denominator, a0, a1, a2, a3, a4, a5, a6, a7
-
-
 @cute.kernel
 def ordered_merge_warp_kernel(partial: cute.Tensor, partial_lse: cute.Tensor,
                               gate: cute.Tensor | None, output: cute.Tensor,
@@ -143,128 +92,35 @@ def ordered_merge_warp_kernel(partial: cute.Tensor, partial_lse: cute.Tensor,
         head_idx = row % Int64(16)
         maximum = Float32(-float("inf"))
         denominator = Float32(0.0)
-        a0 = Float32(0.0)
-        a1 = Float32(0.0)
-        a2 = Float32(0.0)
-        a3 = Float32(0.0)
-        a4 = Float32(0.0)
-        a5 = Float32(0.0)
-        a6 = Float32(0.0)
-        a7 = Float32(0.0)
-
-        col0 = lane * Int64(8)
-        p_stride0 = Int64(partial.stride[0]) * Int64(4)
-        p_row_base = (
-            partial.iterator.toint()
-            + (row * Int64(partial.stride[1]) + col0) * Int64(4)
-        )
-        num_regions = Int32(partial.shape[0])
-        log2e = Float32(1.4426950408889634)
-        neg_inf = -Float32.inf
-
-        # 4-region lookahead batching with 128-bit streaming ld.global.cs.v4.f32
-        # hides HBM latency while preserving strict ascending 0-ULP fold order.
-        r_i = Int32(0)
-        while r_i + Int32(3) < num_regions:
-            r0 = Int64(r_i)
-            r1 = r0 + Int64(1)
-            r2 = r0 + Int64(2)
-            r3 = r0 + Int64(3)
-            lse0 = partial_lse[r0, batch_idx, head_idx, q_idx]
-            lse1 = partial_lse[r1, batch_idx, head_idx, q_idx]
-            lse2 = partial_lse[r2, batch_idx, head_idx, q_idx]
-            lse3 = partial_lse[r3, batch_idx, head_idx, q_idx]
-
-            b0 = p_row_base + r0 * p_stride0
-            b1 = b0 + p_stride0
-            b2 = b1 + p_stride0
-            b3 = b2 + p_stride0
-
-            p0_0 = p0_1 = p0_2 = p0_3 = p0_4 = p0_5 = p0_6 = p0_7 = Float32(0.0)
-            p1_0 = p1_1 = p1_2 = p1_3 = p1_4 = p1_5 = p1_6 = p1_7 = Float32(0.0)
-            p2_0 = p2_1 = p2_2 = p2_3 = p2_4 = p2_5 = p2_6 = p2_7 = Float32(0.0)
-            p3_0 = p3_1 = p3_2 = p3_3 = p3_4 = p3_5 = p3_6 = p3_7 = Float32(0.0)
-
-            if lse0 != neg_inf:
-                p0_0, p0_1, p0_2, p0_3 = ld_global_cs_v4_f32(b0)
-                p0_4, p0_5, p0_6, p0_7 = ld_global_cs_v4_f32(b0 + Int64(16))
-            if lse1 != neg_inf:
-                p1_0, p1_1, p1_2, p1_3 = ld_global_cs_v4_f32(b1)
-                p1_4, p1_5, p1_6, p1_7 = ld_global_cs_v4_f32(b1 + Int64(16))
-            if lse2 != neg_inf:
-                p2_0, p2_1, p2_2, p2_3 = ld_global_cs_v4_f32(b2)
-                p2_4, p2_5, p2_6, p2_7 = ld_global_cs_v4_f32(b2 + Int64(16))
-            if lse3 != neg_inf:
-                p3_0, p3_1, p3_2, p3_3 = ld_global_cs_v4_f32(b3)
-                p3_4, p3_5, p3_6, p3_7 = ld_global_cs_v4_f32(b3 + Int64(16))
-
-            maximum, denominator, a0, a1, a2, a3, a4, a5, a6, a7 = _ordered_merge_fold_one(
-                prefixes, row, col0, lane_raw, log2e, neg_inf,
-                r0, lse0, p0_0, p0_1, p0_2, p0_3, p0_4, p0_5, p0_6, p0_7,
-                maximum, denominator, a0, a1, a2, a3, a4, a5, a6, a7,
-            )
-            maximum, denominator, a0, a1, a2, a3, a4, a5, a6, a7 = _ordered_merge_fold_one(
-                prefixes, row, col0, lane_raw, log2e, neg_inf,
-                r1, lse1, p1_0, p1_1, p1_2, p1_3, p1_4, p1_5, p1_6, p1_7,
-                maximum, denominator, a0, a1, a2, a3, a4, a5, a6, a7,
-            )
-            maximum, denominator, a0, a1, a2, a3, a4, a5, a6, a7 = _ordered_merge_fold_one(
-                prefixes, row, col0, lane_raw, log2e, neg_inf,
-                r2, lse2, p2_0, p2_1, p2_2, p2_3, p2_4, p2_5, p2_6, p2_7,
-                maximum, denominator, a0, a1, a2, a3, a4, a5, a6, a7,
-            )
-            maximum, denominator, a0, a1, a2, a3, a4, a5, a6, a7 = _ordered_merge_fold_one(
-                prefixes, row, col0, lane_raw, log2e, neg_inf,
-                r3, lse3, p3_0, p3_1, p3_2, p3_3, p3_4, p3_5, p3_6, p3_7,
-                maximum, denominator, a0, a1, a2, a3, a4, a5, a6, a7,
-            )
-            r_i = r_i + Int32(4)
-
-        while r_i < num_regions:
-            region = Int64(r_i)
-            lse0 = partial_lse[region, batch_idx, head_idx, q_idx]
-            p0_0 = p0_1 = p0_2 = p0_3 = p0_4 = p0_5 = p0_6 = p0_7 = Float32(0.0)
-            if lse0 != neg_inf:
-                b0 = p_row_base + region * p_stride0
-                p0_0, p0_1, p0_2, p0_3 = ld_global_cs_v4_f32(b0)
-                p0_4, p0_5, p0_6, p0_7 = ld_global_cs_v4_f32(b0 + Int64(16))
-            maximum, denominator, a0, a1, a2, a3, a4, a5, a6, a7 = _ordered_merge_fold_one(
-                prefixes, row, col0, lane_raw, log2e, neg_inf,
-                region, lse0, p0_0, p0_1, p0_2, p0_3, p0_4, p0_5, p0_6, p0_7,
-                maximum, denominator, a0, a1, a2, a3, a4, a5, a6, a7,
-            )
-            r_i = r_i + Int32(1)
-
+        accum = cute.make_rmem_tensor((8,), Float32)
+        accum.fill(0.0)
+        for region_i in cutlass.range(partial.shape[0], unroll=1):
+            region = Int64(region_i)
+            local_lse = partial_lse[region, batch_idx, head_idx, q_idx]
+            if local_lse != -Float32.inf:
+                new_maximum = cutlass.max(maximum, local_lse)
+                old_scale = cute.math.exp2((maximum - new_maximum) * Float32(1.4426950408889634))
+                new_scale = cute.math.exp2((local_lse - new_maximum) * Float32(1.4426950408889634))
+                for i in cutlass.range_constexpr(8):
+                    accum[i] = accum[i] * old_scale + partial[region, row, lane + Int64(i * 32)] * new_scale
+                denominator = denominator * old_scale + new_scale
+                maximum = new_maximum
+            if const_expr(prefixes is not None):
+                for i in cutlass.range_constexpr(8):
+                    prefixes[region, row, lane + Int64(i * 32)] = accum[i]
+                if lane_raw == 0:
+                    prefixes[region, row, Int64(256)] = maximum
+                    prefixes[region, row, Int64(257)] = denominator
         inverse = Float32(0.0)
         if denominator > 0.0:
             inverse = Float32(1.0) / denominator
-
-        o0 = pack_bf16x2(a0 * inverse, a1 * inverse)
-        o1 = pack_bf16x2(a2 * inverse, a3 * inverse)
-        o2 = pack_bf16x2(a4 * inverse, a5 * inverse)
-        o3 = pack_bf16x2(a6 * inverse, a7 * inverse)
-
-        if const_expr(gate is not None):
-            g_addr = gate.iterator.toint() + (row * Int64(gate.stride[0]) + col0) * Int64(2)
-            gu0, gu1, gu2, gu3 = ld_global_cs_v4_u32(g_addr)
-
-            def _apply_gate_pair(o_u32, g_u32):
-                v0, v1 = unpack_bf16x2(o_u32)
-                g0, g1 = unpack_bf16x2(g_u32)
-                s0 = Float32(1.0) / (Float32(1.0) + cute.math.exp(-g0))
-                s1 = Float32(1.0) / (Float32(1.0) + cute.math.exp(-g1))
-                su = pack_bf16x2(s0, s1)
-                sf0, sf1 = unpack_bf16x2(su)
-                return pack_bf16x2(v0 * sf0, v1 * sf1)
-
-            o0 = _apply_gate_pair(o0, gu0)
-            o1 = _apply_gate_pair(o1, gu1)
-            o2 = _apply_gate_pair(o2, gu2)
-            o3 = _apply_gate_pair(o3, gu3)
-
-        out_addr = output.iterator.toint() + (row * Int64(output.stride[0]) + col0) * Int64(2)
-        st_global_cs_v4_u32(out_addr, o0, o1, o2, o3)
-
+        for i in cutlass.range_constexpr(8):
+            col = lane + Int64(i * 32)
+            value = (accum[i] * inverse).to(cutlass.BFloat16)
+            if const_expr(gate is not None):
+                sigmoid = (Float32(1.0) / (Float32(1.0) + cute.math.exp(-gate[row, col].to(Float32)))).to(cutlass.BFloat16)
+                value = (value.to(Float32) * sigmoid.to(Float32)).to(cutlass.BFloat16)
+            output[row, col] = value
         if lane_raw == 0:
             result_lse = Float32(-float("inf"))
             if denominator > 0.0:

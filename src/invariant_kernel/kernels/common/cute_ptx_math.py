@@ -2229,433 +2229,13 @@ transpose_4x4_u8 = _transpose_4x4_u8
 f32_to_ordered_u32 = _f32_to_ordered_u32
 f32_to_desc_i64 = _f32_to_desc_i64
 
-
-
-@dsl_user_op
-def _add_rn_f32x2(a0, a1, b0, b1, *, loc=None, ip=None):
-    """Exact IEEE-754 RN packed FP32x2 add (0-ULP identical to two ``add.rn.f32``)."""
-    f32 = Float32.mlir_type
-    struct_ty = llvm.StructType.get_literal([f32, f32])
-    res = llvm.inline_asm(
-        struct_ty,
-        [Float32(v).ir_value(loc=loc, ip=ip) for v in (a0, a1, b0, b1)],
-        """{
-            .reg .b32 ra0, ra1, rb0, rb1, rd0, rd1;
-            .reg .b64 pa, pb, pd;
-            mov.b32 ra0, $2; mov.b32 ra1, $3;
-            mov.b32 rb0, $4; mov.b32 rb1, $5;
-            mov.b64 pa, {ra0, ra1};
-            mov.b64 pb, {rb0, rb1};
-            add.rn.f32x2 pd, pa, pb;
-            mov.b64 {rd0, rd1}, pd;
-            mov.b32 $0, rd0; mov.b32 $1, rd1;
-        }""",
-        "=f,=f,f,f,f,f",
-        has_side_effects=False,
-        is_align_stack=False,
-        loc=loc,
-        ip=ip,
-    )
-    return (
-        Float32(llvm.extractvalue(f32, res, [0], loc=loc, ip=ip)),
-        Float32(llvm.extractvalue(f32, res, [1], loc=loc, ip=ip)),
-    )
-
-
-
-@dsl_user_op
-def _mul_rn_f32x2(a0, a1, b0, b1, *, loc=None, ip=None):
-    """Exact IEEE-754 RN packed FP32x2 mul (0-ULP identical to two ``mul.rn.f32``)."""
-    f32 = Float32.mlir_type
-    struct_ty = llvm.StructType.get_literal([f32, f32])
-    res = llvm.inline_asm(
-        struct_ty,
-        [Float32(v).ir_value(loc=loc, ip=ip) for v in (a0, a1, b0, b1)],
-        """{
-            .reg .b32 ra0, ra1, rb0, rb1, rd0, rd1;
-            .reg .b64 pa, pb, pd;
-            mov.b32 ra0, $2; mov.b32 ra1, $3;
-            mov.b32 rb0, $4; mov.b32 rb1, $5;
-            mov.b64 pa, {ra0, ra1};
-            mov.b64 pb, {rb0, rb1};
-            mul.rn.f32x2 pd, pa, pb;
-            mov.b64 {rd0, rd1}, pd;
-            mov.b32 $0, rd0; mov.b32 $1, rd1;
-        }""",
-        "=f,=f,f,f,f,f",
-        has_side_effects=False,
-        is_align_stack=False,
-        loc=loc,
-        ip=ip,
-    )
-    return (
-        Float32(llvm.extractvalue(f32, res, [0], loc=loc, ip=ip)),
-        Float32(llvm.extractvalue(f32, res, [1], loc=loc, ip=ip)),
-    )
-
-
-
-@dsl_user_op
-def _fma_rn_f32x2(a0, a1, b0, b1, c0, c1, *, loc=None, ip=None):
-    """Exact IEEE-754 RN packed FP32x2 FMA (0-ULP identical to two ``fma.rn.f32``)."""
-    f32 = Float32.mlir_type
-    struct_ty = llvm.StructType.get_literal([f32, f32])
-    res = llvm.inline_asm(
-        struct_ty,
-        [Float32(v).ir_value(loc=loc, ip=ip) for v in (a0, a1, b0, b1, c0, c1)],
-        """{
-            .reg .b32 ra0, ra1, rb0, rb1, rc0, rc1, rd0, rd1;
-            .reg .b64 pa, pb, pc, pd;
-            mov.b32 ra0, $2; mov.b32 ra1, $3;
-            mov.b32 rb0, $4; mov.b32 rb1, $5;
-            mov.b32 rc0, $6; mov.b32 rc1, $7;
-            mov.b64 pa, {ra0, ra1};
-            mov.b64 pb, {rb0, rb1};
-            mov.b64 pc, {rc0, rc1};
-            fma.rn.f32x2 pd, pa, pb, pc;
-            mov.b64 {rd0, rd1}, pd;
-            mov.b32 $0, rd0; mov.b32 $1, rd1;
-        }""",
-        "=f,=f,f,f,f,f,f,f",
-        has_side_effects=False,
-        is_align_stack=False,
-        loc=loc,
-        ip=ip,
-    )
-    return (
-        Float32(llvm.extractvalue(f32, res, [0], loc=loc, ip=ip)),
-        Float32(llvm.extractvalue(f32, res, [1], loc=loc, ip=ip)),
-    )
-
-
-
-@dsl_user_op
-def _rsqrt_approx_ftz_f32(a, *, loc=None, ip=None) -> Float32:
-    """Exact PTX ``rsqrt.approx.ftz.f32`` matching Triton ``tl.rsqrt``."""
-    return Float32(
-        llvm.inline_asm(
-            Float32.mlir_type,
-            [Float32(a).ir_value(loc=loc, ip=ip)],
-            "rsqrt.approx.ftz.f32 $0, $1;",
-            "=f,f",
-            has_side_effects=False,
-            is_align_stack=False,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-
-@dsl_user_op
-def _inv_sqrt_rn_f32(a, *, loc=None, ip=None) -> Float32:
-    """Exact ``1.0 / sqrt.rn.f32(a)`` via ``div.full.f32`` matching Triton ``1.0 / tl.sqrt``."""
-    return Float32(
-        llvm.inline_asm(
-            Float32.mlir_type,
-            [Float32(a).ir_value(loc=loc, ip=ip)],
-            """{
-                .reg .f32 s;
-                sqrt.rn.f32 s, $1;
-                div.full.f32 $0, 0f3F800000, s;
-            }""",
-            "=f,f",
-            has_side_effects=False,
-            is_align_stack=False,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-
-@dsl_user_op
-def _swiglu_quant8_bf16_halfwarp_ue8m0(
-    gw0, gw1, gw2, gw3, uw0, uw1, uw2, uw3, *, loc=None, ip=None
-):
-    """Exact 0-ULP fused BF16 SwiGLU + 1x128 half-warp UE8M0 FP8 E4M3 quant (2x u32 + exp).
-
-    Matches ``_swiglu_bf16_x8`` + ``_quant_8_f32_halfwarp`` bit-for-bit across all
-    finite BF16 inputs while cutting XU/CVT ops by ~2.5x:
-    - ``mul.rn.f32x2`` / ``add.rn.f32x2`` + non-FTZ ``ex2.approx.f32`` / ``rcp.approx.f32``
-    - ``cvt.rn.bf16x2.f32`` + ``mul.rn.bf16x2`` (eliminates 32 scalar BF16 CVTs/8 elems)
-    - ``abs.bf16x2`` / ``max.bf16x2`` SIMD amax + 4-step half-warp butterfly
-    - 3-instruction bit-exact UE8M0 (eliminates ``div.full.f32(amax, 448.0)``)
-    """
-    u32 = Uint32.mlir_type
-    struct_ty = llvm.StructType.get_literal([u32, u32, u32])
-    res = llvm.inline_asm(
-        struct_ty,
-        [Uint32(v).ir_value(loc=loc, ip=ip) for v in (gw0, gw1, gw2, gw3, uw0, uw1, uw2, uw3)],
-        """{
-            .reg .u32 lo0, hi0, lo1, hi1;
-            .reg .b32 b0, b1, b2, b3;
-            .reg .f32 g0, g1, t0, t1, t2, t3;
-            .reg .f32 e0, e1, e2, e3, r0, r1, r2, r3;
-            .reg .b64 pg0, pg1, pt0, pt1, pe0, pe1, pr0, pr1, k_nlog2e, k_one, k_inv;
-            .reg .b32 s0, s1, y0, y1, y2, y3;
-            .reg .b32 a0, a1, a2, a3, bm0, bm1;
-            .reg .f32 mx, sh;
-            .reg .u32 mx_bits, exp_bits, inv_bits;
-            .reg .b16 p0, p1, p2, p3;
-
-            mov.b64 k_nlog2e, 0xBFB8AA3BBFB8AA3B;
-            mov.b64 k_one,    0x3F8000003F800000;
-
-            // Pairs 0 & 1 (gw0, uw0) and (gw1, uw1) interleaved for SFU/FMA ILP.
-            shl.b32 lo0, $3, 16;  and.b32 hi0, $3, 0xffff0000;
-            shl.b32 lo1, $4, 16;  and.b32 hi1, $4, 0xffff0000;
-            mov.b64 pg0, {lo0, hi0};
-            mov.b64 pg1, {lo1, hi1};
-            mul.rn.f32x2 pt0, pg0, k_nlog2e;
-            mul.rn.f32x2 pt1, pg1, k_nlog2e;
-            mov.b64 {b0, b1}, pt0;  mov.b64 {b2, b3}, pt1;
-            mov.b32 t0, b0; mov.b32 t1, b1; mov.b32 t2, b2; mov.b32 t3, b3;
-            ex2.approx.f32 e0, t0;  ex2.approx.f32 e1, t1;
-            ex2.approx.f32 e2, t2;  ex2.approx.f32 e3, t3;
-            mov.b32 b0, e0; mov.b32 b1, e1; mov.b32 b2, e2; mov.b32 b3, e3;
-            mov.b64 pe0, {b0, b1};  mov.b64 pe1, {b2, b3};
-            add.rn.f32x2 pe0, k_one, pe0;
-            add.rn.f32x2 pe1, k_one, pe1;
-            mov.b64 {b0, b1}, pe0;  mov.b64 {b2, b3}, pe1;
-            mov.b32 e0, b0; mov.b32 e1, b1; mov.b32 e2, b2; mov.b32 e3, b3;
-            rcp.approx.f32 r0, e0;  rcp.approx.f32 r1, e1;
-            rcp.approx.f32 r2, e2;  rcp.approx.f32 r3, e3;
-            mov.b32 b0, r0; mov.b32 b1, r1; mov.b32 b2, r2; mov.b32 b3, r3;
-            mov.b64 pr0, {b0, b1};  mov.b64 pr1, {b2, b3};
-            mul.rn.f32x2 pt0, pg0, pr0;
-            mul.rn.f32x2 pt1, pg1, pr1;
-            mov.b64 {b0, b1}, pt0;  mov.b64 {b2, b3}, pt1;
-            mov.b32 t0, b0; mov.b32 t1, b1; mov.b32 t2, b2; mov.b32 t3, b3;
-            cvt.rn.bf16x2.f32 s0, t1, t0;
-            cvt.rn.bf16x2.f32 s1, t3, t2;
-            mul.rn.bf16x2 y0, s0, $7;
-            mul.rn.bf16x2 y1, s1, $8;
-
-            // Pairs 2 & 3 (gw2, uw2) and (gw3, uw3), reusing all FP32 temporaries.
-            shl.b32 lo0, $5, 16;  and.b32 hi0, $5, 0xffff0000;
-            shl.b32 lo1, $6, 16;  and.b32 hi1, $6, 0xffff0000;
-            mov.b64 pg0, {lo0, hi0};
-            mov.b64 pg1, {lo1, hi1};
-            mul.rn.f32x2 pt0, pg0, k_nlog2e;
-            mul.rn.f32x2 pt1, pg1, k_nlog2e;
-            mov.b64 {b0, b1}, pt0;  mov.b64 {b2, b3}, pt1;
-            mov.b32 t0, b0; mov.b32 t1, b1; mov.b32 t2, b2; mov.b32 t3, b3;
-            ex2.approx.f32 e0, t0;  ex2.approx.f32 e1, t1;
-            ex2.approx.f32 e2, t2;  ex2.approx.f32 e3, t3;
-            mov.b32 b0, e0; mov.b32 b1, e1; mov.b32 b2, e2; mov.b32 b3, e3;
-            mov.b64 pe0, {b0, b1};  mov.b64 pe1, {b2, b3};
-            add.rn.f32x2 pe0, k_one, pe0;
-            add.rn.f32x2 pe1, k_one, pe1;
-            mov.b64 {b0, b1}, pe0;  mov.b64 {b2, b3}, pe1;
-            mov.b32 e0, b0; mov.b32 e1, b1; mov.b32 e2, b2; mov.b32 e3, b3;
-            rcp.approx.f32 r0, e0;  rcp.approx.f32 r1, e1;
-            rcp.approx.f32 r2, e2;  rcp.approx.f32 r3, e3;
-            mov.b32 b0, r0; mov.b32 b1, r1; mov.b32 b2, r2; mov.b32 b3, r3;
-            mov.b64 pr0, {b0, b1};  mov.b64 pr1, {b2, b3};
-            mul.rn.f32x2 pt0, pg0, pr0;
-            mul.rn.f32x2 pt1, pg1, pr1;
-            mov.b64 {b0, b1}, pt0;  mov.b64 {b2, b3}, pt1;
-            mov.b32 t0, b0; mov.b32 t1, b1; mov.b32 t2, b2; mov.b32 t3, b3;
-            cvt.rn.bf16x2.f32 s0, t1, t0;
-            cvt.rn.bf16x2.f32 s1, t3, t2;
-            mul.rn.bf16x2 y2, s0, $9;
-            mul.rn.bf16x2 y3, s1, $10;
-
-            // SIMD BF16x2 abs-max + 16-lane half-warp butterfly reduction.
-            abs.bf16x2 a0, y0;  abs.bf16x2 a1, y1;
-            abs.bf16x2 a2, y2;  abs.bf16x2 a3, y3;
-            max.bf16x2 bm0, a0, a1;
-            max.bf16x2 bm1, a2, a3;
-            max.bf16x2 bm0, bm0, bm1;
-            shl.b32 lo0, bm0, 16;  and.b32 hi0, bm0, 0xffff0000;
-            mov.b32 g0, lo0;  mov.b32 g1, hi0;
-            max.f32 mx, g0, g1;
-            shfl.sync.bfly.b32 sh, mx, 8, 31, 0xffffffff;  max.f32 mx, mx, sh;
-            shfl.sync.bfly.b32 sh, mx, 4, 31, 0xffffffff;  max.f32 mx, mx, sh;
-            shfl.sync.bfly.b32 sh, mx, 2, 31, 0xffffffff;  max.f32 mx, mx, sh;
-            shfl.sync.bfly.b32 sh, mx, 1, 31, 0xffffffff;  max.f32 mx, mx, sh;
-
-            // Exact 3-instruction UE8M0 scale (0 diffs across all 32,640 finite BF16s).
-            max.f32 mx, mx, 0f38D1B717;
-            mov.b32 mx_bits, mx;
-            add.u32 mx_bits, mx_bits, 0x001fffff;
-            and.b32 exp_bits, mx_bits, 0x7f800000;
-            sub.u32 exp_bits, exp_bits, 0x04000000;
-            sub.u32 inv_bits, 0x7f000000, exp_bits;
-            shr.u32 $2, exp_bits, 23;
-            mov.b64 k_inv, {inv_bits, inv_bits};
-
-            // Packed f32x2 scaling + satfinite FP8 E4M3x2 conversion.
-            shl.b32 lo0, y0, 16;  and.b32 hi0, y0, 0xffff0000;
-            shl.b32 lo1, y1, 16;  and.b32 hi1, y1, 0xffff0000;
-            mov.b64 pg0, {lo0, hi0};
-            mov.b64 pg1, {lo1, hi1};
-            mul.rn.f32x2 pt0, pg0, k_inv;
-            mul.rn.f32x2 pt1, pg1, k_inv;
-            mov.b64 {b0, b1}, pt0;  mov.b64 {b2, b3}, pt1;
-            mov.b32 t0, b0; mov.b32 t1, b1; mov.b32 t2, b2; mov.b32 t3, b3;
-            cvt.rn.satfinite.e4m3x2.f32 p0, t1, t0;
-            cvt.rn.satfinite.e4m3x2.f32 p1, t3, t2;
-            mov.b32 $0, {p0, p1};
-
-            shl.b32 lo0, y2, 16;  and.b32 hi0, y2, 0xffff0000;
-            shl.b32 lo1, y3, 16;  and.b32 hi1, y3, 0xffff0000;
-            mov.b64 pg0, {lo0, hi0};
-            mov.b64 pg1, {lo1, hi1};
-            mul.rn.f32x2 pt0, pg0, k_inv;
-            mul.rn.f32x2 pt1, pg1, k_inv;
-            mov.b64 {b0, b1}, pt0;  mov.b64 {b2, b3}, pt1;
-            mov.b32 t0, b0; mov.b32 t1, b1; mov.b32 t2, b2; mov.b32 t3, b3;
-            cvt.rn.satfinite.e4m3x2.f32 p2, t1, t0;
-            cvt.rn.satfinite.e4m3x2.f32 p3, t3, t2;
-            mov.b32 $1, {p2, p3};
-        }""",
-        "=r,=r,=r,r,r,r,r,r,r,r,r",
-        has_side_effects=True,
-        is_align_stack=False,
-        loc=loc,
-        ip=ip,
-    )
-    return (
-        Uint32(llvm.extractvalue(u32, res, [0], loc=loc, ip=ip)),
-        Uint32(llvm.extractvalue(u32, res, [1], loc=loc, ip=ip)),
-        Int32(llvm.extractvalue(u32, res, [2], loc=loc, ip=ip)),
-    )
-
-
-
-@dsl_user_op
-def _pair_wsum_bf16x8_f32x2(
-    a0, a1, a2, a3, wa, b0, b1, b2, b3, wb, *, loc=None, ip=None
-):
-    """Exact 0-ULP weighted sum of two BF16x8 vectors (zero FMA contraction on SM100/SM103).
-
-    Uses scalar ``mul.rn.f32`` + ``add.rn.f32`` instead of ``mul.rn.f32x2`` + ``add.rn.f32x2``
-    because ``sm_100a`` ptxas contracts ``mul.rn.f32x2 -> add.rn.f32x2`` into ``FFMA2``
-    (~30 ppm 1-ULP drift on B200), while keeping single-block BF16x2 bit-unpacking.
-    """
-    f32 = Float32.mlir_type
-    struct_ty = llvm.StructType.get_literal([f32] * 8)
-    res = llvm.inline_asm(
-        struct_ty,
-        [
-            Uint32(a0).ir_value(loc=loc, ip=ip),
-            Uint32(a1).ir_value(loc=loc, ip=ip),
-            Uint32(a2).ir_value(loc=loc, ip=ip),
-            Uint32(a3).ir_value(loc=loc, ip=ip),
-            Float32(wa).ir_value(loc=loc, ip=ip),
-            Uint32(b0).ir_value(loc=loc, ip=ip),
-            Uint32(b1).ir_value(loc=loc, ip=ip),
-            Uint32(b2).ir_value(loc=loc, ip=ip),
-            Uint32(b3).ir_value(loc=loc, ip=ip),
-            Float32(wb).ir_value(loc=loc, ip=ip),
-        ],
-        """{
-            .reg .u32 al, ah, bl, bh;
-            .reg .f32 fa0, fa1, fb0, fb1, ma0, ma1, mb0, mb1;
-
-            shl.b32 al, $8, 16;   and.b32 ah, $8, 0xffff0000;
-            shl.b32 bl, $13, 16;  and.b32 bh, $13, 0xffff0000;
-            mov.b32 fa0, al; mov.b32 fa1, ah; mov.b32 fb0, bl; mov.b32 fb1, bh;
-            mul.rn.f32 ma0, fa0, $12;  mul.rn.f32 mb0, fb0, $17;  add.rn.f32 $0, ma0, mb0;
-            mul.rn.f32 ma1, fa1, $12;  mul.rn.f32 mb1, fb1, $17;  add.rn.f32 $1, ma1, mb1;
-
-            shl.b32 al, $9, 16;   and.b32 ah, $9, 0xffff0000;
-            shl.b32 bl, $14, 16;  and.b32 bh, $14, 0xffff0000;
-            mov.b32 fa0, al; mov.b32 fa1, ah; mov.b32 fb0, bl; mov.b32 fb1, bh;
-            mul.rn.f32 ma0, fa0, $12;  mul.rn.f32 mb0, fb0, $17;  add.rn.f32 $2, ma0, mb0;
-            mul.rn.f32 ma1, fa1, $12;  mul.rn.f32 mb1, fb1, $17;  add.rn.f32 $3, ma1, mb1;
-
-            shl.b32 al, $10, 16;  and.b32 ah, $10, 0xffff0000;
-            shl.b32 bl, $15, 16;  and.b32 bh, $15, 0xffff0000;
-            mov.b32 fa0, al; mov.b32 fa1, ah; mov.b32 fb0, bl; mov.b32 fb1, bh;
-            mul.rn.f32 ma0, fa0, $12;  mul.rn.f32 mb0, fb0, $17;  add.rn.f32 $4, ma0, mb0;
-            mul.rn.f32 ma1, fa1, $12;  mul.rn.f32 mb1, fb1, $17;  add.rn.f32 $5, ma1, mb1;
-
-            shl.b32 al, $11, 16;  and.b32 ah, $11, 0xffff0000;
-            shl.b32 bl, $16, 16;  and.b32 bh, $16, 0xffff0000;
-            mov.b32 fa0, al; mov.b32 fa1, ah; mov.b32 fb0, bl; mov.b32 fb1, bh;
-            mul.rn.f32 ma0, fa0, $12;  mul.rn.f32 mb0, fb0, $17;  add.rn.f32 $6, ma0, mb0;
-            mul.rn.f32 ma1, fa1, $12;  mul.rn.f32 mb1, fb1, $17;  add.rn.f32 $7, ma1, mb1;
-        }""",
-        "=f,=f,=f,=f,=f,=f,=f,=f,r,r,r,r,f,r,r,r,r,f",
-        has_side_effects=False,
-        is_align_stack=False,
-        loc=loc,
-        ip=ip,
-    )
-    return tuple(Float32(llvm.extractvalue(f32, res, [i], loc=loc, ip=ip)) for i in range(8))
-
-
-add_rn_f32x2 = _add_rn_f32x2
-mul_rn_f32x2 = _mul_rn_f32x2
-fma_rn_f32x2 = _fma_rn_f32x2
-rsqrt_approx_ftz_f32 = _rsqrt_approx_ftz_f32
-inv_sqrt_rn_f32 = _inv_sqrt_rn_f32
-swiglu_quant8_bf16_halfwarp_ue8m0 = _swiglu_quant8_bf16_halfwarp_ue8m0
-pair_wsum_bf16x8_f32x2 = _pair_wsum_bf16x8_f32x2
-
-
-
-@dsl_user_op
-def _neg_f32(val: Float32, *, loc=None, ip=None) -> Float32:
-    return Float32(
-        llvm.inline_asm(
-            Float32.mlir_type,
-            [Float32(val).ir_value(loc=loc, ip=ip)],
-            "neg.f32 $0, $1;",
-            "=f,f",
-            has_side_effects=False,
-            is_align_stack=False,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-neg_f32 = _neg_f32
-
-
-@dsl_user_op
-def _rsqrt_rn(val, *, loc=None, ip=None):
-    return Float32(
-        llvm.inline_asm(
-            Float32.mlir_type,
-            [Float32(val).ir_value(loc=loc, ip=ip)],
-            """{
-                .reg .f32 y, y2, neg_v, e, hy;
-                rsqrt.approx.f32 y, $1;
-                mul.rn.f32 y2, y, y;
-                neg.f32 neg_v, $1;
-                fma.rn.f32 e, neg_v, y2, 0f3f800000;
-                mul.rn.f32 hy, y, 0f3f000000;
-                fma.rn.f32 $0, hy, e, y;
-            }""",
-            "=f,f",
-            has_side_effects=False,
-            is_align_stack=False,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-rsqrt_rn = _rsqrt_rn
-
-
 __all__ = [
-    "_neg_f32",
-    "neg_f32",
-    "_rsqrt_rn",
-    "rsqrt_rn",
     "UE8M0_AMAX_FLOOR_BWD",
     "UE8M0_AMAX_FLOOR_BWD_HEX",
     "UE8M0_AMAX_FLOOR_FWD",
     "UE8M0_AMAX_FLOOR_FWD_HEX",
     "_abs_f32",
     "_add_rn",
-    "_add_rn_f32x2",
     "_atomic_add_i32",
     "_atomic_exch_i32",
     "_bar_warp_sync",
@@ -2687,13 +2267,11 @@ __all__ = [
     "_f32_to_desc_i64",
     "_f32_to_ordered_u32",
     "_fma_rn",
-    "_fma_rn_f32x2",
     "_fp8_pack_qwarp_exps",
     "_fp8_quant16_bf16_qwarp_ue8m0",
     "_fp8_ue8m0_from_4_warp_max",
     "_fp8_ue8m0_from_amax_f32",
     "_interleave_bf16x2_u32",
-    "_inv_sqrt_rn_f32",
     "_ld_shared_cluster_f32",
     "_ld_shared_cluster_v2_f32",
     "_ldmatrix_x2",
@@ -2710,13 +2288,11 @@ __all__ = [
     "_min_f32",
     "_mma_m16n8k16_bf16",
     "_mul_rn",
-    "_mul_rn_f32x2",
     "_nv_expf_triton",
     "_nv_log2f",
     "_nv_logf",
     "_pack_bf16x2",
     "_pack_halfwarp_exps",
-    "_pair_wsum_bf16x8_f32x2",
     "_popc_u32",
     "_quant4_bf16x2_col_scales",
     "_quant8_bf16_halfwarp_ue8m0_fast",
@@ -2726,7 +2302,6 @@ __all__ = [
     "_round8_f32_to_bf16x2_and_amax_bf16x2",
     "_round8_f32_to_bf16x2_and_amax_f32",
     "_round_bf16_f32",
-    "_rsqrt_approx_ftz_f32",
     "_rsqrt_approx_noftz",
     "_shfl_bfly_f32",
     "_shfl_bfly_s32",
@@ -2739,7 +2314,6 @@ __all__ = [
     "_stmatrix_x2",
     "_stmatrix_x4",
     "_sub_rn",
-    "_swiglu_quant8_bf16_halfwarp_ue8m0",
     "_syncwarp",
     "_tcgen05_gemm_zero_init",
     "_tcgen05_mma_ws_ss",
@@ -2750,7 +2324,6 @@ __all__ = [
     "_warp_sum_f32",
     "abs_f32",
     "add_rn",
-    "add_rn_f32x2",
     "atomic_add_i32",
     "atomic_exch_i32",
     "bar_warp_sync",
@@ -2782,13 +2355,11 @@ __all__ = [
     "f32_to_desc_i64",
     "f32_to_ordered_u32",
     "fma_rn",
-    "fma_rn_f32x2",
     "fp8_pack_qwarp_exps",
     "fp8_quant16_bf16_qwarp_ue8m0",
     "fp8_ue8m0_from_4_warp_max",
     "fp8_ue8m0_from_amax_f32",
     "interleave_bf16x2_u32",
-    "inv_sqrt_rn_f32",
     "ld_shared_cluster_f32",
     "ld_shared_cluster_v2_f32",
     "ldmatrix_x2",
@@ -2805,13 +2376,11 @@ __all__ = [
     "min_f32",
     "mma_m16n8k16_bf16",
     "mul_rn",
-    "mul_rn_f32x2",
     "nv_expf_triton",
     "nv_log2f",
     "nv_logf",
     "pack_bf16x2",
     "pack_halfwarp_exps",
-    "pair_wsum_bf16x8_f32x2",
     "popc_u32",
     "quant4_bf16x2_col_scales",
     "quant8_bf16_halfwarp_ue8m0_fast",
@@ -2821,7 +2390,6 @@ __all__ = [
     "round8_f32_to_bf16x2_and_amax_bf16x2",
     "round8_f32_to_bf16x2_and_amax_f32",
     "round_bf16_f32",
-    "rsqrt_approx_ftz_f32",
     "rsqrt_approx_noftz",
     "shfl_bfly_f32",
     "shfl_bfly_s32",
@@ -2834,7 +2402,6 @@ __all__ = [
     "stmatrix_x2",
     "stmatrix_x4",
     "sub_rn",
-    "swiglu_quant8_bf16_halfwarp_ue8m0",
     "syncwarp",
     "tcgen05_gemm_zero_init",
     "tcgen05_mma_ws_ss",

@@ -63,7 +63,7 @@ import torch.distributed as dist
 import triton
 import triton.language as tl
 
-from ..arch import cute_compile_options, is_sm100, sm_count
+from ..arch import is_sm100, sm_count
 from ..checkpoint_frame import active_checkpoint_frame, detect_checkpoint_phase
 from ..cute_aot_cache import load_or_compile_cute_aot
 from ..degradation import record_degradation
@@ -71,7 +71,6 @@ from ..dist_p2p import (
     SYMM_NUM_SLOTS,
     SymmP2PPool,
     SymmSlotRing,
-    _collective_all_ok,
     align_up,
 )
 from ..triton_ptx_math import tl_ex2_noftz, tl_rcp_approx
@@ -612,17 +611,6 @@ class _SymmEPWorkspace:
     bwd_meta_ring_cursor: int = 0
     bwd_meta_gen_counter: int = 0
     group_total_memory_bytes: int = 0
-    bw_ce: Any = None
-    bw_ce_failed: bool = False
-    bw_ce_skip_shapes: set[tuple[Any, ...]] = field(default_factory=set)
-    bw_ce_plan_cache: dict[tuple[Any, ...], tuple[Any, int]] = field(default_factory=dict)
-    bw_ce_r_meta: list[torch.Tensor | None] = field(default_factory=lambda: [None, None])
-    bw_ce_s_meta: list[torch.Tensor | None] = field(default_factory=lambda: [None, None])
-    bw_ce_dedup_bufs: list[list[torch.Tensor | None]] = field(default_factory=list)
-    bw_ce_sort_bufs: list[torch.Tensor | None] = field(default_factory=lambda: [None, None, None, None, None, None])
-    bw_ce_scale_ws: list[torch.Tensor | None] = field(default_factory=lambda: [None])
-    dedup_tile_buf: list[torch.Tensor | None] = field(default_factory=lambda: [None, None])
-    mex_cuda: Any | None = None
 
     def alloc_bwd_meta_slot(self) -> tuple[torch.Tensor, torch.cuda.Event, torch.Tensor]:
         """Allocate a pinned 1-element int32 host slot + CUDA event + immutable ``[slot, gen]`` token.
@@ -744,12 +732,7 @@ def _get_or_init_symm_workspace(
     if ws is not None and ws.pool is pool and ws.generation == pool.generation:
         return ws
 
-    if getattr(pool, "is_cross_host", False):
-        from .sm100_ep_ce import create_cross_host_m_exchange
-
-        shm = create_cross_host_m_exchange(pool, ep_group, ep_size, rank)
-    else:
-        shm = _CpuShmMExchange.create(pool, ep_size, rank)
+    shm = _CpuShmMExchange.create(pool, ep_size, rank)
     if shm is None:
         _EP_WS_UNSUPPORTED.add(pid)
         return None
@@ -858,7 +841,7 @@ def _preload_symm_ep_modules(ws: _SymmEPWorkspace) -> None:
         torch.cuda.current_stream(ws.device).synchronize()
         ep_pow2 = max(2, triton.next_power_of_2(ws.ep_size))
         dummy_zero_vec = torch.zeros((max(1, ws.ep_size),), dtype=torch.int32, device=ws.device)
-        dummy_meta_buf = torch.empty((12 * ws.ep_size + 2,), dtype=torch.int32, device=ws.device)
+        dummy_meta_buf = torch.empty((8 * ws.ep_size + 2,), dtype=torch.int32, device=ws.device)
         _ep_stream_zero_meta_kernel[(1,)](
             dummy_zero_vec,
             dummy_zero_vec,
@@ -4141,675 +4124,6 @@ def _launch_p2p_stream_transfer(
 
 
 # ---------------------------------------------------------------------------
-# Zero-Host-Sync 1-Hop Direct VMM-P2P Engine (SM100/SM103 Training Fast Path)
-# ---------------------------------------------------------------------------
-
-_TRAIN_1HOP_MAX_POOL_BYTES = 1536 * 1024 * 1024  # 1.5 GiB hard VMM cap (<0.85% of 180 GiB HBM)
-_TRAIN_1HOP_SIG_BYTES = 16384  # 2 * 128B ready + 2 * 4096B done = 8448B <= 16 KiB
-_TRAIN_1HOP_ALIGN_BYTES = 32 * 1024 * 1024  # 32 MiB granularity avoids +1 canary resizes
-
-
-class _Train1HopVmmPool:
-    """Two-slot direct VMM-P2P pool (slot 0: y_back/dx_back, slot 1: dy_uniq) with zero host sync."""
-
-    def __init__(self, ws: _SymmEPWorkspace, ep_group: dist.ProcessGroup) -> None:
-        self.ep_group = ep_group
-        self.ep_size = int(ws.ep_size)
-        self.rank = int(ws.rank)
-        self.device = ws.device
-        self.pool: SymmP2PPool | None = None
-        self.slot_caps: list[int] = [0, 0]
-        self.slot_u8: list[torch.Tensor | None] = [None, None]
-        self.peer_slot_ptrs_dev: list[torch.Tensor | None] = [None, None]
-        self.peer_sig_ptrs_dev: torch.Tensor | None = None
-        self.slot_epochs: list[int] = [0, 0]
-        self.failed: bool = False
-
-    def ensure_slots(self, need0: int, need1: int) -> bool:
-        if self.failed:
-            return False
-        want0 = align_up(max(4096, int(need0)), _TRAIN_1HOP_ALIGN_BYTES)
-        want1 = align_up(max(4096, int(need1)), _TRAIN_1HOP_ALIGN_BYTES)
-        if (
-            self.pool is not None
-            and self.slot_caps[0] >= want0
-            and self.slot_caps[1] >= want1
-            and self.slot_u8[0] is not None
-            and self.slot_u8[1] is not None
-        ):
-            return True
-        cur0 = max(self.slot_caps[0], want0)
-        cur1 = max(self.slot_caps[1], want1)
-        sig_base = align_up(cur0 + cur1, 4096)
-        pool_need = sig_base + _TRAIN_1HOP_SIG_BYTES
-        if pool_need > _TRAIN_1HOP_MAX_POOL_BYTES:
-            return False
-        try:
-            free_b, _ = torch.cuda.mem_get_info(self.device)
-        except Exception:
-            free_b = 0
-        delta_need = pool_need if (self.pool is None or self.pool.capacity_bytes < pool_need) else 0
-        local_ok = bool(free_b >= 4 * delta_need)
-        if not _collective_all_ok(self.ep_group, self.device, local_ok):
-            return False
-        if self.pool is not None:
-            torch.cuda.synchronize(self.device)  # host-sync-ok: one-time VMM pool resize quiesce
-            dist.barrier(group=self.ep_group)
-            self.slot_u8[0] = None
-            self.slot_u8[1] = None
-        if self.pool is None:
-            pool = SymmP2PPool.get_or_create(
-                self.ep_group,
-                self.device,
-                pool_need,
-                expected_world_size=self.ep_size,
-                tag="ep_train_1hop",
-                max_bytes=_TRAIN_1HOP_MAX_POOL_BYTES,
-                prefer_vmm=True,
-            )
-            if pool is None or pool.rank != self.rank:
-                self.failed = True
-                return False
-            self.pool = pool
-        elif self.pool.capacity_bytes < pool_need:
-            if not self.pool.ensure_capacity(
-                pool_need,
-                max_bytes=_TRAIN_1HOP_MAX_POOL_BYTES,
-                prefer_vmm=True,
-            ):
-                self.failed = True
-                return False
-        peer_u8 = self.pool.peer_u8
-        local_u8 = peer_u8[self.rank]
-        offs = (0, cur0)
-        caps = (cur0, cur1)
-        for s in (0, 1):
-            self.slot_u8[s] = local_u8[offs[s] : offs[s] + caps[s]]
-            ptrs_s = [int(peer_u8[p].data_ptr()) + offs[s] for p in range(self.ep_size)]
-            self.peer_slot_ptrs_dev[s] = torch.tensor(ptrs_s, dtype=torch.int64, device=self.device)
-        sig_ptrs = [int(peer_u8[p].data_ptr()) + sig_base for p in range(self.ep_size)]
-        self.peer_sig_ptrs_dev = torch.tensor(sig_ptrs, dtype=torch.int64, device=self.device)
-        local_u8[sig_base : sig_base + _TRAIN_1HOP_SIG_BYTES].zero_()
-        torch.cuda.synchronize(self.device)  # host-sync-ok: one-time publish zeroed 1-hop sig pad
-        dist.barrier(group=self.ep_group)
-        self.slot_caps = [cur0, cur1]
-        self.slot_epochs = [0, 0]
-        return True
-
-
-def _get_or_init_train_1hop_vmm(
-    ws: _SymmEPWorkspace,
-    need0: int,
-    need1: int,
-) -> _Train1HopVmmPool | None:
-    # Zero-host-sync 1-hop direct VMM-P2P is the preferred training transport on both SM100
-    # (B200 1x8: 6319 -> 6220 us) and SM103 (GB300 2x4 MNNVL: 7154 -> 5814 us) at Qwen3.8 EP8 F+B.
-    if ws.ep_size not in (2, 4, 8) or not is_sm100(ws.device):
-        return None
-    vmm: _Train1HopVmmPool | None = getattr(ws, "_train_1hop_vmm", None)
-    if vmm is None:
-        pg_ref = getattr(ws.pool, "_pg_ref", None)
-        ep_group = pg_ref() if callable(pg_ref) else None
-        if ep_group is None:
-            return None
-        vmm = _Train1HopVmmPool(ws, ep_group)
-        ws._train_1hop_vmm = vmm  # type: ignore[attr-defined]
-    if not vmm.ensure_slots(need0, need1):
-        return None
-    return vmm
-
-
-def _train_1hop_grid_cfg(ep_size: int, overlap_mode: bool) -> tuple[int, int]:
-    if overlap_mode:
-        if ep_size == 8:
-            k_env = int(os.environ.get("EP_1HOP_OVL_KPP", "2"))
-            return k_env, k_env  # default 2,2 -> 16 CTAs total, leaves 132/136 SMs for GEMMs
-        if ep_size == 4:
-            return 4, 4  # 16 CTAs total
-        return 8, 8  # 16 CTAs total
-    if ep_size == 8:
-        return 18, 22  # 148 CTAs total (full B200 / 97% GB300)
-    if ep_size == 4:
-        return 36, 40  # 148 CTAs total
-    return 64, 64  # 128 CTAs total
-
-
-def _train_1hop_overlap_dg_sms(ep_size: int, device: torch.device) -> int:
-    if ep_size not in (2, 4, 8) or not is_sm100(device):
-        return 0
-    k_pp, self_c = _train_1hop_grid_cfg(ep_size, True)
-    grid_comm = (ep_size - 1) * k_pp + self_c
-    n_sms = int(sm_count(device))
-    free_sms = ((n_sms - grid_comm) // 2) * 2
-    return free_sms if (32 <= free_sms < n_sms) else 0
-
-
-def _compile_sm100_ep_1hop_gpu_driven_runner(
-    ep_size: int,
-    has_src_idx: bool,
-    k_per_peer: int,
-    self_ctas: int,
-) -> Callable[..., None]:
-    """Compile AOT-cached GPU-driven 1-hop direct VMM-P2P kernel (zero host sync, ILP=4 256-bit)."""
-    ep_c = int(ep_size)
-    has_idx_c = bool(has_src_idx)
-    k_pp_c = int(k_per_peer)
-    self_c = int(self_ctas)
-    n_grid = (ep_c - 1) * k_pp_c + self_c
-
-    def _build() -> Any:
-        import cutlass.cute as cute
-        from cutlass import Int32, Int64, const_expr
-        from cutlass._mlir.dialects import llvm
-        from cutlass.cutlass_dsl import dsl_user_op
-        from quack.compile_utils import make_fake_stream
-        from ..cute_ptx_mem import wait_acquire_sys_global_u32_backoff
-
-        @dsl_user_op
-        def _ld_u64(addr, *, loc=None, ip=None):
-            return Int64(
-                llvm.inline_asm(
-                    Int64.mlir_type,
-                    [Int64(addr).ir_value(loc=loc, ip=ip)],
-                    "ld.global.u64 $0, [$1];",
-                    "=l,l",
-                    has_side_effects=True,
-                    is_align_stack=False,
-                    loc=loc,
-                    ip=ip,
-                )
-            )
-
-        @dsl_user_op
-        def _ld_nc_v2_u64(addr, *, loc=None, ip=None):
-            ty = Int64.mlir_type
-            st = llvm.StructType.get_literal([ty] * 2)
-            res = llvm.inline_asm(
-                st,
-                [Int64(addr).ir_value(loc=loc, ip=ip)],
-                "ld.global.nc.v2.u64 {$0, $1}, [$2];",
-                "=l,=l,l",
-                has_side_effects=True,
-                is_align_stack=False,
-                loc=loc,
-                ip=ip,
-            )
-            return tuple(Int64(llvm.extractvalue(ty, res, [i], loc=loc, ip=ip)) for i in range(2))
-
-        @dsl_user_op
-        def _st_cs_v2_u64(addr, v0, v1, *, loc=None, ip=None):
-            llvm.inline_asm(
-                None,
-                [
-                    Int64(addr).ir_value(loc=loc, ip=ip),
-                    Int64(v0).ir_value(loc=loc, ip=ip),
-                    Int64(v1).ir_value(loc=loc, ip=ip),
-                ],
-                "st.global.cs.v2.u64 [$0], {$1, $2};",
-                "l,l,l",
-                has_side_effects=True,
-                is_align_stack=False,
-                loc=loc,
-                ip=ip,
-            )
-
-        @dsl_user_op
-        def _st_cs_u64(addr, val, *, loc=None, ip=None):
-            llvm.inline_asm(
-                None,
-                [Int64(addr).ir_value(loc=loc, ip=ip), Int64(val).ir_value(loc=loc, ip=ip)],
-                "st.global.cs.u64 [$0], $1;",
-                "l,l",
-                has_side_effects=True,
-                is_align_stack=False,
-                loc=loc,
-                ip=ip,
-            )
-
-        @dsl_user_op
-        def _ld_i32(addr, *, loc=None, ip=None):
-            return Int32(
-                llvm.inline_asm(
-                    Int32.mlir_type,
-                    [Int64(addr).ir_value(loc=loc, ip=ip)],
-                    "ld.global.s32 $0, [$1];",
-                    "=r,l",
-                    has_side_effects=True,
-                    is_align_stack=False,
-                    loc=loc,
-                    ip=ip,
-                )
-            )
-
-        @dsl_user_op
-        def _ld_nc_v4_u64(addr, *, loc=None, ip=None):
-            ty = Int64.mlir_type
-            st = llvm.StructType.get_literal([ty] * 4)
-            res = llvm.inline_asm(
-                st,
-                [Int64(addr).ir_value(loc=loc, ip=ip)],
-                "ld.global.nc.v4.u64 {$0, $1, $2, $3}, [$4];",
-                "=l,=l,=l,=l,l",
-                has_side_effects=True,
-                is_align_stack=False,
-                loc=loc,
-                ip=ip,
-            )
-            return tuple(Int64(llvm.extractvalue(ty, res, [i], loc=loc, ip=ip)) for i in range(4))
-
-        @dsl_user_op
-        def _st_cs_v4_u64(addr, v0, v1, v2, v3, *, loc=None, ip=None):
-            llvm.inline_asm(
-                None,
-                [
-                    Int64(addr).ir_value(loc=loc, ip=ip),
-                    Int64(v0).ir_value(loc=loc, ip=ip),
-                    Int64(v1).ir_value(loc=loc, ip=ip),
-                    Int64(v2).ir_value(loc=loc, ip=ip),
-                    Int64(v3).ir_value(loc=loc, ip=ip),
-                ],
-                "st.global.cs.v4.u64 [$0], {$1, $2, $3, $4};",
-                "l,l,l,l,l",
-                has_side_effects=True,
-                is_align_stack=False,
-                loc=loc,
-                ip=ip,
-            )
-
-        @dsl_user_op
-        def _st_rel_sys(addr, val, *, loc=None, ip=None):
-            llvm.inline_asm(
-                None,
-                [Int64(addr).ir_value(loc=loc, ip=ip), Int32(val).ir_value(loc=loc, ip=ip)],
-                "st.release.sys.global.u32 [$0], $1;",
-                "l,r",
-                has_side_effects=True,
-                is_align_stack=False,
-                loc=loc,
-                ip=ip,
-            )
-
-        @dsl_user_op
-        def _ld_acq_sys(addr, *, loc=None, ip=None):
-            return Int32(
-                llvm.inline_asm(
-                    Int32.mlir_type,
-                    [Int64(addr).ir_value(loc=loc, ip=ip)],
-                    "ld.acquire.sys.global.u32 $0, [$1];",
-                    "=r,l",
-                    has_side_effects=True,
-                    is_align_stack=False,
-                    loc=loc,
-                    ip=ip,
-                )
-            )
-
-        @dsl_user_op
-        def _atom_add_rel_gpu(addr, val, *, loc=None, ip=None):
-            return Int32(
-                llvm.inline_asm(
-                    Int32.mlir_type,
-                    [Int64(addr).ir_value(loc=loc, ip=ip), Int32(val).ir_value(loc=loc, ip=ip)],
-                    "atom.add.release.gpu.global.u32 $0, [$1], $2;",
-                    "=r,l,r",
-                    has_side_effects=True,
-                    is_align_stack=False,
-                    loc=loc,
-                    ip=ip,
-                )
-            )
-
-        @dsl_user_op
-        def _bar(*, loc=None, ip=None):
-            llvm.inline_asm(
-                None,
-                [],
-                "bar.sync 0;",
-                "",
-                has_side_effects=True,
-                is_align_stack=False,
-                loc=loc,
-                ip=ip,
-            )
-
-        class _Sm100Ep1HopGpuDrivenKernel:
-            @cute.jit
-            def __call__(
-                self,
-                src_p,
-                idx_p,
-                p_dst_tbl,
-                p_sig_tbl,
-                sc_p,
-                ss_p,
-                ds_p,
-                my_rank,
-                row_bytes,
-                slot_id,
-                epoch,
-                admit_p,
-                stream,
-            ):
-                self._kernel(
-                    src_p,
-                    idx_p,
-                    p_dst_tbl,
-                    p_sig_tbl,
-                    sc_p,
-                    ss_p,
-                    ds_p,
-                    my_rank,
-                    row_bytes,
-                    slot_id,
-                    epoch,
-                    admit_p,
-                ).launch(grid=[n_grid, 1, 1], block=[512, 1, 1], stream=stream)
-
-            @cute.kernel
-            def _kernel(
-                self,
-                src_p,
-                idx_p,
-                p_dst_tbl,
-                p_sig_tbl,
-                sc_p,
-                ss_p,
-                ds_p,
-                my_rank,
-                row_bytes,
-                slot_id,
-                epoch,
-                admit_p,
-            ):
-                bid, _, _ = cute.arch.block_idx()
-                tid_i32, _, _ = cute.arch.thread_idx()
-                tid = Int64(tid_i32)
-                if admit_p != Int64(0) and tid == Int64(0):
-                    _atom_add_rel_gpu(admit_p, Int32(1))
-
-                dst_tbl_p = p_dst_tbl.iterator.toint()
-                sig_tbl_p = p_sig_tbl.iterator.toint()
-                rk = Int64(my_rank)
-                rb = Int64(row_bytes)
-                rdy_off = Int64(slot_id) * Int64(128)
-                done_off = Int64(256) + Int64(slot_id) * Int64(4096)
-                n_rem = Int32((ep_c - 1) * k_pp_c)
-                dst_rk = rk
-                k_idx = Int64(0)
-                is_rem = Int32(0)
-                if bid < n_rem:
-                    peer_slot = Int64(bid // Int32(k_pp_c))
-                    k_idx = Int64(bid % Int32(k_pp_c))
-                    dst_rk = (rk + Int64(1) + peer_slot) % Int64(ep_c)
-                    is_rem = Int32(1)
-                else:
-                    dst_rk = rk
-                    k_idx = Int64(bid - n_rem)
-                    is_rem = Int32(0)
-
-                dst_sig_base = _ld_u64(sig_tbl_p + dst_rk * Int64(8))
-                my_sig_base = _ld_u64(sig_tbl_p + rk * Int64(8))
-                dst_buf_base = _ld_u64(dst_tbl_p + dst_rk * Int64(8))
-
-                if is_rem != Int32(0):
-                    if tid == Int64(0):
-                        if k_idx == Int64(0):
-                            _st_rel_sys(dst_sig_base + rdy_off + rk * Int64(4), epoch)
-                        m_rdy = my_sig_base + rdy_off + dst_rk * Int64(4)
-                        wait_acquire_sys_global_u32_backoff(m_rdy, epoch)
-                    _bar()
-
-                cnt = Int64(_ld_i32(sc_p + dst_rk * Int64(4)))
-                s_st = Int64(_ld_i32(ss_p + dst_rk * Int64(4)))
-                d_st = Int64(_ld_i32(ds_p + dst_rk * Int64(4)))
-                denom = Int64(k_pp_c) if (is_rem != Int32(0)) else Int64(self_c)
-
-                if const_expr(not has_idx_c):
-                    tot_b = cnt * rb
-                    if tot_b > Int64(0):
-                        d_base = dst_buf_base + d_st * rb
-                        s_base = src_p + s_st * rb
-                        # Use 32B v4.u64 only when both bases are 32B-aligned; odd 16B metadata offsets use 16B v2.u64.
-                        if ((d_base | s_base) & Int64(31)) == Int64(0):
-                            n_v8 = tot_b >> Int64(5)
-                            if n_v8 > Int64(0):
-                                per = n_v8 // denom
-                                rem = n_v8 % denom
-                                lo = k_idx * per + (k_idx if k_idx < rem else rem)
-                                hi = lo + per + (Int64(1) if k_idx < rem else Int64(0))
-                                v = lo + tid
-                                while v + Int64(1536) < hi:
-                                    b0 = v << Int64(5)
-                                    b1 = (v + Int64(512)) << Int64(5)
-                                    b2 = (v + Int64(1024)) << Int64(5)
-                                    b3 = (v + Int64(1536)) << Int64(5)
-                                    x0, x1, x2, x3 = _ld_nc_v4_u64(s_base + b0)
-                                    y0, y1, y2, y3 = _ld_nc_v4_u64(s_base + b1)
-                                    z0, z1, z2, z3 = _ld_nc_v4_u64(s_base + b2)
-                                    w0, w1, w2, w3 = _ld_nc_v4_u64(s_base + b3)
-                                    _st_cs_v4_u64(d_base + b0, x0, x1, x2, x3)
-                                    _st_cs_v4_u64(d_base + b1, y0, y1, y2, y3)
-                                    _st_cs_v4_u64(d_base + b2, z0, z1, z2, z3)
-                                    _st_cs_v4_u64(d_base + b3, w0, w1, w2, w3)
-                                    v = v + Int64(2048)
-                                while v < hi:
-                                    b0 = v << Int64(5)
-                                    x0, x1, x2, x3 = _ld_nc_v4_u64(s_base + b0)
-                                    _st_cs_v4_u64(d_base + b0, x0, x1, x2, x3)
-                                    v = v + Int64(512)
-                            if k_idx == Int64(0) and tid == Int64(0) and ((tot_b & Int64(16)) != Int64(0)):
-                                t_off = tot_b - Int64(16)
-                                a0, a1 = _ld_nc_v2_u64(s_base + t_off)
-                                _st_cs_v2_u64(d_base + t_off, a0, a1)
-                        else:
-                            n_v4 = tot_b >> Int64(4)
-                            if n_v4 > Int64(0):
-                                per = n_v4 // denom
-                                rem = n_v4 % denom
-                                lo = k_idx * per + (k_idx if k_idx < rem else rem)
-                                hi = lo + per + (Int64(1) if k_idx < rem else Int64(0))
-                                v = lo + tid
-                                while v + Int64(1536) < hi:
-                                    b0 = v << Int64(4)
-                                    b1 = (v + Int64(512)) << Int64(4)
-                                    b2 = (v + Int64(1024)) << Int64(4)
-                                    b3 = (v + Int64(1536)) << Int64(4)
-                                    x0, x1 = _ld_nc_v2_u64(s_base + b0)
-                                    y0, y1 = _ld_nc_v2_u64(s_base + b1)
-                                    z0, z1 = _ld_nc_v2_u64(s_base + b2)
-                                    w0, w1 = _ld_nc_v2_u64(s_base + b3)
-                                    _st_cs_v2_u64(d_base + b0, x0, x1)
-                                    _st_cs_v2_u64(d_base + b1, y0, y1)
-                                    _st_cs_v2_u64(d_base + b2, z0, z1)
-                                    _st_cs_v2_u64(d_base + b3, w0, w1)
-                                    v = v + Int64(2048)
-                                while v < hi:
-                                    b0 = v << Int64(4)
-                                    x0, x1 = _ld_nc_v2_u64(s_base + b0)
-                                    _st_cs_v2_u64(d_base + b0, x0, x1)
-                                    v = v + Int64(512)
-                else:
-                    if cnt > Int64(0):
-                        d_base = dst_buf_base + d_st * rb
-                        per = cnt // denom
-                        rem = cnt % denom
-                        r_lo = k_idx * per + (k_idx if k_idx < rem else rem)
-                        r_hi = r_lo + per + (Int64(1) if k_idx < rem else Int64(0))
-                        warp_id = tid >> Int64(5)
-                        lane = tid & Int64(31)
-                        n_v8_row = rb >> Int64(5)
-                        r = r_lo + warp_id
-                        while r < r_hi:
-                            src_row = Int64(_ld_i32(idx_p + (s_st + r) * Int64(4)))
-                            s_r = src_p + src_row * rb
-                            d_r = d_base + r * rb
-                            v = lane
-                            while v + Int64(96) < n_v8_row:
-                                b0 = v << Int64(5)
-                                b1 = (v + Int64(32)) << Int64(5)
-                                b2 = (v + Int64(64)) << Int64(5)
-                                b3 = (v + Int64(96)) << Int64(5)
-                                x0, x1, x2, x3 = _ld_nc_v4_u64(s_r + b0)
-                                y0, y1, y2, y3 = _ld_nc_v4_u64(s_r + b1)
-                                z0, z1, z2, z3 = _ld_nc_v4_u64(s_r + b2)
-                                w0, w1, w2, w3 = _ld_nc_v4_u64(s_r + b3)
-                                _st_cs_v4_u64(d_r + b0, x0, x1, x2, x3)
-                                _st_cs_v4_u64(d_r + b1, y0, y1, y2, y3)
-                                _st_cs_v4_u64(d_r + b2, z0, z1, z2, z3)
-                                _st_cs_v4_u64(d_r + b3, w0, w1, w2, w3)
-                                v = v + Int64(128)
-                            while v + Int64(32) < n_v8_row:
-                                b0 = v << Int64(5)
-                                b1 = (v + Int64(32)) << Int64(5)
-                                x0, x1, x2, x3 = _ld_nc_v4_u64(s_r + b0)
-                                y0, y1, y2, y3 = _ld_nc_v4_u64(s_r + b1)
-                                _st_cs_v4_u64(d_r + b0, x0, x1, x2, x3)
-                                _st_cs_v4_u64(d_r + b1, y0, y1, y2, y3)
-                                v = v + Int64(64)
-                            while v < n_v8_row:
-                                b0 = v << Int64(5)
-                                x0, x1, x2, x3 = _ld_nc_v4_u64(s_r + b0)
-                                _st_cs_v4_u64(d_r + b0, x0, x1, x2, x3)
-                                v = v + Int64(32)
-                            r = r + Int64(16)
-
-                if is_rem != Int32(0):
-                    _bar()
-                    if tid == Int64(0):
-                        _st_rel_sys(dst_sig_base + done_off + (rk * Int64(64) + k_idx) * Int64(4), epoch)
-                        m_sig = my_sig_base + done_off + (dst_rk * Int64(64) + k_idx) * Int64(4)
-                        wait_acquire_sys_global_u32_backoff(m_sig, epoch)
-
-        m1 = cute.runtime.make_fake_tensor(Int64, (ep_c,), stride=(1,), assumed_align=8)
-        m2 = cute.runtime.make_fake_tensor(Int64, (ep_c,), stride=(1,), assumed_align=8)
-        return cute.compile(
-            _Sm100Ep1HopGpuDrivenKernel(),
-            Int64(0),
-            Int64(0),
-            m1,
-            m2,
-            Int64(0),
-            Int64(0),
-            Int64(0),
-            Int32(0),
-            Int32(0),
-            Int32(0),
-            Int32(0),
-            Int64(0),
-            make_fake_stream(),
-            options=cute_compile_options("--enable-tvm-ffi"),
-        )
-
-    compiled = load_or_compile_cute_aot(
-        key_parts=("sm100_ep_1hop_gpu_driven_v5", ep_c, int(has_idx_c), k_pp_c, self_c),
-        source_files=(Path(__file__),),
-        compile_options=cute_compile_options("--enable-tvm-ffi"),
-        enable_tvm_ffi=True,
-        build_fn=_build,
-    )
-
-    def _run(
-        src_ptr: int,
-        idx_ptr: int,
-        peer_dst_ptrs_dev: torch.Tensor,
-        peer_sig_ptrs_dev: torch.Tensor,
-        send_counts: torch.Tensor,
-        send_starts: torch.Tensor,
-        peer_dst_starts: torch.Tensor,
-        my_rank: int,
-        row_bytes: int,
-        slot_id: int,
-        epoch: int,
-        admit_ptr: int = 0,
-    ) -> None:
-        compiled(
-            int(src_ptr),
-            int(idx_ptr),
-            peer_dst_ptrs_dev,
-            peer_sig_ptrs_dev,
-            int(send_counts.data_ptr()),
-            int(send_starts.data_ptr()),
-            int(peer_dst_starts.data_ptr()),
-            int(my_rank),
-            int(row_bytes),
-            int(slot_id),
-            int(epoch),
-            int(admit_ptr),
-        )
-
-    return _run
-
-
-def _get_sm100_ep_1hop_gpu_driven_runner(
-    ep_size: int,
-    has_src_idx: bool,
-    overlap_mode: bool,
-) -> tuple[Callable[..., None], int]:
-    k_pp, self_c = _train_1hop_grid_cfg(ep_size, overlap_mode)
-    grid_ctas = (ep_size - 1) * k_pp + self_c
-    key = ("ep_1hop_gpu_driven", int(ep_size), bool(has_src_idx), k_pp, self_c)
-    cache = _sm100_ep_cute_cache()
-    runner = cache.get(key)
-    if runner is not None:
-        return runner, grid_ctas
-    with _SM100_EP_CUTE_LOCK:
-        runner = cache.get(key)
-        if runner is None:
-            runner = _compile_sm100_ep_1hop_gpu_driven_runner(ep_size, has_src_idx, k_pp, self_c)
-            cache[key] = runner
-        return runner, grid_ctas
-
-
-def _launch_p2p_1hop_vmm_transfer(
-    ws: _SymmEPWorkspace,
-    vmm: _Train1HopVmmPool,
-    slot_id: int,
-    src: torch.Tensor,
-    send_counts: torch.Tensor,
-    send_starts: torch.Tensor,
-    peer_dst_starts: torch.Tensor,
-    *,
-    row_bytes: int,
-    src_idx: torch.Tensor | None = None,
-    overlap_mode: bool = False,
-    record_admit: bool = False,
-) -> int | None:
-    has_idx = src_idx is not None
-    runner, grid_ctas = _get_sm100_ep_1hop_gpu_driven_runner(ws.ep_size, has_idx, overlap_mode)
-    vmm.slot_epochs[slot_id] += 1
-    epoch = vmm.slot_epochs[slot_id]
-    p_dst = vmm.peer_slot_ptrs_dev[slot_id]
-    p_sig = vmm.peer_sig_ptrs_dev
-    assert p_dst is not None and p_sig is not None
-    src_ptr = ws.dummy_u8.data_ptr() if src.numel() == 0 else src.data_ptr()
-    idx_ptr = (
-        ws.dummy_i32.data_ptr()
-        if (src_idx is None or src_idx.numel() == 0)
-        else src_idx.data_ptr()
-    )
-    admit_target: int | None = None
-    admit_ptr = 0
-    if record_admit and ws.admit_dev is not None:
-        admit_ptr = ws.admit_dev.data_ptr()
-        admit_target = ws.next_admit_target(grid_ctas)
-    runner(
-        src_ptr,
-        idx_ptr,
-        p_dst,
-        p_sig,
-        send_counts,
-        send_starts,
-        peer_dst_starts,
-        ws.rank,
-        row_bytes,
-        slot_id,
-        epoch,
-        admit_ptr,
-    )
-    return admit_target
-
-
-# ---------------------------------------------------------------------------
 # Streaming Token-Deduplication, Receive-Sort & Remote-dx-Reduce Kernels
 # ---------------------------------------------------------------------------
 
@@ -4838,32 +4152,15 @@ def _launch_triton_cached(
             gy = grid[1] if len(grid) > 1 else 1
             gz = grid[2] if len(grid) > 2 else 1
             s_ptr = stream_ptr if stream_ptr else torch.cuda.current_stream(dev).cuda_stream
-            try:
-                if extra_params:
-                    run_args = (
-                        *args,
-                        *(dflt if nm is None else kwargs.get(nm, dflt) for nm, dflt in extra_params),
-                    )
-                    run_fn(gx, gy, gz, s_ptr, fn_h, pmeta, None, None, None, *run_args)
-                else:
-                    run_fn(gx, gy, gz, s_ptr, fn_h, pmeta, None, None, None, *args)
-                return
-            except TypeError:
-                if extra_params and all(nm is None for nm, _ in extra_params):
-                    try:
-                        run_fn(gx, gy, gz, s_ptr, fn_h, pmeta, None, None, None, *args)
-                        _TRITON_FAST_LAUNCH_CACHE[cache_key] = (
-                            run_fn,
-                            fn_h,
-                            pmeta,
-                            kernel,
-                            len(args),
-                            (),
-                        )
-                        return
-                    except TypeError:
-                        pass
-                _TRITON_FAST_LAUNCH_CACHE.pop(cache_key, None)
+            if extra_params:
+                run_args = (
+                    *args,
+                    *(dflt if nm is None else kwargs.get(nm, dflt) for nm, dflt in extra_params),
+                )
+                run_fn(gx, gy, gz, s_ptr, fn_h, pmeta, None, None, None, *run_args)
+            else:
+                run_fn(gx, gy, gz, s_ptr, fn_h, pmeta, None, None, None, *args)
+            return
     compiled = kernel[grid](*args, **kwargs)
     if (
         dev.type == "cuda"
@@ -4875,9 +4172,16 @@ def _launch_triton_cached(
         params = tuple(getattr(kernel, "params", ()))
         n_pos = len(args)
         tail = params[n_pos:]
-        # In Triton 3.6 and 3.8, CudaLauncher expects ALL kernel.params slots
-        # (including trailing tl.constexpr slots) in exact parameter order.
-        if tail:
+        # In Triton 3.8, CudaLauncher.arg_annotations indexes ALL kernel.params
+        # (including tl.constexpr slots, advancing arg_idx for each ARG_CONSTEXPR
+        # without bounds-checking kernel_args). Whenever any runtime param (or
+        # gsan trailing pointer) follows len(args), supply every slot in
+        # kernel.params[len(args):] in exact parameter order so C extractArgs
+        # never reads past the end of kernel_args.
+        has_trailing_runtime = any(not p.is_constexpr for p in tail) or bool(
+            getattr(compiled.run, "gsan_enabled", False)
+        )
+        if has_trailing_runtime:
             const_vals: dict[str, Any] = {}
             src_obj = getattr(compiled, "src", None)
             raw_consts = getattr(src_obj, "constants", None) if src_obj is not None else None
@@ -5140,39 +4444,6 @@ def _ep_stream_compute_recv_meta_kernel(
     tl.store(meta_out_ptr + 7 * EP_SIZE + p_offs, slot_starts, mask=p_mask)
     tl.store(meta_out_ptr + 8 * EP_SIZE + 0, n_tok)
     tl.store(meta_out_ptr + 8 * EP_SIZE + 1, n_slot)
-
-    # 1-hop direct VMM peer destination offsets (zero extra barrier, zero host sync):
-    # - peer_recv_{tok,slot}_starts[d] = sum_{q < MY_RANK} sig[q].send_{tok,slot}_counts[d]
-    # - peer_send_{tok,slot}_starts[h] = sig[h].send_{tok,slot}_starts[MY_RANK]
-    q_lt_mask = p_offs[:, None] < MY_RANK
-    qd_mask = q_lt_mask & (p_offs[None, :] < EP_SIZE)
-    q_tok_cnts = tl.load(
-        (peer_u8[:, None] + TOK_COUNTS_OFF).to(tl.pointer_type(tl.int32)) + p_offs[None, :],
-        mask=qd_mask,
-        other=0,
-    )
-    q_slot_cnts = tl.load(
-        (peer_u8[:, None] + SLOT_COUNTS_OFF).to(tl.pointer_type(tl.int32)) + p_offs[None, :],
-        mask=qd_mask,
-        other=0,
-    )
-    peer_recv_tok_st = tl.sum(q_tok_cnts, axis=0)
-    peer_recv_slot_st = tl.sum(q_slot_cnts, axis=0)
-    peer_send_tok_st = tl.load(
-        (peer_u8 + TOK_STARTS_OFF).to(tl.pointer_type(tl.int32)) + MY_RANK,
-        mask=p_mask,
-        other=0,
-    )
-    peer_send_slot_st = tl.load(
-        (peer_u8 + SLOT_STARTS_OFF).to(tl.pointer_type(tl.int32)) + MY_RANK,
-        mask=p_mask,
-        other=0,
-    )
-    base_1hop = 8 * EP_SIZE + 2
-    tl.store(meta_out_ptr + base_1hop + 0 * EP_SIZE + p_offs, peer_recv_tok_st, mask=p_mask)
-    tl.store(meta_out_ptr + base_1hop + 1 * EP_SIZE + p_offs, peer_recv_slot_st, mask=p_mask)
-    tl.store(meta_out_ptr + base_1hop + 2 * EP_SIZE + p_offs, peer_send_tok_st, mask=p_mask)
-    tl.store(meta_out_ptr + base_1hop + 3 * EP_SIZE + p_offs, peer_send_slot_st, mask=p_mask)
 
 
 @triton.jit
@@ -6639,204 +5910,6 @@ def _fp8_ep_swiglu_quant_kernel(
         tile += grid_x
 
 
-def _fc1_fp8_packed_row_bytes(inter: int) -> int:
-    s_cols = (inter + 511) >> 9
-    return ((2 * inter + 2 * s_cols * 4 + 31) // 32) * 32
-
-
-@triton.jit(do_not_specialize=["m_padded"])
-def _fp8_ep_swiglu_quant_compact_fp8_kernel(
-    gu_ptr,
-    meta_ptr,
-    cu_ptr,
-    a2_ptr,
-    a2s_ptr,
-    fc1_u8_ptr,
-    m_padded,
-    NUM_EXPERTS: tl.constexpr,
-    E_STEPS: tl.constexpr,
-    I: tl.constexpr,
-    SWQ_BM: tl.constexpr,
-    RB_BYTES: tl.constexpr,
-    S_COLS: tl.constexpr,
-):
-    """Exact 0-ULP SwiGLU + 1x128 UE8M0 quant while saving compact FP8 ``(gate, up)`` + UE8M0 scales."""
-    pid = tl.program_id(0).to(tl.int64)
-    grid_x = tl.num_programs(0).to(tl.int64)
-    pid_k4 = tl.program_id(1).to(tl.int64)
-    e64 = NUM_EXPERTS + tl.zeros((), dtype=tl.int64)
-    total_tiles = tl.load(meta_ptr + 3 * e64).to(tl.int64)
-    if pid >= total_tiles:
-        return
-    m_pad64 = m_padded + tl.zeros((), dtype=tl.int64)
-    cu_off = 2 * e64
-    scale_col_base = pid_k4 * m_pad64
-    neg_log2_e = -1.4426950408889634
-    tile = pid
-    while tile < total_tiles:
-        lo = 0
-        hi = NUM_EXPERTS
-        for _ in tl.static_range(E_STEPS):
-            if lo + 1 < hi:
-                mid = (lo + hi) >> 1
-                c_mid = tl.load(meta_ptr + cu_off + mid)
-                lo = tl.where(c_mid <= tile, mid, lo)
-                hi = tl.where(c_mid <= tile, hi, mid)
-        e_start = tl.load(meta_ptr + lo).to(tl.int64)
-        e_end = tl.load(meta_ptr + e64 + lo).to(tl.int64)
-        e_tile0 = tl.load(meta_ptr + cu_off + lo).to(tl.int64)
-        c_start = tl.load(cu_ptr + lo).to(tl.int64)
-        local_r = (tile - e_tile0) * SWQ_BM + tl.arange(0, SWQ_BM).to(tl.int64)
-        row_offs = e_start + local_r
-        cmp_offs = c_start + local_r
-        row_mask = row_offs < e_end
-
-        packed = tl.zeros([SWQ_BM], dtype=tl.uint32)
-        g_pk = tl.zeros([SWQ_BM], dtype=tl.uint32)
-        u_pk = tl.zeros([SWQ_BM], dtype=tl.uint32)
-        for sub in tl.static_range(4):
-            k_blk = pid_k4 * 4 + sub
-            if k_blk * 128 < I:
-                cols = k_blk * 128 + tl.arange(0, 128).to(tl.int64)
-                g_bf16 = tl.load(
-                    gu_ptr + row_offs[:, None] * (2 * I) + cols[None, :],
-                    mask=row_mask[:, None],
-                    other=0.0,
-                    eviction_policy="evict_first",
-                )
-                u_bf16 = tl.load(
-                    gu_ptr + row_offs[:, None] * (2 * I) + I + cols[None, :],
-                    mask=row_mask[:, None],
-                    other=0.0,
-                    eviction_policy="evict_first",
-                )
-                g = g_bf16.to(tl.float32)
-                u = u_bf16.to(tl.float32)
-
-                ga = tl.maximum(tl.max(tl.abs(g), axis=1), 1e-12)
-                ua = tl.maximum(tl.max(tl.abs(u), axis=1), 1e-12)
-                gsr = tl.div_rn(ga, 448.0)
-                usr = tl.div_rn(ua, 448.0)
-                geb = tl.minimum(
-                    tl.maximum((((gsr.to(tl.int32, bitcast=True) + 0x007FFFFF) & 0x7F800000) >> 23), 1),
-                    254,
-                )
-                ueb = tl.minimum(
-                    tl.maximum((((usr.to(tl.int32, bitcast=True) + 0x007FFFFF) & 0x7F800000) >> 23), 1),
-                    254,
-                )
-                ginv = ((254 - geb) << 23).to(tl.float32, bitcast=True)
-                uinv = ((254 - ueb) << 23).to(tl.float32, bitcast=True)
-                gq = tl.clamp(g * ginv[:, None], -448.0, 448.0).to(tl.float8e4nv)
-                uq = tl.clamp(u * uinv[:, None], -448.0, 448.0).to(tl.float8e4nv)
-                g_pk = g_pk | (geb.to(tl.uint32) << (sub * 8))
-                u_pk = u_pk | (ueb.to(tl.uint32) << (sub * 8))
-                tl.store(
-                    fc1_u8_ptr + cmp_offs[:, None] * RB_BYTES + cols[None, :],
-                    gq.to(tl.uint8, bitcast=True),
-                    mask=row_mask[:, None],
-                )
-                tl.store(
-                    fc1_u8_ptr + cmp_offs[:, None] * RB_BYTES + I + cols[None, :],
-                    uq.to(tl.uint8, bitcast=True),
-                    mask=row_mask[:, None],
-                )
-
-                e_val = tl_ex2_noftz(g * neg_log2_e)
-                rcp_val = tl_rcp_approx(1.0 + e_val)
-                s_bf16 = (g * rcp_val).to(tl.bfloat16).to(tl.float32)
-                y = (s_bf16 * u).to(tl.bfloat16).to(tl.float32)
-                amax = tl.maximum(tl.max(tl.abs(y), axis=1), 1e-4)
-                sc_raw = tl.div_rn(amax, 448.0)
-                exp_bits = (sc_raw.to(tl.int32, bitcast=True) + 0x007FFFFF) & 0x7F800000
-                inv_sc = (0x7F000000 - exp_bits).to(tl.float32, bitcast=True)
-                q = tl.clamp(y * inv_sc[:, None], -448.0, 448.0).to(a2_ptr.dtype.element_ty)
-                tl.store(
-                    a2_ptr + row_offs[:, None] * I + cols[None, :],
-                    q,
-                    mask=row_mask[:, None],
-                )
-                eb = ((exp_bits >> 23) & 0xFF).to(tl.uint32)
-                packed = packed | (eb << (sub * 8))
-        tl.store(
-            a2s_ptr + scale_col_base + row_offs,
-            packed.to(tl.int32, bitcast=True),
-            mask=row_mask,
-        )
-        s_off_g = 2 * I + pid_k4 * 4
-        s_off_u = 2 * I + S_COLS * 4 + pid_k4 * 4
-        tl.store(
-            (fc1_u8_ptr + cmp_offs * RB_BYTES + s_off_g).to(tl.pointer_type(tl.uint32)),
-            g_pk,
-            mask=row_mask,
-        )
-        tl.store(
-            (fc1_u8_ptr + cmp_offs * RB_BYTES + s_off_u).to(tl.pointer_type(tl.uint32)),
-            u_pk,
-            mask=row_mask,
-        )
-        tile += grid_x
-
-
-@triton.jit(do_not_specialize=["n_rows"])
-def _dequant_fc1_fp8_to_interleaved_bf16_kernel(
-    fc1_u8_ptr,
-    out_i32_ptr,
-    n_rows,
-    I: tl.constexpr,
-    RB_BYTES: tl.constexpr,
-    S_COLS: tl.constexpr,
-    DEQ_BM: tl.constexpr,
-):
-    """Dequantize compact FP8 ``(gate, up)`` rows directly into QuACK pair-interleaved BF16 ``fc1``."""
-    pid = tl.program_id(0).to(tl.int64)
-    grid_x = tl.num_programs(0).to(tl.int64)
-    pid_k4 = tl.program_id(1).to(tl.int64)
-    n64 = n_rows + tl.zeros((), dtype=tl.int64)
-    r0 = pid * DEQ_BM
-    step = grid_x * DEQ_BM
-    while r0 < n64:
-        rows = r0 + tl.arange(0, DEQ_BM).to(tl.int64)
-        rmask = rows < n64
-        base_u8 = fc1_u8_ptr + rows * RB_BYTES
-        g_pk = tl.load(
-            (base_u8 + 2 * I + pid_k4 * 4).to(tl.pointer_type(tl.uint32)),
-            mask=rmask,
-            other=0,
-        )
-        u_pk = tl.load(
-            (base_u8 + 2 * I + S_COLS * 4 + pid_k4 * 4).to(tl.pointer_type(tl.uint32)),
-            mask=rmask,
-            other=0,
-        )
-        for sub in tl.static_range(4):
-            k_blk = pid_k4 * 4 + sub
-            if k_blk * 128 < I:
-                cols = k_blk * 128 + tl.arange(0, 128).to(tl.int64)
-                gq = tl.load(
-                    base_u8[:, None] + cols[None, :],
-                    mask=rmask[:, None],
-                    other=0,
-                ).to(tl.float8e4nv, bitcast=True).to(tl.float32)
-                uq = tl.load(
-                    base_u8[:, None] + I + cols[None, :],
-                    mask=rmask[:, None],
-                    other=0,
-                ).to(tl.float8e4nv, bitcast=True).to(tl.float32)
-                geb = (g_pk >> (sub * 8)) & 0xFF
-                ueb = (u_pk >> (sub * 8)) & 0xFF
-                g_sc = (geb << 23).to(tl.float32, bitcast=True)
-                u_sc = (ueb << 23).to(tl.float32, bitcast=True)
-                g_u32 = (gq * g_sc[:, None]).to(tl.bfloat16).to(tl.uint16, bitcast=True).to(tl.uint32)
-                u_u32 = (uq * u_sc[:, None]).to(tl.bfloat16).to(tl.uint16, bitcast=True).to(tl.uint32)
-                tl.store(
-                    out_i32_ptr + rows[:, None] * I + cols[None, :],
-                    (g_u32 | (u_u32 << 16)).to(tl.int32, bitcast=True),
-                    mask=rmask[:, None],
-                )
-        r0 += step
-
-
 @triton.jit(do_not_specialize=["tok_offset", "m_shared_total", "max_routed_rows"])
 def _ep_stream_combine_k10_ep_tree_wave_kernel(
     routed_ptr,
@@ -7427,7 +6500,6 @@ def _fp8_ep_quant_pack_dx_active_kernel(
     ROW_BYTES: tl.constexpr,
     ROW_BF16: tl.constexpr,
     BLOCK_M: tl.constexpr,
-    N_BLK64: tl.constexpr = 8,
 ):
     """Quantize active reduced ``dx_uniq`` rows (1x64 symmetric INT8 + BF16 scale) into 32B-aligned 1B/elem rows."""
     pid_m = tl.program_id(0).to(tl.int64)
@@ -7442,19 +6514,21 @@ def _fp8_ep_quant_pack_dx_active_kernel(
     rb64 = ROW_BYTES + tl.zeros((), dtype=tl.int64)
     rbf64 = ROW_BF16 + tl.zeros((), dtype=tl.int64)
     s_base = h64 >> 1
-    k_blk0 = pid_k8 * N_BLK64
-    if (pid_k8 + 1) * (N_BLK64 * 64) <= H:
-        c8 = tl.arange(0, N_BLK64).to(tl.int64)
+    k_blk0 = pid_k8 * 8
+    if (pid_k8 + 1) * 512 <= H:
+        # Coalesced 512-col path: 1024B/row BF16 load + 512B/row INT8 store + 16B/row (STG.128)
+        # contiguous scale store, eliminating 8x scattered 2-byte scale stores per row.
+        c8 = tl.arange(0, 8).to(tl.int64)
         c64 = tl.arange(0, 64).to(tl.int64)
-        cols_3d = (k_blk0 + c8[:, None]) * 64 + c64[None, :]  # [N_BLK64, 64]
+        cols_3d = (k_blk0 + c8[:, None]) * 64 + c64[None, :]  # [8, 64]
         vals = tl.load(
             dx_ptr + m_offs[:, None, None] * h64 + cols_3d[None, :, :],
             mask=m_mask[:, None, None],
             other=0.0,
             eviction_policy="evict_first",
         ).to(tl.float32)
-        pos_inf = tl.full([BLOCK_M, N_BLK64], 0x7F800000, dtype=tl.int32).to(tl.float32, bitcast=True)
-        qnan = tl.full([BLOCK_M, N_BLK64], 0x7FC00000, dtype=tl.int32).to(tl.float32, bitcast=True)
+        pos_inf = tl.full([BLOCK_M, 8], 0x7F800000, dtype=tl.int32).to(tl.float32, bitcast=True)
+        qnan = tl.full([BLOCK_M, 8], 0x7FC00000, dtype=tl.int32).to(tl.float32, bitcast=True)
         has_nan = tl.sum((vals != vals).to(tl.int32), axis=2) > 0
         amax = tl.max(tl.abs(vals), axis=2)
         raw_bf16 = (amax * (1.0 / 127.0)).to(tl.bfloat16)
@@ -7482,16 +6556,14 @@ def _fp8_ep_quant_pack_dx_active_kernel(
             out_i8_ptr + m_offs[:, None, None] * rb64 + cols_3d[None, :, :],
             q_vals,
             mask=m_mask[:, None, None],
-            eviction_policy="evict_first",
         )
         tl.store(
             out_bf16_ptr + m_offs[:, None] * rbf64 + s_base + (k_blk0 + c8[None, :]),
             scale_bf16,
             mask=m_mask[:, None],
-            eviction_policy="evict_first",
         )
     else:
-        for sub in tl.static_range(N_BLK64):
+        for sub in tl.static_range(8):
             k_blk = k_blk0 + sub
             if k_blk * 64 < H:
                 cols = k_blk * 64 + tl.arange(0, 64).to(tl.int64)
@@ -7552,7 +6624,6 @@ def _ep_combine_home_dx_dedup_fp8_kernel(
     ROW_BF16: tl.constexpr,
     EP_SIZE: tl.constexpr,
     max_dx_rows=-1,
-    N_BLK64: tl.constexpr = 8,
 ):
     """Fuse 1x64 symmetric INT8 + BF16-scale dequant + FP32 sum across EP ranks -> BF16 ``dx_out``."""
     tok = tl.program_id(0).to(tl.int64)
@@ -7567,13 +6638,13 @@ def _ep_combine_home_dx_dedup_fp8_kernel(
     )
     s_base = h64 >> 1
     base = tok * EP_SIZE
-    k_blk0 = pid_k8 * N_BLK64
-    if (pid_k8 + 1) * (N_BLK64 * 64) <= H:
-        c8 = tl.arange(0, N_BLK64).to(tl.int64)
+    k_blk0 = pid_k8 * 8
+    if (pid_k8 + 1) * 512 <= H:
+        c8 = tl.arange(0, 8).to(tl.int64)
         c64 = tl.arange(0, 64).to(tl.int64)
         cols_2d = (k_blk0 + c8[:, None]) * 64 + c64[None, :]
         sc_offs = s_base + k_blk0 + c8
-        acc = tl.zeros((N_BLK64, 64), dtype=tl.float32)
+        acc = tl.zeros((8, 64), dtype=tl.float32)
         for d in tl.static_range(EP_SIZE):
             idx = tl.load(tok_inv_perm_ptr + base + d).to(tl.int64)
             idx_valid = (idx >= 0) & (idx < eff_dx)
@@ -7588,7 +6659,7 @@ def _ep_combine_home_dx_dedup_fp8_kernel(
         acc = tl.where(acc == 0, 0.0, acc)
         tl.store(dx_out_ptr + tok * h64 + cols_2d, acc.to(dx_out_ptr.dtype.element_ty))
     else:
-        for sub in tl.static_range(N_BLK64):
+        for sub in tl.static_range(8):
             k_blk = k_blk0 + sub
             if k_blk * 64 < H:
                 cols = k_blk * 64 + tl.arange(0, 64).to(tl.int64)
@@ -10104,8 +9175,6 @@ def _stream_dedup_dispatch_wave(
     store_slot_k: bool = False,
     prequant_fp8: bool = False,
     record_admit_box: list[int | None] | None = None,
-    vmm_disp: _Train1HopVmmPool | None = None,
-    async_x_copy_box: list[tuple[torch.Tensor, torch.Tensor] | None] | None = None,
 ):
     dev = x_w.device
     dev_idx = -1 if dev.index is None else int(dev.index)
@@ -10246,7 +9315,7 @@ def _stream_dedup_dispatch_wave(
     ws.pool.barrier(channel=meta_slot)
 
     # Pack all 8 metadata vectors + recv_totals into one allocation populated in 1 kernel launch.
-    meta_buf = torch.empty((12 * ep_size + 2,), dtype=torch.int32, device=dev)
+    meta_buf = torch.empty((8 * ep_size + 2,), dtype=torch.int32, device=dev)
     meta_base_off = _SIG_STREAM_META_OFF + meta_slot * _STREAM_META_STRIDE
     _launch_triton_cached(
         _ep_stream_compute_recv_meta_kernel,
@@ -10343,44 +9412,18 @@ def _stream_dedup_dispatch_wave(
     # 1. Stream compact 16B/slot metadata (local_eid, tok_rel, weight, slot_k) -> recv_slot_meta_i32 FIRST
     #    so main_stream can overlap _stream_sort_recv_slots concurrently with x_w -> x_uniq P2P!
     #    (tok_slot_bounds for backward dx / remote leaf pre-reduction is derived locally from tok_rel in sort.)
-    n_meta_b = n_recv_slot_buf * 16
-    if (
-        vmm_disp is not None
-        and os.environ.get("EP_1HOP_META", "0") != "0"
-        and not cold_sync
-        and not is_capturing
-        and not exact_recv_bounds
-        and vmm_disp.slot_u8[0] is not None
-        and vmm_disp.slot_caps[0] >= n_meta_b
-    ):
-        peer_rs_st_disp = meta_buf[9 * ep_size + 2 : 10 * ep_size + 2]
-        _launch_p2p_1hop_vmm_transfer(
-            ws,
-            vmm_disp,
-            0,
-            send_slot_meta_i32,
-            send_slot_counts_l,
-            send_slot_starts_l,
-            peer_rs_st_disp,
-            row_bytes=16,
-            src_idx=None,
-            overlap_mode=overlap_mode,
-        )
-        if n_meta_b > 0:
-            recv_slot_meta_i32.view(torch.uint8).view(-1)[:n_meta_b].copy_(vmm_disp.slot_u8[0][:n_meta_b])
-    else:
-        _launch_p2p_stream_transfer(
-            ws,
-            send_slot_meta_i32,
-            recv_slot_meta_i32,
-            send_slot_counts_l,
-            send_slot_starts_l,
-            recv_slot_counts,
-            recv_slot_starts,
-            row_bytes=16,
-            src_idx=None,
-            overlap_mode=overlap_mode,
-        )
+    _launch_p2p_stream_transfer(
+        ws,
+        send_slot_meta_i32,
+        recv_slot_meta_i32,
+        send_slot_counts_l,
+        send_slot_starts_l,
+        recv_slot_counts,
+        recv_slot_starts,
+        row_bytes=16,
+        src_idx=None,
+        overlap_mode=overlap_mode,
+    )
     del send_slot_meta_i32
     if meta_ready_ev is not None:
         meta_ready_ev.record(torch.cuda.current_stream(dev))
@@ -10388,61 +9431,19 @@ def _stream_dedup_dispatch_wave(
     # 2. Quantize local tokens once (when prequant_fp8=True and warm) and stream deduplicated rows!
     if prequant_fp8 and not cold_sync:
         _run_local_fp8_quant_pack()
-    x_src_disp = x_fp8_packed if prequant_fp8 else x_w  # type: ignore[assignment]
-    rb_disp = row_bytes_fp8 if prequant_fp8 else hidden * 2
-    used_1hop_disp = False
-    if (
-        vmm_disp is not None
-        and os.environ.get("EP_1HOP_DISP", "0") != "0"
-        and not cold_sync
-        and not is_capturing
-        and not exact_recv_bounds
-        and vmm_disp.slot_u8[1] is not None
-        and (rb_disp % 32 == 0)
-        and vmm_disp.slot_caps[1] >= n_recv_tok_buf * rb_disp
-    ):
-        # Collective-invariant gate: clone rare unaligned local slice instead of diverging ranks.
-        if x_src_disp.numel() > 0 and (x_src_disp.data_ptr() & 31) != 0:
-            x_src_disp = x_src_disp.clone()
-        peer_rt_st_disp = meta_buf[8 * ep_size + 2 : 9 * ep_size + 2]
-        admit_t_x = _launch_p2p_1hop_vmm_transfer(
-            ws,
-            vmm_disp,
-            1,
-            x_src_disp,  # type: ignore[arg-type]
-            send_tok_counts_l,
-            send_tok_starts_l,
-            peer_rt_st_disp,
-            row_bytes=rb_disp,
-            src_idx=send_tok_ids,
-            overlap_mode=overlap_mode,
-            record_admit=bool(record_admit_box is not None),
-        )
-        n_copy_b = n_recv_tok_buf * rb_disp
-        if n_copy_b > 0:
-            vmm_x_view = vmm_disp.slot_u8[1][:n_copy_b]
-            dst_x_view = x_uniq.view(torch.uint8).view(-1)[:n_copy_b]
-            if async_x_copy_box is not None and os.environ.get("EP_1HOP_DISP_ASYNC", "0") != "0":
-                # Defer HBM copy until after ev_x[0] / ev_sort0_done so W13 reads slot_u8[1] immediately
-                # while comm_stream copies saved x_uniq in the background during W13+SwiGLU+W2.
-                async_x_copy_box[0] = (vmm_x_view, dst_x_view)
-            else:
-                dst_x_view.copy_(vmm_x_view)
-        used_1hop_disp = True
-    if not used_1hop_disp:
-        admit_t_x = _launch_p2p_stream_transfer(
-            ws,
-            x_src_disp,  # type: ignore[arg-type]
-            x_uniq,
-            send_tok_counts_l,
-            send_tok_starts_l,
-            recv_tok_counts,
-            recv_tok_starts,
-            row_bytes=rb_disp,
-            src_idx=send_tok_ids,
-            overlap_mode=overlap_mode,
-            record_admit=bool(record_admit_box is not None),
-        )
+    admit_t_x = _launch_p2p_stream_transfer(
+        ws,
+        (x_fp8_packed if prequant_fp8 else x_w),  # type: ignore[arg-type]
+        x_uniq,
+        send_tok_counts_l,
+        send_tok_starts_l,
+        recv_tok_counts,
+        recv_tok_starts,
+        row_bytes=(row_bytes_fp8 if prequant_fp8 else hidden * 2),
+        src_idx=send_tok_ids,
+        overlap_mode=overlap_mode,
+        record_admit=bool(record_admit_box is not None),
+    )
     if record_admit_box is not None:
         record_admit_box[0] = admit_t_x
     del x_fp8_packed
@@ -10797,49 +9798,6 @@ def _validate_ep_swiglu_limit(
     return lim
 
 
-_DG_KGROUPED_I32_OK: dict[int, bool] = {}
-
-
-def _dg_supports_kgrouped_int32_ue8m0(device: torch.device) -> bool:
-    """Return True if the loaded DeepGEMM build supports k_grouped TN with packed int32 UE8M0 psum layout."""
-    if device.type != "cuda":
-        return False
-    dev_idx = -1 if device.index is None else int(device.index)
-    cached = _DG_KGROUPED_I32_OK.get(dev_idx)
-    if cached is not None:
-        return cached
-    ok = False
-    try:
-        from ..fp8.quant import _load_fp8_deep_gemm
-
-        dg = _load_fp8_deep_gemm()
-        fn = getattr(dg, "k_grouped_fp8_gemm_tn_contiguous", None)
-        if fn is not None:
-            with torch.cuda.device(device):
-                a = torch.zeros((128, 128), dtype=torch.float8_e4m3fn, device=device)
-                b = torch.zeros((128, 128), dtype=torch.float8_e4m3fn, device=device)
-                sa = torch.zeros((1, 128), dtype=torch.int32, device=device)
-                sb = torch.zeros((1, 128), dtype=torch.int32, device=device)
-                d = torch.zeros((1, 128, 128), dtype=torch.bfloat16, device=device)
-                ps = torch.tensor([128], dtype=torch.int32, device=device)
-                fn(
-                    (a, sa),
-                    (b, sb),
-                    d,
-                    None,
-                    ps,
-                    c=d,
-                    recipe=(1, 1, 128),
-                    compiled_dims="mn",
-                    use_psum_layout=True,
-                )
-            ok = True
-    except Exception:
-        ok = False
-    _DG_KGROUPED_I32_OK[dev_idx] = ok
-    return ok
-
-
 def _get_fp8_moe_backward_dedup() -> Any:
     """Lazily import SM100 FP8 deduplicated MoE backward (zero overhead when fp8_backward=False)."""
     global _FP8_MOE_BWD_DEDUP_FN
@@ -10956,28 +9914,23 @@ def _quant_pack_dx_fp8_active(
     hidden: int,
     empty_local_recv: bool = False,
     cold_sync: bool = False,
-    out_u8: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Quantize active ``dx_uniq`` rows (1x64 symmetric INT8 + BF16 scale) into 1B/elem P2P buffer."""
     dev = dx_uniq_bf16.device
     _, row_bytes_dx, row_bf16_dx = _fp8_dx_packed_row_layout(hidden)
-    if out_u8 is None:
-        out_u8 = torch.empty((max(1, n_recv_tok_buf), row_bytes_dx), dtype=torch.uint8, device=dev)
+    out_u8 = torch.empty((max(1, n_recv_tok_buf), row_bytes_dx), dtype=torch.uint8, device=dev)
     empty = bool(empty_local_recv or n_recv_tok_buf <= 0)
     if empty and not cold_sync:
         return out_u8
-    if (hidden % 256) == 0 and hidden >= 512:
-        bm, n_blk64 = 16, 4
-    else:
-        bm, n_blk64 = (8 if (hidden >= 512) else 16), 8
-    s_cols = triton.cdiv(hidden, n_blk64 * 64)
+    bm = 8 if (hidden >= 512) else 16
+    s_cols8 = (hidden + 511) >> 9
     dev_idx = -1 if dev.index is None else int(dev.index)
     s_ptr = torch.cuda.current_stream(dev).cuda_stream if dev.type == "cuda" else 0
     grid_m = 1 if empty else triton.cdiv(n_recv_tok_buf, bm)
     _launch_triton_cached(
         _fp8_ep_quant_pack_dx_active_kernel,
-        ("i8_qdx_act", dev_idx, hidden, row_bytes_dx, row_bf16_dx, bm, n_blk64, dx_uniq_bf16.dtype),
-        (grid_m, s_cols),
+        ("i8_qdx_act", dev_idx, hidden, row_bytes_dx, row_bf16_dx, bm, dx_uniq_bf16.dtype),
+        (grid_m, s_cols8),
         dev,
         (
             dx_uniq_bf16,
@@ -10990,7 +9943,6 @@ def _quant_pack_dx_fp8_active(
             ROW_BYTES=row_bytes_dx,
             ROW_BF16=row_bf16_dx,
             BLOCK_M=bm,
-            N_BLK64=n_blk64,
             num_warps=4,
             enable_fp_fusion=False,
         ),
@@ -11013,14 +9965,13 @@ def _combine_home_dx_dedup_fp8(
         return
     dev = dx_tok_back_u8.device
     _, row_bytes_dx, row_bf16_dx = _fp8_dx_packed_row_layout(hidden)
-    n_blk64 = 16 if ((hidden % 1024) == 0 and hidden >= 1024) else 8
-    s_cols = triton.cdiv(hidden, n_blk64 * 64)
+    s_cols8 = (hidden + 511) >> 9
     dev_idx = -1 if dev.index is None else int(dev.index)
     s_ptr = torch.cuda.current_stream(dev).cuda_stream if dev.type == "cuda" else 0
     _launch_triton_cached(
         _ep_combine_home_dx_dedup_fp8_kernel,
-        ("i8_comb_dx", dev_idx, hidden, row_bytes_dx, row_bf16_dx, n_blk64, ep_size, dx_w_out.dtype),
-        (m_wi, s_cols),
+        ("i8_comb_dx", dev_idx, hidden, row_bytes_dx, row_bf16_dx, ep_size, dx_w_out.dtype),
+        (m_wi, s_cols8),
         dev,
         (
             dx_tok_back_u8.view(torch.int8),
@@ -11034,7 +9985,6 @@ def _combine_home_dx_dedup_fp8(
             ROW_BF16=row_bf16_dx,
             EP_SIZE=ep_size,
             max_dx_rows=int(dx_tok_back_u8.shape[0]),
-            N_BLK64=n_blk64,
             num_warps=2,
             enable_fp_fusion=False,
         ),
@@ -12037,50 +10987,7 @@ def _stream_local_moe_forward_sorted(
                 if a2_fp8 is None:
                     a2_fp8 = torch.empty((m_padded, inter), dtype=torch.float8_e4m3fn, device=dev)
                 # 3. Exact 0-ULP SwiGLU/SiTU + packed UE8M0 quant -> (a2_fp8, a2_scale).
-                save_fc1_interleaved = bool(
-                    save_fc1_mode == 3
-                    and fc1_out_box is not None
-                    and n_recv_slot_buf > 0
-                    and is_sm100(dev)
-                    and gate_up.dtype == torch.bfloat16
-                    and a2_fp8.dtype == torch.float8_e4m3fn
-                    and gate_up.is_contiguous()
-                    and a2_fp8.is_contiguous()
-                    and a2_scale_buf.is_contiguous()
-                    and fp8_meta.is_contiguous()
-                    and cu.is_contiguous()
-                    and inter > 0
-                    and inter % 128 == 0
-                    and activation == W13_ACTIVATION_SWIGLU
-                    and float(gate_softcap) == 0.0
-                    and float(up_softcap) == 0.0
-                    and float(swiglu_limit) == 0.0
-                )
-                if save_fc1_interleaved:
-                    assert fc1_out_box is not None
-                    rb_fc1 = _fc1_fp8_packed_row_bytes(inter)
-                    fc1_saved_fp8 = torch.empty((n_recv_slot_buf, rb_fc1), dtype=torch.uint8, device=dev)
-                    grid_swq_ci = max(1, min(n_recv_slot_buf // swq_bm + max_active, 32 * num_sms))
-                    _launch_triton_cached(
-                        _fp8_ep_swiglu_quant_compact_fp8_kernel,
-                        ("fp8_swq_cfp8", dev_idx, local_experts, e_steps, inter, swq_bm, rb_fc1, a2_fp8.dtype),
-                        (grid_swq_ci, a2_s_cols),
-                        dev,
-                        (gate_up, fp8_meta, cu, a2_fp8, a2_scale_buf, fc1_saved_fp8, m_padded),
-                        dict(
-                            NUM_EXPERTS=local_experts,
-                            E_STEPS=e_steps,
-                            I=inter,
-                            SWQ_BM=swq_bm,
-                            RB_BYTES=rb_fc1,
-                            S_COLS=a2_s_cols,
-                            num_warps=(2 if swq_bm <= 4 else 4),
-                            enable_fp_fusion=False,
-                        ),
-                        stream_ptr=s_ptr,
-                    )
-                    fc1_out_box[0] = fc1_saved_fp8
-                elif (
+                if (
                     is_sm100(dev)
                     and gate_up.dtype == torch.bfloat16
                     and a2_fp8.dtype == torch.float8_e4m3fn
@@ -12403,8 +11310,6 @@ def _stream_local_moe_backward_dedup(
     act: str = "swiglu",
     gate_softcap: float = 0.0,
     up_softcap: float = 0.0,
-    n_recv_slot_is_exact: bool = False,
-    precomputed_fc1: torch.Tensor | None = None,
 ):
     x_uniq = x_uniq_box[0]
     dy_uniq = dy_uniq_box[0]
@@ -12414,12 +11319,7 @@ def _stream_local_moe_backward_dedup(
     hidden = int(x_uniq.shape[1])
     local_experts = int(w13.shape[0])
     inter = int(w2.shape[2])
-    # When exact_recv_bounds=True, n_recv_slot_buf is already the per-rank received slot count.
-    m_cfg = (
-        max(1, n_recv_slot_buf // max(1, top_k))
-        if n_recv_slot_is_exact
-        else max(1, (n_recv_slot_buf // ep_size) // max(1, top_k))
-    )
+    m_cfg = max(1, (n_recv_slot_buf // ep_size) // max(1, top_k))
     # Pass total expert scale when selecting calibrated Q38 dw13 schedules so
     # single-wave BF16 dw13 avoids the slow pingpong+use_tma_gather branch.
     cfg_experts = ep_size * local_experts
@@ -12427,70 +11327,16 @@ def _stream_local_moe_backward_dedup(
     _patch_quack_sm100()
     w13_b, w2_b = sm100_cast_expert_weights_bf16(w13, w2)
 
-    rb_fc1_expected = _fc1_fp8_packed_row_bytes(inter) if (inter > 0 and inter % 128 == 0) else -1
-    if (
-        precomputed_fc1 is not None
-        and precomputed_fc1.dtype == torch.uint8
-        and x_dtype == torch.bfloat16
-        and rb_fc1_expected > 0
-        and precomputed_fc1.is_contiguous()
-        and tuple(precomputed_fc1.shape) == (n_recv_slot_buf, rb_fc1_expected)
-    ):
-        fc1 = torch.empty((n_recv_slot_buf, 2 * inter), dtype=x_dtype, device=dev)
-        if n_recv_slot_buf > 0:
-            fc1_i32 = torch.empty(0, dtype=torch.int32, device=dev).set_(
-                fc1.untyped_storage(), 0, (n_recv_slot_buf * inter,)
-            )
-            deq_bm = 4
-            s_cols_fc1 = (inter + 511) >> 9
-            dev_idx = -1 if dev.index is None else int(dev.index)
-            grid_deq = max(1, min(triton.cdiv(n_recv_slot_buf, deq_bm), 32 * int(sm_count(dev))))
-            s_ptr_bwd = torch.cuda.current_stream(dev).cuda_stream if dev.type == "cuda" else 0
-            _launch_triton_cached(
-                _dequant_fc1_fp8_to_interleaved_bf16_kernel,
-                ("fc1_fp8_deq", dev_idx, inter, rb_fc1_expected, s_cols_fc1, deq_bm),
-                (grid_deq, s_cols_fc1),
-                dev,
-                (precomputed_fc1, fc1_i32, n_recv_slot_buf),
-                dict(I=inter, RB_BYTES=rb_fc1_expected, S_COLS=s_cols_fc1, DEQ_BM=deq_bm, num_warps=4),
-                stream_ptr=s_ptr_bwd,
-            )
-            del fc1_i32
-    elif (
-        precomputed_fc1 is not None
-        and precomputed_fc1.dtype == x_dtype
-        and tuple(precomputed_fc1.shape) == (n_recv_slot_buf, 2 * inter)
-    ):
-        fc1 = precomputed_fc1
-    else:
-        fc1_cfg = _sm100_gemm_config("fc1", m_cfg, hidden, num_experts=local_experts)
-        if (
-            n_recv_slot_is_exact
-            and fc1_cfg is not None
-            and is_sm100(dev)
-            and hidden == 4096
-            and 2048 < m_cfg <= 8192
-        ):
-            fc1_cfg = replace(
-                fc1_cfg,
-                tile_m=256,
-                tile_n=512,
-                cluster_m=2,
-                cluster_n=1,
-                is_dynamic_persistent=True,
-                max_swizzle_size=8,
-                use_tma_gather=True,
-            )
-        fc1 = torch.empty((n_recv_slot_buf, 2 * inter), dtype=x_dtype, device=dev)
-        _quack_gemm_tuned.fn(
-            x_uniq,
-            w13_b.transpose(1, 2),
-            fc1,
-            cu_seqlens_m=cu,
-            A_idx=rows,
-            concat_layout=("B",),
-            config=fc1_cfg,
-        )
+    fc1 = torch.empty((n_recv_slot_buf, 2 * inter), dtype=x_dtype, device=dev)
+    _quack_gemm_tuned.fn(
+        x_uniq,
+        w13_b.transpose(1, 2),
+        fc1,
+        cu_seqlens_m=cu,
+        A_idx=rows,
+        concat_layout=("B",),
+        config=_sm100_gemm_config("fc1", m_cfg, hidden, num_experts=local_experts),
+    )
 
     if wait_before_epi_ev is not None:
         torch.cuda.current_stream(dev).wait_event(wait_before_epi_ev)
@@ -12507,15 +11353,6 @@ def _stream_local_moe_backward_dedup(
         if act == "situ"
         else _select_dswiglu_epi(needs[2], needs[3])
     )
-    epi_cfg = _sm100_gemm_config("epi", m_cfg, hidden, num_experts=local_experts)
-    if (
-        n_recv_slot_is_exact
-        and epi_cfg is not None
-        and is_sm100(dev)
-        and hidden == 4096
-        and 2048 < m_cfg <= 8192
-    ):
-        epi_cfg = replace(epi_cfg, cluster_m=2, cluster_n=1)
     epi_res = epi_fn(
         dy_uniq,
         w2_b,
@@ -12525,7 +11362,7 @@ def _stream_local_moe_backward_dedup(
         cu_seqlens_m=cu,
         A_idx=rows,
         tuned=False,
-        config=epi_cfg,
+        config=_sm100_gemm_config("epi", m_cfg, hidden, num_experts=local_experts),
     )
     del fc1, w2_b
     dscore_sorted = epi_res["dscore"] if needs[3] else None
@@ -12542,18 +11379,6 @@ def _stream_local_moe_backward_dedup(
             add_to_out = False
         else:
             add_to_out = not overwrite_acc
-        dw2_cfg = _sm100_gemm_config(
-            "dw2", m_cfg, hidden, dw2_out.dtype == torch.float32, num_experts=local_experts,
-        )
-        if (
-            n_recv_slot_is_exact
-            and dw2_cfg is not None
-            and dw2_out.dtype != torch.float32
-            and is_sm100(dev)
-            and hidden == 4096
-            and 2048 < m_cfg <= 8192
-        ):
-            dw2_cfg = replace(dw2_cfg, max_swizzle_size=16)
         _quack_gemm_tuned.fn(
             dy_uniq.T,
             postact,
@@ -12561,7 +11386,9 @@ def _stream_local_moe_backward_dedup(
             add_to_output=add_to_out,
             cu_seqlens_k=cu,
             A_idx=rows,
-            config=dw2_cfg,
+            config=_sm100_gemm_config(
+                "dw2", m_cfg, hidden, dw2_out.dtype == torch.float32, num_experts=local_experts,
+            ),
         )
         del postact
     # Release dy_uniq immediately after dw2 before allocating dw13_out / sorted_dx.
@@ -12570,16 +11397,14 @@ def _stream_local_moe_backward_dedup(
 
     # Allocate persistent dw13_out (w13.grad, 800 MiB) from freed postact/fc1 BEFORE allocating
     # transient sorted_dx (6.4 GiB), so w13.grad NEVER carves out of and pins a 6.4 GiB sorted_dx
-    # allocator segment across layers. For bounded exact-recv waves (<=64K slots), deferring
-    # dw13_out until after sorted_dx frees keeps peak HBM ~1.00x when fc1 is reused.
+    # allocator segment across layers! Still execute dx -> (on_dx_ready: P2P_dx_back) -> dw13 so
+    # P2P_dx_back overlaps concurrently with dw13 on main_stream.
     dw13_out = dw13_acc
     dw13_add_to_out = False
-    defer_dw13_alloc = bool(n_recv_slot_is_exact and n_recv_slot_buf <= 65536 and dw13_out is None)
     if needs[1]:
         if dw13_out is None:
+            dw13_out = torch.empty((local_experts, 2 * inter, hidden), dtype=dw13_dtype, device=dev)
             dw13_add_to_out = False
-            if not defer_dw13_alloc:
-                dw13_out = torch.empty((local_experts, 2 * inter, hidden), dtype=dw13_dtype, device=dev)
         else:
             dw13_add_to_out = not overwrite_acc
 
@@ -12591,14 +11416,6 @@ def _stream_local_moe_backward_dedup(
         # static persistent scheduling avoids CLC empty-tile spinning (2.1-3.2x faster, 0-ULP).
         if dx_cfg is not None and n_recv_slot_buf >= 327680 and dx_cfg.is_dynamic_persistent:
             dx_cfg = replace(dx_cfg, is_dynamic_persistent=False)
-        elif (
-            n_recv_slot_is_exact
-            and dx_cfg is not None
-            and is_sm100(dev)
-            and hidden == 4096
-            and 2048 < m_cfg <= 8192
-        ):
-            dx_cfg = replace(dx_cfg, is_dynamic_persistent=True, max_swizzle_size=8)
         _quack_gemm_tuned.fn(
             dfc1,
             w13_b,
@@ -12631,20 +11448,7 @@ def _stream_local_moe_backward_dedup(
         del w13_b
 
     if needs[1]:
-        if dw13_out is None:
-            dw13_out = torch.empty((local_experts, 2 * inter, hidden), dtype=dw13_dtype, device=dev)
-        dw13_cfg = _sm100_gemm_config(
-            "dw13", m_cfg, hidden, dw13_out.dtype == torch.float32, num_experts=cfg_experts,
-        )
-        if (
-            n_recv_slot_is_exact
-            and dw13_cfg is not None
-            and dw13_out.dtype != torch.float32
-            and is_sm100(dev)
-            and hidden == 4096
-            and 2048 < m_cfg <= 8192
-        ):
-            dw13_cfg = replace(dw13_cfg, max_swizzle_size=16)
+        assert dw13_out is not None
         _quack_gemm_tuned.fn(
             x_uniq.T,
             dfc1,
@@ -12653,7 +11457,9 @@ def _stream_local_moe_backward_dedup(
             cu_seqlens_k=cu,
             A_idx=rows,
             concat_layout=("out",),
-            config=dw13_cfg,
+            config=_sm100_gemm_config(
+                "dw13", m_cfg, hidden, dw13_out.dtype == torch.float32, num_experts=cfg_experts,
+            ),
         )
     del dfc1
     x_uniq_box[0] = None
@@ -13266,49 +12072,7 @@ def _p2p_stream_forward_waves(
     fc1_save_mode: int = 0,
     recompute_remaining_saves: int | None = None,
     n_shared_tail_base: int = 0,
-    on_wave_out_done: Callable[[int, int], None] | None = None,
 ):
-    if (
-        not save_state_for_bwd
-        and not fp8_backward
-        and activation == W13_ACTIVATION_SWIGLU
-        and gate_softcap == 0.0
-        and up_softcap == 0.0
-        and swiglu_limit == 0.0
-        and int(topk_ids.shape[1]) in (8, 10)
-        and is_sm100(hidden_states.device)
-    ):
-        from .sm100_ep_ce import _p2p_stream_forward_waves as _bw3d_fwd_waves
-
-        return _bw3d_fwd_waves(
-            ws,
-            hidden_states,
-            gate_up_weight,
-            down_weight,
-            topk_weights,
-            topk_ids,
-            m_per_rank=m_per_rank,
-            ep_tree_leaves=ep_tree_leaves,
-            shared_leaves=shared_leaves,
-            out=out,
-            save_state_for_bwd=False,
-            is_capturing=is_capturing,
-            exact_recv_bounds=exact_recv_bounds,
-            max_send_slots_hint=max_send_slots_hint,
-            valid_slots_per_rank=valid_slots_per_rank,
-            multi_leaf_count=multi_leaf_count,
-            raw_slot_out=raw_slot_out,
-            raw_slot_dest=raw_slot_dest,
-            shared_leaves_fn=shared_leaves_fn,
-            shared_overlap_ctx=shared_overlap_ctx,
-            fp8_w8a8=fp8_w8a8,
-            fp8_use_ue8m0=fp8_use_ue8m0,
-            combine_fn=combine_fn,
-            shared_mlp_fn=shared_mlp_fn,
-            shared_mlp_saved_out=shared_mlp_saved_out,
-            on_wave_out_done=on_wave_out_done,
-        )
-
     dev = hidden_states.device
     m_local, hidden = int(hidden_states.shape[0]), int(hidden_states.shape[1])
     top_k = int(topk_ids.shape[1])
@@ -13466,26 +12230,8 @@ def _p2p_stream_forward_waves(
         and fp8_align > 0
         and not is_capturing
         and not exact_recv_bounds
-        and (
-            _is_fp8_weight_wrapper(gate_up_weight)
-            or _is_fp8_weight_wrapper(down_weight)
-            or _dg_supports_kgrouped_int32_ue8m0(dev)
-        )
     )
     eff_fc1_save_mode = int(fc1_save_mode) if (want_fp8_bwd_meta and fp8_align == 128) else 0
-    want_exact_bf16_fc1_save = bool(
-        save_state_for_bwd
-        and exact_recv_bounds
-        and fp8_w8a8
-        and use_quack_fwd
-        and not want_fp8_bwd_meta
-        and activation == W13_ACTIVATION_SWIGLU
-        and float(gate_softcap) == 0.0
-        and float(up_softcap) == 0.0
-        and float(swiglu_limit) == 0.0
-        and not is_capturing
-        and is_sm100(dev)
-    )
     if want_fp8_bwd_meta and int(fc1_save_mode) == 2 and fp8_align != 128:
         record_degradation(
             "ep",
@@ -13548,14 +12294,7 @@ def _p2p_stream_forward_waves(
         expected_base_saves = 2 + int(n_shared_tail_base) + len(waves) * (
             10 + (1 if want_fp8_bwd_meta else 0)
         )
-        if recompute_remaining_saves is None:
-            # Non-checkpoint steady state: every rank has `recompute_remaining_saves is None`
-            # (same code path, no data-dependent branch), so `_local_skip`/`_local_probe` are
-            # identically False everywhere and the unanimity exchange is pure host overhead
-            # (~130 us/step on cross-host NVL72).
-            recompute_skip_output = False
-            recomp_shared_probe = False
-        elif shared_mlp_fn is None or shared_mlp_saved_out is None:
+        if shared_mlp_fn is None or shared_mlp_saved_out is None:
             _local_skip = bool(
                 recompute_remaining_saves is not None
                 and recompute_remaining_saves == expected_base_saves
@@ -13731,7 +12470,6 @@ def _p2p_stream_forward_waves(
                 overlap_p2p: bool,
                 prealloc: tuple[Any, ...],
                 record_admit_box: list[int | None] | None = None,
-                async_x_copy_box: list[tuple[torch.Tensor, torch.Tensor] | None] | None = None,
             ) -> dict[str, Any]:
                 lo_i, hi_i, m_wt_i = waves[w_idx]
                 m_wi = hi_i - lo_i
@@ -13762,8 +12500,6 @@ def _p2p_stream_forward_waves(
                     store_slot_k=disp_store_slot_k,
                     prequant_fp8=use_prequant_dispatch,
                     record_admit_box=record_admit_box,
-                    vmm_disp=(vmm_disp_1w if (num_waves == 1 and w_idx == 0) else None),
-                    async_x_copy_box=async_x_copy_box,
                 )
                 ev_x[w_idx].record(comm_stream)
                 # Mark tensors read on main_stream / saved for backward.
@@ -13923,30 +12659,7 @@ def _p2p_stream_forward_waves(
             # on high-priority comm_stream FIRST so dedup/barrier/P2P CTAs claim SMs cleanly
             # with zero straggler skew or persistent-CTA starvation, then launch FP8 expert
             # weight quantizations (w13_q + w2_q) or Pass-2 shared_mlp_fn on main_stream.
-            # Pre-init 1-hop VMM pool on main_stream before Wave 0 enters comm_stream so dispatch[0]
-            # (x_uniq) uses direct 1-hop NVLink VMM-P2P instead of 2-hop mailbox staging (zero host
-            # sync; safe because dist.barrier runs collectively on main_stream).
-            vmm_disp_1w: _Train1HopVmmPool | None = None
-            if (
-                num_waves == 1
-                and not is_capturing
-                and not exact_recv_bounds
-                and ep_size in (2, 4, 8)
-                and is_sm100(dev)
-                and ((row_bytes_fp8_preq if use_prequant_dispatch else hidden * 2) % 32 == 0)
-            ):
-                _max_m_d = max(1, max(m_per_rank))
-                _s0_d = max(1, _max_m_d * top_k) * (hidden * 2)
-                _dy_rb_d = max(hidden * 2, _fp8_packed_row_layout(hidden)[1]) if (hidden % 128 == 0) else (hidden * 2)
-                _s1_d = max(1, sum(m_per_rank)) * _dy_rb_d
-                vmm_disp_1w = _get_or_init_train_1hop_vmm(ws, _s0_d, _s1_d)
-
             sort0_state: tuple[Any, ...] | None = None
-            async_x0_box: list[tuple[torch.Tensor, torch.Tensor] | None] | None = (
-                [None] if (vmm_disp_1w is not None and num_waves == 1) else None
-            )
-            async_x0_pending = False
-            x_uniq_fwd_view: torch.Tensor | None = None
             pre_0 = _alloc_dispatch_main_stream(0)
             disp0_admit_box: list[int | None] | None = [None] if (recomp_shared_probe and use_admit_guard) else None
             w0_ovl_p2p = bool((fp8_w8a8 and num_waves > 1 and not prequant_w) or recomp_shared_probe)
@@ -13959,7 +12672,6 @@ def _p2p_stream_forward_waves(
                     overlap_p2p=w0_ovl_p2p,
                     prealloc=pre_0,
                     record_admit_box=disp0_admit_box,
-                    async_x_copy_box=async_x0_box,
                 )
                 if sort0_on_comm and not recomp_shared_probe:
                     d0 = cur_bundle["disp"]
@@ -13987,15 +12699,6 @@ def _p2p_stream_forward_waves(
                         if st_t is not None:
                             st_t.record_stream(main_stream)
                     ev_sort0_done.record(comm_stream)
-                if async_x0_box is not None and async_x0_box[0] is not None:
-                    vmm_x_s, dst_x_s = async_x0_box[0]
-                    d0_t = cur_bundle["disp"][0]
-                    x_uniq_fwd_view = vmm_x_s.view(d0_t.dtype).view(d0_t.shape)
-                    if save_state_for_bwd:
-                        d0_t.record_stream(comm_stream)
-                        pending_comm_bufs.append(d0_t)
-                        dst_x_s.copy_(vmm_x_s)
-                        async_x0_pending = True
             del pre_0
 
             if recomp_shared_probe:
@@ -14161,7 +12864,7 @@ def _p2p_stream_forward_waves(
                         recv_slot_meta_i32 = None  # type: ignore[assignment]
                     cur_bundle["disp"] = None
                     main_stream.wait_event(ev_x[w_idx])
-                if num_waves == 1 and not async_x0_pending:
+                if num_waves == 1:
                     # Wave 0 dispatch on comm_stream has completed; release s_meta / x_fp8_packed eagerly!
                     comm_joined = True
                     pending_comm_bufs.clear()
@@ -14237,14 +12940,10 @@ def _p2p_stream_forward_waves(
                     _fp8_padded_rows_bound(n_recv_slot_buf, local_experts, fp8_align)
                     if fp8_w8a8 else n_recv_slot_buf
                 )
-                x_uniq_in = x_uniq_fwd_view if (w_idx == 0 and x_uniq_fwd_view is not None) else x_uniq
                 x_uniq_box: list[torch.Tensor | None] | None = None
                 if fp8_w8a8 and saved_waves is None:
-                    x_uniq_box = [x_uniq_in]
-                    if w_idx == 0 and x_uniq_fwd_view is not None:
-                        x_uniq_fwd_view = None
-                    else:
-                        x_uniq = None  # type: ignore[assignment]
+                    x_uniq_box = [x_uniq]
+                    x_uniq = None  # type: ignore[assignment]
                 fc1_cap_w = (
                     _compute_fc1_save_cap(
                         n_recv_slot_buf,
@@ -14292,7 +12991,7 @@ def _p2p_stream_forward_waves(
                     else ovl_dg_sms
                 )
                 y_src, y_src_idx, bwd_inverse, used_quack, local_meta = _stream_local_moe_forward_sorted(
-                    x_uniq_in,
+                    x_uniq,
                     gate_up_weight,
                     down_weight,
                     None,
@@ -14513,46 +13212,10 @@ def _p2p_stream_forward_waves(
                                 if cur_bundle["wave_send_cap"] is not None
                                 else cur_bundle["m_w"] * top_k,
                             )
-                            vmm_1w: _Train1HopVmmPool | None = None
-                            if (
-                                num_waves == 1
-                                and not is_capturing
-                                and not exact_recv_bounds
-                                and (hidden * 2) % 32 == 0
-                                and ep_size in (2, 4, 8)
-                                and is_sm100(dev)
-                                and int(meta_buf.shape[0]) >= 12 * ep_size + 2
-                                and y_src is not None
-                                and (y_src.numel() == 0 or (y_src.data_ptr() & 31) == 0)
-                            ):
-                                max_m_g = max(1, max(m_per_rank))
-                                slot0_need = max(1, max_m_g * top_k) * (hidden * 2)
-                                dy_rb_est = (
-                                    max(hidden * 2, _fp8_packed_row_layout(hidden)[1])
-                                    if (hidden % 128 == 0)
-                                    else (hidden * 2)
-                                )
-                                slot1_need = max(1, sum(m_per_rank)) * dy_rb_est
-                                vmm_1w = _get_or_init_train_1hop_vmm(ws, slot0_need, slot1_need)
-                            if (
-                                vmm_1w is not None
-                                and vmm_1w.slot_u8[0] is not None
-                                and vmm_1w.slot_caps[0] >= n_send_slot_buf * hidden * 2
-                            ):
-                                y_back = (
-                                    vmm_1w.slot_u8[0][: n_send_slot_buf * hidden * 2]
-                                    .view(torch.bfloat16)
-                                    .view(n_send_slot_buf, hidden)
-                                )
-                                peer_send_slot_st = meta_buf[11 * ep_size + 2 : 12 * ep_size + 2]
-                            else:
-                                vmm_1w = None
-                                y_back = torch.empty((n_send_slot_buf, hidden), dtype=torch.bfloat16, device=dev)
-                                peer_send_slot_st = None
+                            y_back = torch.empty((n_send_slot_buf, hidden), dtype=torch.bfloat16, device=dev)
                             if run_tail_sh_1w:
                                 assert shared_mlp_fn is not None
-                                if vmm_1w is None:
-                                    pending_comm_bufs.append(y_back)
+                                pending_comm_bufs.append(y_back)
                                 if y_src is not None:
                                     pending_comm_bufs.append(y_src)
                                 if y_src_idx is not None:
@@ -14565,34 +13228,19 @@ def _p2p_stream_forward_waves(
                                     comm_used = True
                                     comm_joined = False
                                     comm_stream.wait_event(ev_y_ready[0])
-                                    if vmm_1w is not None and peer_send_slot_st is not None:
-                                        tail_admit_1w = _launch_p2p_1hop_vmm_transfer(
-                                            ws,
-                                            vmm_1w,
-                                            0,
-                                            y_src,
-                                            recv_slot_counts,
-                                            recv_slot_starts,
-                                            peer_send_slot_st,
-                                            row_bytes=hidden * 2,
-                                            src_idx=y_src_idx,
-                                            overlap_mode=True,
-                                            record_admit=use_admit_guard,
-                                        )
-                                    else:
-                                        tail_admit_1w = _launch_p2p_stream_transfer(
-                                            ws,
-                                            y_src,
-                                            y_back,
-                                            recv_slot_counts,
-                                            recv_slot_starts,
-                                            send_slot_counts_l,
-                                            send_slot_starts_l,
-                                            row_bytes=hidden * 2,
-                                            src_idx=y_src_idx,
-                                            overlap_mode=True,
-                                            record_admit=use_admit_guard,
-                                        )
+                                    tail_admit_1w = _launch_p2p_stream_transfer(
+                                        ws,
+                                        y_src,
+                                        y_back,
+                                        recv_slot_counts,
+                                        recv_slot_starts,
+                                        send_slot_counts_l,
+                                        send_slot_starts_l,
+                                        row_bytes=hidden * 2,
+                                        src_idx=y_src_idx,
+                                        overlap_mode=True,
+                                        record_admit=use_admit_guard,
+                                    )
                                     if cur_bundle["m_w"] > 0:
                                         _run_stream_wave_combine(
                                             y_back,
@@ -14620,12 +13268,7 @@ def _p2p_stream_forward_waves(
                                     del y_src_idx
                                 if tail_admit_1w is not None and wait_admit_fn is not None and ws.admit_dev is not None:
                                     wait_admit_fn(ws.admit_dev, tail_admit_1w)
-                                eff_tail_sh_sms = (
-                                    _train_1hop_overlap_dg_sms(ep_size, dev)
-                                    if vmm_1w is not None
-                                    else tail_shared_dg_sms
-                                )
-                                with _scoped_dg_num_sms(eff_tail_sh_sms):
+                                with _scoped_dg_num_sms(tail_shared_dg_sms):
                                     sh_out, sh_saved = _unpack_shared_mlp_result(shared_mlp_fn())
                                 main_stream.wait_event(comm_done_ev)
                                 comm_joined = True
@@ -14637,32 +13280,18 @@ def _p2p_stream_forward_waves(
                                     shared_mlp_saved_out.extend(sh_saved)
                                 shared_mlp_applied = True
                             else:
-                                if vmm_1w is not None and peer_send_slot_st is not None:
-                                    _launch_p2p_1hop_vmm_transfer(
-                                        ws,
-                                        vmm_1w,
-                                        0,
-                                        y_src,
-                                        recv_slot_counts,
-                                        recv_slot_starts,
-                                        peer_send_slot_st,
-                                        row_bytes=hidden * 2,
-                                        src_idx=y_src_idx,
-                                        overlap_mode=False,
-                                    )
-                                else:
-                                    _launch_p2p_stream_transfer(
-                                        ws,
-                                        y_src,
-                                        y_back,
-                                        recv_slot_counts,
-                                        recv_slot_starts,
-                                        send_slot_counts_l,
-                                        send_slot_starts_l,
-                                        row_bytes=hidden * 2,
-                                        src_idx=y_src_idx,
-                                        overlap_mode=False,
-                                    )
+                                _launch_p2p_stream_transfer(
+                                    ws,
+                                    y_src,
+                                    y_back,
+                                    recv_slot_counts,
+                                    recv_slot_starts,
+                                    send_slot_counts_l,
+                                    send_slot_starts_l,
+                                    row_bytes=hidden * 2,
+                                    src_idx=y_src_idx,
+                                    overlap_mode=False,
+                                )
                                 del y_src
                                 if y_src_idx is not bwd_inverse:
                                     del y_src_idx
@@ -14812,28 +13441,6 @@ def _p2p_stream_forward_waves(
         return out_buf, saved_waves
 
     assert out_buf is not None
-    need_cold_any = bool(
-        not ws.cold_fwd_synced or need_cold_fp8_sync or need_cold_leaf_sync or need_cold_combine_sync
-    )
-    vmm_exact: _Train1HopVmmPool | None = None
-    if (
-        exact_recv_bounds
-        and not is_capturing
-        and len(waves) == 1
-        and ep_size in (2, 4, 8)
-        and is_sm100(dev)
-        and (hidden * 2) % 32 == 0
-    ):
-        _max_m_ex = max(1, max(m_per_rank))
-        _s0_ex = max(1, _max_m_ex * top_k) * (hidden * 2)
-        _dy_rb_ex = (
-            max(hidden * 2, _fp8_packed_row_layout(hidden)[1])
-            if (hidden % 128 == 0)
-            else (hidden * 2)
-        )
-        _s1_ex = max(1, sum(m_per_rank)) * _dy_rb_ex
-        vmm_exact = _get_or_init_train_1hop_vmm(ws, _s0_ex, _s1_ex)
-
     if fp8_w8a8 and len(waves) > 0:
         w13_fp8, w13_scale = _prepare_single_fp8_weight(
             gate_up_weight, use_ue8m0=fp8_use_ue8m0,
@@ -14846,6 +13453,10 @@ def _p2p_stream_forward_waves(
             w2_fp8, w2_scale = None, None
         fp8_weights = [w13_fp8, w13_scale, w2_fp8, w2_scale]
         del w13_fp8, w13_scale, w2_fp8, w2_scale
+
+    need_cold_any = bool(
+        not ws.cold_fwd_synced or need_cold_fp8_sync or need_cold_leaf_sync or need_cold_combine_sync
+    )
     try:
       for w_idx, (lo, hi, m_wave_total) in enumerate(waves):
         m_w = hi - lo
@@ -14930,14 +13541,7 @@ def _p2p_stream_forward_waves(
                 num_waves=len(waves),
                 path="sync",
             )
-        save_fc1_mode_s = (
-            3
-            if (want_exact_bf16_fc1_save and not empty_recv and n_recv_slot_buf > 0)
-            else (eff_fc1_save_mode if wave_fp8_align == 128 else 0)
-        )
-        fc1_out_box_s: list[torch.Tensor | None] | None = (
-            [None] if (fc1_cap_s > 0 or save_fc1_mode_s == 3) else None
-        )
+        fc1_out_box_s: list[torch.Tensor | None] | None = [None] if fc1_cap_s > 0 else None
         fc1_end_cpu_s: torch.Tensor | None = None
         fc1_end_slot_s: tuple[torch.Tensor, torch.cuda.Event] | None = None
         if want_fp8_bwd_meta:
@@ -14983,7 +13587,7 @@ def _p2p_stream_forward_waves(
             gate_softcap=gate_softcap,
             up_softcap=up_softcap,
             swiglu_limit=swiglu_limit,
-            save_fc1_mode=save_fc1_mode_s,
+            save_fc1_mode=(eff_fc1_save_mode if wave_fp8_align == 128 else 0),
             fc1_save_cap=fc1_cap_s,
             fc1_out_box=fc1_out_box_s,
             fc1_end_host_slot=fc1_end_slot_s,
@@ -15249,17 +13853,10 @@ def _launch_comm_stream_dx(
     deferred_droute: list[tuple[Any, ...]] | None = None,
     droute_back_pool: torch.Tensor | None = None,
     dx_fp8_row_bytes: int = 0,
-    dx_fp8_send_buf: torch.Tensor | None = None,
-    dx_recv_totals: torch.Tensor | None = None,
-    dx_n_recv_tok_buf: int = 0,
-    vmm_1hop: _Train1HopVmmPool | None = None,
-    peer_send_tok_starts: torch.Tensor | None = None,
 ) -> int | None:
-    """Overlap ``dx_tok_back`` quant + P2P (+ optional tail ``droute`` flush) + home combine on ``comm_stream`` with ``dw13``."""
-    # Pin dx_uniq (and optional quantized send buf) until ev_dx_p2p_done / comm_done_ev joins on main_stream.
+    """Overlap ``dx_tok_back`` P2P (+ optional tail ``droute`` flush) + home combine on ``comm_stream`` with ``dw13``."""
+    # Pin dx_uniq until ev_dx_p2p_done / comm_done_ev joins on main_stream (zero record_stream limbo bloat!).
     pending_bufs.append(dx_uniq)
-    if dx_fp8_send_buf is not None:
-        pending_bufs.append(dx_fp8_send_buf)
     ev_dx_ready.record(main_stream)
     tok_inv_perm.record_stream(comm_stream)
     if dx_w_out is not None:
@@ -15269,50 +13866,19 @@ def _launch_comm_stream_dx(
     try:
         with torch.cuda.stream(comm_stream):
             comm_stream.wait_event(ev_dx_ready)
-            if dx_fp8_send_buf is not None and dx_recv_totals is not None:
-                p2p_src = _quant_pack_dx_fp8_active(
-                    dx_uniq,
-                    dx_recv_totals,
-                    n_recv_tok_buf=dx_n_recv_tok_buf,
-                    hidden=hidden,
-                    out_u8=dx_fp8_send_buf,
-                )
-            else:
-                p2p_src = dx_uniq
-            rb_dx = dx_fp8_row_bytes if dx_fp8_row_bytes > 0 else hidden * 2
-            if (
-                vmm_1hop is not None
-                and peer_send_tok_starts is not None
-                and (rb_dx % 32 == 0)
-                and (p2p_src.numel() == 0 or (p2p_src.data_ptr() & 31) == 0)
-            ):
-                admit_target = _launch_p2p_1hop_vmm_transfer(
-                    ws,
-                    vmm_1hop,
-                    0,
-                    p2p_src,
-                    recv_tok_counts,
-                    recv_tok_starts,
-                    peer_send_tok_starts,
-                    row_bytes=rb_dx,
-                    src_idx=None,
-                    overlap_mode=overlap_mode,
-                    record_admit=record_admit,
-                )
-            else:
-                admit_target = _launch_p2p_stream_transfer(
-                    ws,
-                    p2p_src,
-                    dx_tok_back,
-                    recv_tok_counts,
-                    recv_tok_starts,
-                    send_tok_counts_l,
-                    send_tok_starts_l,
-                    row_bytes=rb_dx,
-                    src_idx=None,
-                    overlap_mode=overlap_mode,
-                    record_admit=record_admit,
-                )
+            admit_target = _launch_p2p_stream_transfer(
+                ws,
+                dx_uniq,
+                dx_tok_back,
+                recv_tok_counts,
+                recv_tok_starts,
+                send_tok_counts_l,
+                send_tok_starts_l,
+                row_bytes=(dx_fp8_row_bytes if dx_fp8_row_bytes > 0 else hidden * 2),
+                src_idx=None,
+                overlap_mode=overlap_mode,
+                record_admit=record_admit,
+            )
             if ev_dx_p2p_done is not None:
                 ev_dx_p2p_done.record(comm_stream)
             if deferred_droute:
@@ -15420,11 +13986,7 @@ def _p2p_stream_backward_waves(
 
     has_fp8_w = _is_fp8_weight_wrapper(gate_up_weight) or _is_fp8_weight_wrapper(down_weight)
     use_fp8_bwd = bool(
-        fp8_backward
-        and is_sm100(dev)
-        and (hidden % 128 == 0)
-        and (inter % 128 == 0)
-        and (has_fp8_w or _dg_supports_kgrouped_int32_ue8m0(dev))
+        fp8_backward and is_sm100(dev) and (hidden % 128 == 0) and (inter % 128 == 0)
     )
     if has_fp8_w and not use_fp8_bwd:
         raise ValueError(
@@ -15441,12 +14003,7 @@ def _p2p_stream_backward_waves(
     a1_s_cols_bwd, row_bytes_fp8_bwd, row_i32_fp8_bwd = (
         _fp8_packed_row_layout(hidden) if use_fp8_dy_prequant else (0, hidden * 2, 0)
     )
-    use_fp8_dx_combine = bool(
-        (use_fp8_bwd or (fp8_backward and is_sm100(dev)))
-        and fp8_use_ue8m0
-        and (hidden % 128 == 0)
-        and (os.environ.get("EP_FP8_DX_COMBINE", "1") != "0")
-    )
+    use_fp8_dx_combine = bool(use_fp8_bwd and fp8_use_ue8m0 and (hidden % 128 == 0))
     _, row_bytes_dx_fp8, _ = (
         _fp8_dx_packed_row_layout(hidden) if use_fp8_dx_combine else (0, hidden * 2, 0)
     )
@@ -15492,8 +14049,9 @@ def _p2p_stream_backward_waves(
     comm_stream = getattr(ws, "comm_stream", None)
     comm_start_ev = getattr(ws, "comm_start_ev", None)
     comm_done_ev = getattr(ws, "comm_done_ev", None)
-    local_ovl_ok = bool(
+    use_comm_overlap = (
         not is_capturing
+        and not exact_recv_bounds
         and saved_waves is not None
         and not need_cold_bwd_sync
         and comm_stream is not None
@@ -15502,11 +14060,6 @@ def _p2p_stream_backward_waves(
         and all(w[3] and w[6] != 0 for w in saved_waves)
         and (num_waves > 1 or (saved_waves[0][2] * top_k >= 8192))
     )
-    # Rank-consistent gate when exact_recv_bounds=True so one empty rank cannot deadlock comm_stream.
-    if exact_recv_bounds and saved_waves is not None and not is_capturing and not need_cold_bwd_sync:
-        use_comm_overlap = all(v == 1 for v in ws.shm.exchange(1 if local_ovl_ok else 0))
-    else:
-        use_comm_overlap = (not exact_recv_bounds) and local_ovl_ok
 
     if use_comm_overlap:
         assert (
@@ -15523,42 +14076,22 @@ def _p2p_stream_backward_waves(
         ev_dx_p2p_done = evs[3 * num_waves : 4 * num_waves]
         use_admit_guard = bool(is_sm100(dev) and ws.admit_dev is not None)
         wait_admit_fn = _get_sm100_ep_wait_admit_runner() if use_admit_guard else None
-        vmm_bwd_cand: _Train1HopVmmPool | None = getattr(ws, "_train_1hop_vmm", None)
-        dy_rb_bwd = row_bytes_fp8_bwd if use_fp8_dy_prequant else (hidden * 2)
-        dx_rb_bwd = row_bytes_dx_fp8 if use_fp8_dx_combine else (hidden * 2)
-        use_1hop_bwd = bool(
-            num_waves == 1
-            and not is_capturing
-            and ep_size in (2, 4, 8)
-            and is_sm100(dev)
-            and (dy_rb_bwd % 32 == 0)
-            and (dx_rb_bwd % 32 == 0)
-            and vmm_bwd_cand is not None
-            and not vmm_bwd_cand.failed
-            and vmm_bwd_cand.slot_u8[0] is not None
-            and vmm_bwd_cand.slot_u8[1] is not None
-            and int(saved_waves[0][10].shape[0]) >= 12 * ep_size + 2
-            and vmm_bwd_cand.slot_caps[1] >= int(saved_waves[0][4]) * dy_rb_bwd
-            and vmm_bwd_cand.slot_caps[0] >= max(1, int(saved_waves[0][2])) * dx_rb_bwd
+        ovl_dg_dy_sms = (
+            _compute_overlap_dg_sms(ep_size, dev, row_bytes_fp8_bwd)
+            if use_fp8_bwd
+            else 0
         )
-        vmm_bwd: _Train1HopVmmPool | None = vmm_bwd_cand if use_1hop_bwd else None
-        if use_1hop_bwd:
-            dg_1hop_sms = _train_1hop_overlap_dg_sms(ep_size, dev) if use_fp8_bwd else 0
-            ovl_dg_dy_sms = dg_1hop_sms
-            ovl_dg_dx_sms = dg_1hop_sms
-        else:
-            ovl_dg_dy_sms = (
-                _compute_overlap_dg_sms(ep_size, dev, row_bytes_fp8_bwd)
-                if use_fp8_bwd
-                else 0
+        # Keep strict complementary SM budgets (46 P2P + 102 DG = 148 on B200) for both dW13
+        # (overlapped with P2P_dx + deferred droute) and d_act (overlapped with P2P_dy[w+1]):
+        # avoids 22-CTA static-persistent DeepGEMM tail serialization behind P2P while leaving
+        # 46 SMs free for concurrent ep_fsdp NCCL once P2P exits.
+        ovl_dg_dx_sms = (
+            _compute_overlap_dg_sms(
+                ep_size, dev, row_bytes_dx_fp8 if use_fp8_dx_combine else hidden * 2
             )
-            ovl_dg_dx_sms = (
-                _compute_overlap_dg_sms(
-                    ep_size, dev, row_bytes_dx_fp8 if use_fp8_dx_combine else hidden * 2
-                )
-                if use_fp8_bwd
-                else 0
-            )
+            if use_fp8_bwd
+            else 0
+        )
         ovl_dg_dact_sms = ovl_dg_dy_sms if use_fp8_bwd else 0
         fp8_bwd_dedup_fn = _get_fp8_moe_backward_dedup() if use_fp8_bwd else None
 
@@ -15654,67 +14187,41 @@ def _p2p_stream_backward_waves(
                     "recv_slot_counts": mbuf_i[6 * ep_size : 7 * ep_size],
                     "recv_slot_starts": mbuf_i[7 * ep_size : 8 * ep_size],
                     "recv_totals": mbuf_i[8 * ep_size : 8 * ep_size + 2],
-                    "peer_recv_tok_starts": (
-                        mbuf_i[8 * ep_size + 2 : 9 * ep_size + 2]
-                        if int(mbuf_i.shape[0]) >= 12 * ep_size + 2
-                        else None
-                    ),
-                    "peer_send_tok_starts": (
-                        mbuf_i[10 * ep_size + 2 : 11 * ep_size + 2]
-                        if int(mbuf_i.shape[0]) >= 12 * ep_size + 2
-                        else None
-                    ),
                     "wave_send_cap": w_cap_i,
                 }
 
             def _alloc_and_prep_dy_main(
                 w_b: dict[str, Any],
                 w_i: int,
-                *,
-                defer_quant_to_comm: bool = False,
             ) -> tuple[torch.Tensor, torch.Tensor | None]:
-                n_dy_rows = int(w_b["n_recv_tok_buf"])
                 if use_fp8_dy_prequant:
-                    if vmm_bwd is not None and vmm_bwd.slot_u8[1] is not None:
-                        dy_u = vmm_bwd.slot_u8[1][: n_dy_rows * row_bytes_fp8_bwd].view(
-                            n_dy_rows, row_bytes_fp8_bwd
-                        )
-                    else:
-                        dy_u = torch.empty(
-                            (n_dy_rows, row_bytes_fp8_bwd),
-                            dtype=torch.uint8,
-                            device=dev,
-                        )
+                    dy_u = torch.empty(
+                        (w_b["n_recv_tok_buf"], row_bytes_fp8_bwd),
+                        dtype=torch.uint8,
+                        device=dev,
+                    )
                     lo_i, hi_i = w_b["lo"], w_b["hi"]
                     m_wi = hi_i - lo_i
                     if m_wi > 0:
+                        dy_wi = dy_local if (lo_i == 0 and hi_i == m_local) else dy_local[lo_i:hi_i]
                         dy_fp8_p = torch.empty((m_wi, row_bytes_fp8_bwd), dtype=torch.uint8, device=dev)
-                        if not defer_quant_to_comm:
-                            dy_wi = dy_local if (lo_i == 0 and hi_i == m_local) else dy_local[lo_i:hi_i]
-                            _quant_pack_local_fp8_rows(
-                                ws,
-                                dy_wi,
-                                dy_fp8_p,
-                                m_w=m_wi,
-                                hidden=hidden,
-                                row_bytes_fp8=row_bytes_fp8_bwd,
-                                row_i32_fp8=row_i32_fp8_bwd,
-                                a1_s_cols_fp8=a1_s_cols_bwd,
-                                cold_sync=False,
-                                is_capturing=False,
-                                amax_floor=_FP8_EP_BWD_AMAX_FLOOR,
-                            )
+                        _quant_pack_local_fp8_rows(
+                            ws,
+                            dy_wi,
+                            dy_fp8_p,
+                            m_w=m_wi,
+                            hidden=hidden,
+                            row_bytes_fp8=row_bytes_fp8_bwd,
+                            row_i32_fp8=row_i32_fp8_bwd,
+                            a1_s_cols_fp8=a1_s_cols_bwd,
+                            cold_sync=False,
+                            is_capturing=False,
+                            amax_floor=_FP8_EP_BWD_AMAX_FLOOR,
+                        )
                         pending_dy_bufs[w_i] = dy_fp8_p
                         return dy_u, dy_fp8_p
                     return dy_u, ws.dummy_u8
-                if vmm_bwd is not None and vmm_bwd.slot_u8[1] is not None:
-                    dy_u_bf16 = (
-                        vmm_bwd.slot_u8[1][: n_dy_rows * hidden * 2]
-                        .view(torch.bfloat16)
-                        .view(n_dy_rows, hidden)
-                    )
-                    return dy_u_bf16, None
-                return torch.empty((n_dy_rows, hidden), dtype=torch.bfloat16, device=dev), None
+                return torch.empty((w_b["n_recv_tok_buf"], hidden), dtype=torch.bfloat16, device=dev), None
 
             def _enqueue_dy_on_cur_stream(
                 w_b: dict[str, Any],
@@ -15724,27 +14231,8 @@ def _p2p_stream_backward_waves(
                 *,
                 overlap_p2p: bool,
                 record_admit: bool = False,
-                quant_on_cur_stream: bool = False,
             ) -> int | None:
                 if dy_src is not None:
-                    if quant_on_cur_stream:
-                        lo_i, hi_i = w_b["lo"], w_b["hi"]
-                        m_wi = hi_i - lo_i
-                        if m_wi > 0:
-                            dy_wi = dy_local if (lo_i == 0 and hi_i == m_local) else dy_local[lo_i:hi_i]
-                            _quant_pack_local_fp8_rows(
-                                ws,
-                                dy_wi,
-                                dy_src,
-                                m_w=m_wi,
-                                hidden=hidden,
-                                row_bytes_fp8=row_bytes_fp8_bwd,
-                                row_i32_fp8=row_i32_fp8_bwd,
-                                a1_s_cols_fp8=a1_s_cols_bwd,
-                                cold_sync=False,
-                                is_capturing=False,
-                                amax_floor=_FP8_EP_BWD_AMAX_FLOOR,
-                            )
                     src_t = dy_src
                     row_b = row_bytes_fp8_bwd
                 else:
@@ -15752,40 +14240,19 @@ def _p2p_stream_backward_waves(
                     # dy_local is contiguous 2D [m_local, hidden], so row slice [lo_i:hi_i] is zero-copy contiguous.
                     src_t = dy_local if (lo_i == 0 and hi_i == m_local) else dy_local[lo_i:hi_i]
                     row_b = hidden * 2
-                peer_rt_st = w_b["peer_recv_tok_starts"]
-                if (
-                    vmm_bwd is not None
-                    and peer_rt_st is not None
-                    and (row_b % 32 == 0)
-                    and (src_t.numel() == 0 or (src_t.data_ptr() & 31) == 0)
-                ):
-                    admit_t = _launch_p2p_1hop_vmm_transfer(
-                        ws,
-                        vmm_bwd,
-                        1,
-                        src_t,
-                        w_b["send_tok_counts_l"],
-                        w_b["send_tok_starts_l"],
-                        peer_rt_st,
-                        row_bytes=row_b,
-                        src_idx=w_b["send_tok_ids"],
-                        overlap_mode=overlap_p2p,
-                        record_admit=record_admit,
-                    )
-                else:
-                    admit_t = _launch_p2p_stream_transfer(
-                        ws,
-                        src_t,
-                        dy_u,
-                        w_b["send_tok_counts_l"],
-                        w_b["send_tok_starts_l"],
-                        w_b["recv_tok_counts"],
-                        w_b["recv_tok_starts"],
-                        row_bytes=row_b,
-                        src_idx=w_b["send_tok_ids"],
-                        overlap_mode=overlap_p2p,
-                        record_admit=record_admit,
-                    )
+                admit_t = _launch_p2p_stream_transfer(
+                    ws,
+                    src_t,
+                    dy_u,
+                    w_b["send_tok_counts_l"],
+                    w_b["send_tok_starts_l"],
+                    w_b["recv_tok_counts"],
+                    w_b["recv_tok_starts"],
+                    row_bytes=row_b,
+                    src_idx=w_b["send_tok_ids"],
+                    overlap_mode=overlap_p2p,
+                    record_admit=record_admit,
+                )
                 ev_dy_ready[w_i].record(comm_stream)
                 return admit_t
 
@@ -15794,7 +14261,7 @@ def _p2p_stream_backward_waves(
             # transposes weights before blocking on ev_dy_ready[0] -> run P2P_dy[0] at full solo CTAs!
             cur_w = _unpack_wave_bwd(0)
             cur_dy_uniq, cur_dy_src = _alloc_and_prep_dy_main(cur_w, 0)
-            has_pre_fc1_w0 = bool(cur_w["fc1_save"] is not None and (use_fp8_bwd or exact_recv_bounds))
+            has_pre_fc1_w0 = bool(use_fp8_bwd and cur_w["fc1_save"] is not None)
             dy0_ovl_p2p = bool((not has_pre_fc1_w0) or (on_dy0_enqueued is not None))
             comm_start_ev.record(main_stream)
             dy_admit_target: int | None = None
@@ -15827,9 +14294,7 @@ def _p2p_stream_backward_waves(
                 next_dy_uniq: torch.Tensor | None = None
                 if w_idx + 1 < num_waves:
                     next_w = _unpack_wave_bwd(w_idx + 1)
-                    next_dy_uniq, next_dy_src = _alloc_and_prep_dy_main(
-                        next_w, w_idx + 1, defer_quant_to_comm=True
-                    )
+                    next_dy_uniq, next_dy_src = _alloc_and_prep_dy_main(next_w, w_idx + 1)
                     ev_dy_alloc[w_idx].record(main_stream)
                     with torch.cuda.stream(comm_stream):
                         comm_used[0] = True
@@ -15841,7 +14306,6 @@ def _p2p_stream_backward_waves(
                             next_dy_src,
                             overlap_p2p=True,
                             record_admit=(use_admit_guard and dy_admit_target is None),
-                            quant_on_cur_stream=True,
                         )
                         if dy_admit_target is None:
                             dy_admit_target = next_admit
@@ -15907,49 +14371,29 @@ def _p2p_stream_backward_waves(
                     tok_inv_x = cur_w["tok_inv_perm"]
                     recv_tot_x = cur_w["recv_totals"]
                     n_tok_buf_x = cur_w["n_recv_tok_buf"]
-                    peer_st_x = cur_w["peer_send_tok_starts"]
                     dx_ovl_x = bool(needs[1])
                     is_last_w = (w_idx == num_waves - 1)
 
                     def dx_cb(dx_u_t: torch.Tensor) -> None:
                         nonlocal dx_tok_back_pool, droute_back_pool
-                        use_vmm_dx = bool(
-                            vmm_bwd is not None
-                            and vmm_bwd.slot_u8[0] is not None
-                            and peer_st_x is not None
-                            and vmm_bwd.slot_caps[0] >= max_send_tok_x * dx_rb_bwd
-                        )
                         if use_fp8_dx_combine:
-                            dx_send_buf = torch.empty(
-                                (max(1, n_tok_buf_x), row_bytes_dx_fp8), dtype=torch.uint8, device=dev
+                            dx_send_t = _quant_pack_dx_fp8_active(
+                                dx_u_t,
+                                recv_tot_x,
+                                n_recv_tok_buf=n_tok_buf_x,
+                                hidden=hidden,
                             )
-                            if use_vmm_dx:
-                                assert vmm_bwd is not None and vmm_bwd.slot_u8[0] is not None
-                                dx_back_view = vmm_bwd.slot_u8[0][: max_send_tok_x * row_bytes_dx_fp8].view(
-                                    max_send_tok_x, row_bytes_dx_fp8
+                            if dx_tok_back_pool is None:
+                                dx_tok_back_pool = torch.empty(
+                                    (max_send_tok_bwd, row_bytes_dx_fp8), dtype=torch.uint8, device=dev
                                 )
-                            else:
-                                if dx_tok_back_pool is None:
-                                    dx_tok_back_pool = torch.empty(
-                                        (max_send_tok_bwd, row_bytes_dx_fp8), dtype=torch.uint8, device=dev
-                                    )
-                                dx_back_view = dx_tok_back_pool[:max_send_tok_x]
                             dx_fp8_rb = row_bytes_dx_fp8
                         else:
-                            dx_send_buf = None
-                            if use_vmm_dx:
-                                assert vmm_bwd is not None and vmm_bwd.slot_u8[0] is not None
-                                dx_back_view = (
-                                    vmm_bwd.slot_u8[0][: max_send_tok_x * hidden * 2]
-                                    .view(torch.bfloat16)
-                                    .view(max_send_tok_x, hidden)
+                            dx_send_t = dx_u_t
+                            if dx_tok_back_pool is None:
+                                dx_tok_back_pool = torch.empty(
+                                    (max_send_tok_bwd, hidden), dtype=torch.bfloat16, device=dev
                                 )
-                            else:
-                                if dx_tok_back_pool is None:
-                                    dx_tok_back_pool = torch.empty(
-                                        (max_send_tok_bwd, hidden), dtype=torch.bfloat16, device=dev
-                                    )
-                                dx_back_view = dx_tok_back_pool[:max_send_tok_x]
                             dx_fp8_rb = 0
                         tail_dr = None
                         if is_last_w and deferred_droute:
@@ -15965,14 +14409,14 @@ def _p2p_stream_backward_waves(
                             ev_dx_w,
                             ev_dx_done_w,
                             comm_done_ev,
-                            dx_u_t,
+                            dx_send_t,
                             r_tc_x,
                             r_ts_x,
                             s_tc_x,
                             s_ts_x,
                             tok_inv_x,
                             dx_w_out_x,
-                            dx_tok_back=dx_back_view,
+                            dx_tok_back=dx_tok_back_pool[:max_send_tok_x],
                             m_wi=m_wx,
                             hidden=hidden,
                             ep_size=ep_size,
@@ -15984,11 +14428,6 @@ def _p2p_stream_backward_waves(
                             deferred_droute=tail_dr,
                             droute_back_pool=droute_back_pool,
                             dx_fp8_row_bytes=dx_fp8_rb,
-                            dx_fp8_send_buf=dx_send_buf,
-                            dx_recv_totals=recv_tot_x,
-                            dx_n_recv_tok_buf=n_tok_buf_x,
-                            vmm_1hop=(vmm_bwd if use_vmm_dx else None),
-                            peer_send_tok_starts=(peer_st_x if use_vmm_dx else None),
                         )
                         if dx_admit is not None and wait_admit_fn is not None and ws.admit_dev is not None:
                             wait_admit_fn(ws.admit_dev, dx_admit)
@@ -16018,7 +14457,6 @@ def _p2p_stream_backward_waves(
                     pre_fc1_box: list[torch.Tensor | None] | None = None
                     if (
                         fc1_s_cur is not None
-                        and not exact_recv_bounds
                         and end_row_cur is not None
                         and t_pad_ov_cur is not None
                     ):
@@ -16083,7 +14521,6 @@ def _p2p_stream_backward_waves(
                     )
                     del pre_fc1_box
                 else:
-                    pre_fc1_bf16 = fc1_s_cur if (exact_recv_bounds and fc1_s_cur is not None) else None
                     del fc1_s_cur, fc1_end_cur
                     if x_u_cur.dtype == torch.uint8:
                         x_u_bf16 = _dequant_packed_fp8_to_bf16(
@@ -16124,10 +14561,7 @@ def _p2p_stream_backward_waves(
                         act=act,
                         gate_softcap=gate_softcap,
                         up_softcap=up_softcap,
-                        n_recv_slot_is_exact=(int(cur_w["actual_recv_slot"]) >= 0),
-                        precomputed_fc1=pre_fc1_bf16,
                     )
-                    del pre_fc1_bf16
                 if pending_dy_bufs[w_idx] is not None:
                     main_stream.wait_event(ev_dy_ready[w_idx])
                     pending_dy_bufs[w_idx] = None
@@ -16452,7 +14886,6 @@ def _p2p_stream_backward_waves(
                     pre_fc1_box_c: list[torch.Tensor | None] | None = None
                     if (
                         fc1_save_w is not None
-                        and not exact_recv_bounds
                         and end_row_c is not None
                         and t_pad_ov_c is not None
                     ):
@@ -16512,7 +14945,6 @@ def _p2p_stream_backward_waves(
                     )
                     del x_uniq_box, dy_uniq_box, pre_fc1_box_c
                 else:
-                    pre_fc1_bf16_c = fc1_save_w if (exact_recv_bounds and fc1_save_w is not None) else None
                     del fc1_save_w, fc1_end_w
                     x_uniq_box = [x_uniq]
                     dy_uniq_box = [dy_uniq]
@@ -16541,10 +14973,8 @@ def _p2p_stream_backward_waves(
                         act=act,
                         gate_softcap=gate_softcap,
                         up_softcap=up_softcap,
-                        n_recv_slot_is_exact=(int(actual_recv_slot) >= 0),
-                        precomputed_fc1=pre_fc1_bf16_c,
                     )
-                    del x_uniq_box, dy_uniq_box, pre_fc1_bf16_c
+                    del x_uniq_box, dy_uniq_box
             else:
                 del x_uniq, dy_uniq, fc1_save_w, fc1_end_w
                 dx_uniq = torch.empty((n_recv_tok_buf, hidden), dtype=torch.bfloat16, device=dev) if needs[0] else None
@@ -17625,11 +16055,7 @@ def _run_ep_routed_backward(
         hidden_states, gate_up_weight, down_weight, topk_weights, topk_ids_i32 = routed_saved
         w13_dt = _weight_grad_dtype(gate_up_weight)
         w2_dt = _weight_grad_dtype(down_weight)
-        if fp8_backward and (
-            _is_fp8_weight_wrapper(gate_up_weight)
-            or _is_fp8_weight_wrapper(down_weight)
-            or _dg_supports_kgrouped_int32_ue8m0(hidden_states.device)
-        ):
+        if fp8_backward:
             fp8_ep1_fn = _get_fp8_moe_backward_ep1()
             if fp8_ep1_fn is not None:
                 return fp8_ep1_fn(
@@ -17921,18 +16347,7 @@ def _run_ep_routed_backward(
         if n_recv > 0:
             w13_dt_n = _weight_grad_dtype(gate_up_weight)
             w2_dt_n = _weight_grad_dtype(down_weight)
-            fp8_ep1_n = (
-                _get_fp8_moe_backward_ep1()
-                if (
-                    fp8_backward
-                    and (
-                        _is_fp8_weight_wrapper(gate_up_weight)
-                        or _is_fp8_weight_wrapper(down_weight)
-                        or _dg_supports_kgrouped_int32_ue8m0(dev)
-                    )
-                )
-                else None
-            )
+            fp8_ep1_n = _get_fp8_moe_backward_ep1() if fp8_backward else None
             if fp8_ep1_n is not None:
                 dx_recv, dw13, dw2, droute_recv = fp8_ep1_n(
                     x_recv,
@@ -18423,10 +16838,13 @@ class _EPAllToAllSwiGLUMoEFunction(torch.autograd.Function):
                 exact_recv_bounds=False,
             )
             save_x_uniq = need_any_bwd and (m_total <= save_uniq_cap)
-            # `save_x_uniq` is a pure deterministic function of the already-exchanged
-            # `m_per_rank` (identical `m_total` on every rank) and the rank-synchronized
-            # `ws.group_total_memory_bytes`, so every rank agrees without an extra cross-rank
-            # host exchange on the steady-state critical path (saves ~130 us/step on NVL72).
+            all_save_decisions = ws.shm.exchange(1 if save_x_uniq else 0)
+            if len(set(all_save_decisions)) > 1:
+                raise RuntimeError(
+                    "EP ranks selected incompatible save_x_uniq backward communication "
+                    f"schedules: {all_save_decisions} (m_total={m_total}, cap={save_uniq_cap}, "
+                    f"group_hbm_bytes={ws.group_total_memory_bytes})."
+                )
             if need_any_bwd and not save_x_uniq:
                 record_degradation(
                     "ep",

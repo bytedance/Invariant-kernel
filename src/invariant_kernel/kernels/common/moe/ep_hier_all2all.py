@@ -59,11 +59,6 @@ class _HierEPContext:
     rail_pg: Any
     intra_ws: Any
     device: torch.device
-    rail_comb_stream: Any = None
-    ev_l2_ready: Any = None
-    ev_rail_done: Any = None
-    meta_cnt_buf: Any = None
-    h_meta_cnt: Any = None
 
 
 _HIER_CTX_CACHE: dict[tuple[int, int], _HierEPContext] = {}
@@ -418,11 +413,7 @@ def _hier_node_dedup_scatter_kernel(
         if n == MY_NODE:
             s_dst = tok_rel.to(tl.int64)
             tl.store(self_tok_ids_ptr + s_dst, t_offs.to(tl.int32), mask=has_n)
-            tl.store(
-                node_tok_inv_ptr + t_offs * NUM_NODES + n,
-                tl.where(has_n, s_dst.to(tl.int32), neg1),
-                mask=t_mask,
-            )
+            tl.store(node_tok_inv_ptr + t_offs * NUM_NODES + n, s_dst.to(tl.int32), mask=has_n)
             for k in tl.static_range(K_TOP):
                 eid = tl.load(ids_ptr + base + k, mask=t_mask, other=-1)
                 wt = tl.load(w_ptr + base + k, mask=t_mask, other=0.0).to(tl.float32)
@@ -435,11 +426,7 @@ def _hier_node_dedup_scatter_kernel(
             r_rank_start = tl.load(remote_tok_starts_ptr + n)
             r_dst = (r_rank_start + tok_rel).to(tl.int64)
             tl.store(remote_tok_ids_ptr + r_dst, t_offs.to(tl.int32), mask=has_n)
-            tl.store(
-                node_tok_inv_ptr + t_offs * NUM_NODES + n,
-                tl.where(has_n, r_dst.to(tl.int32), neg1),
-                mask=t_mask,
-            )
+            tl.store(node_tok_inv_ptr + t_offs * NUM_NODES + n, r_dst.to(tl.int32), mask=has_n)
             meta_stride = 2 * K_TOP
             for k in tl.static_range(K_TOP):
                 eid = tl.load(ids_ptr + base + k, mask=t_mask, other=-1)
@@ -590,122 +577,6 @@ def _hier_home_leaf_tree_combine_kernel(
 
 
 @triton.jit
-def _hier_node_subtree_reduce_kernel(
-    y_leaves_ptr,
-    out_ptr,
-    n_rows,
-    H: tl.constexpr,
-    LEAVES_PER_NODE: tl.constexpr,
-    BLOCK_H: tl.constexpr,
-    UNMASKED_H: tl.constexpr,
-):
-    """Exact 0-ULP remote-node binary-tree reduction over LEAVES_PER_NODE BF16 leaves -> 1 BF16 row."""
-    row = tl.program_id(0).to(tl.int64)
-    if row >= n_rows:
-        return
-    base = row * (LEAVES_PER_NODE * H)
-    for h_tile in range(triton.cdiv(H, BLOCK_H)):
-        col = h_tile * BLOCK_H + tl.arange(0, BLOCK_H)
-        col64 = col.to(tl.int64)
-        mask = col < H
-        if UNMASKED_H:
-            l0 = tl.load(y_leaves_ptr + base + 0 * H + col64, eviction_policy="evict_first").to(tl.float32)
-            l1 = tl.load(y_leaves_ptr + base + 1 * H + col64, eviction_policy="evict_first").to(tl.float32)
-            p01 = (l0 + l1).to(tl.bfloat16)
-            if LEAVES_PER_NODE == 4:
-                l2 = tl.load(y_leaves_ptr + base + 2 * H + col64, eviction_policy="evict_first").to(tl.float32)
-                l3 = tl.load(y_leaves_ptr + base + 3 * H + col64, eviction_policy="evict_first").to(tl.float32)
-                p23 = (l2 + l3).to(tl.bfloat16)
-                res = (p01.to(tl.float32) + p23.to(tl.float32)).to(tl.bfloat16)
-            else:
-                res = p01
-            tl.store(out_ptr + row * H + col64, res)
-        else:
-            l0 = tl.load(y_leaves_ptr + base + 0 * H + col64, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-            l1 = tl.load(y_leaves_ptr + base + 1 * H + col64, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-            p01 = (l0 + l1).to(tl.bfloat16)
-            if LEAVES_PER_NODE == 4:
-                l2 = tl.load(y_leaves_ptr + base + 2 * H + col64, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-                l3 = tl.load(y_leaves_ptr + base + 3 * H + col64, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-                p23 = (l2 + l3).to(tl.bfloat16)
-                res = (p01.to(tl.float32) + p23.to(tl.float32)).to(tl.bfloat16)
-            else:
-                res = p01
-            tl.store(out_ptr + row * H + col64, res, mask=mask)
-
-
-@triton.jit
-def _hier_home_reduced_tree_combine_kernel(
-    y_self_red_ptr,
-    y_rem_red_ptr,
-    node_tok_inv_ptr,
-    out_ptr,
-    m_local,
-    H: tl.constexpr,
-    MY_NODE: tl.constexpr,
-    NUM_NODES: tl.constexpr,
-    BLOCK_H: tl.constexpr,
-    UNMASKED_H: tl.constexpr,
-):
-    """Exact 0-ULP home combine over 1 pre-reduced canonical BF16 row per node (shared_leaves=None)."""
-    token = tl.program_id(0).to(tl.int64)
-    if token >= m_local:
-        return
-    inv_base = token * NUM_NODES
-    i0 = tl.load(node_tok_inv_ptr + inv_base + 0).to(tl.int64)
-    i1 = tl.load(node_tok_inv_ptr + inv_base + 1).to(tl.int64)
-    if NUM_NODES == 4:
-        i2 = tl.load(node_tok_inv_ptr + inv_base + 2).to(tl.int64)
-        i3 = tl.load(node_tok_inv_ptr + inv_base + 3).to(tl.int64)
-    for h_tile in range(triton.cdiv(H, BLOCK_H)):
-        col = h_tile * BLOCK_H + tl.arange(0, BLOCK_H)
-        col64 = col.to(tl.int64)
-        mask = col < H
-        v0 = i0 >= 0
-        v1 = i1 >= 0
-        p0_src = y_self_red_ptr if 0 == MY_NODE else y_rem_red_ptr
-        p1_src = y_self_red_ptr if 1 == MY_NODE else y_rem_red_ptr
-        o0 = tl.where(v0, i0, 0) * H + col64
-        o1 = tl.where(v1, i1, 0) * H + col64
-        if UNMASKED_H:
-            q0 = tl.load(p0_src + o0, mask=v0, other=0.0, eviction_policy="evict_first").to(tl.float32)
-            q1 = tl.load(p1_src + o1, mask=v1, other=0.0, eviction_policy="evict_first").to(tl.float32)
-            if NUM_NODES == 4:
-                v2 = i2 >= 0
-                v3 = i3 >= 0
-                p2_src = y_self_red_ptr if 2 == MY_NODE else y_rem_red_ptr
-                p3_src = y_self_red_ptr if 3 == MY_NODE else y_rem_red_ptr
-                o2 = tl.where(v2, i2, 0) * H + col64
-                o3 = tl.where(v3, i3, 0) * H + col64
-                q2 = tl.load(p2_src + o2, mask=v2, other=0.0, eviction_policy="evict_first").to(tl.float32)
-                q3 = tl.load(p3_src + o3, mask=v3, other=0.0, eviction_policy="evict_first").to(tl.float32)
-                q03 = (q0 + q1).to(tl.bfloat16)
-                q47 = (q2 + q3).to(tl.bfloat16)
-                res = (q03.to(tl.float32) + q47.to(tl.float32)).to(tl.bfloat16)
-            else:
-                res = (q0 + q1).to(tl.bfloat16)
-            tl.store(out_ptr + token * H + col64, res)
-        else:
-            q0 = tl.load(p0_src + o0, mask=mask & v0, other=0.0, eviction_policy="evict_first").to(tl.float32)
-            q1 = tl.load(p1_src + o1, mask=mask & v1, other=0.0, eviction_policy="evict_first").to(tl.float32)
-            if NUM_NODES == 4:
-                v2 = i2 >= 0
-                v3 = i3 >= 0
-                p2_src = y_self_red_ptr if 2 == MY_NODE else y_rem_red_ptr
-                p3_src = y_self_red_ptr if 3 == MY_NODE else y_rem_red_ptr
-                o2 = tl.where(v2, i2, 0) * H + col64
-                o3 = tl.where(v3, i3, 0) * H + col64
-                q2 = tl.load(p2_src + o2, mask=mask & v2, other=0.0, eviction_policy="evict_first").to(tl.float32)
-                q3 = tl.load(p3_src + o3, mask=mask & v3, other=0.0, eviction_policy="evict_first").to(tl.float32)
-                q03 = (q0 + q1).to(tl.bfloat16)
-                q47 = (q2 + q3).to(tl.bfloat16)
-                res = (q03.to(tl.float32) + q47.to(tl.float32)).to(tl.bfloat16)
-            else:
-                res = (q0 + q1).to(tl.bfloat16)
-            tl.store(out_ptr + token * H + col64, res, mask=mask)
-
-
-@triton.jit
 def _hier_build_home_raw_inv_kernel(
     ids_ptr,
     node_tok_inv_ptr,
@@ -825,100 +696,12 @@ def _gather_rows(src: torch.Tensor, idx: torch.Tensor, dst: torch.Tensor) -> Non
     )
 
 
-@triton.jit(do_not_specialize=["m_tokens"])
-def _hier_gather_quant_pack_fp8_kernel(
-    x_ptr,
-    idx_ptr,
-    out_fp8_ptr,
-    out_i32_ptr,
-    m_tokens,
-    H: tl.constexpr,
-    ROW_BYTES: tl.constexpr,
-    ROW_I32: tl.constexpr,
-    BLOCK_M: tl.constexpr,
-):
-    """Fuse Level-1 row gather + 1x128 UE8M0 FP8 pack (bit-exact vs _fp8_ep_quant_pack_local_kernel)."""
-    pid_m = tl.program_id(0).to(tl.int64)
-    pid_k4 = tl.program_id(1).to(tl.int64)
-    m_offs = pid_m * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
-    m_mask = m_offs < m_tokens
-    src_rows = tl.load(idx_ptr + m_offs, mask=m_mask, other=0).to(tl.int64)
-
-    scale_i32_off = (H // 4) + pid_k4
-    packed = tl.zeros([BLOCK_M], dtype=tl.uint32)
-    for sub in tl.static_range(4):
-        k_blk = pid_k4 * 4 + sub
-        if k_blk * 128 < H:
-            cols = k_blk * 128 + tl.arange(0, 128).to(tl.int64)
-            vals = tl.load(
-                x_ptr + src_rows[:, None] * H + cols[None, :],
-                mask=m_mask[:, None],
-                other=0.0,
-                eviction_policy="evict_first",
-            ).to(tl.float32)
-            amax = tl.maximum(tl.max(tl.abs(vals), axis=1), 1e-4)
-            scale_raw = tl.div_rn(amax, 448.0)
-            exp_bits = (scale_raw.to(tl.int32, bitcast=True) + 0x007FFFFF) & 0x7F800000
-            inv_scale = (0x7F000000 - exp_bits).to(tl.float32, bitcast=True)
-            q_vals = tl.clamp(vals * inv_scale[:, None], -448.0, 448.0).to(
-                out_fp8_ptr.dtype.element_ty
-            )
-            tl.store(
-                out_fp8_ptr + m_offs[:, None] * ROW_BYTES + cols[None, :],
-                q_vals,
-                mask=m_mask[:, None],
-            )
-            eb = ((exp_bits >> 23) & 0xFF).to(tl.uint32)
-            packed = packed | (eb << (sub * 8))
-    tl.store(
-        out_i32_ptr + m_offs * ROW_I32 + scale_i32_off,
-        packed.to(tl.int32, bitcast=True),
-        mask=m_mask,
-    )
-
-
-@triton.jit
-def _hier_unpack_fp8_to_bf16_kernel(
-    src_u8_ptr,
-    dst_bf16_ptr,
-    m_rows,
-    H: tl.constexpr,
-    ROW_BYTES: tl.constexpr,
-    K_BLOCKS: tl.constexpr,
-    BLOCK_M: tl.constexpr,
-):
-    """Unpack 1x128 UE8M0 FP8 rows back to BF16 (coalesced, bit-exact roundtrip)."""
-    pid_m = tl.program_id(0).to(tl.int64)
-    pid_k = tl.program_id(1).to(tl.int64)
-    m_offs = pid_m * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
-    m_mask = m_offs < m_rows
-    c_offs = pid_k * 128 + tl.arange(0, 128).to(tl.int64)
-    q_ptr = src_u8_ptr.to(tl.pointer_type(tl.float8e4nv))
-    row_src = m_offs * ROW_BYTES
-    exp_u8 = tl.load(src_u8_ptr + row_src + H + pid_k, mask=m_mask, other=0, eviction_policy="evict_first").to(tl.int32)
-    scale = (exp_u8 << 23).to(tl.float32, bitcast=True)
-    q_vals = tl.load(
-        q_ptr + row_src[:, None] + c_offs[None, :],
-        mask=m_mask[:, None],
-        other=0.0,
-        eviction_policy="evict_first",
-    ).to(tl.float32)
-    out = (q_vals * scale[:, None]).to(tl.bfloat16)
-    tl.store(
-        dst_bf16_ptr + m_offs[:, None] * H + c_offs[None, :],
-        out,
-        mask=m_mask[:, None],
-    )
-
-
 def _hier_dispatch_level1(
     ctx: _HierEPContext,
     hidden_states: torch.Tensor,
     topk_weights: torch.Tensor,
     topk_ids_i32: torch.Tensor,
     local_experts: int,
-    *,
-    fp8_l1_pack: bool = False,
 ) -> dict[str, Any]:
     dev = hidden_states.device
     m_local, hidden = int(hidden_states.shape[0]), int(hidden_states.shape[1])
@@ -929,19 +712,7 @@ def _hier_dispatch_level1(
     e_total = ctx.ep_size * local_experts
     n_pow2 = max(2, triton.next_power_of_2(num_nodes))
 
-    meta_buf = ctx.meta_cnt_buf
-    h_meta = ctx.h_meta_cnt
-    if (
-        meta_buf is None
-        or meta_buf.shape != (2, num_nodes, 2)
-        or meta_buf.device != dev
-    ):
-        meta_buf = torch.empty((2, num_nodes, 2), dtype=torch.int64, device=dev)
-        h_meta = torch.empty((2, num_nodes, 2), dtype=torch.int64, pin_memory=(dev.type == "cuda"))
-        ctx.meta_cnt_buf = meta_buf
-        ctx.h_meta_cnt = h_meta
-    meta_cnt_send = meta_buf[0]
-    meta_cnt_recv = meta_buf[1]
+    meta_cnt_send = torch.zeros((num_nodes, 2), dtype=torch.int64, device=dev)
     if m_local > 0:
         tpb = 128
         n_tiles = triton.cdiv(m_local, tpb)
@@ -975,17 +746,16 @@ def _hier_dispatch_level1(
         )
         del tile_slot_counts
     else:
-        meta_cnt_send.zero_()
         n_tiles = 0
         tpb = 128
         tile_tok_counts = None
         remote_tok_starts = torch.zeros((num_nodes,), dtype=torch.int32, device=dev)
 
+    meta_cnt_recv = torch.empty((num_nodes, 2), dtype=torch.int64, device=dev)
     dist.all_to_all_single(  # p2p-exempt: rail-aligned Level-1 count exchange across nodes
         meta_cnt_recv, meta_cnt_send, group=ctx.rail_pg,
     )
-    h_meta.copy_(meta_buf, non_blocking=False)  # host-sync-ok: single pinned 64B D2H for rail_pg split counts
-    cnt_pair = h_meta.tolist()  # host-sync-ok: CPU pinned list after sync copy above
+    cnt_pair = torch.stack((meta_cnt_send, meta_cnt_recv), dim=0).cpu().tolist()  # host-sync-ok: dynamic split counts for rail_pg IB all_to_all_single
 
     send_tok_list = [int(cnt_pair[0][n][0]) for n in range(num_nodes)]  # host-sync-ok: indexing CPU list cnt_pair from above read
     send_slot_list = [int(cnt_pair[0][n][1]) for n in range(num_nodes)]  # host-sync-ok: indexing CPU list cnt_pair from above read
@@ -1008,7 +778,7 @@ def _hier_dispatch_level1(
     ids_self = torch.empty((c_self, top_k), dtype=torch.int32, device=dev)
     wts_self = torch.empty((c_self, top_k), dtype=torch.float32, device=dev)
     meta_remote_send = torch.empty((n_remote_send, 2 * top_k), dtype=torch.int32, device=dev)
-    node_tok_inv = torch.empty((m_local, num_nodes), dtype=torch.int32, device=dev)
+    node_tok_inv = torch.full((m_local, num_nodes), -1, dtype=torch.int32, device=dev)
 
     if m_local > 0:
         assert tile_tok_counts is not None
@@ -1040,105 +810,40 @@ def _hier_dispatch_level1(
     x_node = torch.empty((m_node, hidden), dtype=torch.bfloat16, device=dev)
     ids_node = torch.empty((m_node, top_k), dtype=torch.int32, device=dev)
     wts_node = torch.empty((m_node, top_k), dtype=torch.float32, device=dev)
-    meta_remote_recv = torch.empty((m_remote_recv, 2 * top_k), dtype=torch.int32, device=dev)
-    use_fp8_l1 = bool(
-        fp8_l1_pack
-        and is_sm100(dev)
-        and hidden_states.dtype == torch.bfloat16
-        and hidden > 0
-        and (hidden % 128 == 0)
+    if c_self > 0:
+        _gather_rows(hidden_states, self_tok_ids, x_node[:c_self])
+        ids_node[:c_self].copy_(ids_self)
+        wts_node[:c_self].copy_(wts_self)
+
+    x_remote_send = torch.empty((n_remote_send, hidden), dtype=torch.bfloat16, device=dev)
+    _gather_rows(hidden_states, remote_tok_ids, x_remote_send)
+    dist.all_to_all_single(  # p2p-exempt: rail-aligned deduplicated token vector IB dispatch
+        x_node[c_self:],
+        x_remote_send,
+        output_split_sizes=recv_tok_ib,
+        input_split_sizes=send_tok_ib,
+        group=ctx.rail_pg,
     )
-    row_bytes_fp8 = 0
-    x_rem_fp8_recv = None
-    if use_fp8_l1:
-        from .ep_all2all import _fp8_packed_row_layout
-        _, row_bytes_fp8, _ = _fp8_packed_row_layout(hidden)
-        if (row_bytes_fp8 % 32) != 0:
-            use_fp8_l1 = False
-    x_remote_send: torch.Tensor | None = None
-    if use_fp8_l1:
-        x_rem_fp8_send = torch.empty((n_remote_send, row_bytes_fp8), dtype=torch.uint8, device=dev)
-        if n_remote_send > 0:
-            bm_q = 8
-            k4_q = triton.cdiv(hidden, 512)
-            _hier_gather_quant_pack_fp8_kernel[(triton.cdiv(n_remote_send, bm_q), k4_q)](
-                hidden_states,
-                remote_tok_ids,
-                x_rem_fp8_send.view(torch.float8_e4m3fn),
-                x_rem_fp8_send.view(torch.int32),
-                n_remote_send,
-                H=hidden,
-                ROW_BYTES=row_bytes_fp8,
-                ROW_I32=(row_bytes_fp8 // 4),
-                BLOCK_M=bm_q,
-                num_warps=4,
-            )
-        x_rem_fp8_recv = torch.empty((m_remote_recv, row_bytes_fp8), dtype=torch.uint8, device=dev)
-        work_x = dist.all_to_all_single(  # p2p-exempt: rail-aligned FP8-packed deduplicated token IB dispatch (-49.4% bytes)
-            x_rem_fp8_recv,
-            x_rem_fp8_send,
-            output_split_sizes=recv_tok_ib,
-            input_split_sizes=send_tok_ib,
-            group=ctx.rail_pg,
-            async_op=True,
-        )
-    else:
-        x_remote_send = torch.empty((n_remote_send, hidden), dtype=torch.bfloat16, device=dev)
-        _gather_rows(hidden_states, remote_tok_ids, x_remote_send)
-        work_x = dist.all_to_all_single(  # p2p-exempt: rail-aligned deduplicated token vector IB dispatch
-            x_node[:m_remote_recv],
-            x_remote_send,
-            output_split_sizes=recv_tok_ib,
-            input_split_sizes=send_tok_ib,
-            group=ctx.rail_pg,
-            async_op=True,
-        )
-    work_m = dist.all_to_all_single(  # p2p-exempt: rail-aligned deduplicated token routing metadata IB dispatch
+    del x_remote_send
+
+    meta_remote_recv = torch.empty((m_remote_recv, 2 * top_k), dtype=torch.int32, device=dev)
+    dist.all_to_all_single(  # p2p-exempt: rail-aligned deduplicated token routing metadata IB dispatch
         meta_remote_recv,
         meta_remote_send,
         output_split_sizes=recv_tok_ib,
         input_split_sizes=send_tok_ib,
         group=ctx.rail_pg,
-        async_op=True,
     )
-    if c_self > 0:
-        _gather_rows(hidden_states, self_tok_ids, x_node[m_remote_recv:])
-        ids_node[m_remote_recv:].copy_(ids_self)
-        wts_node[m_remote_recv:].copy_(wts_self)
-    try:
-        if work_m is not None:
-            work_m.wait()
-        if m_remote_recv > 0:
-            _hier_unpack_meta_kernel[(m_remote_recv,)](
-                meta_remote_recv.view(-1),
-                meta_remote_recv.view(torch.float32).view(-1),
-                ids_node[:m_remote_recv].view(-1),
-                wts_node[:m_remote_recv].view(-1),
-                K_TOP=top_k,
-                num_warps=4,
-            )
-    finally:
-        if work_x is not None:
-            work_x.wait()
+    if m_remote_recv > 0:
+        _hier_unpack_meta_kernel[(m_remote_recv,)](
+            meta_remote_recv.view(-1),
+            meta_remote_recv.view(torch.float32).view(-1),
+            ids_node[c_self:].view(-1),
+            wts_node[c_self:].view(-1),
+            K_TOP=top_k,
+            num_warps=4,
+        )
     del meta_remote_recv
-    if use_fp8_l1:
-        assert x_rem_fp8_recv is not None
-        if m_remote_recv > 0:
-            bm_u = 16
-            k_blocks = hidden // 128
-            _hier_unpack_fp8_to_bf16_kernel[(triton.cdiv(m_remote_recv, bm_u), k_blocks)](
-                x_rem_fp8_recv,
-                x_node[:m_remote_recv],
-                m_remote_recv,
-                H=hidden,
-                ROW_BYTES=row_bytes_fp8,
-                K_BLOCKS=k_blocks,
-                BLOCK_M=bm_u,
-                num_warps=4,
-            )
-        del x_rem_fp8_recv, x_rem_fp8_send
-    else:
-        del x_remote_send
 
     return {
         "m_node": m_node,
@@ -1176,7 +881,6 @@ def _hier_combine_level1(
     out_buf: torch.Tensor,
     use_leaf_tree: bool,
     leaves_per_node: int,
-    pre_reduced: bool = False,
 ) -> torch.Tensor:
     dev = out_buf.device
     m_local, hidden = int(out_buf.shape[0]), int(out_buf.shape[1])
@@ -1189,106 +893,9 @@ def _hier_combine_level1(
     recv_tok_ib: list[int] = info["recv_tok_ib"]
 
     if use_leaf_tree:
-        if pre_reduced:
-            y_rem_recv = y_node_out[:m_remote_recv] if m_remote_recv > 0 else torch.empty((0, hidden), dtype=torch.bfloat16, device=dev)
-            y_self = y_node_out[m_remote_recv:]
-            prefired = info.pop("prefired_l1_comb", None)
-            if prefired is not None:
-                y_rem_back_red, work_back, ev_rail_done = prefired
-                if work_back is not None:
-                    work_back.wait()
-                if ev_rail_done is not None and dev.type == "cuda":
-                    torch.cuda.current_stream(dev).wait_event(ev_rail_done)
-            else:
-                y_rem_back_red = torch.empty((n_remote_send, hidden), dtype=torch.bfloat16, device=dev)
-                dist.all_to_all_single(  # p2p-exempt: rail-aligned fused pre-reduced canonical node subtree combine
-                    y_rem_back_red,
-                    y_rem_recv,
-                    output_split_sizes=send_tok_ib,
-                    input_split_sizes=recv_tok_ib,
-                    group=ctx.rail_pg,
-                )
-            if m_local > 0:
-                bh_c = 512 if hidden % 512 == 0 else min(512, max(16, triton.next_power_of_2(hidden)))
-                dummy_y = torch.empty((1,), dtype=torch.bfloat16, device=dev)
-                _hier_home_reduced_tree_combine_kernel[(m_local,)](
-                    y_self.view(-1) if c_self > 0 else dummy_y,
-                    y_rem_back_red.view(-1) if n_remote_send > 0 else dummy_y,
-                    info["node_tok_inv"].view(-1),
-                    out_buf,
-                    m_local,
-                    H=hidden,
-                    MY_NODE=ctx.node_id,
-                    NUM_NODES=ctx.num_nodes,
-                    BLOCK_H=bh_c,
-                    UNMASKED_H=(hidden % bh_c == 0),
-                    num_warps=4 if bh_c >= 512 else 2,
-                    enable_fp_fusion=False,
-                )
-            return out_buf
         y_leaves = y_node_out.view(m_node, leaves_per_node, hidden)
-        y_rem_recv = y_leaves[:m_remote_recv] if m_remote_recv > 0 else torch.empty((0, leaves_per_node, hidden), dtype=torch.bfloat16, device=dev)
-        y_self = y_leaves[m_remote_recv:]
-        if shared_leaves is None and leaves_per_node in (2, 4) and ctx.num_nodes in (2, 4):
-            # Exact 0-ULP remote-node subtree pre-reduction: cuts rail IB combine 2x (4n) or 4x (2n).
-            bh_r = 512 if hidden % 512 == 0 else min(512, max(16, triton.next_power_of_2(hidden)))
-            unmasked_r = (hidden % bh_r) == 0
-            nw_r = 4 if bh_r >= 512 else 2
-            y_rem_red = torch.empty((m_remote_recv, hidden), dtype=torch.bfloat16, device=dev)
-            if m_remote_recv > 0:
-                _hier_node_subtree_reduce_kernel[(m_remote_recv,)](
-                    y_rem_recv.view(-1),
-                    y_rem_red.view(-1),
-                    m_remote_recv,
-                    H=hidden,
-                    LEAVES_PER_NODE=leaves_per_node,
-                    BLOCK_H=bh_r,
-                    UNMASKED_H=unmasked_r,
-                    num_warps=nw_r,
-                    enable_fp_fusion=False,
-                )
-            y_rem_back_red = torch.empty((n_remote_send, hidden), dtype=torch.bfloat16, device=dev)
-            work_back = dist.all_to_all_single(  # p2p-exempt: rail-aligned pre-reduced canonical node subtree combine
-                y_rem_back_red,
-                y_rem_red,
-                output_split_sizes=send_tok_ib,
-                input_split_sizes=recv_tok_ib,
-                group=ctx.rail_pg,
-                async_op=True,
-            )
-            y_self_red = torch.empty((c_self, hidden), dtype=torch.bfloat16, device=dev)
-            if c_self > 0:
-                _hier_node_subtree_reduce_kernel[(c_self,)](
-                    y_self.view(-1),
-                    y_self_red.view(-1),
-                    c_self,
-                    H=hidden,
-                    LEAVES_PER_NODE=leaves_per_node,
-                    BLOCK_H=bh_r,
-                    UNMASKED_H=unmasked_r,
-                    num_warps=nw_r,
-                    enable_fp_fusion=False,
-                )
-            if work_back is not None:
-                work_back.wait()
-            if m_local > 0:
-                bh_c = 512 if hidden % 512 == 0 else min(512, max(16, triton.next_power_of_2(hidden)))
-                dummy_y = torch.empty((1,), dtype=torch.bfloat16, device=dev)
-                _hier_home_reduced_tree_combine_kernel[(m_local,)](
-                    y_self_red.view(-1) if c_self > 0 else dummy_y,
-                    y_rem_back_red.view(-1) if n_remote_send > 0 else dummy_y,
-                    info["node_tok_inv"].view(-1),
-                    out_buf,
-                    m_local,
-                    H=hidden,
-                    MY_NODE=ctx.node_id,
-                    NUM_NODES=ctx.num_nodes,
-                    BLOCK_H=bh_c,
-                    UNMASKED_H=(hidden % bh_c == 0),
-                    num_warps=4 if bh_c >= 512 else 2,
-                    enable_fp_fusion=False,
-                )
-            return out_buf
+        y_self = y_leaves[:c_self]
+        y_rem_recv = y_leaves[c_self:] if m_remote_recv > 0 else torch.empty((0, leaves_per_node, hidden), dtype=torch.bfloat16, device=dev)
         y_rem_back = torch.empty((n_remote_send, leaves_per_node, hidden), dtype=torch.bfloat16, device=dev)
         dist.all_to_all_single(  # p2p-exempt: rail-aligned pre-reduced canonical leaf combine
             y_rem_back,
@@ -1328,9 +935,8 @@ def _hier_combine_level1(
     recv_slot_ib: list[int] = info["recv_slot_ib"]
     rem_send_slots = sum(send_slot_ib)
 
-    rem_recv_slots = sum(recv_slot_ib)
-    y_slots_rem_recv = y_slots_node[:rem_recv_slots]
-    y_slots_self = y_slots_node[rem_recv_slots:]
+    y_slots_self = y_slots_node[:c_self_slots]
+    y_slots_rem_recv = y_slots_node[c_self_slots:]
     y_slots_rem_back = torch.empty((rem_send_slots, hidden), dtype=torch.bfloat16, device=dev)
     dist.all_to_all_single(  # p2p-exempt: rail-aligned valid routed slot combine
         y_slots_rem_back,
@@ -1403,7 +1009,6 @@ def _hier_run_level2_forward(
     gate_softcap: float = 0.0,
     up_softcap: float = 0.0,
     fp8_backward: bool = False,
-    pre_reduce_subtree: bool = False,
 ):
     from .ep_all2all import _p2p_stream_forward_waves
 
@@ -1416,26 +1021,19 @@ def _hier_run_level2_forward(
     m_node_total = sum(m_per_node_rank)
     hidden = int(info["x_node"].shape[1])
 
-    did_save_waves = bool(
-        save_state_for_bwd
-        and (max_save_uniq_tokens is None or m_node_total <= max_save_uniq_tokens)
-    )
-    fused_subtree = bool(
-        pre_reduce_subtree
-        and use_leaf_tree
-        and not did_save_waves
-        and leaves_per_node in (4, 8)
-        and leaves_per_node == ctx.local_ep_size
-    )
     if m_node_total == 0:
-        if use_leaf_tree and not fused_subtree:
+        if use_leaf_tree:
             y_empty = torch.empty((0, leaves_per_node, hidden), dtype=torch.bfloat16, device=dev)
         else:
             y_empty = torch.empty((0, hidden), dtype=torch.bfloat16, device=dev)
         return y_empty, None, m_per_node_rank, valid_slots_per_node_rank, 0, False
 
+    did_save_waves = bool(
+        save_state_for_bwd
+        and (max_save_uniq_tokens is None or m_node_total <= max_save_uniq_tokens)
+    )
     if use_leaf_tree:
-        multi_leaf_count = 0 if fused_subtree else (leaves_per_node if leaves_per_node > 1 else 0)
+        multi_leaf_count = leaves_per_node if leaves_per_node > 1 else 0
         raw_slot_out = None
         raw_slot_dest = None
     else:
@@ -1449,114 +1047,32 @@ def _hier_run_level2_forward(
         )
         raw_slot_out = torch.empty((node_valid_slots, hidden), dtype=torch.bfloat16, device=dev)
 
-    lvl2_out_buf: torch.Tensor | None = None
-    on_wave_out_done = None
-    rail_state: dict[str, Any] = {"fired": False, "work": None, "y_rem_back_red": None, "ev_done": None}
-    m_rem_recv = int(info.get("m_remote_recv", 0))
-    c_self_info = int(info.get("c_self", 0))
-    if (
-        fused_subtree
-        and not is_capturing
-        and dev.type == "cuda"
-        and m_rem_recv > 0
-        and c_self_info > 0
-        and "n_remote_send" in info
-        and "send_tok_ib" in info
-        and "recv_tok_ib" in info
-    ):
-        if ctx.rail_comb_stream is None:
-            ctx.rail_comb_stream = torch.cuda.Stream(device=dev, priority=-1)
-            ctx.ev_l2_ready = torch.cuda.Event()
-            ctx.ev_rail_done = torch.cuda.Event()
-        lvl2_out_buf = torch.empty((m_node, hidden), dtype=torch.bfloat16, device=dev)
-        n_rem_send_info = int(info["n_remote_send"])  # host-sync-ok: CPU dict int
-        send_tok_ib_info = info["send_tok_ib"]
-        recv_tok_ib_info = info["recv_tok_ib"]
-        rail_stream = ctx.rail_comb_stream
-        ev_l2_ready = ctx.ev_l2_ready
-        ev_rail_done = ctx.ev_rail_done
-        done_ranges: dict[int, int] = {}
-        cov = [0]
-
-        def _on_wave_out_done(w_lo: int, w_hi: int) -> None:
-            if rail_state["fired"]:
-                return
-            if w_hi > done_ranges.get(w_lo, -1):
-                done_ranges[w_lo] = w_hi
-            while cov[0] in done_ranges:
-                cov[0] = done_ranges.pop(cov[0])
-            # Fire Level-1 IB combine early only when remote rows finish before the final self tail wave.
-            if cov[0] >= m_rem_recv and cov[0] < m_node:
-                assert lvl2_out_buf is not None
-                rail_state["fired"] = True
-                main_st = torch.cuda.current_stream(dev)
-                y_rem_back = torch.empty((n_rem_send_info, hidden), dtype=torch.bfloat16, device=dev)
-                ev_l2_ready.record(main_st)
-                rail_stream.wait_event(ev_l2_ready)
-                y_rem_back.record_stream(rail_stream)
-                lvl2_out_buf.record_stream(rail_stream)
-                with torch.cuda.device(dev), torch.cuda.stream(rail_stream):
-                    work_b = dist.all_to_all_single(  # p2p-exempt: overlapped rail-aligned pre-reduced Level-1 combine
-                        y_rem_back,
-                        lvl2_out_buf[:m_rem_recv],
-                        output_split_sizes=send_tok_ib_info,
-                        input_split_sizes=recv_tok_ib_info,
-                        group=ctx.rail_pg,
-                        async_op=True,
-                    )
-                    ev_rail_done.record(rail_stream)
-                rail_state["work"] = work_b
-                rail_state["y_rem_back_red"] = y_rem_back
-                rail_state["ev_done"] = ev_rail_done
-
-        on_wave_out_done = _on_wave_out_done
-
-    info.pop("prefired_l1_comb", None)
-    try:
-        y_node_out, saved_waves = _p2p_stream_forward_waves(
-            ws,
-            info["x_node"],
-            gate_up_weight,
-            down_weight,
-            info["wts_node"],
-            info["ids_node"],
-            m_per_rank=m_per_node_rank,
-            ep_tree_leaves=(
-                leaves_per_node
-                if (use_leaf_tree and leaves_per_node == getattr(ctx, "local_ep_size", 0) and not did_save_waves)
-                else 0
-            ),
-            shared_leaves=None,
-            out=lvl2_out_buf,
-            save_state_for_bwd=did_save_waves,
-            is_capturing=is_capturing,
-            exact_recv_bounds=bool(not use_leaf_tree or did_save_waves),
-            max_send_slots_hint=node_valid_slots,
-            valid_slots_per_rank=valid_slots_per_node_rank,
-            multi_leaf_count=multi_leaf_count,
-            raw_slot_out=raw_slot_out,
-            raw_slot_dest=raw_slot_dest,
-            fp8_w8a8=fp8_w8a8,
-            fp8_use_ue8m0=fp8_use_ue8m0,
-            activation=activation,
-            gate_softcap=gate_softcap,
-            up_softcap=up_softcap,
-            fp8_backward=fp8_backward,
-            **({"on_wave_out_done": on_wave_out_done} if on_wave_out_done is not None else {}),
-        )
-    except BaseException:
-        if rail_state["fired"]:
-            if rail_state["work"] is not None:
-                rail_state["work"].wait()
-            if rail_state["ev_done"] is not None:
-                torch.cuda.current_stream(dev).wait_event(rail_state["ev_done"])
-        raise
-    if rail_state["fired"]:
-        info["prefired_l1_comb"] = (
-            rail_state["y_rem_back_red"],
-            rail_state["work"],
-            rail_state["ev_done"],
-        )
+    y_node_out, saved_waves = _p2p_stream_forward_waves(
+        ws,
+        info["x_node"],
+        gate_up_weight,
+        down_weight,
+        info["wts_node"],
+        info["ids_node"],
+        m_per_rank=m_per_node_rank,
+        ep_tree_leaves=0,
+        shared_leaves=None,
+        out=None,
+        save_state_for_bwd=did_save_waves,
+        is_capturing=is_capturing,
+        exact_recv_bounds=True,
+        max_send_slots_hint=node_valid_slots,
+        valid_slots_per_rank=valid_slots_per_node_rank,
+        multi_leaf_count=multi_leaf_count,
+        raw_slot_out=raw_slot_out,
+        raw_slot_dest=raw_slot_dest,
+        fp8_w8a8=fp8_w8a8,
+        fp8_use_ue8m0=fp8_use_ue8m0,
+        activation=activation,
+        gate_softcap=gate_softcap,
+        up_softcap=up_softcap,
+        fp8_backward=fp8_backward,
+    )
     return (
         (raw_slot_out if not use_leaf_tree else y_node_out),
         saved_waves,
@@ -1598,7 +1114,6 @@ def hier_ep_all2all_moe_forward(
 
     info = _hier_dispatch_level1(
         hier_ctx, hidden_states, topk_weights, topk_ids_i32, local_experts,
-        fp8_l1_pack=bool(fp8_w8a8 and fp8_use_ue8m0),
     )
     lvl2_out, _, _, _, _, _ = _hier_run_level2_forward(
         hier_ctx,
@@ -1614,9 +1129,7 @@ def hier_ep_all2all_moe_forward(
         activation=activation,
         gate_softcap=gate_softcap,
         up_softcap=up_softcap,
-        pre_reduce_subtree=bool(shared_leaves is None),
     )
-    fused_subtree = bool(use_leaf_tree and lvl2_out.ndim == 2)
     out_buf = torch.empty((m_local, hidden), dtype=torch.bfloat16, device=dev) if out is None else out
     return _hier_combine_level1(
         hier_ctx,
@@ -1631,7 +1144,6 @@ def hier_ep_all2all_moe_forward(
         out_buf=out_buf,
         use_leaf_tree=use_leaf_tree,
         leaves_per_node=leaves_per_node,
-        pre_reduced=fused_subtree,
     )
 
 
@@ -1683,7 +1195,7 @@ def hier_ep_all2all_moe_autograd_forward(
         fp8_backward=bool(fp8_backward),
         top_k=top_k,
         hidden=hidden,
-        ep_size=hier_ctx.local_ep_size,
+        ep_size=hier_ctx.local_world_size,
         device=dev,
     )
     (
@@ -1709,9 +1221,7 @@ def hier_ep_all2all_moe_autograd_forward(
         gate_softcap=gate_softcap,
         up_softcap=up_softcap,
         fp8_backward=fp8_backward,
-        pre_reduce_subtree=bool(shared_leaves is None),
     )
-    fused_subtree = bool(use_leaf_tree and lvl2_out.ndim == 2)
 
     out_buf = torch.empty((m_local, hidden), dtype=torch.bfloat16, device=dev)
     _hier_combine_level1(
@@ -1727,7 +1237,6 @@ def hier_ep_all2all_moe_autograd_forward(
         out_buf=out_buf,
         use_leaf_tree=use_leaf_tree,
         leaves_per_node=leaves_per_node,
-        pre_reduced=fused_subtree,
     )
 
     ctx_autograd.p2p_mode = "hier"
@@ -1847,11 +1356,11 @@ def hier_ep_all2all_moe_autograd_backward(
         dy_local = dy_local.contiguous()
     dy_node = torch.empty((m_node, hidden), dtype=torch.bfloat16, device=dev)
     if c_self > 0:
-        _gather_rows(dy_local, self_tok_ids, dy_node[m_remote_recv:])
+        _gather_rows(dy_local, self_tok_ids, dy_node[:c_self])
     dy_rem_send = torch.empty((n_remote_send, hidden), dtype=torch.bfloat16, device=dev)
     _gather_rows(dy_local, remote_tok_ids, dy_rem_send)
     dist.all_to_all_single(  # p2p-exempt: rail-aligned deduplicated dy dispatch
-        dy_node[:m_remote_recv],
+        dy_node[c_self:],
         dy_rem_send,
         output_split_sizes=recv_tok_ib,
         input_split_sizes=send_tok_ib,
@@ -1889,8 +1398,8 @@ def hier_ep_all2all_moe_autograd_backward(
     dx_out = None
     if needs[0]:
         assert dx_node is not None
-        dx_rem_recv = dx_node[:m_remote_recv]
-        dx_self = dx_node[m_remote_recv:]
+        dx_self = dx_node[:c_self]
+        dx_rem_recv = dx_node[c_self:]
         dx_rem_back = torch.empty((n_remote_send, hidden), dtype=torch.bfloat16, device=dev)
         dist.all_to_all_single(  # p2p-exempt: rail-aligned deduplicated dx combine
             dx_rem_back,
@@ -1921,8 +1430,8 @@ def hier_ep_all2all_moe_autograd_backward(
     droute_out = None
     if needs[3]:
         assert droute_node is not None
-        dr_rem_recv = droute_node[:m_remote_recv].contiguous()
-        dr_self = droute_node[m_remote_recv:]
+        dr_self = droute_node[:c_self]
+        dr_rem_recv = droute_node[c_self:].contiguous()
         dr_rem_back = torch.empty((n_remote_send, top_k), dtype=torch.float32, device=dev)
         dist.all_to_all_single(  # p2p-exempt: rail-aligned routing score gradient combine
             dr_rem_back,
