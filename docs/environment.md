@@ -82,34 +82,18 @@ smoke tests (`bash tools/init_rl_node.sh --check` re-runs the read-only environm
 asset, and cache checks). Place virtual environments and compiler/JIT caches on local
 SSD rather than NAS-backed storage.
 
-### Quick Start with Docker (`docker/Dockerfile`)
+### Docker (`docker/Dockerfile`)
 
-`docker/Dockerfile` is a thin wrapper over `nvidia/cuda:13.1.2-devel-ubuntu24.04`
-(official multi-arch `linux/amd64` + `linux/arm64`) that delegates directly to
-`tools/init_rl_node.sh --step env` without duplicating any version pins:
+Thin wrapper over `nvidia/cuda:13.1.2-devel-ubuntu24.04` (override via `--build-arg BASE_IMAGE=...`)
+delegating to `tools/init_rl_node.sh --step env` into `/opt/invariant-kernel`:
 
 ```bash
-# Default (source-builds patched vLLM against container nvcc for target arch):
-docker build -f docker/Dockerfile \
-  --build-arg TORCH_CUDA_ARCH_LIST="10.0a" \
-  --build-arg VLLM_SOURCE_BUILD=1 \
-  --build-arg MAX_JOBS=24 \
-  -t invariant-kernel:sm100 .
-
-# Reuse precompiled PyPI vLLM wheel (when compatible with host driver):
-docker build -f docker/Dockerfile \
-  --build-arg VLLM_SOURCE_BUILD=0 \
-  -t invariant-kernel:precompiled .
-
-# Standalone kernels only (skips vLLM / VeRL / VeOmni):
-docker build -f docker/Dockerfile \
-  --build-arg KERNELS_ONLY=1 \
-  -t invariant-kernel:kernels-only .
+docker build -f docker/Dockerfile --build-arg TORCH_CUDA_ARCH_LIST="10.0a" -t invariant-kernel:sm100 .
+# Precompiled vLLM wheel: --build-arg VLLM_SOURCE_BUILD=0
+# Standalone kernels only: --build-arg KERNELS_ONLY=1
 ```
 
-All artifacts (standalone Python 3.12, frozen virtualenv, pinned FLA, and repo source)
-live under `/opt/invariant-kernel`. Custom cluster base images (with site-specific
-storage/RDMA runtimes) can inherit the exact verified environment via multi-stage copy:
+Layer onto a custom cluster base image via multi-stage copy:
 
 ```dockerfile
 FROM <your-cluster-base-image>

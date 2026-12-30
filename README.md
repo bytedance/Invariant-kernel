@@ -132,17 +132,16 @@ bash tools/init_rl_node.sh --model qwen35 --dataset geo3k --check
 source .venv/bin/activate
 ```
 
-### Option C — Thin-Shell Docker Image (`linux/amd64` & `linux/arm64`)
+### Option C — Docker (`linux/amd64` & `linux/arm64`)
 
-Build a self-contained image directly from `nvidia/cuda:13.1.2-devel-ubuntu24.04` (delegates to `tools/init_rl_node.sh --step env` under `/opt/invariant-kernel`, zero duplicated pins):
+Thin wrapper over `nvidia/cuda` delegating to `tools/init_rl_node.sh --step env` under `/opt/invariant-kernel`:
 
 ```bash
 docker build -f docker/Dockerfile --build-arg TORCH_CUDA_ARCH_LIST="10.0a" -t invariant-kernel:sm100 .
-# Reuse precompiled PyPI vLLM wheel (when compatible with host driver): --build-arg VLLM_SOURCE_BUILD=0
-# Standalone kernels only: --build-arg KERNELS_ONLY=1
+# Optional: --build-arg VLLM_SOURCE_BUILD=0 (precompiled vLLM) | --build-arg KERNELS_ONLY=1
 ```
 
-See [docs/environment.md](docs/environment.md) for full host requirements, multi-stage `COPY --from` layering onto custom cluster base images, exact version pins, and optional kernel precompilation (`tools/precompile_kernels.py`).
+See [docs/environment.md](docs/environment.md) for custom base images (`BASE_IMAGE` / `COPY --from`) and pins.
 
 ---
 
