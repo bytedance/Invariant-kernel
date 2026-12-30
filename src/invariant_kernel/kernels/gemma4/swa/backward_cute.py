@@ -20,7 +20,7 @@ from dataclasses import replace
 from functools import lru_cache
 import torch
 
-from ...common.arch import is_sm100
+from ...common.arch import is_sm100, sm_capability
 from flash_attn.cute import config as fa4_config
 from flash_attn.cute import interface as fa4
 
@@ -34,8 +34,10 @@ def _gemma4_swa_bwd_config(
     has_cu_seqlens: bool = False,
 ) -> fa4_config.BwdConfig:
     """Build the validated SM100 2-CTA pack_factor=2 BwdConfig for Gemma 4 SWA D=256."""
+    cap = sm_capability(torch.device("cuda", device_index))
+    arch_int = cap[0] * 10 + cap[1] if cap is not None else 100
     base_inputs = fa4._get_bwd_inputs(
-        arch=100,
+        arch=arch_int,
         device_index=device_index,
         causal=False,
         local=True,

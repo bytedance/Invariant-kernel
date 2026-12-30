@@ -32,29 +32,35 @@ _PROFILE_KERNEL_DIRS: dict[str, tuple[str, ...]] = {
 }
 
 
+def _find_sm100_hardcodes_in_dir(root: Path, *, rel_base: Path = REPO_ROOT) -> list[str]:
+    """Scan ``root`` for hardcoded ``sm_100a`` or ``(10, 0)`` capability comparisons."""
+    hits: list[str] = []
+    if not root.is_dir():
+        return hits
+    for py in sorted(root.rglob("*.py")):
+        src = py.read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=str(py))
+        rel = py.relative_to(rel_base).as_posix()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Constant) and node.value == "sm_100a":
+                hits.append(f"{rel}:{node.lineno}: hardcoded 'sm_100a'")
+            elif isinstance(node, ast.Compare):
+                for side in (node.left, *node.comparators):
+                    if (
+                        isinstance(side, ast.Tuple)
+                        and len(side.elts) == 2
+                        and all(isinstance(e, ast.Constant) for e in side.elts)
+                        and (side.elts[0].value, side.elts[1].value) == (10, 0)
+                    ):
+                        hits.append(f"{rel}:{node.lineno}: hardcoded (10, 0) capability compare")
+    return hits
+
+
 def _find_model_sm100_hardcodes(profile: str) -> list[str]:
     """Scan model-specific kernel dirs for hardcoded ``sm_100a`` or ``(10, 0)`` capability checks."""
     hits: list[str] = []
     for subdir in _PROFILE_KERNEL_DIRS.get(profile, ()):
-        root = KERNELS_ROOT / subdir
-        if not root.is_dir():
-            continue
-        for py in sorted(root.rglob("*.py")):
-            src = py.read_text(encoding="utf-8")
-            tree = ast.parse(src, filename=str(py))
-            rel = py.relative_to(REPO_ROOT).as_posix()
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Constant) and node.value == "sm_100a":
-                    hits.append(f"{rel}:{node.lineno}: hardcoded 'sm_100a'")
-                elif isinstance(node, ast.Compare):
-                    for side in (node.left, *node.comparators):
-                        if (
-                            isinstance(side, ast.Tuple)
-                            and len(side.elts) == 2
-                            and all(isinstance(e, ast.Constant) for e in side.elts)
-                            and (side.elts[0].value, side.elts[1].value) == (10, 0)
-                        ):
-                            hits.append(f"{rel}:{node.lineno}: hardcoded (10, 0) capability compare")
+        hits.extend(_find_sm100_hardcodes_in_dir(KERNELS_ROOT / subdir))
     return hits
 
 
@@ -123,7 +129,7 @@ class TestArchProfilesAndConventionRouting:
 
 @pytest.mark.contract
 class TestModelSupportPreflightAndPolicies:
-    def test_model_support_matrix_matches_profiles_and_ops_anti_drift(self) -> None:
+    def test_model_support_matrix_matches_profiles_and_ops_anti_drift(self, tmp_path: Path) -> None:
         from invariant_kernel import support
         from invariant_kernel.kernels.common.arch import probe_backend_sms
         from invariant_kernel.vllm import VALID_MODEL_PROFILES
@@ -143,8 +149,11 @@ class TestModelSupportPreflightAndPolicies:
                     f"Anti-drift violation: {profile} claims SM103 support in MODEL_SUPPORT_MATRIX "
                     f"but still has SM100-only hardcodes:\n" + "\n".join(f"  - {h}" for h in hardcodes[:10])
                 )
-        # Negative control: prove the scanner detects unmigrated SM100-only model kernels.
-        assert _find_model_sm100_hardcodes("gemma4"), "Scanner must catch sm_100a/(10,0) in gemma4"
+        # Negative control: prove the AST scanner catches hardcoded sm_100a and (10, 0) checks.
+        bad = tmp_path / "bad_kernel.py"
+        bad.write_text("ARCH = 'sm_100a'\nif cap != (10, 0):\n    raise RuntimeError()\n", encoding="utf-8")
+        hits = _find_sm100_hardcodes_in_dir(tmp_path, rel_base=tmp_path)
+        assert len(hits) == 2
 
     def test_support_module_zero_torch_fresh_subprocess(self) -> None:
         env = dict(os.environ)
@@ -154,8 +163,9 @@ class TestModelSupportPreflightAndPolicies:
             "from invariant_kernel.support import check_support; "
             "r100 = check_support('qwen35', sm=100); "
             "r103 = check_support('qwen35', sm=103); "
+            "r90 = check_support('qwen35', sm=90); "
             "print(json.dumps({'torch_loaded': 'torch' in sys.modules, "
-            "'r100': r100.supported, 'r103': r103.supported}))"
+            "'r100': r100.supported, 'r103': r103.supported, 'r90': r90.supported}))"
         )
         proc = subprocess.run(
             [sys.executable, "-S", "-c", code],
@@ -167,7 +177,8 @@ class TestModelSupportPreflightAndPolicies:
         payload = json.loads(proc.stdout.strip())
         assert payload["torch_loaded"] is False
         assert payload["r100"] is True
-        assert payload["r103"] is False
+        assert payload["r103"] is True
+        assert payload["r90"] is False
 
     def test_check_support_offline_and_multi_arch_registration(self) -> None:
         import invariant_kernel as ik
@@ -177,30 +188,31 @@ class TestModelSupportPreflightAndPolicies:
         assert ok_b200.supported is True
         assert ok_b200.missing_ops == ()
 
-        # PR-1 migrates base kernels only; unmigrated models fail closed on SM103 and SM90.
-        no_b300 = ik.check_support("Qwen/Qwen3.5-35B-A3B", sm=103)
-        assert no_b300.supported is False
-        assert no_b300.supported_sms == (100,)
-        assert "supported_sms=(100,)" in no_b300.reason
+        ok_b300 = ik.check_support("Qwen/Qwen3.5-35B-A3B", sm=103)
+        assert ok_b300.supported is True
+        assert ok_b300.missing_ops == ()
 
         no_hopper = ik.check_support("qwen35", sm=90)
         assert no_hopper.supported is False
         assert no_hopper.current_sm == 90
+        assert no_hopper.supported_sms == (100, 103)
         assert len(no_hopper.missing_ops) > 0
 
-        # Simulate a model migrated to both B200 and B300.
-        bw_spec = support.ModelSupportSpec(
-            profile="community_blackwell",
-            supported_sms=frozenset({100, 103}),
+        # Simulate a community-contributed model supporting only B200 (SM100).
+        b200_only = support.ModelSupportSpec(
+            profile="community_b200_only",
+            supported_sms=frozenset({100}),
             required_ops=(("invariant_kernel.kernels.common.linear", "core"),),
         )
-        ik.register_model_support("community_blackwell", bw_spec)
+        ik.register_model_support("community_b200_only", b200_only)
         try:
-            assert ik.check_support("community_blackwell", sm=100).supported is True
-            assert ik.check_support("community_blackwell", sm=103).supported is True
-            assert ik.check_support("community_blackwell", sm=90).supported is False
+            assert ik.check_support("community_b200_only", sm=100).supported is True
+            r103 = ik.check_support("community_b200_only", sm=103)
+            assert r103.supported is False
+            assert r103.supported_sms == (100,)
+            assert "supported_sms=(100,)" in r103.reason
         finally:
-            support.unregister_model_support("community_blackwell")
+            support.unregister_model_support("community_b200_only")
 
     def test_enforce_model_support_strict_vs_fallback_and_env_var(
         self, monkeypatch: pytest.MonkeyPatch
@@ -458,14 +470,14 @@ def test_impact_selector_arch_profiles_support_hub_and_model_backend_matrix() ->
 
     supported = its._load_model_supported_backends(REPO_ROOT)
     assert set(supported.keys()) == set(its.MODEL_FAMILIES)
-    assert supported["qwen35"] == ("sm100",)
+    assert supported["qwen35"] == ("sm100", "sm103")
 
     matrix = its.compute_model_backend_matrix(
-        ("qwen35", "community_blackwell"),
+        ("qwen35", "community_b200_only"),
         its.BACKEND_QUEUES,
-        {"qwen35": ("sm100",), "community_blackwell": ("sm100", "sm103")},
+        {"qwen35": ("sm100", "sm103"), "community_b200_only": ("sm100",)},
     )
-    assert matrix == {"qwen35": ("sm100",), "community_blackwell": ("sm100", "sm103")}
+    assert matrix == {"qwen35": ("sm100", "sm103"), "community_b200_only": ("sm100",)}
 
     rep_sm103 = its.analyze_impact(
         REPO_ROOT, ["src/invariant_kernel/kernels/common/arch_profiles/sm103.py"]

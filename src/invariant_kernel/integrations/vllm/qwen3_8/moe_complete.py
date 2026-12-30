@@ -36,6 +36,34 @@ def _prepare_native_workspace(device) -> None:
         return
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError('prepare DeepGEMM before Q38 Graph capture')
+    from invariant_kernel.kernels.common.arch import is_sm103
+    from invariant_kernel.kernels.common.linear.sm100_core import try_load_deep_gemm
+
+    if is_sm103(key):
+        # SM103 routes BF16 to QuACK; warm DeepGEMM's 32 MiB workspace via FP8 before CUDA Graph capture.
+        import contextlib
+
+        from invariant_kernel.kernels.common.fp8.quant import (
+            _load_fp8_deep_gemm,
+            fp8_quantize_act_1x128,
+            fp8_quantize_weight_128x128,
+        )
+
+        dg = try_load_deep_gemm(_load_fp8_deep_gemm)
+        if dg is not None:
+            dev_ctx = torch.cuda.device(key) if key.type == "cuda" else contextlib.nullcontext()
+            with dev_ctx:
+                x = torch.zeros((1, 128), device=key, dtype=torch.bfloat16)
+                weight = torch.zeros((128, 128), device=key, dtype=torch.bfloat16)
+                output = torch.empty((1, 128), device=key, dtype=torch.bfloat16)
+                x_fp8, x_scale = fp8_quantize_act_1x128(x, use_ue8m0=True, pack_ue8m0=True)
+                w_fp8, w_scale = fp8_quantize_weight_128x128(
+                    weight, use_ue8m0=True, round_bf16=True, transform_for_deepgemm=True
+                )
+                dg.fp8_gemm_nt((x_fp8, x_scale), (w_fp8, w_scale), output)
+        _PREPARED_DEVICES.add(key)
+        return
+
     from invariant_kernel.kernels.qwen38.linear import _load_deep_gemm
 
     # Neutral minimal 128-aligned 1-token BF16 GEMM triggers DeepGEMM's 32 MiB
@@ -66,7 +94,10 @@ def _resolve_rollout_moe_context(
         if x.shape[0] <= envs.VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD:
             stream = shared_stream
     if x.is_cuda:
-        _prepare_native_workspace(x.device)
+        from invariant_kernel.kernels.common.arch import is_sm103
+
+        if not is_sm103(x.device):
+            _prepare_native_workspace(x.device)
     return is_padding, stream
 
 

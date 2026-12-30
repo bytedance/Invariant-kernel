@@ -12,7 +12,7 @@ realization.
 import pytest
 
 torch = pytest.importorskip("torch")
-if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 0):
+if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
     pytest.skip("Gemma FA4 virtual split requires SM100", allow_module_level=True)
 
 from invariant_kernel.kernels.gemma4.attention.fa4.runtime import Attention, Config  # noqa: E402

@@ -64,7 +64,7 @@ def test_gemma4_linear_validation_errors_preserved() -> None:
 
 @pytest.mark.full
 def test_gemma4_linear_zero_ulp_parity_all_shapes_and_distributions() -> None:
-    assert torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 0)
+    assert torch.cuda.is_available() and torch.cuda.get_device_capability() in ((10, 0), (10, 3))
     torch.manual_seed(2026)
 
     test_ms = (
@@ -120,7 +120,7 @@ def test_gemma4_linear_zero_ulp_parity_all_shapes_and_distributions() -> None:
 
 @pytest.mark.full
 def test_gemma4_linear_pdf_slice_and_concat_invariance() -> None:
-    assert torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 0)
+    assert torch.cuda.is_available() and torch.cuda.get_device_capability() in ((10, 0), (10, 3))
     torch.manual_seed(7)
     pairs = ((1, 7), (8, 9), (16, 16), (32, 32), (64, 64), (1, 1024), (128, 1920), (128, 16256))
     for k, n in ((2816, 4096), (8192, 2816), (2112, 2816), (2816, 262144)):
@@ -146,7 +146,7 @@ def test_gemma4_linear_pdf_slice_and_concat_invariance() -> None:
 
 @pytest.mark.full
 def test_gemma4_linear_changed_input_cudagraph_replay() -> None:
-    assert torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 0)
+    assert torch.cuda.is_available() and torch.cuda.get_device_capability() in ((10, 0), (10, 3))
     torch.manual_seed(99)
     for k, n in ((2816, 4224), (8192, 2816), (2816, 1024), (2112, 2816), (2816, 4096), (2816, 2048)):
         for m in (1, 8, 32, 128, 193, 256, 1024, 2048):
@@ -176,7 +176,7 @@ def test_gemma4_linear_changed_input_cudagraph_replay() -> None:
 
 @pytest.mark.full
 def test_gemma4_linear_gate2_backward_and_worker_thread_device() -> None:
-    assert torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 0)
+    assert torch.cuda.is_available() and torch.cuda.get_device_capability() in ((10, 0), (10, 3))
     torch.manual_seed(42)
     for k, n in GEMMA4_26B_DEEP_GEMM_LINEAR_SHAPES:
         if n == 262144:

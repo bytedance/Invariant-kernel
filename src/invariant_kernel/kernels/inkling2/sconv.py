@@ -3492,7 +3492,6 @@ def _get_sconv_cute_runner(kind: str, key_flags: tuple[Any, ...]) -> Any:
             key_parts=("sm100_inkling2_sconv_v16", *full_key),
             source_files=_sconv_cute_source_files(),
             compile_options="--enable-tvm-ffi",
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )

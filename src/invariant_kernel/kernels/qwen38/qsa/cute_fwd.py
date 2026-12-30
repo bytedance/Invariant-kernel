@@ -27,7 +27,7 @@ import triton
 import triton.language as tl
 
 from ...common import cute_ptx_math as _cute_ptx_math
-from ...common.arch import sm_count
+from ...common.arch import cute_compile_options, sm_count
 from ...common.cute_aot_cache import load_or_compile_cute_aot
 from . import _cute_common, _cute_decode, _cute_prefill, _cute_split_merge
 from ._cute_common import (
@@ -151,7 +151,7 @@ def _compile_qsa_cute_decode_cached(
         group_size=group_size,
         num_kv_heads=num_kv_heads,
     )
-    compile_opts = "--opt-level 3 --gpu-arch sm_100a --enable-tvm-ffi"
+    compile_opts = cute_compile_options("--opt-level 3 --enable-tvm-ffi", device=device)
 
     def _build():
         return cute.compile(
@@ -200,7 +200,6 @@ def _compile_qsa_cute_decode_cached(
         ),
         source_files=_AOT_SOURCES,
         compile_options=compile_opts,
-        cuda_arch="sm_100a",
         enable_tvm_ffi=True,
         build_fn=_build,
     )
@@ -245,7 +244,7 @@ def _compile_qsa_cute_decode_warp_mma_cached(
         group_size=group_size,
         num_kv_heads=num_kv_heads,
     )
-    compile_opts = "--opt-level 3 --gpu-arch sm_100a --enable-tvm-ffi"
+    compile_opts = cute_compile_options("--opt-level 3 --enable-tvm-ffi", device=device)
 
     def _build():
         return cute.compile(
@@ -285,7 +284,6 @@ def _compile_qsa_cute_decode_warp_mma_cached(
         ),
         source_files=_AOT_SOURCES,
         compile_options=compile_opts,
-        cuda_arch="sm_100a",
         enable_tvm_ffi=True,
         build_fn=_build,
     )
@@ -343,7 +341,7 @@ def _compile_qsa_cute_fwd_cached(
         persistent_sm_ctas=n_sms,
         num_kv_heads=hkv,
     )
-    compile_opts = "--opt-level 3 --gpu-arch sm_100a --enable-tvm-ffi"
+    compile_opts = cute_compile_options("--opt-level 3 --enable-tvm-ffi", device=device)
 
     def _build():
         k_arg = _make_fake_kv_3d(hkv) if paged_kv else _mark_3d(k, 16)
@@ -400,7 +398,6 @@ def _compile_qsa_cute_fwd_cached(
         ),
         source_files=_AOT_SOURCES,
         compile_options=compile_opts,
-        cuda_arch="sm_100a",
         enable_tvm_ffi=True,
         build_fn=_build,
     )
@@ -485,7 +482,7 @@ def _compile_qsa_cute_compact_splits_cached(group_size: int, r_q: int, hkv: int)
     active_list = torch.zeros((8192,), device=device, dtype=torch.int32)
 
     op = QsaCompactSplitsSm100(group_size=group_size, r_q=r_q, num_kv_heads=hkv)
-    compile_opts = "--opt-level 3 --gpu-arch sm_100a --enable-tvm-ffi"
+    compile_opts = cute_compile_options("--opt-level 3 --enable-tvm-ffi", device=device)
 
     def _build():
         return cute.compile(
@@ -506,7 +503,6 @@ def _compile_qsa_cute_compact_splits_cached(group_size: int, r_q: int, hkv: int)
         key_parts=("qwen38_qsa_cute_compact_splits_sm100_v3", hq, hkv, group_size, r_q),
         source_files=_AOT_SOURCES,
         compile_options=compile_opts,
-        cuda_arch="sm_100a",
         enable_tvm_ffi=True,
         build_fn=_build,
     )
@@ -541,7 +537,7 @@ def _compile_qsa_cute_merge(
         fused_gate=fused_gate,
         write_ungated=write_ungated,
     )
-    merge_opts = "--opt-level 3 --gpu-arch sm_100a --enable-tvm-ffi"
+    merge_opts = cute_compile_options("--opt-level 3 --enable-tvm-ffi", device=device)
 
     def _build():
         return cute.compile(
@@ -572,7 +568,6 @@ def _compile_qsa_cute_merge(
         ),
         source_files=_AOT_SOURCES,
         compile_options=merge_opts,
-        cuda_arch="sm_100a",
         enable_tvm_ffi=True,
         build_fn=_build,
     )
@@ -832,7 +827,9 @@ def try_qwen38_qsa_cute_paged_forward(
                 gate_t, out, float(scale),
             )
             return True
-        if 8 < eff_rows <= 18:
+        # 152-SM GB300 fits 19x8 / 38x4 / 76x2 clusters in one wave; keep B200 (148-SM) exact (18, 36, 72).
+        c8_hi, c4_hi, c2_hi = (19, 38, 76) if sm_count(q.device) >= 152 else (18, 36, 72)
+        if 8 < eff_rows <= c8_hi:
             part_out, part_lse = _get_split_buffers(q.device, rows, hq)
             dec_fn = _compile_qsa_cute_decode(
                 8, True, False, False, group_size=group_size, num_kv_heads=hkv
@@ -849,9 +846,9 @@ def try_qwen38_qsa_cute_paged_forward(
             return True
         if eff_rows <= 8:
             cluster_size, evict_kv = 8, False
-        elif eff_rows <= 36:
+        elif eff_rows <= c4_hi:
             cluster_size, evict_kv = 4, False
-        elif eff_rows <= 72:
+        elif eff_rows <= c2_hi:
             cluster_size, evict_kv = 2, True
         else:
             cluster_size, evict_kv = 1, True

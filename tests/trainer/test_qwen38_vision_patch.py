@@ -10,7 +10,7 @@ import torch
 
 class Qwen38PatchBiasTest(unittest.TestCase):
     def test_bias_rounding_across_batch_heights(self):
-        if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 0):
+        if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
             self.skipTest('requires B200/SM100')
         from invariant_kernel.integrations.transformers.qwen3_8.vision import _patch_embed_forward
         from invariant_kernel.kernels.common.training_vision import linear_batch_invariant

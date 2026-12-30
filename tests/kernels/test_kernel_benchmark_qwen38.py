@@ -1003,11 +1003,7 @@ def test_qwen38_campaign_configs_valid_and_dry_run(tmp_path, monkeypatch):
                 assert f["baselines"] == ["fla_gdn", "vllm_gdn", "flash_qla_gdn"]
                 assert "FLA_DISABLE_BACKEND_DISPATCH" not in f.get("env_vars", {})
 
-    assert cfg["env"]["flashinfer"]["python"] == campaign._resolve_default_env_python(
-        f"{campaign._resolve_kbench_root()}/rl_v32/bin/python",
-        kbench_root=campaign._resolve_kbench_root(),
-        repo_root=campaign.ROOT,
-    )
+    assert cfg["env"]["flashinfer"]["python"] == f"{campaign._resolve_kbench_root()}/rl_v32/bin/python"
 
     # Run full dry-run over sandboxed qwen38.toml --tier fast and verify zero filesystem writes.
     import sys

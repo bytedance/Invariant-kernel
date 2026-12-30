@@ -457,7 +457,7 @@ def test_qwen38_attention_fp32_master_weight_forward_and_o_proj_direct_bwd(
 @pytest.mark.sm100
 @pytest.mark.full
 @pytest.mark.skipif(
-    not (torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 0)),
+    not (torch.cuda.is_available() and torch.cuda.get_device_capability() in ((10, 0), (10, 3))),
     reason="SM100/B200 CUDA required",
 )
 @pytest.mark.parametrize("m", [1, 8, 128, 1025])

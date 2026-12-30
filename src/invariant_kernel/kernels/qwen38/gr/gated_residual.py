@@ -19,7 +19,7 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
-from ...common.arch import is_sm100, sm_count as _arch_sm_count
+from ...common.arch import is_sm100, is_sm103, sm_count as _arch_sm_count
 from ..linear_configs import (
     QWEN38_LINEAR_CONFIG_CANDIDATE,
     qwen38_linear_config,
@@ -242,6 +242,23 @@ def _qwen38_gr_grouped_rms_norm_reduce_dw(
     tl.store(DW + stream_id * GROUP_SIZE + cols, acc.to(DW.dtype.element_ty))
 
 
+def _select_gr_bwd_groups(
+    rows: int,
+    sm_count: int,
+    *,
+    need_dw: bool,
+    large_m_num: int = 1,
+    large_m_den: int = 1,
+) -> int:
+    """Wave-aligned per-stream CTA count for 4-stream grid (groups, 4) on 148-SM B200 / 152-SM GB300."""
+    # Scale to wave-aligned >1x SM (e.g. 1.5x for H=10240) starting at M >= 4096.
+    if rows >= 4096:
+        return max(1, min(rows, (sm_count * large_m_num) // large_m_den))
+    if not need_dw or rows >= 512:
+        return max(1, min(rows, sm_count))
+    return max(1, min(rows, max(1, sm_count // 4)))
+
+
 def _run_sm100_grouped_rms_norm_backward(
     hidden_states: torch.Tensor,
     grad_output: torch.Tensor,
@@ -252,6 +269,21 @@ def _run_sm100_grouped_rms_norm_backward(
     needs_weight_grad: bool,
     rstd: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    if is_sm100(hidden_states.device):
+        from .fused_ops import gr_grouped_rms_norm_bwd_fast_sm100
+
+        res = gr_grouped_rms_norm_bwd_fast_sm100(
+            hidden_states,
+            grad_output,
+            weight,
+            eps,
+            needs_input_grad=needs_input_grad,
+            needs_weight_grad=needs_weight_grad,
+            rstd=rstd,
+            grad_residual=None,
+        )
+        if res is not None:
+            return res
     if rstd is not None and needs_input_grad and needs_weight_grad and is_sm100(hidden_states.device):
         from .fused_ops import gr_grouped_rms_norm_bwd_add_res_sm100
 

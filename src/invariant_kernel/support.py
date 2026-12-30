@@ -57,16 +57,16 @@ class SupportReport:
     reason: str
 
 
-# PR-1 migrates shared base kernels (common/ + gdn/) to SM103; model-specific kernels still
-# target SM100 and flip to frozenset({100, 103}) per model once their kernels/<model>/ is clean.
+# All 7 Blackwell model families support both B200 (SM100) and B300/GB300 (SM103);
+# Hopper (SM90) is added per model in PR-2 once its kernels/<model>/ passes SM90 gates.
 MODEL_SUPPORT_MATRIX: dict[str, ModelSupportSpec] = {
-    "qwen35": ModelSupportSpec("qwen35", frozenset({100}), _COMMON_MOE_OPS),
-    "gemma4": ModelSupportSpec("gemma4", frozenset({100}), _COMMON_MOE_OPS),
-    "qwen38": ModelSupportSpec("qwen38", frozenset({100}), _COMMON_MOE_OPS),
-    "qwen4_35b": ModelSupportSpec("qwen4_35b", frozenset({100}), _COMMON_MOE_OPS),
-    "glm5": ModelSupportSpec("glm5", frozenset({100}), _COMMON_MOE_OPS),
-    "inkling2": ModelSupportSpec("inkling2", frozenset({100}), _COMMON_MOE_OPS),
-    "deepseek_v41": ModelSupportSpec("deepseek_v41", frozenset({100}), _COMMON_MOE_OPS),
+    "qwen35": ModelSupportSpec("qwen35", frozenset({100, 103}), _COMMON_MOE_OPS),
+    "gemma4": ModelSupportSpec("gemma4", frozenset({100, 103}), _COMMON_MOE_OPS),
+    "qwen38": ModelSupportSpec("qwen38", frozenset({100, 103}), _COMMON_MOE_OPS),
+    "qwen4_35b": ModelSupportSpec("qwen4_35b", frozenset({100, 103}), _COMMON_MOE_OPS),
+    "glm5": ModelSupportSpec("glm5", frozenset({100, 103}), _COMMON_MOE_OPS),
+    "inkling2": ModelSupportSpec("inkling2", frozenset({100, 103}), _COMMON_MOE_OPS),
+    "deepseek_v41": ModelSupportSpec("deepseek_v41", frozenset({100, 103}), _COMMON_MOE_OPS),
 }
 
 _EXTRA_MODEL_SPECS: dict[str, ModelSupportSpec] = {}

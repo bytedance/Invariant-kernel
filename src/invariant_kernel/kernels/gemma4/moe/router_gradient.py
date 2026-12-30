@@ -518,7 +518,6 @@ def _compile_sm100_router_bwd_kernels(scale_is_bf16: bool) -> tuple[Any, Any, An
         key_parts=("gemma4_router_bwd_sm100_single", scale_is_bf16, _SM100_BWD_NUM_WARPS),
         source_files=src_files,
         compile_options="--enable-tvm-ffi",
-        cuda_arch="sm_100a",
         enable_tvm_ffi=True,
         build_fn=_build_single,
     )
@@ -526,7 +525,6 @@ def _compile_sm100_router_bwd_kernels(scale_is_bf16: bool) -> tuple[Any, Any, An
         key_parts=("gemma4_router_bwd_sm100_stage1", scale_is_bf16, _SM100_BWD_NUM_WARPS),
         source_files=src_files,
         compile_options="--enable-tvm-ffi",
-        cuda_arch="sm_100a",
         enable_tvm_ffi=True,
         build_fn=_build_stage1,
     )
@@ -534,7 +532,6 @@ def _compile_sm100_router_bwd_kernels(scale_is_bf16: bool) -> tuple[Any, Any, An
         key_parts=("gemma4_router_bwd_sm100_stage2", scale_is_bf16),
         source_files=src_files,
         compile_options="--enable-tvm-ffi",
-        cuda_arch="sm_100a",
         enable_tvm_ffi=True,
         build_fn=_build_stage2,
     )

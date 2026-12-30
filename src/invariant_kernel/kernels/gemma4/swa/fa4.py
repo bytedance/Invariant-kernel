@@ -3023,7 +3023,6 @@ def _get_compiled_contig_1cta(
             key_parts=("gemma4_swa_fa4_contig1cta_v3", key[2:]),
             source_files=_fa4_aot_source_files(),
             compile_options="--enable-tvm-ffi",
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build_contig_1cta,
         )
@@ -3110,7 +3109,6 @@ def _get_compiled_paged_1cta(
             key_parts=("gemma4_swa_fa4_paged1cta_v1", key[2:]),
             source_files=_fa4_aot_source_files(),
             compile_options="--enable-tvm-ffi",
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build_paged_1cta,
         )
@@ -3150,7 +3148,6 @@ def _get_compiled_contig(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, o: t
             key_parts=("gemma4_swa_fa4_contig_v6", key[2:]),
             source_files=_fa4_aot_source_files(),
             compile_options="--enable-tvm-ffi",
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build_contig,
         )
@@ -3272,7 +3269,6 @@ def _get_compiled_varlen_1cta(
             key_parts=("gemma4_swa_fa4_varlen1cta_v1", key[2:]),
             source_files=_fa4_aot_source_files(),
             compile_options="--enable-tvm-ffi",
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build_varlen_1cta,
         )

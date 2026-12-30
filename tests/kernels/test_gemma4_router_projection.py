@@ -15,7 +15,7 @@ from invariant_kernel.kernels.gemma4.moe.router_projection import (
     gemma4_26b_a4b_router_projection_status,
 )
 
-_HAS_SM100 = torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 0)
+_HAS_SM100 = torch.cuda.is_available() and torch.cuda.get_device_capability() in ((10, 0), (10, 3))
 _REQUIRE_SM100 = pytest.mark.skipif(not _HAS_SM100, reason="SM100/B200 CUDA required")
 
 

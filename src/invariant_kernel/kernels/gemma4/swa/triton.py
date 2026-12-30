@@ -2265,8 +2265,8 @@ def _dec_large_dyn(
 
 def _validate_device(device: torch.device) -> None:
     require_supported_cuda_device(device)
-    if effective_cuda_sm(device) != 100:
-        raise RuntimeError("Gemma 4 invariant SWA supports only B200/SM100")
+    if effective_cuda_sm(device) not in (100, 103):
+        raise RuntimeError("Gemma 4 invariant SWA supports only Blackwell SM100/SM103 (B200/GB300)")
 
 
 def _validate_workspace(

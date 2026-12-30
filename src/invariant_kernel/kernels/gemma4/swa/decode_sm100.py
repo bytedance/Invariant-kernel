@@ -1920,7 +1920,6 @@ def _get_or_compile_cute_swa_fn(
             Path(_cute_ptx_math.__file__).with_name("fa4") / "fa4-helper-sha256.json",
         ),
         compile_options="--enable-tvm-ffi",
-        cuda_arch="sm_100a",
         enable_tvm_ffi=True,
         build_fn=_build,
     )

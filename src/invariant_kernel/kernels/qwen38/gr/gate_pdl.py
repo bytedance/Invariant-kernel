@@ -263,7 +263,6 @@ def _get_cute_gr_gate_runner(
             ),
             source_files=(Path(__file__), common_dir / "cute_ptx_mem.py"),
             compile_options="--enable-tvm-ffi",
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )

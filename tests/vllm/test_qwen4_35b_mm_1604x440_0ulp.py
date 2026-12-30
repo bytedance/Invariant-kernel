@@ -29,7 +29,7 @@ import torch
 
 
 def _require_sm100() -> None:
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 0):
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
         pytest.skip("SM100 CUDA required")
 
 

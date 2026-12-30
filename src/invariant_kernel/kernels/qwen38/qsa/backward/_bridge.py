@@ -24,6 +24,7 @@ from functools import lru_cache
 from pathlib import Path
 import torch
 
+from ....common.arch import cute_compile_options
 from ....common.cute_aot_cache import load_or_compile_cute_aot
 from .._cute_common import QWEN38_QSA_SUPPORTED_HEAD_PAIRS
 from . import _qsa_d256 as _qsa_d256_mod
@@ -42,12 +43,17 @@ from ._qsa_d256 import (
 _MAX_V2_SEQLEN = 524288
 _MAX_AVG_DENSE_TILES_PER_QB = 96
 _Q_SLAB_MAX = 8192
-_COMPILE_OPTS = "--opt-level 3 --enable-tvm-ffi --gpu-arch sm_100a"
+
+
+def _qsa_bwd_compile_opts() -> str:
+    return cute_compile_options("--opt-level 3 --enable-tvm-ffi")
 _AOT_KEY_PREFIX = "qwen38_qsa_d256_sm100_bwd_v2"
 
 
-def _aot_sources() -> tuple[str, Path]:
-    return (__file__, Path(_qsa_d256_mod.__file__).resolve())
+def _aot_sources() -> tuple[str, Path, Path]:
+    qsa_path = Path(_qsa_d256_mod.__file__).resolve()
+    ptx_math_path = qsa_path.parents[3] / "common" / "cute_ptx_math.py"
+    return (__file__, qsa_path, ptx_math_path)
 
 
 @lru_cache(maxsize=8)
@@ -67,14 +73,13 @@ def _compile_v2_lse_odo(num_q_heads: int = 24):
         return cute.compile(
             op, Int32(128), q_f, q_f, l_f, lo_f,
             cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
-            options=_COMPILE_OPTS,
+            options=_qsa_bwd_compile_opts(),
         )
 
     return load_or_compile_cute_aot(
         key_parts=(_AOT_KEY_PREFIX, "lse_odo", hq),
         source_files=_aot_sources(),
-        compile_options=_COMPILE_OPTS,
-        cuda_arch="sm_100a",
+        compile_options=_qsa_bwd_compile_opts(),
         enable_tvm_ffi=True,
         build_fn=_build,
     )
@@ -95,14 +100,13 @@ def _compile_v2_pack_routes():
         return cute.compile(
             op, Int32(128), Int32(64), Int32(2051), r_f, c_f, r_f,
             cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
-            options=_COMPILE_OPTS,
+            options=_qsa_bwd_compile_opts(),
         )
 
     return load_or_compile_cute_aot(
         key_parts=(_AOT_KEY_PREFIX, "pack_routes"),
         source_files=_aot_sources(),
-        compile_options=_COMPILE_OPTS,
-        cuda_arch="sm_100a",
+        compile_options=_qsa_bwd_compile_opts(),
         enable_tvm_ffi=True,
         build_fn=_build,
     )
@@ -129,14 +133,13 @@ def _compile_v2_qouter_csr(max_kv_blks: int):
             op, Int32(128), Int32(2051), Int32(1), Int32(2), Int32(0),
             r_f, c_f, d_f, o_f, u_f, tk_f, mk_f,
             cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
-            options=_COMPILE_OPTS,
+            options=_qsa_bwd_compile_opts(),
         )
 
     return load_or_compile_cute_aot(
         key_parts=(_AOT_KEY_PREFIX, "qouter_csr", int(max_kv_blks)),
         source_files=_aot_sources(),
-        compile_options=_COMPILE_OPTS,
-        cuda_arch="sm_100a",
+        compile_options=_qsa_bwd_compile_opts(),
         enable_tvm_ffi=True,
         build_fn=_build,
     )
@@ -166,14 +169,13 @@ def _compile_v2_dq_dense(num_q_heads: int = 24, num_kv_heads: int = 2):
             op, Int32(128), Int32(1), u_f, q_f, k_f, k_f, q_f, lo_f, qo_f, tk_f, mk_f, q_f,
             Float32(1.0 / 16.0),
             cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
-            options=_COMPILE_OPTS,
+            options=_qsa_bwd_compile_opts(),
         )
 
     return load_or_compile_cute_aot(
-        key_parts=(_AOT_KEY_PREFIX, "dq_dense", hq, hkv),
+        key_parts=(_AOT_KEY_PREFIX, "dq_dense_v2", hq, hkv),
         source_files=_aot_sources(),
-        compile_options=_COMPILE_OPTS,
-        cuda_arch="sm_100a",
+        compile_options=_qsa_bwd_compile_opts(),
         enable_tvm_ffi=True,
         build_fn=_build,
     )
@@ -202,14 +204,13 @@ def _compile_v2_dq_sparse(num_q_heads: int = 24, num_kv_heads: int = 2):
             op, Int32(128), Int32(2051), u_f, q_f, k_f, k_f, q_f, lo_f, r_f, c_f, q_f,
             Float32(1.0 / 16.0),
             cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
-            options=_COMPILE_OPTS,
+            options=_qsa_bwd_compile_opts(),
         )
 
     return load_or_compile_cute_aot(
         key_parts=(_AOT_KEY_PREFIX, "dq_sparse", hq, hkv),
         source_files=_aot_sources(),
-        compile_options=_COMPILE_OPTS,
-        cuda_arch="sm_100a",
+        compile_options=_qsa_bwd_compile_opts(),
         enable_tvm_ffi=True,
         build_fn=_build,
     )
@@ -234,14 +235,13 @@ def _compile_v2_kv_csr(max_kv_blks: int):
             op, Int32(128), Int32(2051), Int32(0), Int32(128), Int32(2), Int32(0),
             r_f, c_f, d_f, d_f, cq_f, cm_f,
             cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
-            options=_COMPILE_OPTS,
+            options=_qsa_bwd_compile_opts(),
         )
 
     return load_or_compile_cute_aot(
         key_parts=(_AOT_KEY_PREFIX, "kv_csr", int(max_kv_blks)),
         source_files=_aot_sources(),
-        compile_options=_COMPILE_OPTS,
-        cuda_arch="sm_100a",
+        compile_options=_qsa_bwd_compile_opts(),
         enable_tvm_ffi=True,
         build_fn=_build,
     )
@@ -271,14 +271,13 @@ def _compile_v2_dkv(num_q_heads: int = 24, num_kv_heads: int = 2):
             op, Int32(128), Int32(2), q_f, k_f, k_f, q_f, lo_f, ko_f, cq_f, cm_f, dkv_f,
             Float32(1.0 / 16.0),
             cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
-            options=_COMPILE_OPTS,
+            options=_qsa_bwd_compile_opts(),
         )
 
     return load_or_compile_cute_aot(
-        key_parts=(_AOT_KEY_PREFIX, "dkv_kv_outer", hq, hkv),
+        key_parts=(_AOT_KEY_PREFIX, "dkv_kv_outer_v2", hq, hkv),
         source_files=_aot_sources(),
-        compile_options=_COMPILE_OPTS,
-        cuda_arch="sm_100a",
+        compile_options=_qsa_bwd_compile_opts(),
         enable_tvm_ffi=True,
         build_fn=_build,
     )
@@ -300,14 +299,13 @@ def _compile_v2_convert_dkv(num_kv_heads: int = 2):
         return cute.compile(
             op, Int32(128), dkv_f, k_f, k_f,
             cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
-            options=_COMPILE_OPTS,
+            options=_qsa_bwd_compile_opts(),
         )
 
     return load_or_compile_cute_aot(
         key_parts=(_AOT_KEY_PREFIX, "convert_dkv", hkv),
         source_files=_aot_sources(),
-        compile_options=_COMPILE_OPTS,
-        cuda_arch="sm_100a",
+        compile_options=_qsa_bwd_compile_opts(),
         enable_tvm_ffi=True,
         build_fn=_build,
     )
@@ -346,7 +344,7 @@ def _compile_qsa_d256_backward_legacy(
     ws_lse_fake = cute.runtime.make_fake_compact_tensor(cutlass.Uint8, (ws_lse_len,), stride_order=(0,), assumed_align=16)
     ws_dkv_fake = cute.runtime.make_fake_compact_tensor(cutlass.Uint8, (ws_dkv_len,), stride_order=(0,), assumed_align=16)
 
-    compile_opts = "--enable-tvm-ffi --gpu-arch sm_100a"
+    compile_opts = cute_compile_options("--enable-tvm-ffi")
 
     def _build():
         return cute.compile(
@@ -362,7 +360,6 @@ def _compile_qsa_d256_backward_legacy(
         key_parts=("qwen38_qsa_d256_sm100_bwd_v1", int(max_topk), hq, hkv),
         source_files=_aot_sources(),
         compile_options=compile_opts,
-        cuda_arch="sm_100a",
         enable_tvm_ffi=True,
         build_fn=_build,
     )

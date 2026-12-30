@@ -23,11 +23,13 @@ from ...common.cute_aot_cache import load_or_compile_cute_aot
 
 _SMALL_M_CUTOFF = 384
 _COMPILE_LOCK = threading.Lock()
-_COMPILED_RUNNERS: dict[tuple[str, int, int, int], Any] = {}
-_KERNEL_CLASSES: tuple[type, type] | None = None
+_COMPILED_RUNNERS: dict[tuple[str, int, int, int, bool], Any] = {}
+_KERNEL_CLASSES: dict[bool, tuple[type, type]] = {}
+_SM103_INV_RMS_MODE_CACHE: dict[tuple[int, str], str] = {}
+_SM103_PTX_PROBE_KERNEL: Any = None
 
 
-def _build_qk_gate_sm100_classes() -> tuple[type, type]:
+def _build_qk_gate_sm100_classes(*, sm103_f32x2: bool = False) -> tuple[type, type]:
     import cutlass
     import cutlass.cute as cute
     from cutlass._mlir.dialects import llvm
@@ -138,6 +140,59 @@ def _build_qk_gate_sm100_classes() -> tuple[type, type]:
         )
 
     @dsl_user_op
+    def _exact_inv_rms_256_warp_sm103(u0, u1, u2, u3, eps, *, loc=None, ip=None):
+        """Bit-exact match to Triton SM103/CUDA-13 packed f32x2 reduction tree for ``inv_rms``."""
+        asm = """{
+            .reg .b16 b0, b1, b2, b3, b4, b5, b6, b7;
+            .reg .b32 r0, r1, r2, r3, r4, r5, r6, r7, s0, s1;
+            .reg .b64 p0, p1, p2, p3, q1, q3, m01, m23, sum2;
+            .reg .f32 acc, t, mean, veps;
+            mov.b32 {b0, b1}, $1; mov.b32 {b2, b3}, $2;
+            mov.b32 {b4, b5}, $3; mov.b32 {b6, b7}, $4;
+            cvt.f32.bf16 r0, b0; cvt.f32.bf16 r1, b1;
+            cvt.f32.bf16 r2, b2; cvt.f32.bf16 r3, b3;
+            cvt.f32.bf16 r4, b4; cvt.f32.bf16 r5, b5;
+            cvt.f32.bf16 r6, b6; cvt.f32.bf16 r7, b7;
+            mov.b64 p0, {r0, r1}; mov.b64 p1, {r2, r3};
+            mov.b64 p2, {r4, r5}; mov.b64 p3, {r6, r7};
+            mul.f32x2 q1, p1, p1;
+            mul.f32x2 q3, p3, p3;
+            fma.rn.f32x2 m01, p0, p0, q1;
+            fma.rn.f32x2 m23, p2, p2, q3;
+            add.f32x2 sum2, m01, m23;
+            mov.b64 {s0, s1}, sum2;
+            add.rn.f32 acc, s0, s1;
+            shfl.sync.bfly.b32 t, acc, 16, 31, 0xffffffff; add.rn.f32 acc, acc, t;
+            shfl.sync.bfly.b32 t, acc,  8, 31, 0xffffffff; add.rn.f32 acc, acc, t;
+            shfl.sync.bfly.b32 t, acc,  4, 31, 0xffffffff; add.rn.f32 acc, acc, t;
+            shfl.sync.bfly.b32 t, acc,  2, 31, 0xffffffff; add.rn.f32 acc, acc, t;
+            shfl.sync.bfly.b32 t, acc,  1, 31, 0xffffffff; add.rn.f32 acc, acc, t;
+            div.full.f32 mean, acc, 0f43800000;
+            add.rn.f32 veps, mean, $5;
+            rsqrt.approx.ftz.f32 $0, veps;
+        }"""
+        return cutlass.Float32(
+            llvm.inline_asm(
+                cutlass.Float32.mlir_type,
+                [
+                    cutlass.Uint32(u0).ir_value(loc=loc, ip=ip),
+                    cutlass.Uint32(u1).ir_value(loc=loc, ip=ip),
+                    cutlass.Uint32(u2).ir_value(loc=loc, ip=ip),
+                    cutlass.Uint32(u3).ir_value(loc=loc, ip=ip),
+                    cutlass.Float32(eps).ir_value(loc=loc, ip=ip),
+                ],
+                asm,
+                "=f,r,r,r,r,f",
+                has_side_effects=False,
+                is_align_stack=False,
+                loc=loc,
+                ip=ip,
+            )
+        )
+
+    _inv_rms_fn = _exact_inv_rms_256_warp_sm103 if sm103_f32x2 else _exact_inv_rms_256_warp
+
+    @dsl_user_op
     def _norm_bf16x2(u_in, inv_rms, w0, w1, *, loc=None, ip=None):
         asm = """{
             .reg .b16 b0, b1;
@@ -227,7 +282,7 @@ def _build_qk_gate_sm100_classes() -> tuple[type, type]:
 
     @cute.jit
     def _process_head(u0, u1, u2, u3, w, cos_u, sin_u, eps, lane):
-        inv_rms = _exact_inv_rms_256_warp(u0, u1, u2, u3, eps)
+        inv_rms = _inv_rms_fn(u0, u1, u2, u3, eps)
         n0 = _norm_bf16x2(u0, inv_rms, w[0], w[1])
         n1 = _norm_bf16x2(u1, inv_rms, w[2], w[3])
         n2 = _norm_bf16x2(u2, inv_rms, w[4], w[5])
@@ -466,8 +521,10 @@ def _get_runner(
     warps: int,
     num_q_heads: int = 24,
     num_kv_heads: int = 2,
+    *,
+    sm103_f32x2: bool = False,
 ) -> Any:
-    key = (mode, warps, num_q_heads, num_kv_heads)
+    key = (mode, warps, num_q_heads, num_kv_heads, bool(sm103_f32x2))
     runner = _COMPILED_RUNNERS.get(key)
     if runner is not None:
         return runner
@@ -477,13 +534,14 @@ def _get_runner(
             return runner
 
         def _build() -> Any:
-            global _KERNEL_CLASSES
             import cutlass
             import cutlass.cute as cute
 
-            if _KERNEL_CLASSES is None:
-                _KERNEL_CLASSES = _build_qk_gate_sm100_classes()
-            per_head_cls, row_team_cls = _KERNEL_CLASSES
+            classes = _KERNEL_CLASSES.get(bool(sm103_f32x2))
+            if classes is None:
+                classes = _build_qk_gate_sm100_classes(sm103_f32x2=bool(sm103_f32x2))
+                _KERNEL_CLASSES[bool(sm103_f32x2)] = classes
+            per_head_cls, row_team_cls = classes
             bf16 = cutlass.BFloat16
             r_sym = cute.sym_int()
             mQG = cute.runtime.make_fake_tensor(
@@ -541,15 +599,15 @@ def _get_runner(
             )
 
         common_dir = Path(__file__).resolve().parents[2] / "common"
+        key_tag = "qwen38_qsa_qk_gate_sm103_f32x2_v1" if sm103_f32x2 else "qwen38_qsa_qk_gate_sm100_v2"
         runner = load_or_compile_cute_aot(
-            key_parts=("qwen38_qsa_qk_gate_sm100_v2", mode, warps, num_q_heads, num_kv_heads),
+            key_parts=(key_tag, mode, warps, num_q_heads, num_kv_heads),
             source_files=(
                 Path(__file__),
                 common_dir / "cute_ptx_math.py",
                 common_dir / "cute_ptx_mem.py",
             ),
             compile_options="--enable-tvm-ffi",
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )
@@ -561,6 +619,74 @@ def _ensure_16b_row_aligned(t: torch.Tensor) -> torch.Tensor:
     if t.stride(1) == 1 and (t.data_ptr() & 15) == 0 and (t.stride(0) & 7) == 0:
         return t
     return t.contiguous()
+
+
+def _classify_triton_inv_rms_ptx(ptx: str) -> str:
+    """Classify Triton-compiled 1-warp 256-elem inv_rms PTX into 'f32x2', 'scalar', or 'triton'."""
+    if "rsqrt.approx.ftz.f32" not in ptx or "div.full.f32" not in ptx:
+        return "triton"
+    if "fma.rn.f32x2" in ptx and "mul.f32x2" in ptx and "add.f32x2" in ptx:
+        return "f32x2"
+    if "fma.rn.f32" in ptx and "f32x2" not in ptx:
+        return "scalar"
+    return "triton"
+
+
+def resolve_sm103_qk_gate_inv_rms_mode(device: torch.device) -> str:
+    """Probe the active Triton/PTX lowering on SM103 via host-only `.warmup` (zero GPU sync).
+
+    Returns ``'f32x2'``, ``'scalar'``, or ``'triton'`` (fail-closed fallback if unknown or
+    invoked cold inside CUDA Graph capture).
+    """
+    import triton
+    import triton.language as tl
+
+    idx = device.index if device.index is not None else int(torch.cuda.current_device())
+    cache_key = (idx, str(getattr(triton, "__version__", "")))
+    cached = _SM103_INV_RMS_MODE_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    if torch.cuda.is_current_stream_capturing():
+        return "triton"
+
+    global _SM103_PTX_PROBE_KERNEL
+    with _COMPILE_LOCK:
+        cached = _SM103_INV_RMS_MODE_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+        if _SM103_PTX_PROBE_KERNEL is None:
+            @triton.jit
+            def _sm103_inv_rms_ptx_probe_kernel(
+                x_ptr,
+                out_ptr,
+                eps: tl.constexpr,
+                HEAD_DIM: tl.constexpr,
+            ) -> None:
+                offs = tl.arange(0, HEAD_DIM)
+                x = tl.load(x_ptr + offs).to(tl.float32)
+                inv_rms = tl.rsqrt(tl.sum(x * x, axis=0) / HEAD_DIM + eps)
+                tl.store(out_ptr, inv_rms)
+
+            _SM103_PTX_PROBE_KERNEL = _sm103_inv_rms_ptx_probe_kernel
+
+        with torch.cuda.device(device):
+            try:
+                x_sig = torch.empty((256,), dtype=torch.bfloat16, device=device)
+                o_sig = torch.empty((1,), dtype=torch.float32, device=device)
+                compiled = _SM103_PTX_PROBE_KERNEL.warmup(
+                    x_sig,
+                    o_sig,
+                    eps=1e-6,
+                    HEAD_DIM=256,
+                    grid=(1,),
+                    num_warps=1,
+                )
+                ptx = compiled.asm.get("ptx", "") if hasattr(compiled, "asm") else ""
+                mode = _classify_triton_inv_rms_ptx(ptx)
+            except Exception:
+                mode = "triton"
+        _SM103_INV_RMS_MODE_CACHE[cache_key] = mode
+        return mode
 
 
 def run_qwen38_qsa_qk_gate_sm100(
@@ -575,8 +701,9 @@ def run_qwen38_qsa_qk_gate_sm100(
     gate_out: torch.Tensor,
     *,
     eps: float,
+    sm103_f32x2: bool | None = None,
 ) -> None:
-    """Execute the SM100 0-ULP CuTe DSL QK RMSNorm + partial RoPE-64 + gate split."""
+    """Execute the SM100/SM103 0-ULP CuTe DSL QK RMSNorm + partial RoPE-64 + gate split."""
     rows = int(q_gate.shape[0])
     if rows == 0:
         return
@@ -597,10 +724,31 @@ def run_qwen38_qsa_qk_gate_sm100(
         if k_norm_weight.is_contiguous() and (k_norm_weight.data_ptr() & 15) == 0
         else k_norm_weight.contiguous()
     )
+    if sm103_f32x2 is None:
+        from ...common.arch import is_sm103
+
+        if is_sm103(q_gate.device):
+            inv_rms_mode = resolve_sm103_qk_gate_inv_rms_mode(q_gate.device)
+            if inv_rms_mode == "triton":
+                raise RuntimeError(
+                    "run_qwen38_qsa_qk_gate_sm100 failed closed on SM103: active Triton PTX lowering "
+                    "does not match f32x2 or scalar inv_rms (or cold CUDA Graph capture); "
+                    "call qwen38_qsa_contiguous_qk_gate for Triton fallback."
+                )
+            sm103_f32x2 = inv_rms_mode == "f32x2"
+        else:
+            sm103_f32x2 = False
+
     row_warps = 4 if num_q_heads % 4 == 0 else (2 if num_q_heads % 2 == 0 else 1)
     mode, warps = ("per_head", 4) if rows <= _SMALL_M_CUTOFF else ("row_team", row_warps)
-    runner = _get_runner(mode, warps, num_q_heads, num_kv_heads)
+    runner = _get_runner(
+        mode,
+        warps,
+        num_q_heads,
+        num_kv_heads,
+        sm103_f32x2=bool(sm103_f32x2),
+    )
     runner(qg_in, k_in, cos_in, sin_in, qw_in, kw_in, q_out, k_out, gate_out, float(eps))
 
 
-__all__ = ["run_qwen38_qsa_qk_gate_sm100"]
+__all__ = ["resolve_sm103_qk_gate_inv_rms_mode", "run_qwen38_qsa_qk_gate_sm100"]

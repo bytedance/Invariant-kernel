@@ -57,7 +57,10 @@ class ScoringRequest:
 
 
 def _glm5_head_spec() -> FusedSelectedHeadSpec:
-    from .modeling import glm5_bf16_linear_into
+    from .modeling import (
+        glm5_bf16_linear_into,
+        glm5_head_sm100_linear_with_rowmax_into,
+    )
 
     return FusedSelectedHeadSpec(
         vocab_size=GLM5_VOCAB_SIZE,
@@ -65,6 +68,7 @@ def _glm5_head_spec() -> FusedSelectedHeadSpec:
         error_prefix="GLM-5.3",
         max_contiguous_4=True,
         linear_into=glm5_bf16_linear_into,
+        linear_with_rowmax_into=glm5_head_sm100_linear_with_rowmax_into,
     )
 
 

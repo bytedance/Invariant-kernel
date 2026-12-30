@@ -136,7 +136,6 @@ def _compile_router_projection() -> Any:
         ),
         source_files=(Path(__file__), Path(_cute_mod.__file__)),
         compile_options="--enable-tvm-ffi",
-        cuda_arch="sm_100a",
         enable_tvm_ffi=True,
         build_fn=_build,
     )
@@ -604,7 +603,6 @@ def _compile_tcgen05_cluster_splitk(
         ),
         source_files=(Path(__file__), Path(_cute_mod.__file__), Path(_ptx_mem.__file__)),
         compile_options="--enable-tvm-ffi",
-        cuda_arch="sm_100a",
         enable_tvm_ffi=True,
         build_fn=_build_cluster,
     )
@@ -958,7 +956,6 @@ def _compile_tcgen05_splitk(
         ),
         source_files=(Path(__file__),),
         compile_options="--enable-tvm-ffi",
-        cuda_arch="sm_100a",
         enable_tvm_ffi=True,
         build_fn=_build_tcgen05,
     )

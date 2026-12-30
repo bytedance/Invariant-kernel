@@ -296,6 +296,7 @@ def test_qwen38_gr_sm100_schedules_never_require_deepgemm_and_cover_320k() -> No
     assert gr_virtual.selected_tile(1024, 4) is None
     assert gr_virtual.selected_tile(2048, 4) == (64, 16)
     for n in (320, 336):
+        assert gr_virtual.selected_tile(64, n) is None
         assert gr_virtual.selected_tile(128, n) is None
         cfg_1k = gr_virtual._selected_virtual_config(1024, n)
         assert cfg_1k is not None and cfg_1k["tile_k"] == 128 and cfg_1k["persistent"] is False

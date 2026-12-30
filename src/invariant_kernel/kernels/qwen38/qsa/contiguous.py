@@ -1286,24 +1286,46 @@ def qwen38_qsa_contiguous_qk_gate(
     gate_out = torch.empty_like(q_out)
     if not rows:
         return q_out, k_out, gate_out
-    from ...common.arch import is_sm100
+    from ...common.arch import is_sm100, is_sm103
 
     if is_sm100(q_gate.device):
-        from .qk_gate_sm100 import run_qwen38_qsa_qk_gate_sm100
-
-        run_qwen38_qsa_qk_gate_sm100(
-            q_gate,
-            k,
-            cos,
-            sin,
-            q_norm_weight,
-            k_norm_weight,
-            q_out,
-            k_out,
-            gate_out,
-            eps=float(eps),
+        from .qk_gate_sm100 import (
+            resolve_sm103_qk_gate_inv_rms_mode,
+            run_qwen38_qsa_qk_gate_sm100,
         )
-        return q_out, k_out, gate_out
+
+        if is_sm103(q_gate.device):
+            inv_rms_mode = resolve_sm103_qk_gate_inv_rms_mode(q_gate.device)
+            if inv_rms_mode != "triton":
+                run_qwen38_qsa_qk_gate_sm100(
+                    q_gate,
+                    k,
+                    cos,
+                    sin,
+                    q_norm_weight,
+                    k_norm_weight,
+                    q_out,
+                    k_out,
+                    gate_out,
+                    eps=float(eps),
+                    sm103_f32x2=(inv_rms_mode == "f32x2"),
+                )
+                return q_out, k_out, gate_out
+        else:
+            run_qwen38_qsa_qk_gate_sm100(
+                q_gate,
+                k,
+                cos,
+                sin,
+                q_norm_weight,
+                k_norm_weight,
+                q_out,
+                k_out,
+                gate_out,
+                eps=float(eps),
+                sm103_f32x2=False,
+            )
+            return q_out, k_out, gate_out
     q_gate = q_gate.contiguous()
     k = k.contiguous()
     cos = cos.contiguous()

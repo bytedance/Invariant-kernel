@@ -156,8 +156,21 @@ def _glm5_invariant_bf16_linear_impl(
         x_2d = x_2d.contiguous()
     w_2d = weight if weight.is_contiguous() else weight.contiguous()
     out_2d = x_2d.new_empty((int(x_2d.shape[0]), int(w_2d.shape[0])), dtype=torch.bfloat16)
-    dg = _get_deep_gemm()
-    dg.bf16_gemm_nt(x_2d, w_2d, out_2d, compiled_dims="nk")
+    from invariant_kernel.kernels.common.arch import is_sm103
+
+    if is_sm103(x_2d.device):
+        from invariant_kernel.kernels.common.linear.sm100_core import run_deepgemm_nt_into
+
+        run_deepgemm_nt_into(
+            x_2d,
+            w_2d,
+            out_2d,
+            load_deep_gemm_fn=_get_deep_gemm,
+            compiled_dims="nk",
+        )
+    else:
+        dg = _get_deep_gemm()
+        dg.bf16_gemm_nt(x_2d, w_2d, out_2d, compiled_dims="nk")
     return out_2d.view(out_shape)
 
 
@@ -381,9 +394,9 @@ def _run_bf16_swiglu_mlp_2d(
     w_up: torch.Tensor,
     w_down: torch.Tensor,
 ) -> torch.Tensor:
+    from invariant_kernel.kernels.common.arch import is_sm103
     from invariant_kernel.kernels.common.moe.pointwise import bf16_silu_mul
 
-    dg = _get_deep_gemm()
     m = int(x_2d.shape[0])
     inter = int(w_gate.shape[0])
     out_dim = int(w_down.shape[0])
@@ -392,11 +405,21 @@ def _run_bf16_swiglu_mlp_2d(
     w_d = w_down if w_down.is_contiguous() else w_down.contiguous()
     gate = x_2d.new_empty((m, inter), dtype=torch.bfloat16)
     up = x_2d.new_empty((m, inter), dtype=torch.bfloat16)
-    dg.bf16_gemm_nt(x_2d, w_g, gate, compiled_dims="nk")
-    dg.bf16_gemm_nt(x_2d, w_u, up, compiled_dims="nk")
-    act = bf16_silu_mul(gate, up)
-    out = x_2d.new_empty((m, out_dim), dtype=torch.bfloat16)
-    dg.bf16_gemm_nt(act, w_d, out, compiled_dims="nk")
+    if is_sm103(x_2d.device):
+        from invariant_kernel.kernels.common.linear.sm100_core import run_deepgemm_nt_into
+
+        run_deepgemm_nt_into(x_2d, w_g, gate, load_deep_gemm_fn=_get_deep_gemm, compiled_dims="nk")
+        run_deepgemm_nt_into(x_2d, w_u, up, load_deep_gemm_fn=_get_deep_gemm, compiled_dims="nk")
+        act = bf16_silu_mul(gate, up)
+        out = x_2d.new_empty((m, out_dim), dtype=torch.bfloat16)
+        run_deepgemm_nt_into(act, w_d, out, load_deep_gemm_fn=_get_deep_gemm, compiled_dims="nk")
+    else:
+        dg = _get_deep_gemm()
+        dg.bf16_gemm_nt(x_2d, w_g, gate, compiled_dims="nk")
+        dg.bf16_gemm_nt(x_2d, w_u, up, compiled_dims="nk")
+        act = bf16_silu_mul(gate, up)
+        out = x_2d.new_empty((m, out_dim), dtype=torch.bfloat16)
+        dg.bf16_gemm_nt(act, w_d, out, compiled_dims="nk")
     return out
 
 

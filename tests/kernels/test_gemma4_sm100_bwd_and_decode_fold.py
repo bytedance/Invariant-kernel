@@ -6,7 +6,7 @@
 import pytest
 
 torch = pytest.importorskip("torch")
-if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 0):
+if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
     pytest.skip("Gemma FA4 SM100 tests require SM100", allow_module_level=True)
 
 from invariant_kernel.integrations.transformers.gemma4.invariant_attention import (  # noqa: E402

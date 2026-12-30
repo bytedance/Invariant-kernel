@@ -3933,7 +3933,6 @@ def _get_contig_score_sm100(
             key_parts=key,
             source_files=_AOT_SOURCES,
             compile_options=_CUTE_COMPILE_OPTS,
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )
@@ -4057,7 +4056,6 @@ def _get_paged_score_sm100(
             key_parts=key,
             source_files=_AOT_SOURCES,
             compile_options=_CUTE_COMPILE_OPTS,
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )
@@ -4166,7 +4164,6 @@ def _get_cand_score_sm100(
             key_parts=key,
             source_files=_AOT_SOURCES,
             compile_options=_CUTE_COMPILE_OPTS,
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )
@@ -4228,7 +4225,6 @@ def _get_radix_topk_sm100(num_threads: int = 256, has_cand_remap: bool = False) 
             key_parts=key,
             source_files=_AOT_SOURCES,
             compile_options=_CUTE_COMPILE_OPTS,
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )

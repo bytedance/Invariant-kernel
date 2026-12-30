@@ -536,7 +536,6 @@ def _get_sm100_route_e384_k8_runner(*, has_bias: bool) -> Any:
                 Path(_ptx_mem.__file__).resolve(),
             ),
             compile_options="--enable-tvm-ffi",
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )
@@ -728,7 +727,6 @@ def _get_sm100_route_bwd_bf16_e384_k8_runner() -> Any:
                 Path(_ptx_mem.__file__).resolve(),
             ),
             compile_options="--enable-tvm-ffi",
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )

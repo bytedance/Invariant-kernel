@@ -132,7 +132,7 @@ def test_fast_online_vjp_matches_reference_and_supports_inplace_and_mask(dtype):
     assert cos > 0.99999, f"fast VJP cosine={cos}"
 
 
-_HAS_SM100 = torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 0)
+_HAS_SM100 = torch.cuda.is_available() and torch.cuda.get_device_capability() in ((10, 0), (10, 3))
 
 
 @pytest.mark.gpu

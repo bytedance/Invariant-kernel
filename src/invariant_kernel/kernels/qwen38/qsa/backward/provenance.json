@@ -9,7 +9,7 @@
       "sha256": "10d0b990ae2add2a3fa49f624c4068c512562331c1382ea97a90639530c6e82b"
     },
     "_bridge.py": {
-      "sha256": "9c80140edad4c526f13ae1c4c3ebe19520d877204ecf283c7a4caff42b176c88"
+      "sha256": "513a02d022425c536ecd04ada31b7d8d99475a6d2e243846d61fe00b9aec3fe5"
     },
     "_forward_lse.py": {
       "upstream_source": "vllm-project/vllm@98dff2a81d747d1dba01a47f939f48c3526d4206",

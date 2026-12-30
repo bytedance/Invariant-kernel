@@ -6,8 +6,19 @@ from functools import lru_cache
 from pathlib import Path
 
 from ...spec import ALL_QWEN4_SPECS
+from ....common.arch import is_sm100, is_sm103
 
 _PDL_ENABLED = True
+_PATCHED_QUACK = False
+_EXPLICIT_PDL_MOD = None
+
+
+def _ensure_quack_patched():
+    global _PATCHED_QUACK
+    if not _PATCHED_QUACK:
+        from ....common.moe.sm100_swiglu import _patch_quack_sm100
+        _patch_quack_sm100()
+        _PATCHED_QUACK = True
 
 
 def configure_pdl(enabled):
@@ -44,12 +55,11 @@ def _compile(
     from quack.cute_dsl_utils import get_max_active_clusters
     from quack.tile_scheduler import RasterOrderOption, TileSchedulerOptions
     from ....common.cute_aot_cache import load_or_compile_cute_aot
-    from ....common.moe.sm100_swiglu import _patch_quack_sm100
     from . import sm100 as sm100_mod
     from .sm100 import VirtualGemmSm100, VirtualEpilogueArguments
     import torch
 
-    _patch_quack_sm100()
+    _ensure_quack_patched()
     raster_map = {
         "Heuristic": RasterOrderOption.Heuristic,
         "AlongM": RasterOrderOption.AlongM,
@@ -116,11 +126,28 @@ def _compile(
         ),
         source_files=(__file__, Path(sm100_mod.__file__).resolve()),
         compile_options=compile_opts,
-        cuda_arch="sm_100a",
         enable_tvm_ffi=True,
         build_fn=_build,
     )
     return compiled, sched._replace(raster_order=None), obj
+
+
+def _virtual_gemm_validated(
+    x, weight, out, m, n, k, *, tile_m=128, tile_n=128, debug=None,
+    ab_stages=None, acc_stages=None, epilogue_n=None, region_unroll=1,
+    cluster_m=1, use_clc=False, epi_stages=None, tile_k=64,
+    cluster_n=1, persistent=True, raster_order="Heuristic", swizzle=8,
+):
+    from .sm100 import VirtualEpilogueArguments
+
+    del m
+    compiled, sched, _ = _compile(
+        tile_m, tile_n, n, debug is not None, ab_stages, acc_stages, epilogue_n,
+        region_unroll, cluster_m, use_clc, epi_stages, tile_k, cluster_n, persistent,
+        raster_order, swizzle, k,
+    )
+    compiled(x, weight, out, None, VirtualEpilogueArguments(debug=debug, add_to_output=None, rounding_mode=None), sched, None, None, None)
+    return out
 
 
 def virtual_gemm(x, weight, out, *, tile_m=128, tile_n=128, debug=None,
@@ -129,7 +156,6 @@ def virtual_gemm(x, weight, out, *, tile_m=128, tile_n=128, debug=None,
                  cluster_n=1, persistent=True, raster_order="Heuristic", swizzle=8):
     """out = BF16(fold_s FP32_MMA(x[:,1024*s:1024*(s+1)], W))."""
     from ....common.linear.sm100_core import _validate_2cta_tile_n
-    from .sm100 import VirtualEpilogueArguments
     import torch
     if tile_m not in (64, 128, 256) or tile_n not in (16, 32, 48, 64, 80, 96, 112, 128, 160, 176, 192, 256):
         raise ValueError('unsupported physical tile')
@@ -149,13 +175,17 @@ def virtual_gemm(x, weight, out, *, tile_m=128, tile_n=128, debug=None,
                                debug.device != x.device or not debug.is_contiguous()):
         raise ValueError(f'debug must be contiguous FP32 [2,{split_k},M,N] on the input device')
     torch.cuda.set_device(x.device)
-    compiled, sched, _ = _compile(
-        tile_m, tile_n, n, debug is not None, ab_stages, acc_stages, epilogue_n,
-        region_unroll, cluster_m, use_clc, epi_stages, tile_k, cluster_n, persistent,
-        raster_order, swizzle, k,
+    return _virtual_gemm_validated(
+        x, weight, out, m, n, k,
+        tile_m=tile_m, tile_n=tile_n, debug=debug, ab_stages=ab_stages,
+        acc_stages=acc_stages, epilogue_n=epilogue_n, region_unroll=region_unroll,
+        cluster_m=cluster_m, use_clc=use_clc, epi_stages=epi_stages, tile_k=tile_k,
+        cluster_n=cluster_n, persistent=persistent, raster_order=raster_order,
+        swizzle=swizzle,
     )
-    compiled(x, weight, out, None, VirtualEpilogueArguments(debug=debug, add_to_output=None, rounding_mode=None), sched, None, None, None)
-    return out
+
+
+_ORIG_VIRTUAL_GEMM = virtual_gemm
 
 
 _ALLOWED_N_BY_K: dict[int, tuple[int, ...]] = {
@@ -188,14 +218,12 @@ def _validate_operands(x, weight, out):
             raise ValueError('GR virtual GEMM requires BF16 operands on the same CUDA device')
         if t.stride(1) != 1 or t.stride(0) % 8 or t.data_ptr() % 16:
             raise ValueError('GR virtual GEMM requires row-major, 16-byte-aligned rows')
-    from ....common.arch import is_sm100
-
     if not is_sm100(x.device):
         raise ValueError('GR virtual GEMM requires SM100')
     return m, n
 
 
-def _selected_virtual_config(m, n, k=10240):
+def _selected_virtual_config(m, n, k=10240, dev=None):
     """Physical SM100 schedule for virtual split-K (0-ULP identical S8/S10 BK64 DAG)."""
     del k
     if n == 4:
@@ -206,7 +234,10 @@ def _selected_virtual_config(m, n, k=10240):
             "cluster_m": 1, "cluster_n": 1, "persistent": True,
             "use_clc": False, "acc_stages": None, "epi_stages": None,
         }
+    if m <= 127:
+        return None
     if m <= 384:
+        # Both B200 (SM100) and GB300 (SM103) use 2C C++ reduce_pdl.cu explicit_pdl (0-ULP).
         return None
     is_unpadded = n in _UNPADDED_GR_NS
     large_tile_n = _LARGE_TILE_N_BY_N.get(n, 192)
@@ -244,27 +275,33 @@ def _selected_virtual_config(m, n, k=10240):
     }
 
 
-def selected_tile(m, n, k=10240):
+def selected_tile(m, n, k=10240, dev=None):
     """Physical realization only: every branch uses the same S8/S10 BK64 DAG."""
-    cfg = _selected_virtual_config(m, n, k)
+    cfg = _selected_virtual_config(m, n, k, dev=dev)
     return None if cfg is None else (cfg["tile_m"], cfg["tile_n"])
 
 
 def gr_gemm(x, weight, out):
     """Explicit PDL split-K for small/medium M; calibrated SM100 virtual split-K for large M."""
     import torch
-    from ....common.moe.sm100_swiglu import _patch_quack_sm100
-    _patch_quack_sm100()
+    _ensure_quack_patched()
     m, n = _validate_operands(x, weight, out)
     k = int(x.shape[1])
     split_k = k // 1024
     torch.cuda.set_device(x.device)
-    cfg = _selected_virtual_config(m, n, k)
+    cfg = _selected_virtual_config(m, n, k, dev=x.device)
     if cfg is not None:
+        if virtual_gemm is _ORIG_VIRTUAL_GEMM:
+            return _virtual_gemm_validated(x, weight, out, m, n, k, **cfg)
         return virtual_gemm(x, weight, out, **cfg)
     if _PDL_ENABLED:
-        from .explicit_pdl import explicit_gemm_pdl
-        return explicit_gemm_pdl(x, weight, out)
+        global _EXPLICIT_PDL_MOD
+        if _EXPLICIT_PDL_MOD is None:
+            from . import explicit_pdl as _explicit_pdl_mod
+            _EXPLICIT_PDL_MOD = _explicit_pdl_mod
+        if _EXPLICIT_PDL_MOD.explicit_gemm_pdl is _EXPLICIT_PDL_MOD._ORIG_EXPLICIT_GEMM_PDL:
+            return _EXPLICIT_PDL_MOD._explicit_gemm_pdl_validated(x, weight, out, m, n, k)
+        return _EXPLICIT_PDL_MOD.explicit_gemm_pdl(x, weight, out)
     from quack.gemm import gemm
     from quack.gemm_config import SplitKMode
     gemm(x.unsqueeze(0), weight.unsqueeze(0), out.unsqueeze(0), None, None,

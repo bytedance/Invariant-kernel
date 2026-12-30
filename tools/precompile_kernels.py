@@ -342,13 +342,30 @@ def _warm_linear_dispatch_tables(
         for spec in custom_specs:
             custom_runner_fn(spec)
 
-    dg = load_deep_gemm()
-    for n, k in dg_shapes:
-        x = _bf16_randn(device, (m_probe, k))
-        w = _bf16_randn(device, (n, k))
-        out = torch.empty((m_probe, n), dtype=torch.bfloat16, device=device)
-        dg.bf16_gemm_nt(x, w, out, compiled_dims="nk")
-        del x, w, out
+    from invariant_kernel.kernels.common.arch import is_sm103
+
+    if is_sm103(device):
+        from invariant_kernel.kernels.common.linear.sm100_core import (
+            _select_deep_gemm_fallback_spec,
+            _sm103_deep_gemm_fallback_probe_ms,
+        )
+
+        # SM103 bypasses DeepGEMM BF16; precompile the calibrated 0-ULP QuACK/Lean fallback specs.
+        seen_fb: set[str] = set()
+        for n, _k in dg_shapes:
+            for pm in _sm103_deep_gemm_fallback_probe_ms(n):
+                fb = _select_deep_gemm_fallback_spec(pm, n)
+                if fb not in seen_fb:
+                    seen_fb.add(fb)
+                    _get_runner(fb, load_deep_gemm)
+    else:
+        dg = load_deep_gemm()
+        for n, k in dg_shapes:
+            x = _bf16_randn(device, (m_probe, k))
+            w = _bf16_randn(device, (n, k))
+            out = torch.empty((m_probe, n), dtype=torch.bfloat16, device=device)
+            dg.bf16_gemm_nt(x, w, out, compiled_dims="nk")
+            del x, w, out
 
     return unique_specs, custom_specs, dg_shapes
 
@@ -875,7 +892,10 @@ def _precompile_qwen35_fp8(device: Any, *, forward_only: bool) -> dict[str, Any]
     e, h, inter, k = 256, 2048, 512, 8
     linear_shapes = ((9216, 2048), (2048, 4096), (1024, 2048), (2048, 512))
     # Warm both Lean CuTe small-M (M=64 <= 256) and DeepGEMM fp8_gemm_nt (M=384 > 256).
-    for m_warm in (64, 384):
+    from invariant_kernel.kernels.common.arch import is_sm103
+
+    fp8_warm_ms = (64, 384, 1088) if is_sm103(device) else (64, 384)
+    for m_warm in fp8_warm_ms:
         x_warm = _bf16_randn(device, (m_warm, h), scale=0.02)
         for n_out, k_in in linear_shapes:
             w = _bf16_randn(device, (n_out, k_in), scale=0.02)
@@ -1610,9 +1630,13 @@ def _precompile_gemma4_swa(device: Any, *, forward_only: bool) -> dict[str, Any]
         gemma4_swa_fa4_varlen_forward,
     )
 
+    from invariant_kernel.kernels.common.arch import sm_count
+
     _get_cute_swa_decode_fn(device, rw=64, rg=192, ev_k=True, ev_v=True)
     _get_cute_swa_decode_fn(device, rw=96, rg=192, ev_k=True, ev_v=False)
-    _get_cute_swa_persist_fn(device, ks=2, ps=3, sv=4, rw=80, rg=160, ev_k=True, ev_v=True, grid_ctas=148)
+    _get_cute_swa_persist_fn(
+        device, ks=2, ps=3, sv=4, rw=80, rg=160, ev_k=True, ev_v=True, grid_ctas=max(1, sm_count(device))
+    )
     _get_cute_swa_decode_cluster_fn(device)
 
     q, k, v = _bf16_randn(device, (1, 16, 256, 256)), _bf16_randn(device, (1, 8, 256, 256)), _bf16_randn(device, (1, 8, 256, 256))
@@ -1859,16 +1883,36 @@ def _precompile_qwen38_linear(
     seen_dg = set(dg_shapes)
     if is_q4:
         assert profile is not None
-        dg = _load_deep_gemm()
-        for n, k in profile.q4_dg_shapes:
-            if (n, k) in seen_dg:
-                continue
-            x = _bf16_randn(device, (64, k))
-            w = _bf16_randn(device, (n, k))
-            out = torch.empty((64, n), dtype=torch.bfloat16, device=device)
-            dg.bf16_gemm_nt(x, w, out, compiled_dims="nk")
-            del x, w, out
-            seen_dg.add((n, k))
+        from invariant_kernel.kernels.common.arch import is_sm103
+
+        if is_sm103(device):
+            from invariant_kernel.kernels.common.linear.sm100_core import (
+                _get_runner,
+                _select_deep_gemm_fallback_spec,
+                _sm103_deep_gemm_fallback_probe_ms,
+            )
+
+            seen_fb: set[str] = set()
+            for n, k in profile.q4_dg_shapes:
+                if (n, k) in seen_dg:
+                    continue
+                for pm in _sm103_deep_gemm_fallback_probe_ms(n):
+                    fb = _select_deep_gemm_fallback_spec(pm, n)
+                    if fb not in seen_fb:
+                        seen_fb.add(fb)
+                        _get_runner(fb, _load_deep_gemm)
+                seen_dg.add((n, k))
+        else:
+            dg = _load_deep_gemm()
+            for n, k in profile.q4_dg_shapes:
+                if (n, k) in seen_dg:
+                    continue
+                x = _bf16_randn(device, (64, k))
+                w = _bf16_randn(device, (n, k))
+                out = torch.empty((64, n), dtype=torch.bfloat16, device=device)
+                dg.bf16_gemm_nt(x, w, out, compiled_dims="nk")
+                del x, w, out
+                seen_dg.add((n, k))
 
     h_n1 = profile.spec.hidden_size if (is_q4 and profile is not None) else 2560
     n1_key = (1, h_n1) if (is_q4 and (1, h_n1) in QWEN38_N1_SM100_DISPATCH) else (1, 2560)
@@ -2238,7 +2282,10 @@ def _precompile_qwen38_fp8(
     local_routed = (full_e // 8, full_e // 4)
     ep_leaves = spec.moe.default_ep_tree_leaves
 
-    for m_warm in (64, 384):
+    from invariant_kernel.kernels.common.arch import is_sm103
+
+    fp8_warm_ms = (64, 384, 1088) if is_sm103(device) else (64, 384)
+    for m_warm in fp8_warm_ms:
         x_warm = _bf16_randn(device, (m_warm, h), scale=0.02)
         for n_out, k_in in linear_shapes:
             w = _bf16_randn(device, (n_out, k_in), scale=0.02)
@@ -3125,6 +3172,7 @@ def _precompile_glm5_linear(device: Any, *, forward_only: bool) -> dict[str, Any
     from invariant_kernel.kernels.common.fp8.tp_tree_cute import (
         sm100_fp8_tp_tree_cute_prepare,
     )
+    from invariant_kernel.kernels.common.arch import is_sm103
     from invariant_kernel.kernels.common.linear.deep_gemm_loader import load_deep_gemm
 
     dg = load_deep_gemm(
@@ -3132,6 +3180,7 @@ def _precompile_glm5_linear(device: Any, *, forward_only: bool) -> dict[str, Any
         allow_vllm_vendored=True,
         require_bf16_gemm_nt=True,
     )
+    sm103_dev = is_sm103(device)
     sm100_fp8_linear_cute_prepare(device, forward_only=forward_only)
     sm100_fp8_tp_tree_cute_prepare(
         device,
@@ -3153,12 +3202,32 @@ def _precompile_glm5_linear(device: Any, *, forward_only: bool) -> dict[str, Any
         (6144, 12288),   # dense mlp.down_proj
         (6144, 2048),    # shared_experts.down_proj
     )
-    for n_out, k_in in bf16_shapes:
-        x = _bf16_randn(device, (m_probe, k_in), scale=0.02)
-        w = _bf16_randn(device, (n_out, k_in), scale=0.02)
-        out = torch.empty((m_probe, n_out), dtype=torch.bfloat16, device=device)
-        dg.bf16_gemm_nt(x, w, out, compiled_dims="nk")
-        del x, w, out
+    if sm103_dev:
+        from invariant_kernel.kernels.common.linear.sm100_core import (
+            _get_runner,
+            _select_deep_gemm_fallback_spec,
+            _sm103_deep_gemm_fallback_probe_ms,
+        )
+
+        seen_fb: set[str] = set()
+        for n_out, _k_in in bf16_shapes:
+            for pm in _sm103_deep_gemm_fallback_probe_ms(n_out):
+                fb = _select_deep_gemm_fallback_spec(pm, n_out)
+                if fb not in seen_fb:
+                    seen_fb.add(fb)
+                    _get_runner(fb, load_deep_gemm)
+    else:
+        dg = load_deep_gemm(
+            consumer_label="GLM-5.3 linear",
+            allow_vllm_vendored=True,
+            require_bf16_gemm_nt=True,
+        )
+        for n_out, k_in in bf16_shapes:
+            x = _bf16_randn(device, (m_probe, k_in), scale=0.02)
+            w = _bf16_randn(device, (n_out, k_in), scale=0.02)
+            out = torch.empty((m_probe, n_out), dtype=torch.bfloat16, device=device)
+            dg.bf16_gemm_nt(x, w, out, compiled_dims="nk")
+            del x, w, out
 
     _get_sm100_act_quant_packed_runner()
     if not forward_only:
@@ -3186,10 +3255,11 @@ def _precompile_glm5_linear(device: Any, *, forward_only: bool) -> dict[str, Any
         (6144, 512),     # shared down_proj (TP=4)
         (6144, 256),     # shared down_proj (TP=8)
     )
+    fp8_probe_ms = (64, 512, 1088) if sm103_dev else (64, 512)
     for n_out, k_in in fp8_shapes:
         w = _bf16_randn(device, (n_out, k_in), scale=0.02)
         w_q, w_s = fp8_quantize_weight_128x128(w, use_ue8m0=True)
-        for m_p in (64, 512):
+        for m_p in fp8_probe_ms:
             x = _bf16_randn(device, (m_p, k_in), scale=0.02)
             _ = sm100_fp8_linear_forward(x, w_q, w_s, use_ue8m0=True)
             del x

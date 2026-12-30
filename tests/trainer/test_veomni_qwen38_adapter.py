@@ -21,7 +21,7 @@ from entry.rl.validate import (
 )
 
 
-_HAS_SM100 = torch.cuda.is_available() and torch.cuda.get_device_capability(0) == (10, 0)
+_HAS_SM100 = torch.cuda.is_available() and torch.cuda.get_device_capability(0) in ((10, 0), (10, 3))
 _REQUIRE_SM100 = pytest.mark.skipif(
     not _HAS_SM100,
     reason="Qwen3.8 VeOmni GPU verification requires SM100/B200 CUDA",

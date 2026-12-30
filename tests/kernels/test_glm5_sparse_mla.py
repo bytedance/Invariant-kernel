@@ -1300,13 +1300,18 @@ def test_glm5_sparse_mla_tp8_h8_split_kv_and_half_heads_zero_ulp(block_size: int
         pytest.skip("SM100 required")
 
     n_sm = sm_count(device)
-    if n_sm >= 148:
+    if n_sm == 148:
         # On 148-SM B200, H=8 extends split-KV smoothly across the old T_q=64->65 cliff to 2 waves (74).
         assert _should_use_split_kv(65, 8, 4, device) is True
         assert _should_use_split_kv(74, 8, 4, device) is True
         assert _should_use_split_kv(75, 8, 4, device) is False
         assert _should_use_split_kv(37, 64, 4, device) is True
         assert _should_use_split_kv(64, 64, 4, device) is False
+    elif n_sm > 148:
+        # Higher-SM Blackwell parts (e.g. 152-SM GB300) scale the 2-wave threshold by n_sm // 2.
+        half_sm = n_sm // 2
+        assert _should_use_split_kv(half_sm, 8, 4, device) is True
+        assert _should_use_split_kv(half_sm + 1, 8, 4, device) is False
 
     sm_scale = 1.0 / math.sqrt(256.0)
     s_kv = 2400

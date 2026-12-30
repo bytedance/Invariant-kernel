@@ -101,7 +101,7 @@ def test_fidelity_gate_rejects_zero_nonfinite_and_orthogonal_gradients():
 @pytest.mark.parametrize("width", [256, 512, 2816])
 @pytest.mark.parametrize("scale_dtype", [None, torch.bfloat16, torch.float32])
 def test_gpu_rms_edges_gradients_frozen_operands_and_no_mutation(width, scale_dtype):
-    if torch.cuda.get_device_capability() != (10, 0):
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
         pytest.skip("requires B200")
     from types import SimpleNamespace
     from invariant_kernel.kernels.gemma4.rms_norm import gemma4_rms_norm_backward
@@ -129,7 +129,7 @@ def test_gpu_rms_edges_gradients_frozen_operands_and_no_mutation(width, scale_dt
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires assigned B200")
 @pytest.mark.parametrize("width", [256, 512, 2816])
 def test_gpu_rms_zero_constant_and_scaled_activation_distributions(width):
-    if torch.cuda.get_device_capability() != (10, 0):
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
         pytest.skip("requires B200")
     from types import SimpleNamespace
     from invariant_kernel.kernels.gemma4.rms_norm import gemma4_rms_norm_backward
@@ -152,7 +152,7 @@ def test_gpu_rms_zero_constant_and_scaled_activation_distributions(width):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires assigned B200")
 @pytest.mark.parametrize("width", [256, 512, 2816])
 def test_gpu_rms_forward_all_rows_permutation_checkpoint_and_parameter_identity(width):
-    if torch.cuda.get_device_capability() != (10, 0):
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
         pytest.skip("requires B200")
     torch.manual_seed(29)
     module = Gemma4RMSNorm(width=width).cuda()
@@ -223,7 +223,7 @@ def test_math_backward_cpu_fallback_and_validation():
 @pytest.mark.parametrize("width", [256, 512, 2816])
 @pytest.mark.parametrize("scale_dtype", [None, torch.bfloat16, torch.float32])
 def test_gpu_rms_math_and_fused_backward_match_reference(width, scale_dtype):
-    if torch.cuda.get_device_capability() != (10, 0):
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
         pytest.skip("requires assigned B200")
     from types import SimpleNamespace
     from invariant_kernel.kernels.gemma4.rms_norm import gemma4_rms_norm_backward

@@ -10,7 +10,7 @@ autograd, FSDP state, and engine workspace lifecycle stay with their frontends.
 """
 
 from __future__ import annotations
-from ...common.arch import is_sm100, sm_count
+from ...common.arch import is_sm100, is_sm103, sm_count
 
 import torch
 import triton
@@ -286,7 +286,7 @@ def gemma4_26b_a4b_complete_expert_forward(
     m = hidden_states.shape[0]
     if not m:
         return torch.empty_like(hidden_states)
-    if m >= 2048 and _HAS_QUACK_SM100:
+    if _HAS_QUACK_SM100 and (m >= 2048 or (m >= 1024 and not is_sm103(hidden_states.device))):
         return _quack_sm100_forward(
             hidden_states,
             gate_up_weight,
@@ -341,18 +341,78 @@ def _gemma4_fast_weighted_sum8(
     return out
 
 
-def _quack_sm100_config(op: str, m: int, *, store_preact: bool = False):
+@triton.jit
+def _wcomb_k8_1d_ef_kernel(
+    Sorted,
+    Inverse,
+    Weights,
+    Output,
+    H: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    """Streaming evict-first variant of _wcomb_k8_1d_kernel (exact guards & 0-ULP tree)."""
+    token = tl.program_id(0).to(tl.int64)
+    inv_base = token * 8
+    i0 = tl.load(Inverse + inv_base + 0).to(tl.int64)
+    i1 = tl.load(Inverse + inv_base + 1).to(tl.int64)
+    i2 = tl.load(Inverse + inv_base + 2).to(tl.int64)
+    i3 = tl.load(Inverse + inv_base + 3).to(tl.int64)
+    i4 = tl.load(Inverse + inv_base + 4).to(tl.int64)
+    i5 = tl.load(Inverse + inv_base + 5).to(tl.int64)
+    i6 = tl.load(Inverse + inv_base + 6).to(tl.int64)
+    i7 = tl.load(Inverse + inv_base + 7).to(tl.int64)
+    w0 = tl.load(Weights + inv_base + 0).to(tl.float32)
+    w1 = tl.load(Weights + inv_base + 1).to(tl.float32)
+    w2 = tl.load(Weights + inv_base + 2).to(tl.float32)
+    w3 = tl.load(Weights + inv_base + 3).to(tl.float32)
+    w4 = tl.load(Weights + inv_base + 4).to(tl.float32)
+    w5 = tl.load(Weights + inv_base + 5).to(tl.float32)
+    w6 = tl.load(Weights + inv_base + 6).to(tl.float32)
+    w7 = tl.load(Weights + inv_base + 7).to(tl.float32)
+    z0 = tl.zeros_like(i0)
+    r0 = tl.where(i0 >= 0, i0, z0) * H
+    r1 = tl.where(i1 >= 0, i1, z0) * H
+    r2 = tl.where(i2 >= 0, i2, z0) * H
+    r3 = tl.where(i3 >= 0, i3, z0) * H
+    r4 = tl.where(i4 >= 0, i4, z0) * H
+    r5 = tl.where(i5 >= 0, i5, z0) * H
+    r6 = tl.where(i6 >= 0, i6, z0) * H
+    r7 = tl.where(i7 >= 0, i7, z0) * H
+    for h_tile in tl.static_range(triton.cdiv(H, BLOCK_H)):
+        col = h_tile * BLOCK_H + tl.arange(0, BLOCK_H)
+        mask = col < H
+        col64 = col.to(tl.int64)
+        v0 = tl.load(Sorted + r0 + col64, mask=mask & (i0 >= 0), other=0.0, eviction_policy="evict_first").to(tl.float32) * w0
+        v4 = tl.load(Sorted + r4 + col64, mask=mask & (i4 >= 0), other=0.0, eviction_policy="evict_first").to(tl.float32) * w4
+        v1 = tl.load(Sorted + r1 + col64, mask=mask & (i1 >= 0), other=0.0, eviction_policy="evict_first").to(tl.float32) * w1
+        v5 = tl.load(Sorted + r5 + col64, mask=mask & (i5 >= 0), other=0.0, eviction_policy="evict_first").to(tl.float32) * w5
+        v2 = tl.load(Sorted + r2 + col64, mask=mask & (i2 >= 0), other=0.0, eviction_policy="evict_first").to(tl.float32) * w2
+        v6 = tl.load(Sorted + r6 + col64, mask=mask & (i6 >= 0), other=0.0, eviction_policy="evict_first").to(tl.float32) * w6
+        v3 = tl.load(Sorted + r3 + col64, mask=mask & (i3 >= 0), other=0.0, eviction_policy="evict_first").to(tl.float32) * w3
+        v7 = tl.load(Sorted + r7 + col64, mask=mask & (i7 >= 0), other=0.0, eviction_policy="evict_first").to(tl.float32) * w7
+        total = (((v0 + v4) + (v1 + v5)) + (v2 + v6)) + (v3 + v7)
+        total = tl.where(total == 0, 0.0, total)
+        tl.store(Output + token * H + col64, total.to(tl.bfloat16), mask=mask, eviction_policy="evict_first")
+
+
+def _quack_sm100_config(op: str, m: int, *, store_preact: bool = False, on_sm103: bool = False):
     if op == "w13":
-        if m <= 4096:
+        if m <= 2048:
             return _QuackGemmConfig(
                 tile_m=128, tile_n=256, pingpong=False, is_dynamic_persistent=True,
                 cluster_m=1, cluster_n=1, max_swizzle_size=8, device_capacity=10,
                 use_tma_gather=True,
             )
+        if m <= 4096:
+            return _QuackGemmConfig(
+                tile_m=256, tile_n=(192 if on_sm103 else 256), pingpong=False, is_dynamic_persistent=True,
+                cluster_m=2, cluster_n=1, max_swizzle_size=8, device_capacity=10,
+                use_tma_gather=True,
+            )
         if m <= 8192:
             return _QuackGemmConfig(
-                tile_m=256, tile_n=512, pingpong=False, is_dynamic_persistent=True,
-                cluster_m=2, cluster_n=1, max_swizzle_size=16, device_capacity=10,
+                tile_m=256, tile_n=256, pingpong=bool(on_sm103), is_dynamic_persistent=True,
+                cluster_m=2, cluster_n=1, max_swizzle_size=(8 if on_sm103 else 16), device_capacity=10,
                 use_tma_gather=True,
             )
         return _QuackGemmConfig(
@@ -367,8 +427,8 @@ def _quack_sm100_config(op: str, m: int, *, store_preact: bool = False):
         )
     if m <= 4096:
         return _QuackGemmConfig(
-            tile_m=256, tile_n=256, pingpong=False, is_dynamic_persistent=False,
-            cluster_m=2, cluster_n=1, max_swizzle_size=4, device_capacity=10,
+            tile_m=256, tile_n=256, pingpong=False, is_dynamic_persistent=True,
+            cluster_m=2, cluster_n=1, max_swizzle_size=8, device_capacity=10,
         )
     if m <= 8192:
         return _QuackGemmConfig(
@@ -464,18 +524,20 @@ def _quack_sm100_forward_impl(
     )
     out = torch.empty_like(hidden_states)
 
+    on_sm103 = is_sm103(dev)
     _quack_gi.gemm_act(
         hidden_states, gate_up_weight.transpose(-2, -1),
         activation="geglu", preact_out=fc1, postact_out=postact, store_preact=return_state,
         cu_seqlens_m=cu, A_idx=rows, concat_layout=("B",),
-        tuned=False, config=_quack_sm100_config("w13", m, store_preact=return_state),
+        tuned=False, config=_quack_sm100_config("w13", m, store_preact=return_state, on_sm103=on_sm103),
     )
     _quack_gi.gemm_tuned.fn(
         postact, down_weight.transpose(-2, -1), sorted_out,
-        cu_seqlens_m=cu, config=_quack_sm100_config("w2", m),
+        cu_seqlens_m=cu, config=_quack_sm100_config("w2", m, on_sm103=on_sm103),
     )
     del postact
-    _wcomb_k8_1d_kernel[(m,)](
+    wcomb_fn = _wcomb_k8_1d_ef_kernel if m >= 4096 else _wcomb_k8_1d_kernel
+    wcomb_fn[(m,)](
         sorted_out, inverse, topk_weights, out,
         GEMMA4_26B_MOE_HIDDEN_SIZE, 1024, num_warps=4, enable_fp_fusion=False,
     )
@@ -832,7 +894,7 @@ def _complete_expert_forward_native_tiled_impl(
     m = hidden_states.shape[0]
     if not m:
         return torch.empty_like(hidden_states)
-    if m >= 2048 and _HAS_QUACK_SM100:
+    if _HAS_QUACK_SM100 and (m >= 2048 or (m >= 1024 and not is_sm103(hidden_states.device))):
         return _quack_sm100_forward(
             hidden_states,
             gate_up_weight,

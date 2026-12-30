@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 import torch
 
-_HAS_SM100 = torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 0)
+_HAS_SM100 = torch.cuda.is_available() and torch.cuda.get_device_capability() in ((10, 0), (10, 3))
 _REQUIRE_SM100 = pytest.mark.skipif(not _HAS_SM100, reason="SM100/B200 CUDA required")
 
 _SEQ_LEN = 1025  # 8 * 128 + 1 == 16 * 64 + 1 == 2 * 512 + 1 (non-128-multiple +1 tail)

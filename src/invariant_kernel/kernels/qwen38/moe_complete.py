@@ -9,11 +9,11 @@ combine kernel. No weight repacking, transformed replicas, native Linear
 fallback, or model-global tensor scratch.
 """
 from __future__ import annotations
-from ..common.arch import is_sm100
+from ..common.arch import is_sm100, is_sm103
 
 import torch
 
-from ..common.linear.sm100_core import select_bucket_spec
+from ..common.linear.sm100_core import run_deepgemm_nt_into, select_bucket_spec
 from ..common.moe.ep_all2all import ep_all2all_moe_forward
 from ..common.moe.sm100_swiglu import (
     QWEN38_COMPLETE_SM100_MOE,
@@ -31,7 +31,7 @@ from .linear_sm100 import (
     QWEN38_MOE_SHARED_SM100_DISPATCH as _QWEN38_MOE_SHARED_SM100_DISPATCH,
     QWEN4_FAMILY_MOE_SHARED_SM100_DISPATCH as _QWEN4_FAMILY_MOE_SHARED_SM100_DISPATCH,
     run_qwen38_n1_sm100_linear_into,
-    run_qwen38_sm100_spec_into as run_sm100_spec_into,
+    run_qwen38_sm100_spec_into,
 )
 from .moe import (
     QWEN38_MOE_STRUCTURAL_MAX_TOKENS,
@@ -155,7 +155,13 @@ def prepare_qwen38_complete_moe(device, max_tokens: int | None = None):
     if torch.cuda.is_available():
         torch.cuda.set_device(dev.index if dev.index is not None else torch.cuda.current_device())
     _patch_quack_sm100()
-    _load_deep_gemm()
+    if is_sm103(dev):
+        import importlib.util as _iu
+
+        if _iu.find_spec("quack") is None:
+            raise RuntimeError("Q38 MoE on SM103 requires quack CuTe kernels")
+    else:
+        _load_deep_gemm()
 
 
 def qwen38_moe_linear(x, weight, *, output: torch.Tensor | None = None):
@@ -201,9 +207,9 @@ def qwen38_moe_linear(x, weight, *, output: torch.Tensor | None = None):
         and (weight.stride(0) * weight.element_size()) % 16 == 0
     ):
         spec = select_bucket_spec(x.shape[0], n, k, _QWEN4_FAMILY_MOE_SHARED_SM100_DISPATCH)
-        run_sm100_spec_into(x, weight, output, spec=spec, load_deep_gemm_fn=_load_deep_gemm)
+        run_qwen38_sm100_spec_into(x, weight, output, spec=spec, load_deep_gemm_fn=_load_deep_gemm)
         return output
-    _load_deep_gemm().bf16_gemm_nt(x, weight, output, compiled_dims="nk")
+    run_deepgemm_nt_into(x, weight, output, load_deep_gemm_fn=_load_deep_gemm, compiled_dims="nk")
     return output
 
 

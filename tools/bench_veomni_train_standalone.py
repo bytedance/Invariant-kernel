@@ -6359,14 +6359,19 @@ def _run_worker_slice(args: argparse.Namespace) -> dict[str, Any]:
     arm = cfg["arms"][0]
     ep_size = cfg["ep_sizes"][0]
 
-    nnodes = int(cfg.get("nnodes", 1))
-    sanitize_single_node_nccl_and_alloc_env(os.environ, nnodes=nnodes)
     env_world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    env_local_world_raw = int(os.environ.get("LOCAL_WORLD_SIZE", "0") or 0)
+    nnodes = int(cfg.get("nnodes", 1))
+    if env_world_size > 1 and env_local_world_raw > 0 and env_world_size > env_local_world_raw:
+        nnodes = max(nnodes, (env_world_size + env_local_world_raw - 1) // env_local_world_raw)
+    sanitize_single_node_nccl_and_alloc_env(os.environ, nnodes=nnodes)
     if env_world_size > 1:
         env_rank = int(os.environ.get("RANK", "0"))
         env_local_rank = int(os.environ.get("LOCAL_RANK", "0"))
-        env_local_world = int(
-            os.environ.get("LOCAL_WORLD_SIZE", str(max(1, env_world_size // max(1, nnodes))))
+        env_local_world = (
+            env_local_world_raw
+            if env_local_world_raw > 0
+            else max(1, env_world_size // max(1, nnodes))
         )
         pinned_hca = pin_local_rank_ib_hca(
             os.environ,

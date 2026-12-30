@@ -17,7 +17,7 @@ import cutlass.utils as utils
 import cutlass.utils.blackwell_helpers as sm100_utils
 import torch
 
-from ...common.arch import sm_count
+from ...common.arch import cute_compile_options, sm_count
 from ...common.cute_aot_cache import load_or_compile_cute_aot
 from ...common.cute_ptx_math import (
     _atomic_add_i32,
@@ -3868,7 +3868,7 @@ def compile_qsa_cute_classify(
     op = QsaClassifyBlocksSm100(
         group_size=group_size, r_q=r_q, split_mode=split_mode, num_kv_heads=hkv
     )
-    compile_opts = "--opt-level 3 --gpu-arch sm_100a --enable-tvm-ffi"
+    compile_opts = cute_compile_options("--opt-level 3 --enable-tvm-ffi", device=device)
 
     def _build():
         return cute.compile(
@@ -3895,7 +3895,6 @@ def compile_qsa_cute_classify(
         key_parts=("qwen38_qsa_cute_classify_sm100_v6", hq, hkv, group_size, r_q, split_mode),
         source_files=source_files,
         compile_options=compile_opts,
-        cuda_arch="sm_100a",
         enable_tvm_ffi=True,
         build_fn=_build,
     )
@@ -3937,7 +3936,7 @@ def compile_qsa_cute_sparse(
         fused_gate=fused_gate,
         write_ungated=write_ungated,
     )
-    compile_opts = "--opt-level 3 --gpu-arch sm_100a --enable-tvm-ffi"
+    compile_opts = cute_compile_options("--opt-level 3 --enable-tvm-ffi", device=device)
 
     def _build():
         if paged_kv:
@@ -3995,7 +3994,6 @@ def compile_qsa_cute_sparse(
         ),
         source_files=source_files,
         compile_options=compile_opts,
-        cuda_arch="sm_100a",
         enable_tvm_ffi=True,
         build_fn=_build,
     )

@@ -38,7 +38,7 @@ _verl_or_full = (
 
 
 def _is_sm100_gemma4_ready() -> bool:
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 0):
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
         return False
     try:
         import transformers.models.gemma4.modeling_gemma4  # noqa: F401

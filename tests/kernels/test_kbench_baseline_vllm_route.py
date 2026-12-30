@@ -193,11 +193,7 @@ def test_campaigns_declare_vllm_env_cleanly(toml_name):
         cfg = campaign.load_config(cfg_path, tier=tier)
         assert "vllm" in cfg["env"]
         vllm_env = cfg["env"]["vllm"]
-        assert vllm_env["python"] == campaign._resolve_default_env_python(
-            f"{campaign._resolve_kbench_root()}/rl_v32/bin/python",
-            kbench_root=campaign._resolve_kbench_root(),
-            repo_root=campaign.ROOT,
-        )
+        assert vllm_env["python"] == f"{campaign._resolve_kbench_root()}/rl_v32/bin/python"
         assert vllm_env["imports"] == ["torch", "triton", "vllm._custom_ops"]
 
 
@@ -214,8 +210,7 @@ def test_check_envs_exercises_vllm_env_and_vllm_route_modules(monkeypatch):
         "select_cells",
         lambda _fam: list(qwen38_leaves.leaf_cells("moe_route", phase="prefill", lengths=(1024,), baselines=("vllm_route",))),
     )
-    expected_py = cfg["env"]["vllm"]["python"]
-    monkeypatch.setattr(os, "access", lambda path, mode: True if path == expected_py else os.path.exists(path))
+    monkeypatch.setattr(os, "access", lambda path, mode: True if path == f"{campaign._resolve_kbench_root()}/rl_v32/bin/python" else os.path.exists(path))
 
     seen = []
 
@@ -229,12 +224,12 @@ def test_check_envs_exercises_vllm_env_and_vllm_route_modules(monkeypatch):
 
     assert len(seen) == 1
     py, mods, visible = seen[0]
-    assert py == expected_py
+    assert py == f"{campaign._resolve_kbench_root()}/rl_v32/bin/python"
     assert visible == ""
     assert "vllm._custom_ops" in mods
     assert "invariant_kernel.kernels.common.moe.routing" in mods
     assert "torch" in mods and "triton" in mods
-    assert any(f"env vllm: {expected_py} ok" in line for line in logs)
+    assert any(f"env vllm: {campaign._resolve_kbench_root()}/rl_v32/bin/python ok" in line for line in logs)
 
 
 def test_stage3_shared_wiring_for_all_four_oss_baselines(tmp_path, monkeypatch):

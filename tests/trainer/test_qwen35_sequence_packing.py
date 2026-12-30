@@ -361,7 +361,7 @@ def test_packed_row_metadata_supports_right_padded_tail_and_inference_cache():
 
 
 def _has_sm100_cuda() -> bool:
-    return torch.cuda.is_available() and torch.cuda.get_device_capability(0) == (10, 0)
+    return torch.cuda.is_available() and torch.cuda.get_device_capability(0) in ((10, 0), (10, 3))
 
 
 _sm100_only = pytest.mark.skipif(

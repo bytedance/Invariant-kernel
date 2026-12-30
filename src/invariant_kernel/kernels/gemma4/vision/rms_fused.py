@@ -52,8 +52,8 @@ def gemma4_vision_rms_fused(x: torch.Tensor, weight: torch.Tensor | None, eps: f
     if (not x.is_cuda or x.dtype is not torch.bfloat16 or x.ndim < 1
             or x.shape[-1] not in (72, 1152)):
         raise ValueError("vision RMS fusion requires CUDA BF16 width72/1152")
-    if torch.cuda.get_device_capability(x.device) != (10, 0):
-        raise ValueError("vision RMS fusion requires B200/SM100")
+    if torch.cuda.get_device_capability(x.device) not in ((10, 0), (10, 3)):
+        raise ValueError("vision RMS fusion requires Blackwell SM100/SM103 (B200/GB300)")
     if weight is not None and (weight.shape != (x.shape[-1],) or weight.device != x.device
                                or weight.dtype not in (torch.bfloat16, torch.float32)):
         raise ValueError("vision RMS scale must be matching BF16/FP32")

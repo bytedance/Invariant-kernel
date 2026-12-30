@@ -4772,7 +4772,6 @@ def _get_sparse_mqa_cute_kernel(kv_mode: int, split_kv: bool, half_heads: bool =
             key_parts=key,
             source_files=_AOT_SOURCES,
             compile_options=_CUTE_COMPILE_OPTS,
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )
@@ -4846,7 +4845,6 @@ def _get_sparse_mqa_merge_cute_kernel() -> Any:
             key_parts=key,
             source_files=_AOT_SOURCES,
             compile_options=_CUTE_COMPILE_OPTS,
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )
@@ -4954,7 +4952,6 @@ def _get_sparse_mqa_bwd_cute_kernel() -> Any:
             key_parts=key,
             source_files=_AOT_SOURCES,
             compile_options=_CUTE_COMPILE_OPTS,
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )
@@ -7686,7 +7683,6 @@ def _get_grouped_woa_lean_cute_kernel(tile_n: int) -> Any:
             key_parts=key,
             source_files=(Path(__file__).resolve(),),
             compile_options=_GROUPED_WOA_AOT_OPTS,
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )
@@ -7750,7 +7746,6 @@ def _get_grouped_woa_quack_cute_kernel(spec_key: str) -> Any:
             key_parts=key,
             source_files=(Path(__file__).resolve(),),
             compile_options=_GROUPED_WOA_AOT_OPTS,
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )
@@ -8097,7 +8092,6 @@ def _get_grouped_woa_fp8_transpose_quant_cute_kernel(
             key_parts=key,
             source_files=_AOT_SOURCES,
             compile_options=_CUTE_COMPILE_OPTS,
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )
@@ -8163,7 +8157,6 @@ def _get_grouped_woa_fp8_col_quant_cute_kernel() -> Any:
             key_parts=key,
             source_files=_AOT_SOURCES,
             compile_options=_CUTE_COMPILE_OPTS,
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )
@@ -8213,7 +8206,6 @@ def _get_grouped_woa_untranspose_cute_kernel() -> Any:
             key_parts=key,
             source_files=_AOT_SOURCES,
             compile_options=_CUTE_COMPILE_OPTS,
-            cuda_arch="sm_100a",
             enable_tvm_ffi=True,
             build_fn=_build,
         )

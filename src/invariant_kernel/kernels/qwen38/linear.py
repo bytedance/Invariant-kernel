@@ -29,7 +29,7 @@ import torch
 import triton
 import triton.language as tl
 
-from ..common.arch import is_sm100
+from ..common.arch import is_sm100, is_sm103
 from ..common.linear.deep_gemm_loader import (
     DEFAULT_DEEP_GEMM_VERSION,
     make_deep_gemm_loader,
@@ -153,7 +153,26 @@ _load_deep_gemm = make_deep_gemm_loader(
 
 
 def qwen38_deep_gemm_runtime_info() -> dict[str, Any]:
-    """Return the executed DeepGEMM package/extension provenance."""
+    """Return the executed BF16 linear backend provenance."""
+    if is_sm103():
+        import importlib
+        import importlib.metadata as _im
+        import importlib.util as _iu
+
+        spec = _iu.find_spec("quack")
+        if spec is None:
+            raise RuntimeError("Qwen3.8 invariant attention projections on SM103 require quack CuTe kernels")
+        quack_mod = importlib.import_module("quack")
+        try:
+            ver = str(_im.version("quack-kernels"))
+        except Exception:
+            ver = str(getattr(quack_mod, "__version__", "sm103-quack"))
+        return {
+            "module": str(quack_mod.__name__),
+            "module_path": str(getattr(quack_mod, "__file__", "")),
+            "version": ver,
+            "extension_path": "",
+        }
 
     deep_gemm = _load_deep_gemm()
     extension = getattr(deep_gemm, "_C", None)
@@ -244,6 +263,7 @@ def qwen38_bf16_linear_forward(
     k = int(weight.shape[1])
     from .linear_sm100 import (
         QWEN4_FAMILY_SM100_DISPATCH,
+        run_deepgemm_nt_into,
         run_qwen38_sm100_linear_into,
     )
 
@@ -255,10 +275,11 @@ def qwen38_bf16_linear_forward(
             load_deep_gemm_fn=_load_deep_gemm,
         )
     else:
-        _load_deep_gemm().bf16_gemm_nt(
+        run_deepgemm_nt_into(
             hidden_states,
             weight,
             output,
+            load_deep_gemm_fn=_load_deep_gemm,
             compiled_dims="nk",
         )
     return output
