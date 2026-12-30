@@ -745,7 +745,7 @@ def _get_or_init_symm_workspace(
         return ws
 
     if getattr(pool, "is_cross_host", False):
-        from ._ep_blackwell_ce import create_cross_host_m_exchange
+        from .sm100_ep_ce import create_cross_host_m_exchange
 
         shm = create_cross_host_m_exchange(pool, ep_group, ep_size, rank)
     else:
@@ -13278,7 +13278,7 @@ def _p2p_stream_forward_waves(
         and int(topk_ids.shape[1]) in (8, 10)
         and is_sm100(hidden_states.device)
     ):
-        from ._ep_blackwell_ce import _p2p_stream_forward_waves as _bw3d_fwd_waves
+        from .sm100_ep_ce import _p2p_stream_forward_waves as _bw3d_fwd_waves
 
         return _bw3d_fwd_waves(
             ws,

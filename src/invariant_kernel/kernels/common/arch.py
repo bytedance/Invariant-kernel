@@ -158,9 +158,9 @@ def is_sm103(device: Any = None) -> bool:
 
 
 def cute_arch_tag(device: Any = None) -> str:
-    """Return the active architecture-accelerated PTX/CuTe arch tag (e.g. ``sm_100a`` or ``sm_103a``)."""
+    """Return the active architecture-accelerated PTX/CuTe arch tag (``sm_90a``/``sm_100a``/``sm_103a``)."""
     cap = sm_capability(device)
-    if cap in BLACKWELL_SM100_FAMILY:
+    if cap in BLACKWELL_SM100_FAMILY or cap == SM90:
         return f"sm_{cap[0]}{cap[1]}a"
     return "sm_100a"
 
@@ -178,8 +178,48 @@ def cute_compile_options(
 
 
 def is_sm90(device: Any = None) -> bool:
-    """Return True iff ``device`` resolves to an NVIDIA SM90 (H100/H800, ``(9, 0)``) GPU."""
+    """Return True iff ``device`` resolves to an NVIDIA SM90 (H20/H100/H800, ``(9, 0)``) GPU."""
     return sm_capability(device) == SM90
+
+
+def _device_name_lower(device: Any = None) -> str:
+    try:
+        import torch
+
+        if not torch.cuda.is_available():
+            return ""
+        idx = device.index if isinstance(device, torch.device) else device
+        if idx is None:
+            idx = int(torch.cuda.current_device())
+        return str(torch.cuda.get_device_name(idx)).lower()
+    except Exception:
+        return ""
+
+
+def gpu_profile(device: Any = None) -> str:
+    """Return hardware SKU profile via capability + device name + SM count (MIG-safe).
+
+    Returns ``'gb300'`` / ``'b200'`` / ``'h20'`` / ``'h800'`` / ``'h100'`` / ``'sm90'`` / ``'unknown'``.
+    On SM90, requires both H20 name match (excluding H200) and ``sm_count <= 96`` so MIG-sliced
+    H100 instances are never misclassified as H20.
+    """
+    cap = sm_capability(device)
+    if cap == SM103:
+        return "gb300"
+    if cap == SM100:
+        return "b200"
+    if cap == SM90:
+        name = _device_name_lower(device)
+        sms = sm_count(device)
+        is_h20_name = "h20" in name and "h200" not in name
+        if is_h20_name and 0 < sms <= 96:
+            return "h20"
+        if "h800" in name and sms >= 114:
+            return "h800"
+        if sms >= 114:
+            return "h100"
+        return "sm90"
+    return "unknown"
 
 
 _SM103_4ELEM_SUM_MODE_CACHE: dict[int, str] = {}
@@ -276,6 +316,7 @@ __all__ = [
     "_classify_triton_4elem_sum_ptx",
     "cute_arch_tag",
     "cute_compile_options",
+    "gpu_profile",
     "is_sm90",
     "is_sm100",
     "is_sm103",

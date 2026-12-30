@@ -240,3 +240,92 @@ class TestSm103BaseCpuContracts:
             total_physical_gpus=4,
         )
         assert chosen == "mlx5_4,mlx5_5"
+
+    def test_gpu_profile_joint_identification_and_mig_safety(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from invariant_kernel.kernels.common import arch
+
+        cases = [
+            ((10, 3), "NVIDIA GB300", 152, "gb300"),
+            ((10, 0), "NVIDIA B200", 148, "b200"),
+            ((9, 0), "NVIDIA H20", 78, "h20"),
+            ((9, 0), "NVIDIA H100 80GB HBM3", 132, "h100"),
+            ((9, 0), "NVIDIA H200", 132, "h100"),
+            ((9, 0), "NVIDIA H800", 132, "h800"),
+            # MIG-sliced H100 (<= 96 SMs) must never be misclassified as H20.
+            ((9, 0), "NVIDIA H100 80GB HBM3 MIG 3g.40gb", 42, "sm90"),
+            ((8, 0), "NVIDIA A100", 108, "unknown"),
+        ]
+        for cap, name, sms, expected in cases:
+            monkeypatch.setattr(arch, "sm_capability", lambda _d=None, c=cap: c)
+            monkeypatch.setattr(arch, "_device_name_lower", lambda _d=None, n=name.lower(): n)
+            monkeypatch.setattr(arch, "sm_count", lambda _d=None, s=sms: s)
+            assert arch.gpu_profile() == expected, f"Failed for {(cap, name, sms)}"
+
+    def test_fp8_moe_alignment_b200_128_vs_gb300_256(self) -> None:
+        moe_path = SRC_ROOT / "kernels" / "common" / "fp8" / "moe.py"
+        tree = ast.parse(moe_path.read_text(encoding="utf-8"), filename=str(moe_path))
+        fn_node = next(
+            node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == "_select_fp8_moe_alignment"
+        )
+        mod = ast.Module(body=[fn_node], type_ignores=[])
+        ast.fix_missing_locations(mod)
+        ns: dict[str, Any] = {"FP8_BLOCK_SIZE": 128, "torch": Any, "is_sm103": lambda _d=None: False}
+        exec(compile(mod, str(moe_path), "exec"), ns)
+        fn = ns["_select_fp8_moe_alignment"]
+
+        assert fn(num_route_slots=32768, num_local_experts=64) == 128
+        ns["is_sm103"] = lambda _d=None: True
+        assert fn(num_route_slots=32768, num_local_experts=64) == 256
+        assert fn(num_route_slots=4096, num_local_experts=64) == 64
+
+    def test_bf16_deep_gemm_fallback_specs_valid_and_sm_aware(self) -> None:
+        from invariant_kernel.kernels.common.linear import sm100_core
+
+        for n in (64, 128, 1024, 2560, 8192, 12288):
+            for m in sm100_core._sm103_deep_gemm_fallback_probe_ms(n):
+                for sms in (148, 152):
+                    spec = sm100_core._select_deep_gemm_fallback_spec(m, n, sm_count=sms)
+                    assert sm100_core.is_valid_spec_key(spec), (
+                        f"Invalid fallback spec {spec!r} for m={m}, n={n}, sms={sms}"
+                    )
+
+    def test_selected_cute_eligibility_guard_mock(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from invariant_kernel.kernels.common.logprob import sm100_selected_cute as sc
+
+        class _FakeTensor:
+            def __init__(self, *, is_cuda: bool, dtype: Any, shape: tuple[int, ...]) -> None:
+                self.is_cuda = is_cuda
+                self.dtype = dtype
+                self.shape = shape
+
+        monkeypatch.setattr(sc, "_CUTE_AVAILABLE", False)
+        t = _FakeTensor(is_cuda=True, dtype=sc.torch.bfloat16, shape=(512, sc._VOCAB))
+        assert (
+            sc.try_launch_sm100_selected_logprobs_0ulp_cute(
+                t, t, t, num_token_ids=1, max_contiguous_4=False,
+                split_max_rows=4096, precomputed_row_max=None, softcap_val=0.0,
+            )
+            is False
+        )
+
+        monkeypatch.setattr(sc, "_CUTE_AVAILABLE", True)
+        bad_vocab = _FakeTensor(is_cuda=True, dtype=sc.torch.bfloat16, shape=(512, 1024))
+        assert (
+            sc.try_launch_sm100_selected_logprobs_0ulp_cute(
+                bad_vocab, bad_vocab, bad_vocab, num_token_ids=1, max_contiguous_4=False,
+                split_max_rows=4096, precomputed_row_max=None, softcap_val=0.0,
+            )
+            is False
+        )
+        small_rows = _FakeTensor(is_cuda=True, dtype=sc.torch.bfloat16, shape=(64, sc._VOCAB))
+        assert (
+            sc.try_launch_sm100_selected_logprobs_0ulp_cute(
+                small_rows, small_rows, small_rows, num_token_ids=1, max_contiguous_4=False,
+                split_max_rows=4096, precomputed_row_max=None, softcap_val=0.0,
+            )
+            is False
+        )

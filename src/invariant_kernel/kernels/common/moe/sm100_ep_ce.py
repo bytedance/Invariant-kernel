@@ -3,10 +3,9 @@
 
 """Blackwell (SM100/SM103) 0-SM VMM CE + 1-hop SM-P2P + NVL72 cross-host EP fast path.
 
-Extracted from the Campaign 1227 Blackwell 3D track so ``ep_all2all.py`` preserves the full
-upstream ``v0.2.0`` backward/FP8-dedup/K=6/SiTU contract untouched while dispatching verified
-0-ULP forward waves (8xB200, 2x4 GB300 NVL72, 4xGB300, 32xB200 hierarchical) through the
-Blackwell VMM CE + 1-hop engine.
+Dispatches verified 0-ULP forward waves (8xB200, 2x4 GB300 NVL72, 4xGB300, 32xB200 hierarchical)
+through the Blackwell VMM Copy Engine + 1-hop engine while keeping ``ep_all2all.py`` as the
+unified public entrypoint.
 """
 
 from __future__ import annotations

@@ -1,26 +1,62 @@
 # Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
 # SPDX-License-Identifier: MIT
 
-"""Shared CUDA/SM100 availability checks and paged KV test tensor builders."""
+"""Shared multi-arch CUDA availability checks and paged KV test tensor builders."""
 
 from __future__ import annotations
 
 import pytest
 import torch
 
+_BLACKWELL_CAPS = ((10, 0), (10, 3))
+_SUPPORTED_CAPS = ((9, 0), (10, 0), (10, 3))
+
 
 def has_sm100() -> bool:
-    """Return True when CUDA is available and device 0 is SM100 (Blackwell)."""
-    return torch.cuda.is_available() and torch.cuda.get_device_capability(0) in ((10, 0), (10, 3))
+    """Return True when CUDA is available and device 0 is SM100-family Blackwell (B200/GB300)."""
+    return torch.cuda.is_available() and torch.cuda.get_device_capability(0) in _BLACKWELL_CAPS
+
+
+def has_sm103() -> bool:
+    """Return True when CUDA is available and device 0 is SM103 (B300/GB300)."""
+    return torch.cuda.is_available() and torch.cuda.get_device_capability(0) == (10, 3)
+
+
+def has_sm90() -> bool:
+    """Return True when CUDA is available and device 0 is SM90 (Hopper H20/H100/H800)."""
+    return torch.cuda.is_available() and torch.cuda.get_device_capability(0) == (9, 0)
+
+
+def has_supported_gpu() -> bool:
+    """Return True when CUDA device 0 matches any supported architecture (SM90/SM100/SM103)."""
+    return torch.cuda.is_available() and torch.cuda.get_device_capability(0) in _SUPPORTED_CAPS
 
 
 def require_sm100(reason: str = "SM100 CUDA required", *, allow_newer: bool = False) -> None:
-    """Skip the active test unless CUDA device 0 matches SM100 (or ``>= 10`` if ``allow_newer``)."""
+    """Skip the active test unless CUDA device 0 matches SM100-family (or ``>= 10`` if ``allow_newer``)."""
     if not torch.cuda.is_available():
         pytest.skip(reason)
     major, minor = torch.cuda.get_device_capability(0)
-    ok = major >= 10 if allow_newer else (major, minor) in ((10, 0), (10, 3))
+    ok = major >= 10 if allow_newer else (major, minor) in _BLACKWELL_CAPS
     if not ok:
+        pytest.skip(reason)
+
+
+def require_sm103(reason: str = "SM103 (B300/GB300) CUDA required") -> None:
+    """Skip the active test unless CUDA device 0 is SM103."""
+    if not has_sm103():
+        pytest.skip(reason)
+
+
+def require_sm90(reason: str = "SM90 (Hopper) CUDA required") -> None:
+    """Skip the active test unless CUDA device 0 is SM90."""
+    if not has_sm90():
+        pytest.skip(reason)
+
+
+def require_supported_gpu(reason: str = "Supported CUDA GPU (SM90/SM100/SM103) required") -> None:
+    """Skip the active test unless CUDA device 0 is a supported architecture."""
+    if not has_supported_gpu():
         pytest.skip(reason)
 
 
