@@ -1172,11 +1172,13 @@ wanted_ver = sys.argv[2]
 packages = [p for p in lock["package"] if p["name"] == "vllm"]
 if len(packages) != 1 or packages[0].get("version") != wanted_ver:
     raise SystemExit(f"uv.lock must contain exactly vllm {wanted_ver}")
-if platform.machine().lower() not in {"x86_64", "amd64"}:
+machine = platform.machine().lower()
+arch_tag = {"x86_64": "x86_64", "amd64": "x86_64", "aarch64": "aarch64", "arm64": "aarch64"}.get(machine)
+if arch_tag is None:
     raise SystemExit(f"unsupported architecture: {platform.machine()}")
 wheels = [
     w for w in packages[0].get("wheels", ())
-    if "manylinux_2_28_x86_64" in w["url"] and "cp38-abi3" in w["url"]
+    if f"manylinux_2_28_{arch_tag}" in w["url"] and "cp38-abi3" in w["url"]
 ]
 if len(wheels) == 1:
     w = wheels[0]
@@ -1184,7 +1186,7 @@ if len(wheels) == 1:
 elif not wheels and "git" in packages[0].get("source", {}):
     print("__GIT_SOURCE__ - 0 -")
 else:
-    raise SystemExit("exact x86_64 vLLM base wheel absent from uv.lock")
+    raise SystemExit(f"exact {arch_tag} vLLM base wheel absent from uv.lock")
 PY
       )
       if [[ "$locked_vllm_url" == "__GIT_SOURCE__" ]]; then
@@ -1196,7 +1198,12 @@ PY
         locked_vllm_filename=""
       fi
     else
-      locked_vllm_filename="vllm-${pinned_vllm}-cp38-abi3-manylinux_2_28_x86_64.whl"
+      local _arch_tag
+      case "$(uname -m)" in
+        aarch64|arm64) _arch_tag="aarch64" ;;
+        *) _arch_tag="x86_64" ;;
+      esac
+      locked_vllm_filename="vllm-${pinned_vllm}-cp38-abi3-manylinux_2_28_${_arch_tag}.whl"
     fi
     if ((need_vllm_prefetch)); then
       downloaded_wheel="$effective_artifact_dir/inputs/$locked_vllm_filename"
@@ -1346,11 +1353,13 @@ wanted_ver = sys.argv[2]
 packages = [p for p in lock["package"] if p["name"] == "vllm"]
 if len(packages) != 1 or packages[0].get("version") != wanted_ver:
     raise SystemExit(f"uv.lock must contain exactly vllm {wanted_ver}")
-if platform.machine().lower() not in {"x86_64", "amd64"}:
+machine = platform.machine().lower()
+arch_tag = {"x86_64": "x86_64", "amd64": "x86_64", "aarch64": "aarch64", "arm64": "aarch64"}.get(machine)
+if arch_tag is None:
     raise SystemExit(f"unsupported architecture: {platform.machine()}")
 wheels = [
     w for w in packages[0].get("wheels", ())
-    if "manylinux_2_28_x86_64" in w["url"] and "cp38-abi3" in w["url"]
+    if f"manylinux_2_28_{arch_tag}" in w["url"] and "cp38-abi3" in w["url"]
 ]
 if len(wheels) == 1:
     w = wheels[0]
@@ -1358,7 +1367,7 @@ if len(wheels) == 1:
 elif not wheels and "git" in packages[0].get("source", {}):
     print("__GIT_SOURCE__ - 0 -")
 else:
-    raise SystemExit("exact x86_64 vLLM base wheel absent from uv.lock")
+    raise SystemExit(f"exact {arch_tag} vLLM base wheel absent from uv.lock")
 PY
         )
         if [[ "$locked_vllm_url" == "__GIT_SOURCE__" ]]; then
