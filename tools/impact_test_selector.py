@@ -400,7 +400,6 @@ _ALL_MODEL_HUBS: frozenset[str] = frozenset(
         "invariant_kernel.support",
         "invariant_kernel.ops",
         "invariant_kernel.nn",
-        "invariant_kernel.support",
         "invariant_kernel.vllm",
         "invariant_kernel.transformers",
         "invariant_kernel.veomni",
@@ -873,14 +872,15 @@ def analyze_impact(
                 affected_models_set.update(MODEL_FAMILIES)
             if mod in (
                 "invariant_kernel.support",
-        "invariant_kernel.vllm",
+                "invariant_kernel.vllm",
                 "invariant_kernel.integrations.vllm.plugin",
                 "invariant_kernel.integrations.vllm.contract",
             ):
                 for rel, meta in test_meta.items():
                     if meta.boundary == "vllm" and meta.is_gpu:
                         impacted_tests.add(rel)
-            elif mod in (
+            if mod in (
+                "invariant_kernel.support",
                 "invariant_kernel.transformers",
                 "invariant_kernel.veomni",
                 "invariant_kernel.integrations.veomni.main_ppo",
@@ -888,11 +888,11 @@ def analyze_impact(
                 for rel, meta in test_meta.items():
                     if meta.boundary == "trainer" and meta.is_gpu:
                         impacted_tests.add(rel)
-            elif mod == "invariant_kernel.integrations.verl.gate1":
+            if mod == "invariant_kernel.integrations.verl.gate1":
                 for rel, meta in test_meta.items():
                     if meta.boundary == "verl" and meta.is_gpu:
                         impacted_tests.add(rel)
-            elif mod in ("invariant_kernel.ops", "invariant_kernel.nn"):
+            if mod in ("invariant_kernel.ops", "invariant_kernel.nn"):
                 if "tests/contracts/test_public_api_and_examples_contracts.py" in test_meta:
                     impacted_tests.add("tests/contracts/test_public_api_and_examples_contracts.py")
 

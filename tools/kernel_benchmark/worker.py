@@ -119,8 +119,8 @@ def run_worker(manifest_path, arm, round_index, output_path, *, probe=False, art
         r["stage"] = "device_and_provider"
         write_json(out, r)
         import torch
-        if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 0):
-            raise Unsupported("this pilot requires an available SM100 device")
+        if not torch.cuda.is_available() or tuple(torch.cuda.get_device_capability()) not in ((10, 0), (10, 3)):
+            raise Unsupported("this pilot requires an available Blackwell SM100/SM103 device")
         r["runtime"] = runtime_receipt(torch)
         torch.set_num_threads(min(16, os.cpu_count() or 16))
         pre_prepare_allocated = int(torch.cuda.memory_allocated())
@@ -248,8 +248,8 @@ def calibrate_worker(manifest_path, arm, output_path):
     try:
         verify_files(m["arms"][arm]["files"])
         import torch
-        if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 0):
-            raise Unsupported("this pilot requires an available SM100 device")
+        if not torch.cuda.is_available() or tuple(torch.cuda.get_device_capability()) not in ((10, 0), (10, 3)):
+            raise Unsupported("this pilot requires an available Blackwell SM100/SM103 device")
         torch.set_num_threads(min(16, os.cpu_count() or 16))
         prepared = prepare(m, arm, **rotation(m))
         torch.set_num_threads(1)

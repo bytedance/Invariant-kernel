@@ -136,13 +136,19 @@ BOUNDARY_MARKERS: frozenset[str] = frozenset({
     "contract",
 })
 
+ARCH_GPU_MARKERS: frozenset[str] = frozenset({
+    "sm90",
+    "sm100",
+    "sm103",
+})
+
 # Regex patterns matched against the test module stem (filename without `.py`).
 # A module may match multiple boundaries when it verifies a cross-boundary seam.
 _BOUNDARY_PATTERNS: dict[str, tuple[re.Pattern[str], ...]] = {
     "kernel": (
         re.compile(
             r"(?:^|_)(?:"
-            r"sm100|cute|fa4|swa|"
+            r"sm100|sm103|sm90|cute|fa4|swa|"
             r"linear_parity|linear_core|controlled_linear_providers|"
             r"rms_norm|rms_backward|"
             r"rope_cached_pair|rope_direct|rope_backward|"
@@ -268,13 +274,16 @@ def classify_test_module(path: str | Path) -> frozenset[str]:
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_collection_modifyitems(config, items):
-    """Attach orthogonal boundary markers before pytest evaluates ``-m`` filters."""
+    """Attach orthogonal boundary markers and ensure ``sm*`` arch markers imply ``gpu``."""
     del config
     for item in items:
         item_path = Path(str(getattr(item, "path", item.fspath)))
-        existing = {mark.name for mark in item.iter_markers()} & BOUNDARY_MARKERS
+        all_names = {mark.name for mark in item.iter_markers()}
+        existing = all_names & BOUNDARY_MARKERS
         for boundary in sorted(classify_test_module(item_path) - existing):
             item.add_marker(getattr(pytest.mark, boundary))
+        if (all_names & ARCH_GPU_MARKERS) and "gpu" not in all_names:
+            item.add_marker(pytest.mark.gpu)
 
 
 # ---------------------------------------------------------------------------

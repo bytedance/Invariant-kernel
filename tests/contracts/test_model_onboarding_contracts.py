@@ -124,6 +124,8 @@ def _scan_installed_fla_unused_nb_kernels() -> list[tuple[str, str]]:
 
 def test_every_model_registered_across_all_onboarding_registries() -> None:
     """Every model in ``configs/rl/models/*.yaml`` must appear in all onboarding registries."""
+    from invariant_kernel.support import MODEL_SUPPORT_MATRIX
+
     models = _discover_models()
     tiny_names = {s.name for s in REGISTERED_SPECS}
     dyn_names = {s.name for s in DYNAMIC_BATCHING_MODEL_SPECS}
@@ -139,6 +141,8 @@ def test_every_model_registered_across_all_onboarding_registries() -> None:
 
     missing: list[str] = []
     for m in models:
+        if m not in MODEL_SUPPORT_MATRIX:
+            missing.append(f"{m}: missing from src/invariant_kernel/support.py:MODEL_SUPPORT_MATRIX")
         if m not in tiny_names:
             missing.append(f"{m}: missing from tests/_abi/tiny_models.py:REGISTERED_SPECS")
         if m not in dyn_names:

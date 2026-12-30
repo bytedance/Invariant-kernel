@@ -341,7 +341,9 @@ def test_cudnn_swa_gpu_forward_fidelity_graph_and_memory_footprint():
     import cudnn
     from invariant_kernel.kernels.gemma4.swa.fused import gemma4_swa_contiguous_fused_forward
 
-    assert torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 0)
+    from _shared.cuda import has_sm100
+
+    assert has_sm100()
     length = 2048  # > SLIDING_WINDOW=1024 so the left window boundary is active
     manifest = gemma4_swa.template(mode="F_training", instance="train", baseline="cudnn_swa")
     manifest["case"]["length"] = length
@@ -418,7 +420,9 @@ def test_cudnn_swa_gpu_backward_reports_unsupported_or_matches_candidate():
     from invariant_kernel.kernels.gemma4.swa.backward_cute import gemma4_swa_backward_cute
     from invariant_kernel.kernels.gemma4.swa.fused import gemma4_swa_contiguous_fused_forward
 
-    assert torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 0)
+    from _shared.cuda import has_sm100
+
+    assert has_sm100()
     length = 2048
     manifest = gemma4_swa.template(mode="B", instance="train", baseline="cudnn_swa")
     manifest["case"]["length"] = length

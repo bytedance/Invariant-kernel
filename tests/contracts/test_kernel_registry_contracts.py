@@ -39,6 +39,7 @@ from _shared import (
     assert_zero_ulp,
     diff_bits,
 )
+from _shared.arch_reachability import iter_dynamic_arch_edges
 from _shared.numerics import _assert_tree_zero_ulp, _copy_tree_inplace
 from _shared.repo_ast_cache import (
     REPO_ROOT,
@@ -163,6 +164,12 @@ def _find_unreachable_kernels(
         for target in _extract_imported_modules(py_path, src_root):
             if target in mod_to_file:
                 adj[mod].add(target)
+    for parent_mod, child_mod in iter_dynamic_arch_edges(
+        mod_to_file.keys(),
+        get_source=lambda m: read_text_cached(mod_to_file[m]),
+        require_resolve_backend=True,
+    ):
+        adj[parent_mod].add(child_mod)
 
     visited: set[str] = set()
     queue: deque[str] = deque()
@@ -282,7 +289,7 @@ class TestBoundaryMarkerTaxonomyContract:
         raw_markers = data["tool"]["pytest"]["ini_options"]["markers"]
         registered = {entry.split(":", 1)[0].strip() for entry in raw_markers}
         required_boundaries = {"kernel", "trainer", "vllm", "verl", "contract"}
-        required_existing = {"gpu", "sm100", "stack", "gate1", "gate2", "tools", "full", "e2e"}
+        required_existing = {"gpu", "sm100", "sm103", "sm90", "stack", "gate1", "gate2", "tools", "full", "e2e"}
         assert required_boundaries <= registered, (
             f"Missing boundary marker(s) in pyproject.toml: {sorted(required_boundaries - registered)}"
         )

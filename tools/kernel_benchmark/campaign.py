@@ -3332,8 +3332,8 @@ def run_fast_probe(spec_path: str | Path, output_path: str | Path) -> dict:
     cells = spec.get("cells") or []
     n_rounds = max(1, int(spec.get("rounds") or 1))
 
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 0):
-        raise Unsupported("fast-probe requires an available SM100 device")
+    if not torch.cuda.is_available() or tuple(torch.cuda.get_device_capability()) not in ((10, 0), (10, 3)):
+        raise Unsupported("fast-probe requires an available Blackwell SM100/SM103 device")
 
     if hasattr(torch, "_dynamo") and hasattr(torch._dynamo, "config"):
         torch._dynamo.config.cache_size_limit = max(128, getattr(torch._dynamo.config, "cache_size_limit", 8))

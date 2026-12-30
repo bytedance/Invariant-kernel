@@ -198,14 +198,26 @@ class TestSm103BaseCpuContracts:
         assert seen == ["sm_100a", "sm_103a"]
 
     def test_fa4_producer_sm103_tuning_keys_present(self) -> None:
-        fa4_src = (SRC_ROOT / "kernels" / "common" / "fa4" / "producer.py").read_text(encoding="utf-8")
-        for key in (
-            "(True, False, 256, True)",
-            "(True, True, 256, True)",
-            "(True, False, 512, True)",
-            "(True, True, 512, True)",
+        fa4_path = SRC_ROOT / "kernels" / "common" / "fa4" / "producer.py"
+        tree = ast.parse(fa4_path.read_text(encoding="utf-8"), filename=str(fa4_path))
+        tuning_dict: ast.Dict | None = None
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign):
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name) and tgt.id == "_TUNING_CONFIG" and isinstance(node.value, ast.Dict):
+                        tuning_dict = node.value
+            elif isinstance(node, ast.AnnAssign):
+                if isinstance(node.target, ast.Name) and node.target.id == "_TUNING_CONFIG" and isinstance(node.value, ast.Dict):
+                    tuning_dict = node.value
+        assert tuning_dict is not None, "Could not locate _TUNING_CONFIG dict in fa4/producer.py"
+        keys = {ast.literal_eval(k) for k in tuning_dict.keys if k is not None}
+        for expected in (
+            (True, False, 256, True),
+            (True, True, 256, True),
+            (True, False, 512, True),
+            (True, True, 512, True),
         ):
-            assert key in fa4_src, f"Missing SM103 FA4 _TUNING_CONFIG key {key}"
+            assert expected in keys, f"Missing SM103 FA4 _TUNING_CONFIG key {expected!r}"
 
     def test_triton_4elem_sum_ptx_classifier_and_fail_closed(
         self, monkeypatch: pytest.MonkeyPatch

@@ -105,7 +105,9 @@ testpaths = ["tests"]
 addopts = "-ra --strict-markers -m 'not full and not e2e'"
 markers = [
   "gpu: needs a CUDA device.",
-  "sm100: needs an SM100 device. On other hardware the candidate does not exist, which is not a skip.",
+  "sm100: needs an SM100 (Blackwell B200) device. On other hardware the candidate does not exist, which is not a skip.",
+  "sm103: needs an SM103 (Blackwell B300/GB300) device. On other hardware the candidate does not exist, which is not a skip.",
+  "sm90: needs an SM90 (Hopper H100/H20) device. On other hardware the candidate does not exist, which is not a skip.",
   "stack: needs an optional GPU-stack package (transformers, verl, vllm, flash_attn, flashinfer, cutlass, quack, deep_gemm, omegaconf, cloudpickle).",
   "gate1: invariance - byte equality across the required prefill/decode/forward arms.",
   "gate2: fidelity against the untouched default's native execution strategy.",

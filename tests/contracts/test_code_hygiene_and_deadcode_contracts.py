@@ -827,26 +827,14 @@ def find_orphan_src_modules(
         else:
             roots.update(refs)
 
-    # Self-registered architecture profile plugins and convention-routed <op>_sm<XX> / sm<XX>_<op> backends.
-    arch_profiles_pkg = "invariant_kernel.kernels.common.arch_profiles"
-    conv_prefix_re = re.compile(r"^sm\d+_(.+)$")
-    conv_suffix_re = re.compile(r"^(.+)_sm\d+$")
-    if arch_profiles_pkg in all_src_mods:
-        prefix = f"{arch_profiles_pkg}.sm"
-        for mod_name in all_src_mods:
-            if mod_name.startswith(prefix):
-                edges[arch_profiles_pkg].add(mod_name)
-    for mod_name in all_src_mods:
-        if "." not in mod_name:
-            continue
-        pkg, leaf = mod_name.rsplit(".", 1)
-        m = conv_suffix_re.match(leaf) or conv_prefix_re.match(leaf)
-        if m:
-            parent_op = f"{pkg}.{m.group(1)}"
-            if parent_op in all_src_mods and parent_op != mod_name:
-                parent_src = all_files.get(all_src_mods[parent_op], "")
-                if "resolve_backend" in parent_src:
-                    edges[parent_op].add(mod_name)
+    from _shared.arch_reachability import iter_dynamic_arch_edges
+
+    for parent_mod, child_mod in iter_dynamic_arch_edges(
+        all_src_mods.keys(),
+        get_source=lambda m: all_files.get(all_src_mods[m], ""),
+        require_resolve_backend=True,
+    ):
+        edges[parent_mod].add(child_mod)
 
     visited: set[str] = set()
     queue: deque[str] = deque()
@@ -1250,26 +1238,14 @@ def find_runtime_unreachable_src_modules(
         for stmt in tree.body:
             _visit(stmt, (), False)
 
-    # Self-registered architecture profile plugins and convention-routed <op>_sm<XX> / sm<XX>_<op> backends.
-    arch_profiles_pkg = "invariant_kernel.kernels.common.arch_profiles"
-    conv_prefix_re = re.compile(r"^sm\d+_(.+)$")
-    conv_suffix_re = re.compile(r"^(.+)_sm\d+$")
-    if arch_profiles_pkg in all_src_mods:
-        prefix = f"{arch_profiles_pkg}.sm"
-        for mod_name in all_src_mods:
-            if mod_name.startswith(prefix):
-                live_edges[arch_profiles_pkg].add(mod_name)
-    for mod_name in all_src_mods:
-        if "." not in mod_name:
-            continue
-        pkg, leaf = mod_name.rsplit(".", 1)
-        m = conv_suffix_re.match(leaf) or conv_prefix_re.match(leaf)
-        if m:
-            parent_op = f"{pkg}.{m.group(1)}"
-            if parent_op in all_src_mods and parent_op != mod_name:
-                parent_src = all_files.get(all_src_mods[parent_op], "")
-                if "resolve_backend" in parent_src:
-                    live_edges[parent_op].add(mod_name)
+    from _shared.arch_reachability import iter_dynamic_arch_edges
+
+    for parent_mod, child_mod in iter_dynamic_arch_edges(
+        all_src_mods.keys(),
+        get_source=lambda m: all_files.get(all_src_mods[m], ""),
+        require_resolve_backend=True,
+    ):
+        live_edges[parent_mod].add(child_mod)
 
     # 4. Strict runtime BFS from runtime-only roots over live edges.
     visited: set[str] = set()
