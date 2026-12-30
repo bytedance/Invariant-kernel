@@ -71,7 +71,23 @@ def test_bootstrap_exposes_source_build_and_skips_official_vllm_install():
     script = (ROOT / "tools/init_rl_node.sh").read_text()
     assert "--vllm-source-build)" in script
     assert "sync_extra+=(--no-install-package vllm)" in script
+    assert "sync_extra+=(--no-install-package verl)" in script
     assert '"${release_build_args[@]}"' in script
+
+
+def test_source_build_fails_fast_on_shadowing_scripts_package(tmp_path):
+    venv = tmp_path / "venv"
+    py = venv / "bin" / "python"
+    py.parent.mkdir(parents=True)
+    py.write_text("", encoding="utf-8")
+    # Clean venv passes.
+    release._check_no_shadowing_scripts_package(py)
+    # Regular top-level scripts/__init__.py (as installed by verl) fails fast.
+    shadow = venv / "lib" / "python3.12" / "site-packages" / "scripts" / "__init__.py"
+    shadow.parent.mkdir(parents=True)
+    shadow.write_text("", encoding="utf-8")
+    with pytest.raises(release.ReleaseBuildError, match="shadows"):
+        release._check_no_shadowing_scripts_package(py)
 
 
 def test_bootstrap_release_reference_survives_source_export():

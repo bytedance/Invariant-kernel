@@ -122,6 +122,18 @@ def _series(name: str) -> dict[str, Any]:
     return matches[0]
 
 
+def _check_no_shadowing_scripts_package(python: Path) -> None:
+    """Fail fast before a 20+ min vLLM source build if site-packages/scripts shadows DeepGEMM."""
+    venv_root = python.parent.parent
+    for init_py in sorted(venv_root.glob("lib/python*/site-packages/scripts/__init__.py")):
+        raise ReleaseBuildError(
+            f"top-level regular package '{init_py}' (typically from verl) shadows "
+            "vLLM's vendored DeepGEMM `scripts/` namespace directory during "
+            "--no-build-isolation source builds; uninstall/defer verl before building "
+            "vLLM (tools/init_rl_node.sh --vllm-source-build handles this automatically)."
+        )
+
+
 def _prepare_vllm(
     work_root: Path,
     python: Path,
@@ -134,6 +146,8 @@ def _prepare_vllm(
     patches = sorted(patch_root.glob("*.patch"))
     if base_wheel is not None:
         _verify_python_only_patches(patches)
+    else:
+        _check_no_shadowing_scripts_package(python)
     source = work_root / "vllm"
     _run(["git", "clone", str(series["upstream"]), str(source)])
     _run(["git", "checkout", "--detach", revision], cwd=source)

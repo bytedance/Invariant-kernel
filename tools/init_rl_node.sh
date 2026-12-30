@@ -1125,6 +1125,10 @@ step_env() {
   local sync_extra=()
   if ((vllm_source_build)); then
     sync_extra+=(--no-install-package vllm)
+    # Defer verl until after prepare_vllm_release.py: verl ships a top-level
+    # regular `scripts/__init__.py` package that shadows vLLM's vendored
+    # DeepGEMM `scripts/` namespace directory during --no-build-isolation builds.
+    sync_extra+=(--no-install-package verl)
   fi
 
   if ((recreate)) && [[ -e "$venv_dir" || -L "$venv_dir" ]]; then
@@ -1404,6 +1408,39 @@ PY
       --output-manifest "$effective_artifact_dir/build-manifest.json"
     run_cmd uv pip uninstall --python "$env_python" \
       cmake semantic-version setuptools-rust setuptools-scm vcs-versioning wheel
+  fi
+
+  if ((vllm_source_build)); then
+    if ((dry_run)); then
+      log "[dry-run] install locked verl==${pinned_verl} wheel from uv.lock (--no-deps)"
+    else
+      mkdir -p "$effective_artifact_dir/inputs"
+      read -r locked_verl_url locked_verl_sha locked_verl_size locked_verl_filename < <(
+        "$env_python" - "$repo_root/uv.lock" "$pinned_verl" <<'PY'
+import sys
+import tomllib
+from pathlib import Path
+from urllib.parse import urlsplit
+
+lock = tomllib.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+wanted_ver = sys.argv[2]
+packages = [p for p in lock["package"] if p["name"] == "verl"]
+if len(packages) != 1 or packages[0].get("version") != wanted_ver:
+    raise SystemExit(f"uv.lock must contain exactly verl {wanted_ver}")
+wheels = list(packages[0].get("wheels", ()))
+if len(wheels) != 1:
+    raise SystemExit(f"expected exactly one locked verl wheel in uv.lock, found {len(wheels)}")
+w = wheels[0]
+print(w["url"], w["hash"].removeprefix("sha256:"), w["size"], Path(urlsplit(w["url"]).path).name)
+PY
+      )
+      local verl_wheel="$effective_artifact_dir/inputs/$locked_verl_filename"
+      log "installing deferred locked verl wheel ($locked_verl_filename)"
+      curl --fail --location --retry 3 --output "$verl_wheel" "$locked_verl_url"
+      [[ "$(sha256_file "$verl_wheel")" == "$locked_verl_sha" ]] || die "verl wheel SHA-256 mismatch"
+      [[ "$(stat -c '%s' "$verl_wheel")" == "$locked_verl_size" ]] || die "verl wheel size mismatch"
+      run_cmd uv pip install --python "$env_python" --no-deps --link-mode copy "$verl_wheel"
+    fi
   fi
 
   local need_fla_install=1
