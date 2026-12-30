@@ -46,11 +46,26 @@ Decode is a real split: one producer CTA per region writes the partials, and the
 ordered merge reduces them. The reference CUDA implementation uses
 `mma.sync.m16n8k16`, cp.async and ldmatrix with eight GQA heads in N8, without Q128
 padding. On SM100/B200 when eligible, both Gemma 4 and Qwen3.5 also dispatch Q=1
-decode to `decode_sm100.Sm100Decode` (`tcgen05` warp-specialized GQA=8 decode with
+decode to `decode_sm100.Sm100Decode` (`tcgen05` warp-specialized decode with
 wave-balanced `select_decode_nc` across prime split counts; Qwen3.5 folds
 single-region decode directly and merges multi-region splits with
 `launch_phase_merge_fast`), preserving `0-ULP` bitwise equality with the warp-MMA
 reference and virtual split.
+
+The Q35 `D=256` family admits two `(query heads, KV heads)` pairs, frozen in
+`kernels/qwen35/attention_config.py` (`QWEN35_ATTENTION_HEAD_GEOMETRIES`): `(16, 2)` for
+Qwen3.5-35B-A3B and `(24, 4)` (GQA=6) for Qwen3.5/3.6/3.8-27B. The arithmetic of
+one query head is independent of the pair, so the pair selects a schedule only: GQA=6
+runs the 2-CTA virtual split unpacked (128-row query tiles hold whole groups of 8, not
+of 6) or, for short paged queries whose unpacked tiles need more than two waves of the
+device, as zero-padded packed 16Q/2KV launches. Short means a mean of at most 64 tokens per
+request, or 128 from a KV capacity of 16K on. Q=1 decode runs either pair in one
+`Sm100Decode` launch: a CTA owns one KV head, the pair sets the grid, and the Q TMA
+zero-fills the two rows of the eight-row MMA tile that six query heads leave empty.
+`tests/kernels/test_qwen35_fa4_head_geometry.py` pins P == D == F, the cross-pair row
+equality and the per-pair cache keys at the operator boundary. No model route runs
+`(24, 4)`: the Qwen3.5 vLLM route validates the 35B-A3B pair, and the HF route admits only
+the `qwen3_5_moe` model types and reshapes to that pair without checking it.
 
 Prefill and the HF/FSDP forward of both models use the **virtual split**: one CTA
 owns a Q tile, forms each region's normalized partial and folds it into a

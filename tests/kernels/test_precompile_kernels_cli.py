@@ -440,8 +440,12 @@ def test_precompile_qwen35_fa4_page_sizes_36864_and_bwd_buckets(
     import torch
 
     decode_calls: list[tuple[int, int, int, int]] = []
-    paged_calls: list[tuple[int, bool]] = []
+    decode_heads: dict[tuple[int, int], set[int]] = {}
+    paged_calls: list[tuple[int, int, bool]] = []
+    ragged_heads: set[tuple[int, int]] = set()
     vjp_calls: list[dict[str, object]] = []
+    op_forwards: list[tuple[int, int, int]] = []
+    op_backwards: list[tuple[tuple[int, ...], list[int]]] = []
 
     class _FakeSm100Decode:
         def __init__(
@@ -454,16 +458,22 @@ def test_precompile_qwen35_fa4_page_sizes_36864_and_bwd_buckets(
             has_uq: bool,
             has_gate: bool,
             device: torch.device,
+            *,
+            query_heads: int,
+            kv_heads: int,
         ) -> None:
             del has_uk, has_uq, has_gate, device
-            decode_calls.append((batch, capacity, region, page_size))
+            decode_heads.setdefault((query_heads, kv_heads), set()).add(page_size)
+            if (query_heads, kv_heads) == (16, 2):
+                decode_calls.append((batch, capacity, region, page_size))
 
     class _FakeRagged:
         def __init__(self, device: torch.device, *, region_size: int) -> None:
             del device, region_size
 
         def run(self, q, k, v, g, indptr, *, return_aux: bool = False):
-            del k, v, g, indptr, return_aux
+            del v, g, indptr, return_aux
+            ragged_heads.add((int(q.shape[1]), int(k.shape[1])))
             return torch.zeros_like(q)
 
     class _FakeConfig:
@@ -473,8 +483,9 @@ def test_precompile_qwen35_fa4_page_sizes_36864_and_bwd_buckets(
     def _fake_run_varlen_paged_virtual(
         q, k, v, cu_q, used_k, pt, *, output, lse, gate=None, seqused_q=None, config=None
     ):
-        del q, v, cu_q, used_k, pt, gate, config
-        paged_calls.append((int(k.shape[1]), seqused_q is not None))
+        del v, cu_q, used_k, pt, gate, config
+        assert int(q.shape[1]) == {2: 16, 4: 24}[int(k.shape[2])]
+        paged_calls.append((int(q.shape[1]), int(k.shape[1]), seqused_q is not None))
         return output, lse
 
     def _fake_gated_attention_vjp(q, k, v, g, indptr, u, lse, do, *, max_seqlen: int, needs):
@@ -483,6 +494,7 @@ def test_precompile_qwen35_fa4_page_sizes_36864_and_bwd_buckets(
         vjp_calls.append(
             {
                 "tq": int(q.shape[0]),
+                "query_heads": int(q.shape[1]),
                 "batch_size": len(indptr_list) - 1,
                 "indptr": indptr_list,
                 "max_seqlen": max_seqlen,
@@ -490,12 +502,26 @@ def test_precompile_qwen35_fa4_page_sizes_36864_and_bwd_buckets(
         )
         return (None, None, None, None)
 
+    def _fake_op_varlen(q, k, v, g, indptr, *, region_size: int, lengths):
+        op_forwards.append((int(q.shape[1]), int(k.shape[1]), region_size))
+
+        def record(grad):
+            op_backwards.append((tuple(lengths), indptr.tolist()))
+            return grad
+
+        out = (q + g) + (k + v).sum(dim=1, keepdim=True)
+        out.register_hook(record)
+        return out
+
+    fake_ops_mod = types.ModuleType("invariant_kernel.ops.attention")
+    fake_ops_mod.gated_fixed_region_attention_varlen = _fake_op_varlen
     fake_bwd_mod = types.ModuleType("invariant_kernel.integrations.transformers.qwen3_5.attention_backward")
     fake_bwd_mod.gated_attention_vjp = _fake_gated_attention_vjp
     fake_fa4_mod = types.ModuleType("invariant_kernel.integrations.transformers.qwen3_5.attention_fa4")
     fake_fa4_mod.Qwen35FA4RaggedAttention = _FakeRagged
     fake_cfg_mod = types.ModuleType("invariant_kernel.kernels.qwen35.attention_config")
     fake_cfg_mod.QWEN35_ATTENTION_REGION = 256
+    fake_cfg_mod.QWEN35_ATTENTION_HEAD_GEOMETRIES = ((16, 2), (24, 4))
     fake_dec_mod = types.ModuleType("invariant_kernel.kernels.qwen35.fa4.decode_sm100")
     fake_dec_mod.Sm100Decode = _FakeSm100Decode
     fake_rt_mod = types.ModuleType("invariant_kernel.kernels.qwen35.fa4.runtime")
@@ -504,6 +530,7 @@ def test_precompile_qwen35_fa4_page_sizes_36864_and_bwd_buckets(
     fake_rt_mod.run_varlen_paged_virtual = _fake_run_varlen_paged_virtual
 
     monkeypatch.setattr(pk, "_bf16_randn", _empty_bf16)
+    monkeypatch.setitem(sys.modules, fake_ops_mod.__name__, fake_ops_mod)
     monkeypatch.setitem(sys.modules, fake_bwd_mod.__name__, fake_bwd_mod)
     monkeypatch.setitem(sys.modules, fake_fa4_mod.__name__, fake_fa4_mod)
     monkeypatch.setitem(sys.modules, fake_cfg_mod.__name__, fake_cfg_mod)
@@ -514,6 +541,11 @@ def test_precompile_qwen35_fa4_page_sizes_36864_and_bwd_buckets(
     assert res["page_sizes"] == [64, 128]
     assert res["bwd_buckets"] == [[1, 256], [1, 2048], [2, 2048], [4, 2048]]
 
+    # Every admitted head pair is warmed on every route.
+    assert res["head_geometries"] == [[16, 2], [24, 4]]
+    assert decode_heads == {(16, 2): {64, 128}, (24, 4): {64, 128}}
+    assert ragged_heads == {(16, 2), (24, 4)}
+
     # Sm100Decode warmed for both page_size in (64, 128), including 36864 capacity buckets.
     seen_decode_page_sizes = {ps for _, _, _, ps in decode_calls}
     assert seen_decode_page_sizes == {64, 128}
@@ -522,24 +554,30 @@ def test_precompile_qwen35_fa4_page_sizes_36864_and_bwd_buckets(
             assert (batch, 36864, 256, ps) in decode_calls
 
     # run_varlen_paged_virtual warmed for both page_size in (64, 128) with seqused_q=None and non-None.
-    assert paged_calls == [(64, False), (64, True), (128, False), (128, True)]
+    expected_paged = [(hq, ps, sq) for hq in (16, 24) for ps in (64, 128) for sq in (False, True)]
+    assert paged_calls == expected_paged
 
-    # gated_attention_vjp warmed across all 4 SM100 BwdConfig buckets.
-    expected_bwd = [(1, 256), (1, 2048), (2, 2048), (4, 2048)]
+    # All 4 SM100 BwdConfig buckets are warmed for both head pairs, each through the route that
+    # runs the pair: the HF VJP for 16Q/2KV, the public op (deterministic backward) for 24Q/4KV.
+    buckets = ((1, 256), (1, 2048), (2, 2048), (4, 2048))
+    assert op_forwards == [(24, 4, 256)] * 4
+    assert op_backwards == [((sl,) * bs, [i * sl for i in range(bs + 1)]) for bs, sl in buckets]
     assert len(vjp_calls) == 4
-    for call, (bs, sl) in zip(vjp_calls, expected_bwd, strict=True):
+    for call, (bs, sl) in zip(vjp_calls, buckets, strict=True):
+        assert call["query_heads"] == 16
         assert call["tq"] == bs * sl
         assert call["batch_size"] == bs
         assert call["indptr"] == [i * sl for i in range(bs + 1)]
         assert call["max_seqlen"] == sl
 
-    # forward_only=True skips gated_attention_vjp while preserving both page_sizes.
+    # forward_only=True skips both backward routes while preserving both page_sizes.
     vjp_calls.clear()
+    op_forwards.clear()
     paged_calls.clear()
     fwd_res = pk._precompile_qwen35_fa4(torch.device("cpu"), forward_only=True)
     assert fwd_res["bwd_buckets"] == []
-    assert vjp_calls == []
-    assert paged_calls == [(64, False), (64, True), (128, False), (128, True)]
+    assert vjp_calls == [] and op_forwards == []
+    assert paged_calls == expected_paged
 
 
 def test_precompile_qwen38_linear_p2p_allreduce_v3_variants(

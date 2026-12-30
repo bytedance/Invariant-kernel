@@ -1110,73 +1110,104 @@ def _precompile_qwen35_fa4(device: Any, *, forward_only: bool) -> dict[str, Any]
 
     from invariant_kernel.integrations.transformers.qwen3_5.attention_backward import gated_attention_vjp
     from invariant_kernel.integrations.transformers.qwen3_5.attention_fa4 import Qwen35FA4RaggedAttention
-    from invariant_kernel.kernels.qwen35.attention_config import QWEN35_ATTENTION_REGION
+    from invariant_kernel.kernels.qwen35.attention_config import (
+        QWEN35_ATTENTION_HEAD_GEOMETRIES,
+        QWEN35_ATTENTION_REGION,
+    )
     from invariant_kernel.kernels.qwen35.fa4.decode_sm100 import Sm100Decode
     from invariant_kernel.kernels.qwen35.fa4.runtime import Attention, Config, run_varlen_paged_virtual
+    from invariant_kernel.ops.attention import gated_fixed_region_attention_varlen
 
     del Attention
     region = QWEN35_ATTENTION_REGION
     page_sizes = (64, 128)
-    decode_plans = (
-        (1, 512), (8, 512), (48, 1024), (96, 16384),
-        (1, 1024), (8, 1024), (1, 4096), (8, 4096), (256, 4096),
-        (1, 16384), (1, 36864), (8, 36864), (32, 36864), (96, 36864),
-        (8, 262144),
-    )
-    for page_size in page_sizes:
-        for batch, capacity in decode_plans:
-            _ = Sm100Decode(batch, capacity, region, page_size, True, False, True, device)
+    decode_plans = {
+        (16, 2): (
+            (1, 512), (8, 512), (48, 1024), (96, 16384),
+            (1, 1024), (8, 1024), (1, 4096), (8, 4096), (256, 4096),
+            (1, 16384), (1, 36864), (8, 36864), (32, 36864), (96, 36864),
+            (8, 262144),
+        ),
+        # Planned on batch * kv_heads / 2, so the same kernels sit at other batches: one
+        # cell per kernel the 24Q/4KV plans can select.
+        (24, 4): (
+            (1, 512), (4, 512), (1, 1024), (20, 1024), (24, 1024), (128, 1024),
+            (1, 16384), (13, 49152), (4, 262144),
+        ),
+    }
+    for (query_heads, kv_heads), plans in decode_plans.items():
+        for page_size in page_sizes:
+            for batch, capacity in plans:
+                _ = Sm100Decode(
+                    batch, capacity, region, page_size, True, False, True, device,
+                    query_heads=query_heads, kv_heads=kv_heads,
+                )
 
     ragged = Qwen35FA4RaggedAttention(device, region_size=region)
-    for seqlen in (1, 256):
-        q, k, v, g = (
-            _bf16_randn(device, (seqlen, 16, 256)),
-            _bf16_randn(device, (seqlen, 2, 256)),
-            _bf16_randn(device, (seqlen, 2, 256)),
-            _bf16_randn(device, (seqlen, 16, 256)),
-        )
-        indptr = torch.tensor([0, seqlen], dtype=torch.int32, device=device)
-        for return_aux in (False, True):
-            _ = ragged.run(q, k, v, g, indptr, return_aux=return_aux)
-        del q, k, v, g, indptr
+    cfg_pg = Config(region_size=region)
+    for query_heads, kv_heads in QWEN35_ATTENTION_HEAD_GEOMETRIES:
+        q_shape, kv_shape = (query_heads, 256), (kv_heads, 256)
+        for seqlen in (1, 256):
+            q, k, v, g = (
+                _bf16_randn(device, (seqlen, *q_shape)),
+                _bf16_randn(device, (seqlen, *kv_shape)),
+                _bf16_randn(device, (seqlen, *kv_shape)),
+                _bf16_randn(device, (seqlen, *q_shape)),
+            )
+            indptr = torch.tensor([0, seqlen], dtype=torch.int32, device=device)
+            for return_aux in (False, True):
+                _ = ragged.run(q, k, v, g, indptr, return_aux=return_aux)
+            del q, k, v, g, indptr
+
+        # Two requests keep 24Q/4KV on its unpacked kernel; its padded short-query route
+        # launches the 16Q/2KV kernel warmed here too.
+        q_pg, g_pg = _bf16_randn(device, (256, *q_shape)), _bf16_randn(device, (256, *q_shape))
+        out_pg = torch.empty_like(q_pg)
+        lse_pg = torch.empty((256, query_heads), dtype=torch.float32, device=device)
+        cu_q_pg = torch.tensor([0, 128, 256], dtype=torch.int32, device=device)
+        seqused_q_pg = torch.tensor([128, 128], dtype=torch.int32, device=device)
+        pt = torch.arange(4, dtype=torch.int32, device=device).view(2, 2)
+        used_k = torch.tensor([128, 128], dtype=torch.int32, device=device)
+        for page_size in page_sizes:
+            kv_buf = _bf16_randn(device, (8, kv_heads, page_size, 512))
+            k_raw, v_raw = kv_buf.transpose(1, 2).split(256, dim=-1)
+            for sq in (None, seqused_q_pg):
+                run_varlen_paged_virtual(
+                    q_pg, k_raw, v_raw, cu_q_pg, used_k, pt,
+                    output=out_pg, lse=lse_pg, gate=g_pg, seqused_q=sq, config=cfg_pg,
+                )
+            del kv_buf, k_raw, v_raw
+        del q_pg, g_pg, out_pg, lse_pg, cu_q_pg, seqused_q_pg, pt, used_k
+
+        if not forward_only:
+            for batch_size, seq_len in _QWEN35_SM100_FA4_BWD_BUCKETS:
+                tq = batch_size * seq_len
+                indptr = torch.arange(0, batch_size + 1, dtype=torch.int32, device=device) * seq_len
+                operands = tuple(_bf16_randn(device, (tq, *s)) for s in (q_shape, kv_shape, kv_shape, q_shape))
+                if (query_heads, kv_heads) == (16, 2):
+                    _ = gated_attention_vjp(
+                        *operands, indptr, _bf16_randn(device, (tq, *q_shape)),
+                        torch.zeros((tq, query_heads), dtype=torch.float32, device=device),
+                        _bf16_randn(device, (tq, *q_shape)),
+                        max_seqlen=seq_len, needs=(True, True, True, True),
+                    )
+                else:
+                    # No model route runs this pair: its gradients come from the public op, which
+                    # compiles the deterministic backward and not the HF route's variant.
+                    with torch.enable_grad():
+                        leaves = [t.requires_grad_() for t in operands]
+                        out = gated_fixed_region_attention_varlen(
+                            *leaves, indptr, region_size=region, lengths=(seq_len,) * batch_size,
+                        )
+                        _ = torch.autograd.grad(out, leaves, _bf16_randn(device, (tq, *q_shape)))
+                    del leaves, out
+                del operands, indptr
     del ragged
 
-    q_pg, g_pg = _bf16_randn(device, (256, 16, 256)), _bf16_randn(device, (256, 16, 256))
-    out_pg = torch.empty_like(q_pg)
-    lse_pg = torch.empty((256, 16), dtype=torch.float32, device=device)
-    cu_q_pg = torch.tensor([0, 128, 256], dtype=torch.int32, device=device)
-    seqused_q_pg = torch.tensor([128, 128], dtype=torch.int32, device=device)
-    pt = torch.arange(4, dtype=torch.int32, device=device).view(2, 2)
-    used_k = torch.tensor([128, 128], dtype=torch.int32, device=device)
-    cfg_pg = Config(region_size=region)
-    for page_size in page_sizes:
-        kv_buf = _bf16_randn(device, (8, 2, page_size, 512))
-        k_raw, v_raw = kv_buf.transpose(1, 2).split(256, dim=-1)
-        for sq in (None, seqused_q_pg):
-            run_varlen_paged_virtual(
-                q_pg, k_raw, v_raw, cu_q_pg, used_k, pt,
-                output=out_pg, lse=lse_pg, gate=g_pg, seqused_q=sq, config=cfg_pg,
-            )
-        del kv_buf, k_raw, v_raw
-    del q_pg, g_pg, out_pg, lse_pg, cu_q_pg, seqused_q_pg, pt, used_k
-
-    if not forward_only:
-        for batch_size, seq_len in _QWEN35_SM100_FA4_BWD_BUCKETS:
-            tq = batch_size * seq_len
-            indptr = torch.arange(0, batch_size + 1, dtype=torch.int32, device=device) * seq_len
-            _ = gated_attention_vjp(
-                _bf16_randn(device, (tq, 16, 256)), _bf16_randn(device, (tq, 2, 256)),
-                _bf16_randn(device, (tq, 2, 256)), _bf16_randn(device, (tq, 16, 256)),
-                indptr, _bf16_randn(device, (tq, 16, 256)),
-                torch.zeros((tq, 16), dtype=torch.float32, device=device),
-                _bf16_randn(device, (tq, 16, 256)),
-                max_seqlen=seq_len, needs=(True, True, True, True),
-            )
-            del indptr
-
     return {
-        "decode_plans": len(decode_plans) * len(page_sizes),
+        "decode_plans": sum(map(len, decode_plans.values())) * len(page_sizes),
         "page_sizes": list(page_sizes),
+        "head_geometries": [list(pair) for pair in QWEN35_ATTENTION_HEAD_GEOMETRIES],
         "bwd_buckets": [list(b) for b in _QWEN35_SM100_FA4_BWD_BUCKETS] if not forward_only else [],
         "region_size": region,
         "forward_only": forward_only,

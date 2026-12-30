@@ -89,6 +89,34 @@ the **Unsupported** table above).
   Python/model configuration and shared by prefill, decode and training forward
   ([knobs](implementation/knobs.md)). Decode splits depend only on sequence
   length, not on batch occupancy.
+- **`D=256` attention with 24 query / 4 KV heads (GQA=6).** Supported at the operator
+  boundary (`ops.gated_fixed_region_attention_{varlen,paged_prefill,paged_decode}`); no
+  model route selects it yet. Long queries (`8K–60K` tokens) cost the same per head as
+  16Q/2KV (`1.33x–1.61x` in total for `1.5x` the heads). Short paged queries depend on the
+  batch and the KV capacity, measured in CUDA Graph replay on GB200 (152 SMs) against one
+  16Q/2KV launch: up to 3 requests the unpacked launch fits the device in one wave and costs
+  `1.0x–1.1x`; 4–6 requests take two waves, `1.9x–2.1x`. From 7 requests (more than two
+  waves) the schedule follows the mean query length. At `KV >= 16K`, means of `<= 128`
+  tokens run as two padded packed 16Q/2KV launches at `1.8x–2.2x`, and the unpacked schedule
+  just above costs `1.4x–2.9x`. At `KV = 4K–8K` the padded launches cover means of `<= 64`
+  tokens at `2.1x–2.8x`, and the unpacked schedule peaks at `2.7x–3.3x` just above. Both
+  fall to `1.3x–1.7x` at 512 tokens. One more token across the rule therefore costs up to
+  `1.6x` at `KV >= 16K` and up to `2.1x` at `KV = 8K` (`B=32`, 64 to 65 tokens:
+  `0.46 -> 0.96 ms`). Eager, the padded route adds about `0.2 ms` of host time, so on a short
+  cache it is host-bound and slower than the unpacked launch it replaces (`B=8, KV=4K`, 16
+  tokens: `0.34` against `0.23 ms`, and `0.12 ms` at 16Q/2KV). The rule reads the mean, so
+  one long request moves a batch of short ones onto the unpacked schedule: 31 requests of 16
+  tokens plus one of 4096 (`KV=16K`) take `2.8 ms` unpacked against `1.8 ms` padded and
+  `1.0 ms` at 16Q/2KV. Decode is one native launch.
+  In CUDA Graph replay on GB200 (hot L2, distinct pages per request) it costs
+  `1.0x–2.1x` one 16Q/2KV launch for twice the KV heads: `10.9 / 10.5 us` at `B=1, KV=4K`,
+  `148 / 79 us` at `B=8, KV=32K`, and `2.0x` where reading K/V from HBM bounds the step
+  (`B=72`: `1.26 / 0.63 ms` at `KV=32K`, `2.35 / 1.17 ms` at `60K`). The warp-MMA reference
+  decode (`warp_merge=False`, contiguous K/V) and the debug intermediates are 16Q/2KV only.
+  Cross-pair and P/D/F equality are stated for finite operands; as at 16Q/2KV, which
+  masked `0 * Inf` products a non-finite K/V value reaches follows the tile schedule.
+  **Open stage gate:** the end-to-end effect on a 27B model (step time, throughput, peak
+  memory) and every B200 figure are unmeasured.
 - **Long-sequence and sliding-window attention.** On SM100, Qwen3.5 FA4
   virtual-split prefill matches or beats stock FA4 through `16K` and sits within
   `1.02x–1.06x` at `262K` (decode passes `24/24` fast cells vs FA4 and `22/24`

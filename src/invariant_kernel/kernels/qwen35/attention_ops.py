@@ -172,12 +172,15 @@ def _transpose_t16_to_16t_kernel(
     tokens,
     src_row_stride,
     BLOCK_T: tl.constexpr,
+    HEADS: tl.constexpr,
+    HEADS_POW2: tl.constexpr,
 ) -> None:
+    """``[T, HEADS]`` -> ``[HEADS, T]``; ``HEADS_POW2`` is the power-of-two tile holding the heads."""
     t_offs = tl.program_id(0).to(tl.int64) * BLOCK_T + tl.arange(0, BLOCK_T).to(tl.int64)
     tokens_i64 = tokens + tl.zeros((), dtype=tl.int64)
     stride_i64 = src_row_stride + tl.zeros((), dtype=tl.int64)
-    h_offs = tl.arange(0, 16).to(tl.int64)
-    src_mask = t_offs[:, None] < tokens_i64
+    h_offs = tl.arange(0, HEADS_POW2).to(tl.int64)
+    src_mask = (t_offs[:, None] < tokens_i64) & (h_offs[None, :] < HEADS)
     tile = tl.load(
         src_ptr + t_offs[:, None] * stride_i64 + h_offs[None, :],
         mask=src_mask,
@@ -187,20 +190,20 @@ def _transpose_t16_to_16t_kernel(
     tl.store(
         dst_ptr + h_offs[:, None] * tokens_i64 + t_offs[None, :],
         tile_t,
-        mask=t_offs[None, :] < tokens_i64,
+        mask=(t_offs[None, :] < tokens_i64) & (h_offs[:, None] < HEADS),
     )
 
 
 def qwen35_lse_heads_first(lse: torch.Tensor) -> torch.Tensor:
-    """Transpose ``[T, 16]`` FP32 LSE to contiguous ``[16, T]`` for native FA4 backward."""
+    """Transpose ``[T, Hq]`` FP32 LSE to contiguous ``[Hq, T]`` for native FA4 backward."""
     lse_ht = lse.mT
     if lse_ht.is_contiguous():
         return lse_ht
-    tokens = int(lse.shape[0])
-    out = torch.empty((16, tokens), dtype=torch.float32, device=lse.device)
+    tokens, heads = int(lse.shape[0]), int(lse.shape[1])
+    out = torch.empty((heads, tokens), dtype=torch.float32, device=lse.device)
     if tokens == 0:
         return out
-    if lse.is_cuda and lse.stride(-1) == 1 and lse.shape[1] == 16:
+    if lse.is_cuda and lse.stride(-1) == 1 and 0 < heads <= 64:
         with torch.cuda.device(lse.device):
             _transpose_t16_to_16t_kernel[(triton.cdiv(tokens, 128),)](
                 lse,
@@ -208,6 +211,8 @@ def qwen35_lse_heads_first(lse: torch.Tensor) -> torch.Tensor:
                 tokens,
                 lse.stride(0),
                 BLOCK_T=128,
+                HEADS=heads,
+                HEADS_POW2=triton.next_power_of_2(heads),
                 num_warps=4,
             )
         return out

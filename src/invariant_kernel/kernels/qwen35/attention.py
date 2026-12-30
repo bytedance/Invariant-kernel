@@ -10,7 +10,10 @@ from typing import Any
 import torch
 
 from ..common.arch import is_sm100
-from .attention_config import qwen35_attention_region_size
+from .attention_config import (
+    qwen35_attention_region_size,
+    qwen35_attention_tensor_heads,
+)
 
 QWEN35_ATTENTION_WORKSPACE_BYTES = 3 << 30
 _WORKSPACE_MIN_ALIGNMENT = 256 << 20
@@ -75,16 +78,16 @@ def _attention_inputs(
     value: torch.Tensor,
     gate: torch.Tensor,
 ) -> None:
+    query_heads, kv_heads, _ = qwen35_attention_tensor_heads(query, key)
     expected = (
         query.ndim == 3
-        and query.shape[1:] == (16, 256)
-        and key.shape == (query.shape[0], 2, 256)
+        and key.shape == (query.shape[0], kv_heads, 256)
         and value.shape == key.shape
         and gate.shape == query.shape
     )
     if not expected:
         raise RuntimeError(
-            "Qwen3.5 gated attention requires Q/G [T,16,256], K/V [T,2,256]"
+            f"Qwen3.5 gated attention requires Q/G [T,{query_heads},256], K/V [T,{kv_heads},256]"
         )
     if any(t.dtype is not torch.bfloat16 for t in (query, key, value, gate)):
         raise RuntimeError("Qwen3.5 gated attention requires BF16 tensors")
@@ -192,7 +195,7 @@ class Qwen35FA4RaggedRunner:
             raise ValueError("HF FA4 indptr must cover ordered contiguous requests")
         output = torch.empty_like(query) if output is None else output
         lse = (
-            torch.empty((query.shape[0], 16), dtype=torch.float32, device=query.device)
+            torch.empty((query.shape[0], query.shape[1]), dtype=torch.float32, device=query.device)
             if lse is None
             else lse
         )

@@ -9,11 +9,14 @@
 #
 # This modified file is released under the same license.
 
-"""Shared SM100 tcgen05 warp-specialized paged decode attention core (GQA=8).
+"""Shared SM100 tcgen05 warp-specialized paged decode attention core.
 
 Parameterizes Gemma 4 (QK512/PV256/KV32, page32, ungated) and Qwen 3.5
 (D=256/KV64, page64|128, optional output gate) over a single warp-specialized
 CuTe DSL base while preserving exact 0-ULP arithmetic and barrier schedules.
+One CTA owns one KV head and its query heads (``kv_heads`` x ``qheads_per_kvhead``,
+2 x 8 by default). The MMA tile is always eight query rows: with fewer query heads the
+Q TMA zero-fills the rest of the tile, and those rows are never folded or stored.
 """
 from __future__ import annotations
 
@@ -58,6 +61,8 @@ _LN2 = 0.6931471805599453
 class DecodeSm100WarpBase:
     """Shared WG0 softmax/rescale/fold/store and Warp-5 PV MMA building blocks."""
 
+    kv_heads: int = 2
+    qheads_per_kvhead: int = 8
     _o_md_count: int
     _softmax_vals_per_thread: int
     _softmax_sync_on_first: bool
@@ -137,7 +142,7 @@ class DecodeSm100WarpBase:
                 st_pv_c.advance()
                 cute.copy(thr_ld_o, tOgO_s, rO)
                 for md_idx in cutlass.range_constexpr(self._o_md_count):
-                    for h in cutlass.range_constexpr(8):
+                    for h in cutlass.range_constexpr(self.qheads_per_kvhead):
                         rO[md_idx * 8 + h] = _mul_rn(rO[md_idx * 8 + h], sAlpha[p_slot, h])
                 cute.copy(thr_st_o, rO, tOdO_d)
                 cute.arch.fence_view_async_tmem_store()
@@ -185,7 +190,7 @@ class DecodeSm100WarpBase:
         self, tidx, sm_h, sm_c, scale_qk, log2_e, ln2, rState, sInv, sLse,
         rO, tOgO_s, thr_ld_o, wg0_bar, ppv, spvc, rAcc, rAccMax, rAccDen,
     ):
-        if tidx < 64 and sm_c == 0:
+        if tidx < 64 and sm_c == 0 and sm_h < self.qheads_per_kvhead:
             sInv[sm_h] = cute.arch.rcp_approx(rState[1])
             sLse[sm_h] = _mul_rn(_fma_rn(rState[0], scale_qk, _lg2_ftz(rState[1])), ln2)
         if cutlass.const_expr(self.wg0_pre):
@@ -197,7 +202,7 @@ class DecodeSm100WarpBase:
         spvc.advance()
         if cutlass.const_expr(not self.wg0_pre):
             wg0_bar.arrive_and_wait()
-        for h in cutlass.range_constexpr(8):
+        for h in cutlass.range_constexpr(self.qheads_per_kvhead):
             local_lse, inv_s, m_old = sLse[h], sInv[h], rAccMax[h]
             new_max = cute.arch.fmax(m_old, local_lse)
             old_scale = cutlass.Float32(1.0) if new_max == m_old else _ex2_noftz(_mul_rn(_sub_rn(m_old, new_max), log2_e))
@@ -215,7 +220,7 @@ class DecodeSm100WarpBase:
         rO, tOgO_s, thr_ld_o, wg0_bar, ppv, spvc,
     ):
         sp64 = cutlass.Int64(sp)
-        if tidx < 64 and sm_c == 0:
+        if tidx < 64 and sm_c == 0 and sm_h < self.qheads_per_kvhead:
             sInv[sm_h] = cute.arch.rcp_approx(rState[1])
             mL0[row_base + cutlass.Int64(sm_h), sp64] = _mul_rn(_fma_rn(rState[0], scale_qk, _lg2_ftz(rState[1])), ln2)
         if cutlass.const_expr(self.wg0_pre):
@@ -229,18 +234,18 @@ class DecodeSm100WarpBase:
             wg0_bar.arrive_and_wait()
         for md in cutlass.range_constexpr(self._o_md_count):
             d_coord = cutlass.Int64(md * 128 + tidx)
-            for h in cutlass.range_constexpr(8):
+            for h in cutlass.range_constexpr(self.qheads_per_kvhead):
                 mP0[row_base + cutlass.Int64(h), sp64, d_coord] = _mul_rn(rO[md * 8 + h], sInv[h])
         return spvc
 
     @cute.jit
     def _emit_out(self, b, kh, h, d_coord, x_bf, mGate, mOut):
         if cutlass.const_expr(self.has_gate):
-            g_f = mGate[b, kh * 8 + h, d_coord].to(cutlass.Float32)
+            g_f = mGate[b, kh * self.qheads_per_kvhead + h, d_coord].to(cutlass.Float32)
             sig = (cutlass.Float32(1.0) / (cutlass.Float32(1.0) + cute.math.exp(-g_f))).to(cutlass.BFloat16)
-            mOut[b, kh * 8 + h, d_coord] = (x_bf.to(cutlass.Float32) * sig.to(cutlass.Float32)).to(cutlass.BFloat16)
+            mOut[b, kh * self.qheads_per_kvhead + h, d_coord] = (x_bf.to(cutlass.Float32) * sig.to(cutlass.Float32)).to(cutlass.BFloat16)
         else:
-            mOut[b, kh * 8 + h, d_coord] = x_bf
+            mOut[b, kh * self.qheads_per_kvhead + h, d_coord] = x_bf
 
     @cute.jit
     def _qk_mma_step(self, mma_qk, tStS_0, tStS_1, tSrK, tSrQ, pk, skc, pqk, sqkp):
@@ -258,7 +263,7 @@ class DecodeSm100WarpBase:
 
 
 class DecodeSm100Base(DecodeSm100WarpBase):
-    """Parameterized SM100 warp-specialized tcgen05 decode kernel (GQA=8).
+    """Parameterized SM100 warp-specialized tcgen05 decode kernel.
 
     Variants:
       0: Single-split (splits == 1) writing direct output & LSE.
@@ -272,13 +277,17 @@ class DecodeSm100Base(DecodeSm100WarpBase):
         sV_slots: int = 8, v_gran: int = 2, maxreg_w45: int = 0, evict_kv: bool = True,
         pdl_signal: bool = False, has_uk: bool = True, has_uq: bool = False, has_gate: bool = False,
         wg0_pre: bool = False, fold_prefix: bool = False, maxreg_wg0: int = 0,
+        kv_heads: int = 2, qheads_per_kvhead: int = 8,
     ):
         assert head_dim in (256, 512) and kv_tile in (32, 64) and variant in (0, 3, 4)
         assert not fold_prefix or variant == 3
         assert region_size >= 64 and region_size % 64 == 0
         assert (page_size == 32 and region_size == 512) if kv_tile == 32 else (page_size in (64, 128))
+        assert kv_heads >= 1 and 1 <= qheads_per_kvhead <= 8
         o_md_count = head_dim // 128
         assert sV_slots % v_gran == 0 and o_md_count % v_gran == 0
+        self.kv_heads = kv_heads
+        self.qheads_per_kvhead = qheads_per_kvhead
         self.head_dim = head_dim
         self.kv_tile = kv_tile
         self.qk_pair_mode = kv_tile == 32
@@ -401,7 +410,7 @@ class DecodeSm100Base(DecodeSm100WarpBase):
             tma_K, tma_Q, tma_V, mma_qk, mma_qk32, mma_pv, mma_pv_o,
             sK_layout, sK32_layout, sQ_layout, sV_layout, sP_layout,
             tx_k, tx_q, tx_v, B, nc, splits, fold_k0, capacity,
-        ).launch(grid=(2, B, grid_z), block=(224, 1, 1), smem=SS.size_in_bytes(), stream=stream)
+        ).launch(grid=(self.kv_heads, B, grid_z), block=(224, 1, 1), smem=SS.size_in_bytes(), stream=stream)
 
     @cute.kernel
     def kernel(
@@ -698,7 +707,7 @@ class DecodeSm100Base(DecodeSm100WarpBase):
             rAccDen = cute.make_rmem_tensor((8,), cutlass.Float32)
             if cutlass.const_expr(self.variant == 4 or self.fold_prefix):
                 if cutlass.const_expr(self.variant == 4) or c == cutlass.Int32(0):
-                    for h in cutlass.range_constexpr(8):
+                    for h in cutlass.range_constexpr(self.qheads_per_kvhead):
                         rAccMax[h] = cutlass.Float32(-float("inf"))
                         rAccDen[h] = cutlass.Float32(0.0)
                     for i in cutlass.range_constexpr(self.o_cols):
@@ -708,7 +717,7 @@ class DecodeSm100Base(DecodeSm100WarpBase):
             ln2 = cutlass.Float32(_LN2)
             sm_h = tidx >> 3
             sm_c = tidx & 7
-            row_base = cutlass.Int64(b) * cutlass.Int64(16) + cutlass.Int64(kh) * cutlass.Int64(8)
+            row_base = (cutlass.Int64(b) * cutlass.Int64(self.kv_heads) + cutlass.Int64(kh)) * cutlass.Int64(self.qheads_per_kvhead)
 
             for sp in cutlass.range(sp_start, sp_end, sp_step, unroll=1):
                 begin = sp * region_sz
@@ -769,9 +778,9 @@ class DecodeSm100Base(DecodeSm100WarpBase):
                         spp, spvc, sresp = self._softmax_step(False, 0, tidx, warp_idx, sm_h, sm_c, scale_qk, rState, sS, sP, sAlpha, sDoRescale, rO, tOgO_s, tOdO_d, thr_ld_o, thr_st_o, wg0_bar, pp, spp, ppv, spvc, pres, sresp)
 
                     if cutlass.const_expr(self.variant == 0):
-                        if tidx < 64 and sm_c == 0:
+                        if tidx < 64 and sm_c == 0 and sm_h < self.qheads_per_kvhead:
                             sInv[sm_h] = cute.arch.rcp_approx(rState[1])
-                            mLse[b, kh * 8 + sm_h] = _mul_rn(_fma_rn(rState[0], scale_qk, _lg2_ftz(rState[1])), ln2)
+                            mLse[b, kh * self.qheads_per_kvhead + sm_h] = _mul_rn(_fma_rn(rState[0], scale_qk, _lg2_ftz(rState[1])), ln2)
                         if cutlass.const_expr(self.wg0_pre):
                             wg0_bar.arrive_and_wait()
                         ppv.consumer_wait(spvc)
@@ -783,7 +792,7 @@ class DecodeSm100Base(DecodeSm100WarpBase):
                             wg0_bar.arrive_and_wait()
                         for md in cutlass.range_constexpr(self._o_md_count):
                             d_coord = md * 128 + tidx
-                            for h in cutlass.range_constexpr(8):
+                            for h in cutlass.range_constexpr(self.qheads_per_kvhead):
                                 x_bf = _cvt_bf16_rn(_mul_rn(rO[md * 8 + h], sInv[h]))
                                 self._emit_out(b, kh, h, d_coord, x_bf, mGate, mOut)
                     elif cutlass.const_expr(self.variant == 4):
@@ -798,26 +807,26 @@ class DecodeSm100Base(DecodeSm100WarpBase):
                 elif cutlass.const_expr(self.variant == 0):
                     for md in cutlass.range_constexpr(self._o_md_count):
                         d_coord = md * 128 + tidx
-                        for h in cutlass.range_constexpr(8):
+                        for h in cutlass.range_constexpr(self.qheads_per_kvhead):
                             self._emit_out(b, kh, h, d_coord, cutlass.BFloat16(0.0), mGate, mOut)
-                    if tidx < 8:
-                        mLse[b, kh * 8 + tidx] = cutlass.Float32(-float("inf"))
+                    if tidx < self.qheads_per_kvhead:
+                        mLse[b, kh * self.qheads_per_kvhead + tidx] = cutlass.Float32(-float("inf"))
                 elif cutlass.const_expr(self.variant == 3):
                     if cutlass.const_expr(not self.fold_prefix) or c != cutlass.Int32(0):
-                        if tidx < 8:
+                        if tidx < self.qheads_per_kvhead:
                             mL0[row_base + cutlass.Int64(tidx), cutlass.Int64(sp)] = cutlass.Float32(-float("inf"))
 
             if cutlass.const_expr(self.variant == 4):
-                for h in cutlass.range_constexpr(8):
+                for h in cutlass.range_constexpr(self.qheads_per_kvhead):
                     den = rAccDen[h]
                     inv_f = _rcp_rn(den) if den > cutlass.Float32(0.0) else cutlass.Float32(0.0)
                     for md in cutlass.range_constexpr(self._o_md_count):
                         d_coord = md * 128 + tidx
                         x_bf = _cvt_bf16_rn(_mul_rn(rAcc[md * 8 + h], inv_f))
                         self._emit_out(b, kh, h, d_coord, x_bf, mGate, mOut)
-                if tidx < 8:
+                if tidx < self.qheads_per_kvhead:
                     den = rAccDen[tidx]
-                    mLse[b, kh * 8 + tidx] = (
+                    mLse[b, kh * self.qheads_per_kvhead + tidx] = (
                         _add_rn(rAccMax[tidx], _mul_rn(_nv_log2f(den), ln2))
                         if den > cutlass.Float32(0.0)
                         else cutlass.Float32(-float("inf"))
@@ -826,9 +835,9 @@ class DecodeSm100Base(DecodeSm100WarpBase):
                 if c == cutlass.Int32(0):
                     for md in cutlass.range_constexpr(self._o_md_count):
                         d_coord = cutlass.Int64(md * 128 + tidx)
-                        for h in cutlass.range_constexpr(8):
+                        for h in cutlass.range_constexpr(self.qheads_per_kvhead):
                             mP0[row_base + cutlass.Int64(h), cutlass.Int64(0), d_coord] = rAcc[md * 8 + h]
-                    if tidx < 8:
+                    if tidx < self.qheads_per_kvhead:
                         mL0[row_base + cutlass.Int64(tidx), cutlass.Int64(0)] = rAccMax[tidx]
                         mL0[row_base + cutlass.Int64(tidx), cutlass.Int64(1)] = rAccDen[tidx]
 
@@ -849,13 +858,14 @@ def compile_sm100_decode_kernel(
     def _build():
         device = torch.device("cuda", device_index)
         cu_stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
-        cq = torch.empty((2, 2, 8, head_dim), dtype=torch.bfloat16, device=device).permute(2, 3, 1, 0)
+        kv_heads, query_heads = mod.kv_heads, mod.kv_heads * mod.qheads_per_kvhead
+        cq = torch.empty((2, kv_heads, mod.qheads_per_kvhead, head_dim), dtype=torch.bfloat16, device=device).permute(2, 3, 1, 0)
         # Construct non-unit-page-stride views matching both contiguous and interleaved K+V caches.
-        kv_buf = torch.empty((2, 2, page_size, head_dim * 2), dtype=torch.bfloat16, device=device)
+        kv_buf = torch.empty((2, kv_heads, page_size, head_dim * 2), dtype=torch.bfloat16, device=device)
         ck_raw, cv_raw = kv_buf.transpose(1, 2).split(head_dim, dim=-1)
         ck, cv = ck_raw.permute(1, 3, 2, 0), cv_raw.permute(3, 1, 2, 0)
-        cout = torch.empty((2, 16, head_dim), dtype=torch.bfloat16, device=device)
-        clse = torch.empty((2, 16), dtype=torch.float32, device=device)
+        cout = torch.empty((2, query_heads, head_dim), dtype=torch.bfloat16, device=device)
+        clse = torch.empty((2, query_heads), dtype=torch.float32, device=device)
         cp0 = torch.empty((32, 4, head_dim), dtype=torch.float32, device=device)
         cl0 = torch.empty((32, 4), dtype=torch.float32, device=device)
         ctab = torch.empty((2, 4), dtype=torch.int32, device=device)
@@ -867,7 +877,7 @@ def compile_sm100_decode_kernel(
             to_cute_tensor(cv, assumed_align=16, leading_dim=0),
         ]
         if with_gate:
-            cgate = torch.empty((2, 16, head_dim), dtype=torch.bfloat16, device=device)
+            cgate = torch.empty((2, query_heads, head_dim), dtype=torch.bfloat16, device=device)
             args.append(to_cute_tensor(cgate, assumed_align=16))
         args.extend([
             to_cute_tensor(cout, assumed_align=16), to_cute_tensor(clse, assumed_align=4),

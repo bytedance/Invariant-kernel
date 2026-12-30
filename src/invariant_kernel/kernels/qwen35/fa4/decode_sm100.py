@@ -9,7 +9,7 @@
 #
 # This modified file is released under the same license.
 
-"""SM100 tcgen05 warp-specialized paged decode attention kernel (D=256, GQA=8)."""
+"""SM100 tcgen05 warp-specialized paged decode attention kernel (D=256, 16Q/2KV or 24Q/4KV)."""
 from __future__ import annotations
 
 import functools
@@ -30,6 +30,11 @@ from ...common.fa4.phase_host import (
     prepare_sm100_decode_views,
     select_decode_nc,
 )
+from ..attention_config import (
+    QWEN35_ATTENTION_HEAD_GEOMETRIES,
+    qwen35_attention_head_geometry,
+    qwen35_attention_tensor_heads,
+)
 
 
 _SCALE_QK_LOG2 = 0.09016844005556021  # FP32((1 / 16) * log2(e))
@@ -38,10 +43,11 @@ _DUMMIES: dict[torch.device, dict[str, torch.Tensor]] = {}
 
 
 class DecodeSm100(DecodeSm100Base):
-    """SM100 warp-specialized tcgen05 decode kernel for D=256, GQA=8, KV_TILE=64."""
+    """SM100 warp-specialized tcgen05 decode kernel for D=256, KV_TILE=64."""
 
     def __init__(
-        self, *, variant: int = 0, region_size: int = 512, page_size: int = 64,
+        self, *, kv_heads: int, qheads_per_kvhead: int,
+        variant: int = 0, region_size: int = 512, page_size: int = 64,
         k_stages: int = 2, p_stages: int = 3, sV_slots: int = 4, v_gran: int = 2,
         maxreg_w45: int = 0, evict_kv: bool = True, pdl_signal: bool = False,
         has_uk: bool = True, has_uq: bool = False, has_gate: bool = True,
@@ -53,6 +59,7 @@ class DecodeSm100(DecodeSm100Base):
             sV_slots=sV_slots, v_gran=v_gran, maxreg_w45=maxreg_w45, evict_kv=evict_kv,
             pdl_signal=pdl_signal, has_uk=has_uk, has_uq=has_uq, has_gate=has_gate,
             wg0_pre=wg0_pre, fold_prefix=fold_prefix, maxreg_wg0=maxreg_wg0,
+            kv_heads=kv_heads, qheads_per_kvhead=qheads_per_kvhead,
         )
 
     @cute.jit
@@ -80,27 +87,36 @@ def _compile_kernel(
     variant: int, region_size: int, page_size: int, k_stages: int, p_stages: int,
     sV_slots: int, v_gran: int, maxreg_w45: int, evict_kv: bool, pdl_signal: bool,
     has_uk: bool, has_uq: bool, has_gate: bool, wg0_pre: bool, fold_prefix: bool,
-    device_index: int, maxreg_wg0: int = 0,
+    device_index: int, maxreg_wg0: int = 0, *, kv_heads: int, qheads_per_kvhead: int,
 ):
     mod = DecodeSm100(
         variant=variant, region_size=region_size, page_size=page_size, k_stages=k_stages,
         p_stages=p_stages, sV_slots=sV_slots, v_gran=v_gran, maxreg_w45=maxreg_w45,
         evict_kv=evict_kv, pdl_signal=pdl_signal, has_uk=has_uk, has_uq=has_uq,
         has_gate=has_gate, wg0_pre=wg0_pre, fold_prefix=fold_prefix, maxreg_wg0=maxreg_wg0,
+        kv_heads=kv_heads, qheads_per_kvhead=qheads_per_kvhead,
     )
     return compile_sm100_decode_kernel(
         mod=mod, head_dim=256, page_size=page_size, with_gate=True, capacity_sample=region_size,
         key_parts=("qwen35_decode_sm100", variant, region_size, page_size, k_stages, p_stages,
                    sV_slots, v_gran, maxreg_w45, evict_kv, pdl_signal, has_uk, has_uq,
-                   has_gate, wg0_pre, fold_prefix, maxreg_wg0),
+                   has_gate, wg0_pre, fold_prefix, maxreg_wg0, kv_heads, qheads_per_kvhead),
         source_files=(Path(__file__),), device_index=device_index,
     )
+
+
+def _plan_batch(batch: int, kv_heads: int) -> int:
+    """Requests of two KV heads that occupy the device like ``batch`` requests of ``kv_heads``."""
+    return batch * kv_heads // 2
 
 
 def select_sm100_decode_plan(
     batch: int, capacity: int, splits: int, sm_count: int | None = None,
 ) -> tuple[int, int, int, int, int, int, int, bool, int, bool, bool]:
-    """Return (variant, k_stages, p_stages, sV_slots, v_gran, maxreg_w45, nc, pdl, merge_mode, wg0_pre, evict_kv)."""
+    """Return (variant, k_stages, p_stages, sV_slots, v_gran, maxreg_w45, nc, pdl, merge_mode, wg0_pre, evict_kv).
+
+    ``batch`` counts requests of two KV heads, i.e. two CTAs per split; see ``_plan_batch``.
+    """
     if sm_count is None:
         sm_count = _get_sm_count()
     if splits == 1:
@@ -161,6 +177,7 @@ def is_sm100_decode_eligible(
     return is_sm100_decode_eligible_common(
         q, k, v, output, page_table, head_dim=256, allowed_page_sizes=(64, 128),
         debug=debug, require_q_contiguous=True, gate=gate, is_sm100_fn=is_sm100,
+        head_pairs=QWEN35_ATTENTION_HEAD_GEOMETRIES,
     )
 
 
@@ -172,11 +189,13 @@ class Sm100Decode(Sm100DecodeBase):
     def __init__(
         self, batch: int, capacity: int, region: int, page_size: int,
         has_uk: bool, has_uq: bool, has_gate: bool, device: torch.device,
-        *, plan_override: dict | None = None,
+        *, query_heads: int, kv_heads: int, plan_override: dict | None = None,
     ):
         from .decode import library
 
         torch.cuda.set_device(self._device_index(device))
+        self.query_heads, self.kv_heads, per_kv = qwen35_attention_head_geometry(query_heads, kv_heads)
+        plan_batch = _plan_batch(batch, kv_heads)
         self.region = region
         self.page_size = page_size
         splits = (capacity + region - 1) // region
@@ -184,9 +203,9 @@ class Sm100Decode(Sm100DecodeBase):
         (
             variant, k_stages, p_stages, sV_slots, v_gran, maxreg_w45,
             nc, pdl, merge_mode, wg0_pre, evict_kv,
-        ) = select_sm100_decode_plan(batch, capacity, splits, sm_count=sm_count)
-        fold_k0 = select_sm100_decode_fold_k0(batch, capacity, splits, nc, variant)
-        maxreg_wg0 = select_sm100_decode_maxreg_wg0(batch, splits, variant)
+        ) = select_sm100_decode_plan(plan_batch, capacity, splits, sm_count=sm_count)
+        fold_k0 = select_sm100_decode_fold_k0(plan_batch, capacity, splits, nc, variant)
+        maxreg_wg0 = select_sm100_decode_maxreg_wg0(plan_batch, splits, variant)
         if plan_override:
             variant = plan_override.get("variant", variant)
             k_stages = plan_override.get("k_stages", k_stages)
@@ -218,6 +237,7 @@ class Sm100Decode(Sm100DecodeBase):
             self.variant, region, page_size, k_stages, p_stages, sV_slots, v_gran,
             maxreg_w45, evict_kv, kernel_pdl, has_uk, has_uq, kernel_has_gate, wg0_pre,
             self.fold_prefix, self._device_index(device), maxreg_wg0=maxreg_wg0,
+            kv_heads=kv_heads, qheads_per_kvhead=per_kv,
         )
 
     def bind(
@@ -226,6 +246,14 @@ class Sm100Decode(Sm100DecodeBase):
         seqused_q: torch.Tensor | None, seqused_k: torch.Tensor | None,
         p0: torch.Tensor | None = None, l0: torch.Tensor | None = None,
     ) -> None:
+        # The kernel's grid and row strides are compiled for one head pair; another pair's
+        # tensors would launch and store wrong rows.
+        heads = qwen35_attention_tensor_heads(q, k)[:2]
+        if heads != (self.query_heads, self.kv_heads):
+            raise ValueError(
+                f"Sm100Decode is planned for {self.query_heads}Q/{self.kv_heads}KV, "
+                f"got {heads[0]}Q/{heads[1]}KV tensors"
+            )
         b = self.batch
         tensor_args, p0_t, l0_t, ov, lv, gv = prepare_sm100_decode_views(
             q, k, v, output, lse, page_table, seqused_q, seqused_k,
@@ -238,10 +266,10 @@ class Sm100Decode(Sm100DecodeBase):
         self._merge_args = (
             self.merge_mode, 0, int(self.pdl), p0_t.data_ptr(), l0_t.data_ptr(),
             0 if not self._has_gate else gv.data_ptr(), ov.data_ptr(), lv.data_ptr(),
-            self.splits, b * 16, self.fold_k0,
+            self.splits, b * self.query_heads, self.fold_k0,
         )
         self._gate_args = (
-            (ov.data_ptr(), gv.data_ptr(), ov.data_ptr(), b * 16 * 256, 1)
+            (ov.data_ptr(), gv.data_ptr(), ov.data_ptr(), b * self.query_heads * 256, 1)
             if self._needs_gate_epilogue
             else None
         )
@@ -265,19 +293,24 @@ def run_sm100_decode(
     seqused_k: torch.Tensor | None, *, capacity: int, region: int,
     workspace: torch.Tensor | None = None, seqused_q: torch.Tensor | None = None,
 ) -> None:
-    """Stateless SM100 tcgen05 decode launch with zero per-shape plan cache or host sync."""
+    """Stateless SM100 tcgen05 decode launch with zero per-shape plan cache or host sync.
+
+    ``Q[B,1,Hq,256]`` and ``K/V[P,page,Hkv,256]`` for any admitted ``(Hq, Hkv)``.
+    """
     from .decode import library
 
     b, page_size = q.shape[0], k.shape[1]
+    query_heads, kv_heads, per_kv = qwen35_attention_tensor_heads(q, k)
+    plan_batch = _plan_batch(b, kv_heads)
     splits = (capacity + region - 1) // region
     dev = q.device
     torch.cuda.set_device(dev)
     (
         variant, k_stages, p_stages, sV_slots, v_gran, maxreg_w45,
         nc, pdl, merge_mode, wg0_pre, evict_kv,
-    ) = select_sm100_decode_plan(b, capacity, splits, sm_count=_get_sm_count(dev))
-    fold_k0 = select_sm100_decode_fold_k0(b, capacity, splits, nc, variant)
-    maxreg_wg0 = select_sm100_decode_maxreg_wg0(b, splits, variant)
+    ) = select_sm100_decode_plan(plan_batch, capacity, splits, sm_count=_get_sm_count(dev))
+    fold_k0 = select_sm100_decode_fold_k0(plan_batch, capacity, splits, nc, variant)
+    maxreg_wg0 = select_sm100_decode_maxreg_wg0(plan_batch, splits, variant)
     has_uk, has_uq, has_gate = seqused_k is not None, seqused_q is not None, gate is not None
     use_gate_epilogue = (variant in (0, 4)) and has_gate
     fn = _compile_kernel(
@@ -285,9 +318,10 @@ def run_sm100_decode(
         maxreg_w45, evict_kv, pdl or use_gate_epilogue, has_uk, has_uq,
         has_gate and not use_gate_epilogue, wg0_pre,
         fold_k0 >= 2, Sm100Decode._device_index(dev), maxreg_wg0=maxreg_wg0,
+        kv_heads=kv_heads, qheads_per_kvhead=per_kv,
     )
     p0_ws, l0_ws = (
-        allocate_sm100_decode_workspace(workspace, rows=b * 16, splits=splits, head_dim=256, device=dev, validate=True)
+        allocate_sm100_decode_workspace(workspace, rows=b * query_heads, splits=splits, head_dim=256, device=dev, validate=True)
         if variant == 3 else (None, None)
     )
     tensor_args, p0_t, l0_t, ov, lv, gv = prepare_sm100_decode_views(
@@ -301,14 +335,14 @@ def run_sm100_decode(
         status = library().launch_phase_merge_fast(
             merge_mode, 0, int(pdl), p0_t.data_ptr(), l0_t.data_ptr(),
             0 if not has_gate else gv.data_ptr(), ov.data_ptr(), lv.data_ptr(),
-            splits, b * 16, fold_k0, stream,
+            splits, b * query_heads, fold_k0, stream,
         )
         if status:
             raise RuntimeError(f"CUDA Qwen3.5 fast phase merge launch failed: {status}")
     elif use_gate_epilogue:
         stream = torch.cuda.current_stream(dev).cuda_stream
         status = library().launch_phase_output_gate_pdl(
-            ov.data_ptr(), gv.data_ptr(), ov.data_ptr(), b * 16 * 256, 1, stream,
+            ov.data_ptr(), gv.data_ptr(), ov.data_ptr(), b * query_heads * 256, 1, stream,
         )
         if status:
             raise RuntimeError(f"CUDA Qwen3.5 PDL output gate launch failed: {status}")

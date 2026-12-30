@@ -101,6 +101,8 @@ class Qwen35FA4PagedAttention:
             False,
             True,
             self.device,
+            query_heads=16,
+            kv_heads=2,
         )
         if dec.needs_workspace:
             rows = b * 16
