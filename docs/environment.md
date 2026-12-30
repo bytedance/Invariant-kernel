@@ -89,17 +89,17 @@ SSD rather than NAS-backed storage.
 `tools/init_rl_node.sh --step env` without duplicating any version pins:
 
 ```bash
-# Default (B200 SM100, R580 / CUDA 13.0-13.1 driver — source-builds patched vLLM):
+# Default (source-builds patched vLLM against container nvcc for target arch):
 docker build -f docker/Dockerfile \
   --build-arg TORCH_CUDA_ARCH_LIST="10.0a" \
   --build-arg VLLM_SOURCE_BUILD=1 \
   --build-arg MAX_JOBS=24 \
-  -t invariant-kernel:cu131-sm100 .
+  -t invariant-kernel:sm100 .
 
-# Fast path (~3 min) on CUDA >= 13.2 drivers (reuses precompiled PyPI vLLM wheel):
+# Reuse precompiled PyPI vLLM wheel (when compatible with host driver):
 docker build -f docker/Dockerfile \
   --build-arg VLLM_SOURCE_BUILD=0 \
-  -t invariant-kernel:cu132-fast .
+  -t invariant-kernel:precompiled .
 
 # Standalone kernels only (skips vLLM / VeRL / VeOmni):
 docker build -f docker/Dockerfile \
@@ -112,8 +112,8 @@ live under `/opt/invariant-kernel`. Custom cluster base images (with site-specif
 storage/RDMA runtimes) can inherit the exact verified environment via multi-stage copy:
 
 ```dockerfile
-FROM <your-cluster-ubuntu2404-cuda131-base>
-COPY --from=invariant-kernel:cu131-sm100 /opt/invariant-kernel /opt/invariant-kernel
+FROM <your-cluster-base-image>
+COPY --from=invariant-kernel:sm100 /opt/invariant-kernel /opt/invariant-kernel
 ENV PATH="/opt/invariant-kernel/venv/bin:${PATH}"
 ```
 

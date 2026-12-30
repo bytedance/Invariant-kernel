@@ -137,8 +137,8 @@ source .venv/bin/activate
 Build a self-contained image directly from `nvidia/cuda:13.1.2-devel-ubuntu24.04` (delegates to `tools/init_rl_node.sh --step env` under `/opt/invariant-kernel`, zero duplicated pins):
 
 ```bash
-docker build -f docker/Dockerfile --build-arg TORCH_CUDA_ARCH_LIST="10.0a" -t invariant-kernel:cu131-sm100 .
-# CUDA >= 13.2 drivers (~3 min fast path): --build-arg VLLM_SOURCE_BUILD=0
+docker build -f docker/Dockerfile --build-arg TORCH_CUDA_ARCH_LIST="10.0a" -t invariant-kernel:sm100 .
+# Reuse precompiled PyPI vLLM wheel (when compatible with host driver): --build-arg VLLM_SOURCE_BUILD=0
 # Standalone kernels only: --build-arg KERNELS_ONLY=1
 ```
 
