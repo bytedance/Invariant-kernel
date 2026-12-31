@@ -321,6 +321,27 @@ def test_tp_tree_local_dispatch_cpu(monkeypatch: pytest.MonkeyPatch, sm100: bool
     assert calls == [sm100] * 9
 
 
+@pytest.mark.parametrize(
+    "rows,k_leaf,paired",
+    [(1, 768, True), (16, 64, True), (17, 768, True), (32, 64, True), (33, 64, False), (1, 80, False)],
+)
+def test_sm90_two_leaf_dispatch_cpu(monkeypatch, rows, k_leaf, paired):
+    launches = []
+
+    def gemm(x, w, *, output, **kwargs):
+        launches.append((x.shape[1], kwargs.get("sm90_pair", False)))
+
+    monkeypatch.setattr(tp_tree, "is_sm100", lambda device: False)
+    monkeypatch.setattr(tp_tree, "_fixed_matmul", gemm)
+    monkeypatch.setattr(tp_tree, "_launch_tree_reduce", lambda *args: launches.append("reduce"))
+    x = torch.empty(rows, 2 * k_leaf, dtype=torch.bfloat16)
+    tp_tree._run_local_forward_unchecked(
+        x, x.new_empty((24, 2 * k_leaf)), x.new_empty((rows, 24)),
+        m=rows, n=24, leaves_per_rank=2, k_leaf=k_leaf, dg_loader=lambda: None,
+    )
+    assert launches == ([(2 * k_leaf, True)] if paired else [(k_leaf, False)] * 2 + ["reduce"])
+
+
 @pytest.mark.parametrize("tp", [2, 4, 8])
 def test_sm90_topology_and_collective_cpu(monkeypatch: pytest.MonkeyPatch, tp: int) -> None:
     monkeypatch.setattr(tp_tree, "is_sm100", lambda device: False)
@@ -349,6 +370,53 @@ def test_sm90_topology_and_collective_cpu(monkeypatch: pytest.MonkeyPatch, tp: i
         tp_row_parallel_linear_forward(x, w, tp_size=tp)
 
 
+@pytest.mark.parametrize("tp", [4, 8])
+def test_sm90_sharded_tree_cpu(monkeypatch: pytest.MonkeyPatch, tp: int) -> None:
+    # A flat chunk can end inside a row. Simulate each rank owning a different
+    # stripe, including a short final one, and preserve every BF16 rounding.
+    x = torch.arange(1031 * 24).remainder(127).bfloat16().view(1031, 24)
+    parts = torch.zeros(tp, x.numel(), dtype=x.dtype)
+    parts[0].fill_(256)
+    parts[1].fill_(1)
+    parts[2].fill_(-256)
+    parts[3].copy_(x.flatten())
+    budget = (tp + 1) * 512 * x.element_size()
+    monkeypatch.setattr(tp_tree, "DEFAULT_MAX_COMM_BYTES", budget)
+
+    def reduce(leaves, output):
+        while len(leaves) > 1:
+            leaves = (leaves[::2].float() + leaves[1::2].float()).bfloat16()
+        output.copy_(leaves[0])
+
+    def exchange(dst, src, group):
+        assert group is sentinel
+        if offset == 0:
+            assert src.numel() % x.size(1) != 0
+        assert dst.untyped_storage().nbytes() <= budget
+        assert_zero_ulp(src, parts[rank, offset:offset + src.numel()])
+        block = parts[:, offset:offset + src.numel()].view(tp, tp, -1)
+        dst.view(tp, -1).copy_(block[:, rank])
+
+    def gather(dst, src, group):
+        nonlocal offset
+        assert group is sentinel
+        expected = x.flatten()[offset:offset + dst.numel()].view(tp, -1)
+        assert_zero_ulp(src.flatten(), expected[rank])
+        dst.copy_(expected.view_as(dst))
+        offset += dst.numel()
+
+    sentinel = object()
+    monkeypatch.setattr(dist, "all_to_all_single", exchange)
+    monkeypatch.setattr(tp_tree, "_ALL_GATHER_FN", gather)
+    monkeypatch.setattr(tp_tree, "_launch_tree_reduce", reduce)
+    for rank in range(tp):
+        offset = 0
+        out = parts[rank].clone().view_as(x)
+        tp_tree._sm90_sharded_tree(out, tp, sentinel)
+        assert offset == x.numel()
+        assert_zero_ulp(out, x)
+
+
 def _sm90_tp_worker(rank: int, world_size: int, k: int, leaves: int) -> None:
     from invariant_kernel import ops
 
@@ -362,7 +430,7 @@ def _sm90_tp_worker(rank: int, world_size: int, k: int, leaves: int) -> None:
     expected = x[:17].float() @ w.float().T
     assert (ref[:17].float() - expected).norm() < 0.01 * expected.norm()
     assert not torch.equal(ref[:17], ref[17:34])
-    for m in (0, 1, 2, 15, 16, 17, 63, 64, 65, 256, 257, 941, 1024, 1025):
+    for m in (0, 1, 2, 15, 16, 17, 31, 32, 33, 63, 64, 65, 256, 257, 941, 1024, 1025):
         y = tp_row_parallel_linear_forward(
             x_local[:m], w_local, group=group, num_leaves=leaves, chunk_rows=128
         )
@@ -370,23 +438,42 @@ def _sm90_tp_worker(rank: int, world_size: int, k: int, leaves: int) -> None:
     residual = torch.ones_like(ref)
     y = tp_row_parallel_linear_forward(x_local, w_local, group=group, num_leaves=leaves, residual=residual)
     assert_zero_ulp(y, ref + residual, label=f"TP{world_size} residual")
-    a = x_local[:17].contiguous().requires_grad_()
-    b = w_local.contiguous().requires_grad_()
-    y = ops.tp_row_parallel_linear(a, b, group=group, num_leaves=leaves)
-    assert_zero_ulp(y, ref[:17], label=f"public TP{world_size}")
-    grad = torch.ones_like(y)
-    dx, dw = torch.autograd.grad(y, (a, b), grad)
-    torch.testing.assert_close(dx, grad @ b.detach())
-    torch.testing.assert_close(dw, grad.T @ a.detach())
+    for rows in ((1, 17) if leaves == 2 * world_size else (17,)):
+        a = x_local[:rows].contiguous().requires_grad_()
+        b = w_local.contiguous().requires_grad_()
+        y = ops.tp_row_parallel_linear(a, b, group=group, num_leaves=leaves)
+        assert_zero_ulp(y, ref[:rows], label=f"public TP{world_size}")
+        grad = torch.ones_like(y)
+        dx, dw = torch.autograd.grad(y, (a, b), grad)
+        torch.testing.assert_close(dx, grad @ b.detach())
+        torch.testing.assert_close(dw, grad.T @ a.detach())
 
+    _check_sm90_graph(x_local, w_local, group, leaves, ref, 17)
+    if leaves == 2 * world_size:
+        y = tp_row_parallel_linear_forward(
+            x_local[:1], w_local, group=group, num_leaves=leaves, residual=residual[:1]
+        )
+        assert_zero_ulp(y, ref[:1] + residual[:1], label="SM90 two-leaf residual")
+        _check_sm90_graph(x_local, w_local, group, leaves, ref, 1)
+        # Rounding 257 to BF16 before adding -256 must yield zero, not one.
+        t = x.new_zeros((1, 128))
+        t[0, 0], t[0, 1], t[0, 64] = 256, 1, -256
+        pair = tp_row_parallel_linear_local_forward(t, t.new_ones((24, 128)), num_leaves=2)
+        assert_zero_ulp(pair, torch.zeros_like(pair))
+    if world_size >= 4:
+        _check_sm90_graph(x_local, w_local, group, leaves, ref, 1025)
+
+
+def _check_sm90_graph(x_local, w_local, group, leaves, ref, rows):
     # Preallocate and warm on a side stream before capturing NCCL collectives.
-    static = x_local[:17].contiguous()
-    out = torch.empty_like(ref[:17])
+    # A one-row shard is already contiguous and would alias the replay oracle.
+    static = x_local[:rows].clone(memory_format=torch.contiguous_format)
+    out = torch.empty_like(ref[:rows])
 
     def forward():
         tp_row_parallel_linear_forward(static, w_local, group=group, num_leaves=leaves, output=out)
 
-    stream = torch.cuda.Stream(device=device)
+    stream = torch.cuda.Stream(device=x_local.device)
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
         for _ in range(3):
@@ -395,10 +482,10 @@ def _sm90_tp_worker(rank: int, world_size: int, k: int, leaves: int) -> None:
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph, stream=stream):
         forward()
-    for start in (0, 17, 0):
-        static.copy_(x_local[start:start + 17])
+    for shift in (0, 7, 0):
+        static.copy_(x_local.roll(shift, 0)[:rows])
         graph.replay()
-        assert_zero_ulp(out, ref[start:start + 17], label="SM90 graph replay")
+        assert_zero_ulp(out, ref.roll(shift, 0)[:rows], label="SM90 graph replay")
 
 
 @pytest.mark.gpu

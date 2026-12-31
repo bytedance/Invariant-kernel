@@ -100,6 +100,17 @@ Historical cross-model baselines remain preserved inside each per-model file (`p
 
 ---
 
+### Standalone Hopper BF16 TP linear
+
+On one SM90 node with PyTorch 2.13.0+cu130 and Triton 3.7.1, two disjoint TP4
+groups compared the [optimized path](../optimizations/linear_and_gr.md#sm90-bf16-tp-linear)
+with the previous fixed-tile gather path at global K=6144, N=5120 and eight leaves.
+At M=17, median paired latency fell by 37.63% and 36.78% for the public forward
+and by 9.72% and 9.99% for preallocated CUDA Graph replay. The benchmark alternated
+ABBA and BAAB rounds, taking the slowest rank per slot (64 eager
+rounds of 128 calls per slot, 32 graph rounds of 256). These operator measurements
+exclude model integration and training throughput.
+
 ## 2. Hardware, Runtime Stack & Cache Pins
 
 - **Hardware:** `8× NVIDIA B200` (SM100, `148 SMs`, `178.35 GiB` usable HBM3e/GPU; multi-node runs use `4 × 8 × B200` and `8 × 8 × B200` over `400 Gb/s` RoCEv2 IB). Primary BF16 dense Tensor Core peak: **`2,250 TFLOPS`** (reference: **`1,800 TFLOPS`**).

@@ -11,7 +11,8 @@ mathematically correct gradients, not bitwise-reproducible ones.
 ## Standalone BF16 TP linear on Hopper
 
 On SM90, `ops.tp_row_parallel_linear` and `nn.InvariantTPRowParallelLinear` support
-TP=1/2/4/8 with fixed-tile Triton GEMMs and a bounded NCCL gather for TP > 1.
+TP=1/2/4/8 with fixed-tile Triton GEMMs and bounded NCCL collectives for TP > 1.
+With default chunking, TP4/8 at 1,024 or more rows also require NCCL all-to-all.
 Keep `num_leaves` fixed across comparisons. TP=4 requires 4 or 8 leaves and
 TP=8 requires 8 leaves. Use equal, contiguous K partitions
 in rank order and the matching NCCL group. Compare within one architecture and

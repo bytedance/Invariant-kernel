@@ -21,7 +21,9 @@ Because the tree topology and every BF16 rounding boundary depend solely on
 ``num_leaves`` (not ``tp_size``), ``TP=1 == TP=2 == TP=4 == TP=8`` to exact
 0-ULP (``diff_bits == 0``) with zero ``tbik_nvshmem`` C++ build dependency.
 
-SM90 supports TP=1/2/4/8 with the fixed Triton matmul and bounded NCCL gather.
+SM90 supports TP=1/2/4/8 with fixed Triton matmul and bounded NCCL collectives.
+For TP4/8 with M >= 1024 and default chunking, each rank reduces disjoint
+stripes in canonical rank order before gathering final BF16 values.
 Parity is within one architecture at a fixed leaf count.
 
 Communication memory stays bounded across token counts:
@@ -345,7 +347,7 @@ def _run_local_forward_unchecked(
     sm100 = is_sm100(x_local.device)
     if leaves_per_rank == 1:
         if not sm100:
-            _fixed_matmul(x_local, w_local, output_dtype=torch.bfloat16, output=output)
+            _fixed_matmul(x_local, w_local, output_dtype=torch.bfloat16, output=output, sm90_tp=True)
             return
         spec = _select_leaf_sm100_spec(m, n, k_leaf)
         run_sm100_spec_into(
@@ -355,6 +357,11 @@ def _run_local_forward_unchecked(
             spec=spec,
             load_deep_gemm_fn=dg_loader,
         )
+        return
+
+    # For up to two 16-row tiles, avoid staging both leaves and launching a separate reduction.
+    if not sm100 and leaves_per_rank == 2 and m <= 32 and k_leaf % 64 == 0:
+        _fixed_matmul(x_local, w_local, output_dtype=torch.bfloat16, output=output, sm90_pair=True)
         return
 
     gemm_chunk_rows = compute_local_leaf_chunk_rows(
@@ -384,7 +391,9 @@ def _run_local_forward_unchecked(
         for l in range(leaves_per_rank):
             x_slice = x_local[r0:r1, l * k_leaf : (l + 1) * k_leaf]
             if not sm100:
-                _fixed_matmul(x_slice, w_slices[l], output_dtype=torch.bfloat16, output=chunk_leaves[l])
+                _fixed_matmul(
+                    x_slice, w_slices[l], output_dtype=torch.bfloat16, output=chunk_leaves[l], sm90_tp=True
+                )
                 continue
             run_sm100_spec_into(
                 x_slice,
@@ -439,6 +448,26 @@ def tp_row_parallel_linear_local_forward(
         dg_loader=dg_loader,
     )
     return output
+
+
+def _sm90_sharded_tree(out: torch.Tensor, tp: int, group: Any) -> None:
+    """Reduce disjoint output stripes in rank order, then gather the final BF16 values."""
+    # N is divisible by 8, so the last flat chunk also splits evenly across TP ranks.
+    m, n = out.shape
+    rows = compute_bounded_comm_chunk_rows(m, n, tp)
+    budget = min(DEFAULT_MAX_COMM_BYTES // out.element_size(), rows * n * tp)
+    stripe = min(out.numel() // tp, budget // (tp + 1) // 128 * 128)
+    scratch = out.new_empty((tp + 1, stripe))
+    flat = out.view(-1)
+    for offset in range(0, flat.numel(), tp * stripe):
+        chunk = flat[offset:offset + tp * stripe]
+        size = chunk.numel() // tp
+        received = scratch[:tp].view(-1)[:chunk.numel()]
+        reduced = scratch[tp, :size]
+        # Each plane is one rank's partial for the same elements. No NCCL FP reduction.
+        dist.all_to_all_single(received, chunk, group=group)  # p2p-exempt: SM90 NCCL byte exchange
+        _launch_tree_reduce(received.view(tp, 1, size), reduced.view(1, size))
+        _ALL_GATHER_FN(chunk, reduced, group=group)
 
 
 def _all_gather_fallback(
@@ -612,14 +641,17 @@ def tp_row_parallel_linear_forward(
         k_leaf=k_leaf,
         dg_loader=dg_loader,
     )
-    _all_gather_fallback(
-        out_2d,
-        m=m,
-        n=n,
-        tp_size=resolved_tp,
-        group=group,
-        chunk_rows=chunk_rows,
-    )
+    if not sm100 and resolved_tp >= 4 and m >= 1024 and chunk_rows is None:
+        _sm90_sharded_tree(out_2d, resolved_tp, group)
+    else:
+        _all_gather_fallback(
+            out_2d,
+            m=m,
+            n=n,
+            tp_size=resolved_tp,
+            group=group,
+            chunk_rows=chunk_rows,
+        )
     if res_2d is not None:
         torch.add(out_2d, res_2d, out=out_2d)
     return out_2d.view(*input_shape[:-1], n)
