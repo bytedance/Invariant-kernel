@@ -3457,14 +3457,18 @@ def _acquire_persistent_bf16_grad_buf(
     sharded_param: torch.Tensor,
     sharded_size: torch.Size,
     madvise_hugepage: Callable[[torch.Tensor], Any] | None,
+    *,
+    dtype: torch.dtype = torch.bfloat16,
 ) -> torch.Tensor:
-    """Return a warm NUMA-local THP CPU BF16 gradient buffer (zero per-step mmap/munmap churn).
+    """Return a warm NUMA-local THP CPU gradient buffer (zero per-step mmap/munmap churn).
 
-    Reuses a persistent buffer attached to ``sharded_param`` whenever it is not
-    currently in use (``slot[1] is False``). If the slot is still held by an
-    in-flight optimizer step or external reference, allocates a fresh uncached
-    buffer so data aliasing is impossible. Freed deterministically by
-    :func:`release_persistent_bf16_grad_buffers`.
+    Reuses a persistent buffer attached to ``sharded_param`` whenever it matches ``dtype``
+    and is not currently in use (``slot[1] is False``). Supports both ``bfloat16``
+    (``ga == 1``) and ``float32`` (``ga > 1``, eliminating per-step 514 GiB/node
+    mmap/page-fault/munmap churn and clipped-vs-unclipped Host-RAM sawtooth drift).
+    If the slot is still held by an in-flight optimizer step or external reference,
+    allocates a fresh uncached buffer so data aliasing is impossible. Freed deterministically
+    by :func:`release_persistent_bf16_grad_buffers`.
     """
     target_shape = tuple(int(d) for d in sharded_size)
     slot = getattr(sharded_param, "_fsdp2_cpu_bf16_grad_slot", None)
@@ -3474,7 +3478,7 @@ def _acquire_persistent_bf16_grad_buf(
             not slot[1]
             and isinstance(buf, torch.Tensor)
             and buf.device.type == "cpu"
-            and buf.dtype is torch.bfloat16
+            and buf.dtype is dtype
             and tuple(buf.shape) == target_shape
             and buf.is_contiguous()
         ):
@@ -3482,12 +3486,20 @@ def _acquire_persistent_bf16_grad_buf(
             return buf
         if slot[1]:
             # Previous step's buffer is still referenced; never alias it!
-            fresh = torch.empty(target_shape, dtype=torch.bfloat16, device="cpu")
+            fresh = torch.empty(target_shape, dtype=dtype, device="cpu")
             if madvise_hugepage is not None:
                 madvise_hugepage(fresh)
             return fresh
+        # Idle slot had a stale dtype/shape; drop reference before replacing.
+        if isinstance(buf, torch.Tensor):
+            _invalidate_cpu_grad_l2_sum_sq_if_loaded(buf)
+            try:
+                delattr(buf, "_fsdp2_cpu_bf16_grad_slot")
+            except Exception:
+                pass
+        slot[0] = None
 
-    buf = torch.empty(target_shape, dtype=torch.bfloat16, device="cpu")
+    buf = torch.empty(target_shape, dtype=dtype, device="cpu")
     if madvise_hugepage is not None:
         madvise_hugepage(buf)
     new_slot: list[Any] = [buf, True]
@@ -4047,11 +4059,15 @@ def _post_reduce_bf16_d2h_offload(
                         fsdp_param, dst_local
                     )
                 else:
-                    dst_local = torch.empty(
-                        fsdp_param.sharded_size, dtype=torch.float32, device="cpu"
+                    # MB1 FP32 offload (ga > 1): reuse warm persistent NUMA-local THP FP32 slot
+                    # so MB2 accumulates in-place with zero per-step 514 GiB/node mmap/munmap churn
+                    # and zero clipped-vs-unclipped Host-RAM sawtooth drift on HostRamGuardrail.
+                    dst_local = _acquire_persistent_bf16_grad_buf(
+                        fsdp_param.sharded_param,
+                        fsdp_param.sharded_size,
+                        _madvise_hugepage,
+                        dtype=torch.float32,
                     )
-                    if _madvise_hugepage is not None:
-                        _madvise_hugepage(dst_local)
                     fsdp_param.sharded_param.grad = fsdp_param.to_sharded_dtensor(dst_local)
                 accumulate = False
 
