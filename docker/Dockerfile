@@ -24,8 +24,7 @@ ARG NVCC_THREADS=2
 
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 
-ENV DEBIAN_FRONTEND=noninteractive \
-    CUDA_HOME=/usr/local/cuda \
+ENV CUDA_HOME=/usr/local/cuda \
     UV_NO_PROGRESS=1 \
     UV_SYSTEM_CERTS=true \
     UV_PYTHON_INSTALL_DIR=${INSTALL_PREFIX}/uv_python \
@@ -36,7 +35,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     NVCC_THREADS=${NVCC_THREADS} \
     PATH="${INSTALL_PREFIX}/venv/bin:/usr/local/cuda/bin:/usr/local/bin:${PATH}"
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       git curl ca-certificates build-essential ninja-build pkg-config ccache libdw-dev libnuma-dev \
     && rm -rf /var/lib/apt/lists/* \
     && curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh \
@@ -45,28 +44,32 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR ${INSTALL_PREFIX}/src
 COPY . ${INSTALL_PREFIX}/src
 
-RUN mkdir -p "${UV_PYTHON_INSTALL_DIR}" \
+RUN export UV_CACHE_DIR=/tmp/invkernel_build_cache/uv \
+    && export CCACHE_DIR=/tmp/invkernel_build_cache/ccache \
+    && FLA_DIR="${INSTALL_PREFIX}/src/third_party/flash-linear-attention" \
+    && mkdir -p "${UV_PYTHON_INSTALL_DIR}" "${UV_CACHE_DIR}" "${CCACHE_DIR}" \
     && uv python install 3.12 \
     && PY312="$(uv python find 3.12)" \
     && ARGS=( \
          --step env \
          --python "$PY312" \
          --venv "${VIRTUAL_ENV}" \
-         --fla-source "${INSTALL_PREFIX}/fla-source" \
+         --fla-source "${FLA_DIR}" \
          --cache-root /tmp/invkernel_build_cache \
-         --uv-cache-dir /tmp/invkernel_build_cache/uv \
+         --uv-cache-dir "${UV_CACHE_DIR}" \
        ) \
     && CHECK_ARGS=( \
          --check \
          --step env \
          --venv "${VIRTUAL_ENV}" \
-         --fla-source "${INSTALL_PREFIX}/fla-source" \
+         --fla-source "${FLA_DIR}" \
          --cache-root /tmp/invkernel_build_cache \
        ) \
     && if [ "${KERNELS_ONLY}" = "1" ]; then ARGS+=(--kernels-only); CHECK_ARGS+=(--kernels-only); fi \
     && if [ "${VLLM_SOURCE_BUILD}" = "1" ] && [ "${KERNELS_ONLY}" != "1" ]; then ARGS+=(--vllm-source-build); fi \
     && bash tools/init_rl_node.sh "${ARGS[@]}" \
     && bash tools/init_rl_node.sh "${CHECK_ARGS[@]}" \
+    && git config --system --add safe.directory "${FLA_DIR}" \
     && "${VIRTUAL_ENV}/bin/python" -c "import torch, triton, invariant_kernel; print('OK:', torch.__version__, triton.__version__)" \
-    && rm -rf /tmp/invkernel_build_cache /root/.cache/uv /root/.cache/pip \
+    && rm -rf /tmp/invkernel_build_cache /root/.cache/uv /root/.cache/pip /root/.cache/ccache /root/.ccache \
     && chmod -R a+rX "${INSTALL_PREFIX}"

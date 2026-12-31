@@ -842,20 +842,26 @@ PY
 }
 
 verify_kernels_only_packages() {
-  "$env_python" - "$pinned_torch" <<'PY'
+  local skip_shared="${1:-0}"
+  "$env_python" - "$pinned_torch" "$skip_shared" <<'PY'
 from importlib import metadata
 from pathlib import Path
 import sys
 
+skip_shared = sys.argv[2] == "1"
 expected = {
-    "torch": sys.argv[1],
     "triton": None,
     "flash-attn-4": None,
     "nvidia-cutlass-dsl": None,
     "quack-kernels": None,
-    "deep-gemm": None,
-    "invariant-kernel": None,
 }
+if not skip_shared:
+    expected = {
+        "torch": sys.argv[1],
+        **expected,
+        "deep-gemm": None,
+        "invariant-kernel": None,
+    }
 bad = []
 for pkg, prefix in expected.items():
     try:
@@ -973,6 +979,9 @@ run_check() {
       env_ok=0
     fi
     if ! verify_patched_vllm_and_packages 1; then
+      env_ok=0
+    fi
+    if ! verify_kernels_only_packages 1; then
       env_ok=0
     fi
   else
@@ -1153,12 +1162,14 @@ step_env() {
   local sync_py="${python_bin:-3.12}"
 
   local sync_extra=()
+  local defer_verl=0
   if ((vllm_source_build)); then
     sync_extra+=(--no-install-package vllm)
     # Defer verl until after prepare_vllm_release.py: verl ships a top-level
     # regular `scripts/__init__.py` package that shadows vLLM's vendored
     # DeepGEMM `scripts/` namespace directory during --no-build-isolation builds.
     sync_extra+=(--no-install-package verl)
+    defer_verl=1
   fi
 
   if ((recreate)) && [[ -e "$venv_dir" || -L "$venv_dir" ]]; then
@@ -1226,6 +1237,8 @@ PY
       if [[ "$locked_vllm_url" == "__GIT_SOURCE__" ]]; then
         need_vllm_prefetch=0
         vllm_lock_git_source=1
+        sync_extra+=(--no-install-package vllm --no-install-package verl)
+        defer_verl=1
         locked_vllm_url=""
         locked_vllm_sha=""
         locked_vllm_size=""
@@ -1267,7 +1280,7 @@ PY
     --extra test
     --extra qualification
     --no-install-package deep-gemm
-    "${sync_extra[@]}"
+    ${sync_extra[@]+"${sync_extra[@]}"}
     --link-mode copy
     --python "$sync_py"
   )
@@ -1431,7 +1444,7 @@ PY
     run_cmd uv pip install --python "$env_python" --no-deps --link-mode copy "${build_frontends[@]}"
     run_cmd "$env_python" "$repo_root/tools/release/prepare_vllm_release.py" \
       --python "$env_python" \
-      "${release_build_args[@]}" \
+      ${release_build_args[@]+"${release_build_args[@]}"} \
       --work-root "$effective_artifact_dir/release-work" \
       --wheel-dir "$effective_artifact_dir/wheels" \
       --install-python "$env_python" \
@@ -1440,7 +1453,7 @@ PY
       cmake semantic-version setuptools-rust setuptools-scm vcs-versioning wheel
   fi
 
-  if ((vllm_source_build)); then
+  if ((defer_verl)); then
     if ((dry_run)); then
       log "[dry-run] install locked verl==${pinned_verl} wheel from uv.lock (--no-deps)"
     else

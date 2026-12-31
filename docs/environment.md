@@ -22,7 +22,7 @@ an existing virtualenv, or any file outside the repository checkout.
 | Python | 3.12 (`>=3.12,<3.13`), including headers | CPython 3.12.16 |
 | uv | on `PATH` | 0.12.18 |
 | CUDA toolkit | complete toolkit with `nvcc`; the runtime alone is not enough | 13.1, `nvcc` V13.1.115, at `/usr/local/cuda-13.1` |
-| Other tools | `git`, `curl`, `bash`, `sha256sum`, `realpath`, `libdw-dev` (for vLLM source builds) | Debian packages |
+| Other tools | `git`, `curl`, `bash`, `sha256sum`, `realpath`, `libdw-dev`, `libnuma-dev` (for vLLM source builds) | Debian packages |
 | Network | pypi.org / files.pythonhosted.org, github.com | |
 | Disk | local disk for the environment, downloads, builds and JIT caches | about 22 GB after the build; JIT caches grow on first use |
 
@@ -98,7 +98,8 @@ Layer onto a custom cluster base image via multi-stage copy:
 ```dockerfile
 FROM <your-cluster-base-image>
 COPY --from=invariant-kernel:sm100 /opt/invariant-kernel /opt/invariant-kernel
-ENV PATH="/opt/invariant-kernel/venv/bin:${PATH}"
+ENV VIRTUAL_ENV="/opt/invariant-kernel/venv" \
+    PATH="/opt/invariant-kernel/venv/bin:${PATH}"
 ```
 
 ## 4. Using and checking an environment

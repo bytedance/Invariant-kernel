@@ -125,7 +125,7 @@ def _series(name: str) -> dict[str, Any]:
 def _check_no_shadowing_scripts_package(python: Path) -> None:
     """Fail fast before a 20+ min vLLM source build if site-packages/scripts shadows DeepGEMM."""
     venv_root = python.parent.parent
-    for init_py in sorted(venv_root.glob("lib/python*/site-packages/scripts/__init__.py")):
+    for init_py in sorted(venv_root.glob("lib*/python*/site-packages/scripts/__init__.py")):
         raise ReleaseBuildError(
             f"top-level regular package '{init_py}' (typically from verl) shadows "
             "vLLM's vendored DeepGEMM `scripts/` namespace directory during "
