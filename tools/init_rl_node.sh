@@ -844,6 +844,7 @@ PY
 verify_kernels_only_packages() {
   "$env_python" - "$pinned_torch" <<'PY'
 from importlib import metadata
+from pathlib import Path
 import sys
 
 expected = {
@@ -876,6 +877,26 @@ try:
     else:
         print("  [MISSING] deep_gemm missing patched bf16_gemm_nt entrypoint")
         bad.append("deep_gemm.bf16_gemm_nt")
+except (ImportError, OSError) as exc:
+    # During GPU-less docker build, libcuda.so.1 is not mounted; fall back to static wheel inspection.
+    if "libcuda.so" in str(exc):
+        try:
+            dg_dist = metadata.distribution("deep-gemm")
+            dg_files = [str(f) for f in (dg_dist.files or ())]
+            has_ext = any(f.endswith(".so") for f in dg_files)
+            init_py = Path(dg_dist.locate_file("deep_gemm/__init__.py"))
+            has_bf16 = init_py.is_file() and "bf16_gemm_nt" in init_py.read_text(encoding="utf-8", errors="ignore")
+            if has_ext and has_bf16:
+                print("  [OK]      deep_gemm installed with bf16_gemm_nt (no libcuda driver; static check)")
+            else:
+                print(f"  [MISSING] deep_gemm incomplete under static check (ext={has_ext}, bf16_gemm_nt={has_bf16})")
+                bad.append("deep_gemm")
+        except Exception as static_exc:
+            print(f"  [MISSING] deep_gemm static check failed: {static_exc}")
+            bad.append("deep_gemm")
+    else:
+        print(f"  [MISSING] import deep_gemm failed: {exc}")
+        bad.append("deep_gemm")
 except Exception as exc:
     print(f"  [MISSING] import deep_gemm failed: {exc}")
     bad.append("deep_gemm")
@@ -961,6 +982,15 @@ run_check() {
   if ((env_ok == 0)); then
     missing=1
     missing_steps+=("env")
+  fi
+  if [[ "$step" == "env" ]]; then
+    printf '\n'
+    if ((env_ok)); then
+      log "CHECK PASSED: environment (Python 3.12, patched vLLM, DeepGEMM, VeRL, VeOmni, FLA, invariant-kernel) is ready."
+      return 0
+    fi
+    log "CHECK INCOMPLETE: missing step(s): env"
+    return 1
   fi
 
   # 2. Assets check

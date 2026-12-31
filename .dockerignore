@@ -1,16 +1,59 @@
 # Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
 # SPDX-License-Identifier: MIT
 
+# Version control & build/test caches
 .git
 .venv
 .pytest_cache
+.ruff_cache
+.mypy_cache
+.coverage
+htmlcov/
 __pycache__
 *.py[cod]
-build/
-dist/
+*.so
+/build/
+/dist/
+.eggs/
+*.egg
 *.egg-info/
-models/
-data/
-logs/
-reports/
 .cache/
+
+# Secrets, credentials, and local environment/editor files
+.env
+.env.*
+!.env.example
+config/secrets.yml
+.netrc
+*.pem
+*.key
+*.p12
+*.pfx
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+.claude/
+*.local.md
+
+# Local logs, telemetry, outputs, and model checkpoints (root-anchored to avoid src/**/models or tools/checkpoints)
+/wandb/
+/outputs/
+/results/
+/profiles/
+/logs/
+/reports/
+/models/
+/data/
+/checkpoints/
+*.log
+*.db
+*.sqlite
+*.sqlite3
+*.mp4
+*.pt
+*.pth
+*.safetensors
+*.ckpt
+cutlass___call__*.cubin
+cutlass___call__*.ptx

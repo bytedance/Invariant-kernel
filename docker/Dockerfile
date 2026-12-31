@@ -54,10 +54,19 @@ RUN mkdir -p "${UV_PYTHON_INSTALL_DIR}" \
          --venv "${VIRTUAL_ENV}" \
          --fla-source "${INSTALL_PREFIX}/fla-source" \
          --cache-root /tmp/invkernel_build_cache \
+         --uv-cache-dir /tmp/invkernel_build_cache/uv \
        ) \
-    && if [ "${KERNELS_ONLY}" = "1" ]; then ARGS+=(--kernels-only); fi \
+    && CHECK_ARGS=( \
+         --check \
+         --step env \
+         --venv "${VIRTUAL_ENV}" \
+         --fla-source "${INSTALL_PREFIX}/fla-source" \
+         --cache-root /tmp/invkernel_build_cache \
+       ) \
+    && if [ "${KERNELS_ONLY}" = "1" ]; then ARGS+=(--kernels-only); CHECK_ARGS+=(--kernels-only); fi \
     && if [ "${VLLM_SOURCE_BUILD}" = "1" ] && [ "${KERNELS_ONLY}" != "1" ]; then ARGS+=(--vllm-source-build); fi \
     && bash tools/init_rl_node.sh "${ARGS[@]}" \
+    && bash tools/init_rl_node.sh "${CHECK_ARGS[@]}" \
     && "${VIRTUAL_ENV}/bin/python" -c "import torch, triton, invariant_kernel; print('OK:', torch.__version__, triton.__version__)" \
     && rm -rf /tmp/invkernel_build_cache /root/.cache/uv /root/.cache/pip \
     && chmod -R a+rX "${INSTALL_PREFIX}"

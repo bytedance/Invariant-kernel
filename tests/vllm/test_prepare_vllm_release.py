@@ -90,6 +90,49 @@ def test_source_build_fails_fast_on_shadowing_scripts_package(tmp_path):
         release._check_no_shadowing_scripts_package(py)
 
 
+def test_docker_packaging_hygiene_and_env_check_scope(tmp_path):
+    import os
+    import subprocess
+    import sys
+
+    dockerfile = (ROOT / "docker/Dockerfile").read_text(encoding="utf-8")
+    assert "--uv-cache-dir /tmp/invkernel_build_cache/uv" in dockerfile
+    assert "--check" in dockerfile and "--step env" in dockerfile
+
+    dockerignore_lines = {
+        line.strip()
+        for line in (ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    }
+    for required in (".env", ".env.*", ".netrc", "*.pem", "*.key", "/wandb/", "/outputs/", "*.safetensors"):
+        assert required in dockerignore_lines, f"Missing {required!r} in .dockerignore"
+    # Root-anchored dirs must not accidentally mask tracked source/config subdirs.
+    for unsafe in ("models/", "checkpoints/"):
+        assert unsafe not in dockerignore_lines, f"Unanchored {unsafe!r} in .dockerignore masks tracked subdirs"
+
+    # --check --step env must check Step 1 only and not demand Step 2 assets or Step 3 caches.
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    (fake_bin / "python3").symlink_to(sys.executable)
+    if subprocess.run(["realpath", "-m", str(tmp_path)], capture_output=True, check=False).returncode != 0:
+        rp = fake_bin / "realpath"
+        rp.write_text(f"#!{sys.executable}\nimport os, sys\nprint(os.path.abspath(sys.argv[-1]))\n", encoding="utf-8")
+        rp.chmod(0o755)
+    env = {**os.environ, "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}"}
+    res = subprocess.run(
+        ["bash", str(ROOT / "tools/init_rl_node.sh"), "--check", "--step", "env", "--venv", str(tmp_path / "missing")],
+        cwd=ROOT,
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert res.returncode == 1, f"unexpected rc={res.returncode} stderr={res.stderr}"
+    assert "missing step(s): env" in res.stdout
+    assert "Step 2 (assets)" not in res.stdout
+    assert "Step 3 (precompile cache)" not in res.stdout
+
+
 def test_bootstrap_release_reference_survives_source_export():
     """A fresh checkout must include the lock and pinned vLLM release provenance."""
     import subprocess
