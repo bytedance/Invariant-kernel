@@ -84,7 +84,7 @@ SSD rather than NAS-backed storage.
 
 ### Docker (`docker/Dockerfile`)
 
-Thin wrapper over `nvidia/cuda:13.1.2-devel-ubuntu24.04` (override via `--build-arg BASE_IMAGE=...`)
+Thin wrapper over `nvidia/cuda:13.0.3-devel-ubuntu24.04` (override via `--build-arg BASE_IMAGE=...`)
 delegating to `tools/init_rl_node.sh --step env` into `/opt/invariant-kernel`:
 
 ```bash

@@ -12,7 +12,7 @@
 # Everything is installed under ${INSTALL_PREFIX} (/opt/invariant-kernel) so custom
 # cluster base images can reuse the exact verified runtime via multi-stage COPY --from.
 
-ARG BASE_IMAGE=nvidia/cuda:13.1.2-devel-ubuntu24.04
+ARG BASE_IMAGE=nvidia/cuda:13.0.3-devel-ubuntu24.04
 FROM ${BASE_IMAGE}
 
 ARG INSTALL_PREFIX=/opt/invariant-kernel
