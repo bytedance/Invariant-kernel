@@ -264,7 +264,7 @@ def tp_row_parallel_linear(
 
     Decomposes the global ``K`` reduction into ``num_leaves`` fixed BF16 leaves reduced in a
     canonical binary tree. SM100 supports TP=1/2/4/8 via NVLink P2P with NCCL fallback.
-    SM90 supports TP=1/2 via Triton and NCCL. Forward parity is within an architecture
+    SM90 supports TP=1/2/4/8 via Triton and NCCL. Forward parity is within an architecture
     at fixed leaf count, with equal contiguous K partitions in rank order. Backward
     computes local dgrad/wgrad with zero collective communication.
 

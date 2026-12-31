@@ -177,7 +177,7 @@ class InvariantLinear(nn.Module):
 
 
 class InvariantTPRowParallelLinear(nn.Module):
-    """Topology-invariant BF16 linear within SM90 (TP=1/2) or SM100 (TP=1/2/4/8).
+    """Topology-invariant BF16 linear within SM90 or SM100 (TP=1/2/4/8).
 
     Stores the local shard ``self.weight [out_features, in_features_local]`` and reduces across
     ``group`` via a fixed ``num_leaves``-leaf BF16 binary tree (NCCL gather on SM90,

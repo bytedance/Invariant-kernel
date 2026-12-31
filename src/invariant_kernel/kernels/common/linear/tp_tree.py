@@ -21,7 +21,7 @@ Because the tree topology and every BF16 rounding boundary depend solely on
 ``num_leaves`` (not ``tp_size``), ``TP=1 == TP=2 == TP=4 == TP=8`` to exact
 0-ULP (``diff_bits == 0``) with zero ``tbik_nvshmem`` C++ build dependency.
 
-SM90 supports TP=1/2 with the fixed Triton matmul and bounded NCCL gather.
+SM90 supports TP=1/2/4/8 with the fixed Triton matmul and bounded NCCL gather.
 Parity is within one architecture at a fixed leaf count.
 
 Communication memory stays bounded across token counts:
@@ -30,8 +30,8 @@ Communication memory stays bounded across token counts:
   slots for 1-barrier eager execution + 1 dedicated 2-barrier slot for race-free
   CUDA Graph capture/replay), chunking ``M > chunk_rows`` across
   ``chunk_rows <= 1024`` rows.
-- NCCL fallback path: unchunked ``all_gather`` for ``M <= 256`` and chunked
-  ``all_gather`` capped at ``<= 20 MiB`` for ``M > 256``.
+- NCCL path: unchunked ``all_gather`` for ``M <= 256``. For larger inputs the
+  default chunk size targets 20 MiB per rank. Explicit ``chunk_rows`` overrides it.
 """
 
 from __future__ import annotations
@@ -414,13 +414,11 @@ def tp_row_parallel_linear_local_forward(
     budget (falling back to :data:`DEFAULT_MAX_LEAF_BYTES` when total HBM is unavailable).
     """
     m, n, k_local = _validate_local_inputs(x_local, w_local, output)
-    resolved_tp, leaves_per_rank, k_leaf = resolve_tp_tree_geometry(
+    _, leaves_per_rank, k_leaf = resolve_tp_tree_geometry(
         k_local,
         num_leaves=num_leaves,
         tp_size=tp_size,
     )
-    if resolved_tp > 2 and is_sm90(x_local.device):
-        raise ValueError("SM90 tp_row_parallel_linear supports only TP=1 or TP=2")
     if output is None:
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("tp_row_parallel_linear output must be preallocated during graph capture")
@@ -519,10 +517,8 @@ def tp_row_parallel_linear_forward(
     )
 
     sm100 = is_sm100(x_2d.device)
-    if not sm100 and resolved_tp > 2:
-        raise ValueError("SM90 tp_row_parallel_linear supports only TP=1 or TP=2")
-    if not sm100 and resolved_tp == 2 and group is None and dist.get_world_size() != resolved_tp:
-        raise ValueError("SM90 TP=2 requires a matching process group")
+    if not sm100 and resolved_tp > 1 and group is None and dist.get_world_size() != resolved_tp:
+        raise ValueError(f"SM90 TP={resolved_tp} requires a matching process group")
     is_capturing = torch.cuda.is_current_stream_capturing()
     if output is None:
         if is_capturing:

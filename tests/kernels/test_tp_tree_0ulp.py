@@ -321,27 +321,35 @@ def test_tp_tree_local_dispatch_cpu(monkeypatch: pytest.MonkeyPatch, sm100: bool
     assert calls == [sm100] * 9
 
 
-def test_sm90_topology_and_collective_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("tp", [2, 4, 8])
+def test_sm90_topology_and_collective_cpu(monkeypatch: pytest.MonkeyPatch, tp: int) -> None:
     monkeypatch.setattr(tp_tree, "is_sm100", lambda device: False)
     monkeypatch.setattr(tp_tree, "is_sm90", lambda device: True)
     monkeypatch.setattr(tp_tree, "_validate_local_inputs", lambda x, w, out: (3, 8, 64))
     monkeypatch.setattr(tp_tree, "_ensure_cuda_device", lambda device: None)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
-    monkeypatch.setattr(dist, "get_world_size", lambda group=None: 2)
+    monkeypatch.setattr(dist, "get_world_size", lambda group=None: tp)
     monkeypatch.setattr(tp_tree, "_get_tp_symm_ring", lambda *args: pytest.fail("SM100 ring on SM90"))
     monkeypatch.setattr(tp_tree, "_run_local_forward_unchecked", lambda x, w, out, **kw: out.fill_(1))
-    monkeypatch.setattr(tp_tree, "_all_gather_fallback", lambda out, **kw: out.add_(2))
+
+    def gather(out, **kw):
+        assert kw["tp_size"] == tp
+        out.mul_(tp)
+
+    monkeypatch.setattr(tp_tree, "_all_gather_fallback", gather)
     x = torch.ones(3, 64, dtype=torch.bfloat16)
     w = torch.ones(8, 64, dtype=x.dtype)
     residual = torch.ones(3, 8, dtype=x.dtype)
-    y = tp_row_parallel_linear_forward(x, w, tp_size=2, residual=residual)
-    assert_zero_ulp(y, 4 * residual)
-    for fn in (tp_row_parallel_linear_forward, tp_row_parallel_linear_local_forward):
-        with pytest.raises(ValueError, match="SM90"):
-            fn(x, w, tp_size=4)
+    local = tp_row_parallel_linear_local_forward(x, w, tp_size=tp)
+    assert_zero_ulp(local, residual)
+    y = tp_row_parallel_linear_forward(x, w, tp_size=tp, residual=residual)
+    assert_zero_ulp(y, (tp + 1) * residual)
+    monkeypatch.setattr(dist, "get_world_size", lambda group=None: 1)
+    with pytest.raises(ValueError, match="matching process group"):
+        tp_row_parallel_linear_forward(x, w, tp_size=tp)
 
 
-def _sm90_tp2_worker(rank: int, world_size: int, k: int, leaves: int) -> None:
+def _sm90_tp_worker(rank: int, world_size: int, k: int, leaves: int) -> None:
     from invariant_kernel import ops
 
     device = torch.device("cuda", rank)
@@ -358,11 +366,14 @@ def _sm90_tp2_worker(rank: int, world_size: int, k: int, leaves: int) -> None:
         y = tp_row_parallel_linear_forward(
             x_local[:m], w_local, group=group, num_leaves=leaves, chunk_rows=128
         )
-        assert_zero_ulp(y, ref[:m], label=f"strided TP2 K={k} M={m}")
+        assert_zero_ulp(y, ref[:m], label=f"strided TP{world_size} K={k} M={m}")
+    residual = torch.ones_like(ref)
+    y = tp_row_parallel_linear_forward(x_local, w_local, group=group, num_leaves=leaves, residual=residual)
+    assert_zero_ulp(y, ref + residual, label=f"TP{world_size} residual")
     a = x_local[:17].contiguous().requires_grad_()
     b = w_local.contiguous().requires_grad_()
     y = ops.tp_row_parallel_linear(a, b, group=group, num_leaves=leaves)
-    assert_zero_ulp(y, ref[:17], label="public TP2")
+    assert_zero_ulp(y, ref[:17], label=f"public TP{world_size}")
     grad = torch.ones_like(y)
     dx, dw = torch.autograd.grad(y, (a, b), grad)
     torch.testing.assert_close(dx, grad @ b.detach())
@@ -392,12 +403,13 @@ def _sm90_tp2_worker(rank: int, world_size: int, k: int, leaves: int) -> None:
 
 @pytest.mark.gpu
 @pytest.mark.gate1
-@pytest.mark.parametrize("k,leaves", [(6144, 2), (6144, 4), (17408, 4), (17408, 8)])
-def test_tp_tree_sm90_nccl_tp2(k: int, leaves: int) -> None:
-    if (not dist.is_nccl_available() or torch.cuda.device_count() < 2
-            or any(torch.cuda.get_device_capability(i) != (9, 0) for i in range(2))):
-        pytest.skip("Two SM90 GPUs and NCCL required")
-    run_nccl_mp(_sm90_tp2_worker, 2, k, leaves)
+@pytest.mark.parametrize("k", [6144, 17408])
+@pytest.mark.parametrize("tp,leaves", [(2, 2), (2, 4), (2, 8), (4, 4), (4, 8), (8, 8)])
+def test_tp_tree_sm90_nccl(tp: int, k: int, leaves: int) -> None:
+    if (not dist.is_nccl_available() or torch.cuda.device_count() < tp
+            or any(torch.cuda.get_device_capability(i) != (9, 0) for i in range(tp))):
+        pytest.skip(f"{tp} SM90 GPUs and NCCL required")
+    run_nccl_mp(_sm90_tp_worker, tp, k, leaves)
 
 
 def _parity_and_backward_worker(rank: int, world_size: int) -> None:
