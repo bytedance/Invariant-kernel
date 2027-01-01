@@ -10,6 +10,7 @@ torch = pytest.importorskip("torch")
 if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 0):
     pytest.skip("Qwen3.5 SM100 decode requires SM100", allow_module_level=True)
 
+from invariant_kernel.kernels.qwen35.attention_config import QWEN35_ATTENTION_HEAD_GEOMETRIES  # noqa: E402
 from invariant_kernel.kernels.qwen35.fa4.decode_sm100 import (  # noqa: E402
     Sm100Decode,
     select_sm100_decode_plan,
@@ -17,6 +18,7 @@ from invariant_kernel.kernels.qwen35.fa4.decode_sm100 import (  # noqa: E402
 from invariant_kernel.kernels.qwen35.fa4.runtime import Attention, Config  # noqa: E402
 
 DEVICE = torch.device("cuda")
+HEADS = pytest.mark.parametrize("heads", QWEN35_ATTENTION_HEAD_GEOMETRIES, ids=lambda h: f"{h[0]}Q{h[1]}KV")
 
 
 from _shared.numerics import diff_bits as _bit_diff_count
@@ -25,6 +27,7 @@ def _make_paged_decode_inputs(
     batch: int,
     capacity: int,
     *,
+    heads: tuple[int, int] = (16, 2),
     page_size: int = 64,
     interleaved: bool = True,
     uk_vals: list[int] | None = None,
@@ -35,8 +38,9 @@ def _make_paged_decode_inputs(
     nan_tail: bool = False,
     seed: int = 0,
 ):
+    hq, hkv = heads
     gen = torch.Generator(device="cpu").manual_seed(seed)
-    q = (torch.randn((batch, 1, 16, 256), generator=gen, dtype=torch.float32) * 0.5).bfloat16().to(DEVICE)
+    q = (torch.randn((batch, 1, hq, 256), generator=gen, dtype=torch.float32) * 0.5).bfloat16().to(DEVICE)
     pages_per_req = (capacity + page_size - 1) // page_size
     spare_pages = 4
     total_pages = batch * pages_per_req + spare_pages
@@ -45,11 +49,11 @@ def _make_paged_decode_inputs(
     spare_ids = perm[batch * pages_per_req :].tolist()
 
     if interleaved:
-        buf = (torch.randn((total_pages, 2, page_size, 512), generator=gen, dtype=torch.float32) * 0.5).bfloat16().to(DEVICE)
+        buf = (torch.randn((total_pages, hkv, page_size, 512), generator=gen, dtype=torch.float32) * 0.5).bfloat16().to(DEVICE)
         k, v = buf.transpose(1, 2).split(256, dim=-1)
     else:
-        k = (torch.randn((total_pages, page_size, 2, 256), generator=gen, dtype=torch.float32) * 0.5).bfloat16().to(DEVICE)
-        v = torch.randn((total_pages, page_size, 2, 256), generator=gen, dtype=torch.float32).bfloat16().to(DEVICE)
+        k = (torch.randn((total_pages, page_size, hkv, 256), generator=gen, dtype=torch.float32) * 0.5).bfloat16().to(DEVICE)
+        v = torch.randn((total_pages, page_size, hkv, 256), generator=gen, dtype=torch.float32).bfloat16().to(DEVICE)
 
     if rescale:
         q[..., 0] = 1.0
@@ -78,7 +82,7 @@ def _make_paged_decode_inputs(
                         v[pid].fill_(float("nan"))
 
     if has_gate:
-        gate = torch.randn((batch, 1, 16, 256), generator=gen, dtype=torch.float32).bfloat16().to(DEVICE)
+        gate = torch.randn((batch, 1, hq, 256), generator=gen, dtype=torch.float32).bfloat16().to(DEVICE)
         if all_gate_bits:
             bits = torch.arange(1 << 16, dtype=torch.int32, device=DEVICE).to(torch.int16).view(torch.bfloat16)
             n = gate.numel()
@@ -94,6 +98,7 @@ def _make_paged_decode_inputs(
 @pytest.mark.gpu
 @pytest.mark.sm100
 @pytest.mark.gate1
+@HEADS
 @pytest.mark.parametrize(
     "batch,cap,region,page_size,interleaved,has_gate,uk_kind",
     [
@@ -114,7 +119,7 @@ def _make_paged_decode_inputs(
     ],
 )
 def test_sm100_decode_zero_ulp_vs_virtual_and_legacy(
-    batch, cap, region, page_size, interleaved, has_gate, uk_kind,
+    batch, cap, region, page_size, interleaved, has_gate, uk_kind, heads,
 ):
     pages_per_req = (cap + page_size - 1) // page_size
     phys_cap = pages_per_req * page_size
@@ -148,7 +153,7 @@ def test_sm100_decode_zero_ulp_vs_virtual_and_legacy(
         rescale = True
 
     q, k, v, gate, pt, uk, uq = _make_paged_decode_inputs(
-        batch, phys_cap, page_size=page_size, interleaved=interleaved,
+        batch, phys_cap, heads=heads, page_size=page_size, interleaved=interleaved,
         uk_vals=uk_vals, uq_vals=uq_vals, has_gate=has_gate,
         all_gate_bits=all_gate, rescale=rescale, nan_tail=nan_tail,
         seed=batch * 31 + cap + region + page_size,
@@ -174,7 +179,7 @@ def test_sm100_decode_zero_ulp_vs_virtual_and_legacy(
         assert _bit_diff_count(od, ov) == 0
         assert _bit_diff_count(ld, lv) == 0
 
-    if cap <= 8192:
+    if cap <= 8192 and heads == (16, 2):
         ol, ll = Attention(
             q, k, v, gate=gate, config=Config(region_size=region, warp_merge=False),
             page_table=pt, seqused_q=uq, seqused_k=uk, kv_capacity=cap, route="decode",
@@ -215,19 +220,20 @@ def test_sm100_decode_page_relocation_zero_ulp():
 @pytest.mark.gpu
 @pytest.mark.sm100
 @pytest.mark.gate1
+@HEADS
 @pytest.mark.parametrize("batch,cap", [(1, 512), (8, 8192), (128, 8192)])
-def test_sm100_decode_bind_and_cuda_graph_changed_input(batch, cap):
+def test_sm100_decode_bind_and_cuda_graph_changed_input(batch, cap, heads):
     cfg = Config(region_size=512)
     uk1_vals = [cap if i % 2 == 0 else max(1, cap - 700) for i in range(batch)]
     uk2_vals = [min(cap, max(1, 97 * i + 3)) for i in range(batch)]
-    q1, k1, v1, g1, pt1, uk1, _ = _make_paged_decode_inputs(batch, cap, uk_vals=uk1_vals, nan_tail=True, seed=901 + batch)
-    q2, k2, v2, g2, pt2, uk2, _ = _make_paged_decode_inputs(batch, cap, uk_vals=uk2_vals, nan_tail=True, seed=902 + batch)
+    q1, k1, v1, g1, pt1, uk1, _ = _make_paged_decode_inputs(batch, cap, heads=heads, uk_vals=uk1_vals, nan_tail=True, seed=901 + batch)
+    q2, k2, v2, g2, pt2, uk2, _ = _make_paged_decode_inputs(batch, cap, heads=heads, uk_vals=uk2_vals, nan_tail=True, seed=902 + batch)
 
     q_s = q1.clone()
     g_s = g1.clone()
     pt_s = pt1.clone()
     uk_s = uk1.clone()
-    cache_s = torch.empty((k1.shape[0], 2, 64, 512), dtype=torch.bfloat16, device=DEVICE)
+    cache_s = torch.empty((k1.shape[0], heads[1], 64, 512), dtype=torch.bfloat16, device=DEVICE)
     kc_s, vc_s = cache_s.transpose(1, 2).split(256, dim=-1)
     kc_s.copy_(k1)
     vc_s.copy_(v1)
@@ -274,20 +280,22 @@ def test_sm100_decode_bind_and_cuda_graph_changed_input(batch, cap):
 @pytest.mark.gpu
 @pytest.mark.sm100
 @pytest.mark.gate1
-def test_sm100_decode_fold_prefix_override_and_eligibility():
+@HEADS
+def test_sm100_decode_fold_prefix_override_and_eligibility(heads):
     batch, cap = 2, 8192
     q, k, v, gate, pt, uk, _ = _make_paged_decode_inputs(
-        batch, cap, uk_vals=[8192, 513], nan_tail=True, seed=313,
+        batch, cap, heads=heads, uk_vals=[8192, 513], nan_tail=True, seed=313,
     )
     ov, lv = Attention(q, k, v, gate=gate, config=Config(region_size=512), page_table=pt, seqused_k=uk, route="virtual").run()
     out = torch.empty_like(q)
-    lse = torch.empty((batch, 1, 16), dtype=torch.float32, device=DEVICE)
+    lse = torch.empty((batch, 1, heads[0]), dtype=torch.float32, device=DEVICE)
     splits = cap // 512
-    p0 = torch.empty((batch * 16, splits, 256), dtype=torch.float32, device=DEVICE)
-    l0 = torch.empty((batch * 16, splits), dtype=torch.float32, device=DEVICE)
+    p0 = torch.empty((batch * heads[0], splits, 256), dtype=torch.float32, device=DEVICE)
+    l0 = torch.empty((batch * heads[0], splits), dtype=torch.float32, device=DEVICE)
     sm = Sm100Decode(
         batch, cap, 512, 64, True, False, True, DEVICE,
         plan_override={"variant": 3, "nc": 4, "merge_mode": 35, "fold_k0": 4, "pdl": True},
+        query_heads=heads[0], kv_heads=heads[1],
     )
     sm.bind(q, k, v, gate, out, lse, pt, None, uk, p0=p0, l0=l0)
     sm.run()
@@ -299,13 +307,14 @@ def test_sm100_decode_fold_prefix_override_and_eligibility():
 @pytest.mark.gpu
 @pytest.mark.sm100
 @pytest.mark.gate1
-def test_sm100_decode_nc1_online_reduction_zero_ulp():
+@HEADS
+def test_sm100_decode_nc1_online_reduction_zero_ulp(heads):
     plan = select_sm100_decode_plan(128, 32768, 64, sm_count=148)
     assert plan[0] == 4 and plan[6] == 1
     batch, cap = 128, 32768
     uk_vals = [cap if i % 4 == 0 else max(1, (i * 251 + 19) % cap) for i in range(batch)]
     q, k, v, gate, pt, uk, _ = _make_paged_decode_inputs(
-        batch, cap, page_size=64, interleaved=True, uk_vals=uk_vals, nan_tail=True, seed=409,
+        batch, cap, heads=heads, page_size=64, interleaved=True, uk_vals=uk_vals, nan_tail=True, seed=409,
     )
     cfg = Config(region_size=512)
     dec_plan = Attention(q, k, v, gate=gate, config=cfg, page_table=pt, seqused_k=uk, kv_capacity=cap, route="decode")
@@ -316,5 +325,48 @@ def test_sm100_decode_nc1_online_reduction_zero_ulp():
     assert _bit_diff_count(od, ov) == 0
     assert _bit_diff_count(ld, lv) == 0
 
+    if heads != (16, 2):
+        return  # The debug intermediates are 16Q/2KV layouts.
     dbg = Attention(q, k, v, gate=gate, page_table=pt, seqused_k=uk, debug=True, route="decode")
     assert dbg._sm100_decode is False
+
+
+@pytest.mark.gpu
+@pytest.mark.sm100
+@pytest.mark.gate1
+@HEADS
+# The last two reach, at 24Q/4KV, the prefix-folding kernel and the 512-split one that keeps K/V in L2.
+@pytest.mark.parametrize("batch,cap", [(3, 512), (3, 4096), (12, 32768), (40, 4096), (13, 49152), (4, 262144)])
+def test_stateless_decode_writes_only_its_rows_on_every_schedule(batch, cap, heads):
+    """``run_sm100_decode`` equals the virtual split and stays inside its output, LSE and workspace."""
+    from invariant_kernel.kernels.qwen35.fa4.decode_sm100 import run_sm100_decode
+
+    hq, hkv = heads
+    uk_vals = [cap if i % 3 == 0 else (0 if i % 7 == 5 else (i * 977 + 31) % cap + 1) for i in range(batch)]
+    q, k, v, gate, pt, uk, _ = _make_paged_decode_inputs(
+        batch, cap, heads=heads, uk_vals=uk_vals, nan_tail=True, seed=cap + batch,
+    )
+    guard = 64
+    out_buf = torch.full((batch * hq * 256 + 2 * guard,), 7.0, dtype=torch.bfloat16, device=DEVICE)
+    lse_buf = torch.full((batch * hq + 2 * guard,), 7.0, dtype=torch.float32, device=DEVICE)
+    out, lse = out_buf[guard:-guard].view_as(q), lse_buf[guard:-guard].view(batch, hq)
+    needed = batch * hq * -(-cap // 512) * 257 * 4
+    workspace = torch.full((needed + 256,), 0xA5, dtype=torch.uint8, device=DEVICE)
+    run_sm100_decode(q, k, v, gate, out, lse, pt, uk, capacity=cap, region=512, workspace=workspace)
+    ov, lv = Attention(
+        q, k, v, gate=gate, config=Config(region_size=512), page_table=pt, seqused_k=uk, kv_capacity=cap, route="virtual",
+    ).run()
+    torch.cuda.synchronize()
+    assert _bit_diff_count(out, ov) == 0 and _bit_diff_count(lse, lv.reshape(batch, hq)) == 0
+    for buf in (out_buf, lse_buf):
+        assert bool((buf[:guard] == 7.0).all()) and bool((buf[-guard:] == 7.0).all())
+    assert bool((workspace[needed:] == 0xA5).all())
+
+
+def test_decode_schedule_counts_kv_heads_as_device_load():
+    """Four KV heads per request plan like twice the two-KV-head requests, not like the same batch."""
+    from invariant_kernel.kernels.qwen35.fa4.decode_sm100 import _plan_batch
+
+    assert _plan_batch(24, 2) == 24 and _plan_batch(24, 4) == 48
+    assert select_sm100_decode_plan(_plan_batch(24, 4), 8192, 16, sm_count=152)[0] == 4
+    assert select_sm100_decode_plan(_plan_batch(24, 2), 8192, 16, sm_count=152)[0] == 3

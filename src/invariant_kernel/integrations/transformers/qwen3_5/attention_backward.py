@@ -7,9 +7,9 @@ The gradient oracle is pinned native FlashAttention4 BF16 causal attention
 (scale 1/16), followed by FP32 sigmoid -> BF16 and FP32 product -> BF16.
 It is not the removed quadratic PyTorch replay's probability-rounding DAG.
 
-Forward state is mathematically compatible: O is ungated BF16 [T,16,256],
-LSE is natural-log FP32 [T,16], causal origins are given by the same int32
-cu_seqlens for Q/K, and K/V remain GQA-compressed [T,2,256]. The native
+Forward state is mathematically compatible: O is ungated BF16 [T,Hq,256],
+LSE is natural-log FP32 [T,Hq], causal origins are given by the same int32
+cu_seqlens for Q/K, and K/V remain GQA-compressed [T,Hkv,256]. The native
 backward owns GQA summation. Invariant O/LSE differ numerically from its
 native primal; bounded gradient fidelity must be qualified separately.
 No state is recovered by dividing the rounded gated output (unsafe at zero).

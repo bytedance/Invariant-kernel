@@ -20,7 +20,7 @@ import cutlass.cute as cute
 from flash_attn.cute.cute_dsl_utils import to_cute_tensor
 from flash_attn.cute.utils import AuxData
 
-from ...common.arch import is_sm100
+from ...common.arch import is_sm100, sm_count as _sm_count
 from ...common.cute_aot_cache import load_or_compile_cute_aot
 from ...common.fa4 import block_info as _block_info_mod
 from ...common.fa4 import merge as _merge_mod
@@ -37,20 +37,23 @@ from ...common.fa4.phase_host import (
     virtual_cute_arg as _virtual_cute,
 )
 from ...common.fa4.source_contract import verify_fa4_source
+from ..attention_config import qwen35_attention_tensor_heads
 from . import gate as _gate_mod
 from . import producer as _producer_mod
 from .producer import FixedRegionForwardSm100
 from ...common.fa4.merge import ordered_merge, ordered_merge_warp, ordered_merge_prefetch
 from .gate import output_gate
+from .padded_pack import PACKED_QHEADS_PER_KVHEAD, prefers_padded_pack, run_padded_pack
 
 
 _COMPILED = OrderedDict()
 _VARLEN_PRODUCER_CACHE: dict[tuple, object] = {}
 _GATE_FAST_CACHE: dict[tuple[int, torch.dtype], object] = {}
 # `output_gate` passes flattened 1-D views to CuTe (`i32` dynamic shape), which
-# overflows signed int32 at exact 512K (524,288 * 16 * 256 == 2**31). Chunking
-# above 1 << 30 elements keeps every launch 16-byte/vector-aligned and < 2**31
-# while preserving bitwise-identical elementwise BF16 output and CUDA Graph replay.
+# overflows signed int32 at 2**31 elements: 524,288 tokens of 16 query heads, or
+# 349,526 of 24. Chunking above 1 << 30 elements keeps every launch
+# 16-byte/vector-aligned and < 2**31 while preserving bitwise-identical elementwise
+# BF16 output and CUDA Graph replay.
 _OUTPUT_GATE_MAX_CHUNK_ELEMS = 1 << 30
 _AUX_EMPTY = AuxData()
 
@@ -113,6 +116,25 @@ class Config:
             raise ValueError('warp_merge must be boolean or None')
 
 
+def _producer_pack_gqa(config: "Config", use_2cta: bool, qhead_per_kvhead: int) -> bool:
+    """PackGQA needs a query tile holding whole KV-head groups; other ratios stay unpacked.
+
+    Packed and unpacked layouts feed the same per-head rows to the same fold, so the choice
+    is a physical schedule and never changes an output bit.
+    """
+    pack_gqa = True if use_2cta else config.pack_gqa
+    return pack_gqa and config.tile_m % qhead_per_kvhead == 0
+
+
+def _varlen_uses_2cta(config: "Config", page_size: int) -> bool:
+    return (
+        page_size % config.tile_n == 0
+        and config.tile_n == 64
+        and config.region_size >= 128
+        and config.region_size % 128 == 0
+    )
+
+
 def run_varlen_paged_virtual(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -128,48 +150,72 @@ def run_varlen_paged_virtual(
     seqused_q: torch.Tensor | None = None,
     config: Config = Config(),
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Single-launch ragged varlen (cu_seqlens_q) + paged KV virtual-split forward.
+    """Ragged varlen (cu_seqlens_q) + paged KV virtual-split forward.
 
     Zero per-shape plan cache, zero per-request host loop, zero DtoH sync.
     Preserves the exact fixed-region virtual-split arithmetic (0-ULP bitwise
     equal to per-request paged virtual split, split decode, and training varlen).
+    One launch, except short queries of an unpackable head pair (see ``padded_pack``).
     """
-    _validate_varlen_paged_virtual_inputs(
+    query_heads, kv_heads, qhead_per_kvhead = qwen35_attention_tensor_heads(q, k)
+    batch = _validate_varlen_paged_virtual_inputs(
         q, k, v, cu_seqlens_q, seqused_k, page_table, output=output, lse=lse,
         head_dim=256, allowed_page_sizes=(64, 128), family_name="Qwen35 FA4 varlen paged",
         seqused_q=seqused_q, gate=gate, ungated=ungated,
+        query_heads=query_heads, kv_heads=kv_heads,
     )
 
     torch.cuda.set_device(q.device)
+    use_2cta = _varlen_uses_2cta(config, k.shape[1])
+    use_padded_pack = (
+        not _producer_pack_gqa(config, use_2cta, qhead_per_kvhead)
+        and _producer_pack_gqa(config, use_2cta, PACKED_QHEADS_PER_KVHEAD)
+        and prefers_padded_pack(
+            batch=batch, total_q=q.shape[0], kv_capacity=k.shape[1] * page_table.shape[1],
+            query_heads=query_heads, kv_heads=kv_heads, sm_count=_sm_count(q.device),
+        )
+    )
+    operands = (q, k, v, cu_seqlens_q, seqused_k, page_table)
+    # The gate is elementwise, so it runs once on the restored rows whichever route ran.
     target = output if ungated is None else ungated
+    options = dict(output=target, lse=lse, seqused_q=seqused_q, config=config)
+    if use_padded_pack:
+        run_padded_pack(_launch_varlen_paged_virtual, *operands, **options)
+    else:
+        _launch_varlen_paged_virtual(*operands, **options)
+    if gate is not None:
+        _apply_output_gate(target, gate, output)
+    return output, lse
+
+
+def _launch_varlen_paged_virtual(
+    q, k, v, cu_seqlens_q, seqused_k, page_table, *, output, lse, seqused_q, config,
+) -> None:
+    """One ungated producer launch on operands ``run_varlen_paged_virtual`` validated."""
+    query_heads, kv_heads, qhead_per_kvhead = qwen35_attention_tensor_heads(q, k)
     producer_args = (
         q, k, v, output, None, 1 / 16,
         cu_seqlens_q, None, seqused_q, seqused_k, page_table,
         None, None, None, None, None, _AUX_EMPTY,
-        target.view(-1, 256), lse.view(-1),
+        output.view(-1, 256), lse.view(-1),
         None, None, None,
     )
     dev_idx = q.device.index if q.device.index is not None else torch.cuda.current_device()
     has_broadcast = any(
         t is not None and 0 in t.stride()
-        for t in (q, k, v, output, target, lse, cu_seqlens_q, seqused_q, seqused_k, page_table)
+        for t in (q, k, v, output, lse, cu_seqlens_q, seqused_q, seqused_k, page_table)
     )
     paged_kv_non_tma = k.shape[1] % config.tile_n != 0
     static_page_tiles = 0 if paged_kv_non_tma else (k.shape[1] // config.tile_n)
-    use_2cta = (
-        not paged_kv_non_tma
-        and config.tile_n == 64
-        and config.region_size >= 128
-        and config.region_size % 128 == 0
-    )
+    use_2cta = _varlen_uses_2cta(config, k.shape[1])
     qk_n_factor = 2 if use_2cta else 1
     paged_k_single_tile = bool(use_2cta and k.shape[1] == config.tile_n)
-    pack_gqa = True if use_2cta else config.pack_gqa
+    pack_gqa = _producer_pack_gqa(config, use_2cta, qhead_per_kvhead)
 
     def _build_producer():
         if use_2cta:
             return FixedRegionForwardSm100(
-                256, 256, qhead_per_kvhead=8, is_causal=True, is_split_kv=True,
+                256, 256, qhead_per_kvhead=qhead_per_kvhead, is_causal=True, is_split_kv=True,
                 pack_gqa=pack_gqa, m_block_size=config.tile_m,
                 n_block_size=config.tile_n, q_stage=1, is_persistent=False,
                 paged_kv_non_tma=False,
@@ -185,7 +231,7 @@ def run_varlen_paged_virtual(
                 static_page_tiles=static_page_tiles,
             )
         return FixedRegionForwardSm100(
-            256, 256, qhead_per_kvhead=8, is_causal=True, is_split_kv=True,
+            256, 256, qhead_per_kvhead=qhead_per_kvhead, is_causal=True, is_split_kv=True,
             pack_gqa=pack_gqa, m_block_size=config.tile_m,
             n_block_size=config.tile_n, q_stage=1, is_persistent=False,
             paged_kv_non_tma=paged_kv_non_tma,
@@ -197,10 +243,14 @@ def run_varlen_paged_virtual(
 
     producer_fn = _get_or_compile_varlen_producer(
         _VARLEN_PRODUCER_CACHE,
-        fast_key=None if has_broadcast else (config, k.shape[1], seqused_q is not None, dev_idx),
+        fast_key=None if has_broadcast else (
+            config, query_heads, kv_heads, k.shape[1], seqused_q is not None, dev_idx,
+        ),
         slice_args=producer_args,
         compile_key_prefix=(
             "virtual_varlen",
+            query_heads,
+            kv_heads,
             config,
             paged_kv_non_tma,
             static_page_tiles,
@@ -214,46 +264,51 @@ def run_varlen_paged_virtual(
         align_out_arg3=False,
     )
     producer_fn(*producer_args)
-    if gate is not None:
-        gate_chunks = _output_gate_chunks(target, gate, output)
-        gate_args = gate_chunks[0]
-        gate_has_broadcast = any(
-            0 in t.stride() for t in (target, gate, output, *gate_args)
+
+
+def _apply_output_gate(target: torch.Tensor, gate: torch.Tensor, output: torch.Tensor) -> None:
+    """Write ``target * sigmoid(gate)`` to ``output``, which may be ``target`` itself."""
+    dev_idx = output.device.index if output.device.index is not None else torch.cuda.current_device()
+    gate_chunks = _output_gate_chunks(target, gate, output)
+    gate_args = gate_chunks[0]
+    gate_has_broadcast = any(
+        0 in t.stride() for t in (target, gate, output, *gate_args)
+    )
+    gate_fast_key = None if gate_has_broadcast else (dev_idx, output.dtype)
+    gate_fn = _GATE_FAST_CACHE.get(gate_fast_key) if gate_fast_key is not None else None
+    if gate_fn is None:
+        gate_key = ("output_gate", tuple(_compile_signature(t) for t in gate_args))
+        gate_fn = _cached_compile(
+            gate_key,
+            lambda: cute.compile(
+                output_gate,
+                *(to_cute_tensor(t) for t in gate_args),
+                cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
+                options="--enable-tvm-ffi",
+            ),
         )
-        gate_fast_key = None if gate_has_broadcast else (dev_idx, output.dtype)
-        gate_fn = _GATE_FAST_CACHE.get(gate_fast_key) if gate_fast_key is not None else None
-        if gate_fn is None:
-            gate_key = ("output_gate", tuple(_compile_signature(t) for t in gate_args))
-            gate_fn = _cached_compile(
-                gate_key,
-                lambda: cute.compile(
-                    output_gate,
-                    *(to_cute_tensor(t) for t in gate_args),
-                    cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
-                    options="--enable-tvm-ffi",
-                ),
-            )
-            if gate_fast_key is not None:
-                _GATE_FAST_CACHE[gate_fast_key] = gate_fn
-        for chunk_args in gate_chunks:
-            gate_fn(*chunk_args)
-    return output, lse
+        if gate_fast_key is not None:
+            _GATE_FAST_CACHE[gate_fast_key] = gate_fn
+    for chunk_args in gate_chunks:
+        gate_fn(*chunk_args)
 
 
-def workspace_size_bytes(batch, queries, kv_capacity, region_size, debug=False):
+def workspace_size_bytes(batch, queries, kv_capacity, region_size, debug=False, query_heads=16):
     """Planned scratch only; final outputs and caller inputs are excluded."""
     if any(type(x) is not int or x <= 0 for x in (batch, queries, kv_capacity, region_size)):
         raise ValueError('Workspace dimensions and region size must be positive integers')
     regions = (kv_capacity + region_size - 1) // region_size
-    return regions * batch * queries * 16 * (257 + (258 if debug else 0)) * 4
+    return regions * batch * queries * query_heads * (257 + (258 if debug else 0)) * 4
 
 
 class Attention:
     """A fixed shape/capacity plan with changing device sequence lengths.
 
-    Q[B,Q,16,256], contiguous K/V[B,K,2,256] or paged K/V[P,page,2,256].
+    Q[B,Q,Hq,256], contiguous K/V[B,K,Hkv,256] or paged K/V[P,page,Hkv,256], with
+    (Hq, Hkv) one of ``QWEN35_ATTENTION_HEAD_GEOMETRIES``. The warp-MMA reference
+    decode and the debug intermediates exist for 16Q/2KV only.
     Position is causal bottom-right (used_K - used_Q + query_index).
-    Returned LSE[B,16,Q] and FP32 partials are ungated. Invalid padded rows
+    Returned LSE[B,Hq,Q] and FP32 partials are ungated. Invalid padded rows
     are outside the kernel comparison surface until their lengths are valid.
     """
 
@@ -265,12 +320,14 @@ class Attention:
             raise RuntimeError('FA4 plans must be warmed before CUDA Graph capture')
         if not q.is_cuda or not is_sm100(q.device):
             raise ValueError("Qwen35 FA4 research requires SM100")
-        if q.ndim != 4 or tuple(q.shape[-2:]) != (16, 256):
-            raise ValueError("Expected Q[B,Q,16,256]")
+        query_heads, kv_heads, qhead_per_kvhead = qwen35_attention_tensor_heads(q, k)
+        if q.ndim != 4:
+            raise ValueError("Expected Q[B,Q,Hq,256]")
         if any(t.dtype != torch.bfloat16 or t.device != q.device for t in (q, k, v)):
             raise ValueError("Q/K/V must be BF16 on one device")
-        if k.shape != v.shape or tuple(k.shape[-2:]) != (2, 256):
-            raise ValueError("Expected matching K/V with Hkv2/D256")
+        if k.shape != v.shape:
+            raise ValueError("Expected matching K/V[..., Hkv, 256]")
+        self.query_heads, self.kv_heads, self.qhead_per_kvhead = query_heads, kv_heads, qhead_per_kvhead
         if gate is not None and (gate.shape != q.shape or gate.dtype != q.dtype or not gate.is_contiguous()):
             raise ValueError("Gate must be contiguous BF16 with Q shape")
         if not q.is_contiguous() or q.data_ptr() % 16:
@@ -330,7 +387,7 @@ class Attention:
             raise ValueError('A separate ungated output is a virtual-route output')
         if lse_rows is not None:
             raise ValueError('External lse_rows is a virtual-route output')
-        needed = workspace_size_bytes(batch, queries, capacity, config.region_size, debug)
+        needed = workspace_size_bytes(batch, queries, capacity, config.region_size, debug, query_heads)
         if needed > workspace_limit_bytes:
             raise ValueError(f'Planned workspace {needed} exceeds limit {workspace_limit_bytes}')
         verify_fa4_source()
@@ -352,7 +409,7 @@ class Attention:
             raise ValueError('External workspace must be aligned device uint8 with sufficient capacity; debug unsupported')
         self.output = torch.empty_like(q) if output is None else output
         self._binding_signature = tuple(_signature(t) for t in (q, k, v, gate, self.output))
-        self.lse_rows = torch.empty((batch, queries, 16), dtype=torch.float32, device=q.device)
+        self.lse_rows = torch.empty((batch, queries, query_heads), dtype=torch.float32, device=q.device)
         self.route = "decode"
         if config.tile_n != 64:
             raise ValueError("Warp decode requires KV64")
@@ -366,8 +423,9 @@ class Attention:
             self.decode = Sm100Decode(
                 batch, capacity, config.region_size, k.shape[1],
                 seqused_k is not None, seqused_q is not None, gate is not None, q.device,
+                query_heads=query_heads, kv_heads=kv_heads,
             )
-            rows = batch * queries * 16
+            rows = batch * queries * query_heads
             if self.decode.needs_workspace:
                 self.partial, self.partial_lse = _allocate_sm100_decode_workspace(
                     workspace, rows=rows, splits=splits, head_dim=256, device=q.device,
@@ -387,6 +445,11 @@ class Attention:
             )
             return
 
+        if (query_heads, kv_heads) != (16, 2):
+            raise ValueError(
+                f"The warp-MMA reference decode supports 16Q/2KV only, got {query_heads}Q/{kv_heads}KV; "
+                "Sm100Decode needs a page table, one query token, KV64 tiles and debug=False"
+            )
         self._sm100_decode = False
         self.decode = None
         if workspace is not None:
@@ -424,6 +487,9 @@ class Attention:
         """
         verify_fa4_source()
         batch, queries = q.shape[:2]
+        heads = self.query_heads
+        if debug and (self.query_heads, self.kv_heads) != (16, 2):
+            raise ValueError("Debug intermediates mirror the 16Q/2KV split decode layouts only")
         splits = (capacity + config.region_size - 1) // config.region_size
         for name, tensor in (('Output', output), ('Ungated output', ungated)):
             if tensor is not None and (tensor.shape != q.shape or tensor.dtype != q.dtype
@@ -431,13 +497,13 @@ class Attention:
                     or tensor.data_ptr() % 16):
                 raise ValueError(f'{name} must be aligned contiguous BF16 with Q shape/device')
         if lse_rows is not None and (
-            lse_rows.shape != (batch, queries, 16)
+            lse_rows.shape != (batch, queries, heads)
             or lse_rows.dtype != torch.float32
             or lse_rows.device != q.device
             or not lse_rows.is_contiguous()
             or lse_rows.data_ptr() % 4
         ):
-            raise ValueError('lse_rows must be aligned contiguous FP32 [B,Q,16] on Q device')
+            raise ValueError('lse_rows must be aligned contiguous FP32 [B,Q,Hq] on Q device')
         self.config = config
         self.route = "virtual"
         self._sm100_decode = False
@@ -452,7 +518,7 @@ class Attention:
         self.ungated = ungated
         self._owns_lse = lse_rows is None
         self.lse_rows = (
-            torch.empty((batch, queries, 16), dtype=torch.float32, device=q.device)
+            torch.empty((batch, queries, heads), dtype=torch.float32, device=q.device)
             if lse_rows is None
             else lse_rows
         )
@@ -482,10 +548,10 @@ class Attention:
         )
         qk_n_factor = 2 if use_2cta else 1
         paged_k_single_tile = bool(use_2cta and page_table is not None and k.shape[1] == config.tile_n)
-        pack_gqa = True if use_2cta else config.pack_gqa
+        pack_gqa = _producer_pack_gqa(config, use_2cta, self.qhead_per_kvhead)
         if use_2cta:
             producer = FixedRegionForwardSm100(
-                256, 256, qhead_per_kvhead=8, is_causal=True, is_split_kv=True,
+                256, 256, qhead_per_kvhead=self.qhead_per_kvhead, is_causal=True, is_split_kv=True,
                 pack_gqa=pack_gqa, m_block_size=config.tile_m,
                 n_block_size=config.tile_n, q_stage=1, is_persistent=False,
                 paged_kv_non_tma=False,
@@ -502,7 +568,7 @@ class Attention:
             )
         else:
             producer = FixedRegionForwardSm100(
-                256, 256, qhead_per_kvhead=8, is_causal=True, is_split_kv=True,
+                256, 256, qhead_per_kvhead=self.qhead_per_kvhead, is_causal=True, is_split_kv=True,
                 pack_gqa=pack_gqa, m_block_size=config.tile_m,
                 n_block_size=config.tile_n, q_stage=1, is_persistent=False,
                 paged_kv_non_tma=paged_kv_non_tma,
@@ -515,7 +581,7 @@ class Attention:
         self.producer_args = self._virtual_args()
         stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
         compile_args = tuple(_virtual_cute(t, i) for i, t in enumerate(self.producer_args))
-        key = ("virtual", config, paged_kv_non_tma, static_page_tiles, debug, use_2cta, qk_n_factor,
+        key = ("virtual", self.query_heads, self.kv_heads, config, paged_kv_non_tma, static_page_tiles, debug, use_2cta, qk_n_factor,
                paged_k_single_tile, pack_gqa,
                tuple(_compile_signature(t) for t in self.producer_args))
         self.producer = _cached_compile(key, lambda: cute.compile(

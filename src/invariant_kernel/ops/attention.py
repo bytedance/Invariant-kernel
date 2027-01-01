@@ -18,6 +18,7 @@ from invariant_kernel.kernels.glm5.sparse_mla import (
     glm5_sparse_mla_forward_paged,
 )
 from invariant_kernel.kernels.qwen35.attention import qwen35_ragged_attention_forward
+from invariant_kernel.kernels.qwen35.attention_config import qwen35_attention_tensor_heads
 from invariant_kernel.kernels.qwen35.attention_ops import (
     qwen35_fused_gate_bwd_prep,
     qwen35_lse_heads_first,
@@ -142,23 +143,25 @@ def gated_fixed_region_attention_varlen(
     guaranteeing ``0-ULP`` forward parity with :func:`gated_fixed_region_attention_paged_prefill`
     and :func:`gated_fixed_region_attention_paged_decode`.
 
-    Geometry: ``16`` query heads, ``2`` KV heads (`GQA=8`), ``head_dim=256``, ``scale=1/16``.
+    Geometry: ``head_dim=256``, ``scale=1/16``, and ``(Hq, Hkv)`` query/KV heads from
+    ``QWEN35_ATTENTION_HEAD_GEOMETRIES``: ``(16, 2)`` (`GQA=8`) or ``(24, 4)`` (`GQA=6`).
+    A query head's result does not depend on the head pair it is launched in.
 
     Args:
-        q: Query tensor ``[T, 16, 256]`` in ``torch.bfloat16`` on SM100 CUDA.
-        k: Key tensor ``[T, 2, 256]`` in ``torch.bfloat16``.
-        v: Value tensor ``[T, 2, 256]`` in ``torch.bfloat16``.
-        gate: Pre-sigmoid output gate ``[T, 16, 256]`` in ``torch.bfloat16``.
+        q: Query tensor ``[T, Hq, 256]`` in ``torch.bfloat16`` on SM100 CUDA.
+        k: Key tensor ``[T, Hkv, 256]`` in ``torch.bfloat16``.
+        v: Value tensor ``[T, Hkv, 256]`` in ``torch.bfloat16``.
+        gate: Pre-sigmoid output gate ``[T, Hq, 256]`` in ``torch.bfloat16``.
         cu_seqlens: Cumulative sequence lengths ``[N + 1]`` in ``torch.int32`` on device.
         region_size: Fixed causal reduction region size in ``{256, 512}`` (default ``512``).
         lengths: Optional pre-validated host tuple of sequence lengths ``(L_0, ..., L_{N-1})``
             to avoid a device-to-host ``cu_seqlens`` sync.
-        return_lse: When ``True``, returns ``(out, lse)`` where ``lse`` is ``[T, 16]`` FP32
+        return_lse: When ``True``, returns ``(out, lse)`` where ``lse`` is ``[T, Hq]`` FP32
             natural-log softmax normalizer (returned as non-differentiable diagnostic/merge
             metadata with ``lse.requires_grad == False``).
 
     Returns:
-        ``out [T, 16, 256]`` BF16, or ``(out, lse)`` when ``return_lse=True``. Autograd is
+        ``out [T, Hq, 256]`` BF16, or ``(out, lse)`` when ``return_lse=True``. Autograd is
         supported for ``(q, k, v, gate)`` through ``out`` (``lse`` is non-differentiable).
     """
     _require_sm100_cuda(q, "gated_fixed_region_attention_varlen")
@@ -166,20 +169,21 @@ def gated_fixed_region_attention_varlen(
         raise ValueError(
             f"gated_fixed_region_attention_varlen region_size must be 256 or 512, got {region_size}"
         )
-    if q.ndim != 3 or tuple(q.shape[1:]) != (16, 256) or q.dtype is not torch.bfloat16:
+    if q.ndim != 3 or q.dtype is not torch.bfloat16:
         raise ValueError(
-            f"Expected bfloat16 q [T, 16, 256], got shape={tuple(q.shape)} dtype={q.dtype}"
+            f"Expected bfloat16 q [T, Hq, 256], got shape={tuple(q.shape)} dtype={q.dtype}"
         )
+    q_heads, kv_heads, _ = qwen35_attention_tensor_heads(q, k)
     t_len = int(q.shape[0])
     if (
         not all(isinstance(t, torch.Tensor) for t in (k, v, gate))
-        or k.shape != (t_len, 2, 256)
-        or v.shape != (t_len, 2, 256)
-        or gate.shape != (t_len, 16, 256)
+        or k.shape != (t_len, kv_heads, 256)
+        or v.shape != (t_len, kv_heads, 256)
+        or gate.shape != (t_len, q_heads, 256)
         or any(t.dtype is not torch.bfloat16 or t.device != q.device for t in (k, v, gate))
     ):
         raise ValueError(
-            "Expected bfloat16 k/v [T, 2, 256] and gate [T, 16, 256] on q.device"
+            f"Expected bfloat16 k/v [T, {kv_heads}, 256] and gate [T, {q_heads}, 256] on q.device"
         )
     if (
         not isinstance(cu_seqlens, torch.Tensor)
@@ -221,25 +225,27 @@ def gated_fixed_region_attention_paged_prefill(
     region_size: int = 512,
     return_lse: bool = False,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-    """Single-launch SM100 ragged varlen query + paged KV fixed-region gated GQA prefill.
+    """SM100 ragged varlen query + paged KV fixed-region gated GQA prefill.
 
-    Zero host-sync, zero per-request loop paged KV prefill producing ``0-ULP`` bitwise
-    identical outputs to :func:`gated_fixed_region_attention_varlen` and
+    Zero host-sync, zero per-request loop paged KV prefill (one attention launch, or two
+    for short 24Q/4KV queries) producing ``0-ULP`` bitwise identical outputs to
+    :func:`gated_fixed_region_attention_varlen` and
     :func:`gated_fixed_region_attention_paged_decode`. Forward-only rollout primitive.
 
     Args:
-        q: Packed query tokens ``[T, 16, 256]`` in ``torch.bfloat16`` on SM100 CUDA.
-        k_cache: Paged key cache ``[num_blocks, page_size, 2, 256]`` BF16 (``page_size in {64, 128}``).
-        v_cache: Paged value cache ``[num_blocks, page_size, 2, 256]`` BF16.
-        gate: Packed pre-sigmoid output gate ``[T, 16, 256]`` in ``torch.bfloat16``.
+        q: Packed query tokens ``[T, Hq, 256]`` in ``torch.bfloat16`` on SM100 CUDA, with
+            ``(Hq, Hkv)`` in ``QWEN35_ATTENTION_HEAD_GEOMETRIES`` (``(16, 2)`` or ``(24, 4)``).
+        k_cache: Paged key cache ``[num_blocks, page_size, Hkv, 256]`` BF16 (``page_size in {64, 128}``).
+        v_cache: Paged value cache ``[num_blocks, page_size, Hkv, 256]`` BF16.
+        gate: Packed pre-sigmoid output gate ``[T, Hq, 256]`` in ``torch.bfloat16``.
         cu_seqlens_q: Cumulative query lengths ``[B + 1]`` in ``torch.int32`` on device.
         seqused_k: Total valid KV length per request ``[B]`` in ``torch.int32`` on device.
         page_table: Block indices ``[B, max_pages]`` in ``torch.int32`` on device.
         region_size: Fixed causal reduction region size in ``{256, 512}`` (default ``512``).
-        return_lse: When ``True``, returns ``(out, lse)`` with ``lse [T, 16]`` FP32.
+        return_lse: When ``True``, returns ``(out, lse)`` with ``lse [T, Hq]`` FP32.
 
     Returns:
-        ``out [T, 16, 256]`` BF16, or ``(out, lse)`` when ``return_lse=True``.
+        ``out [T, Hq, 256]`` BF16, or ``(out, lse)`` when ``return_lse=True``.
     """
     _require_sm100_cuda(q, "gated_fixed_region_attention_paged_prefill")
     if torch.is_grad_enabled() and any(
@@ -251,15 +257,16 @@ def gated_fixed_region_attention_paged_prefill(
         )
     if int(region_size) not in (256, 512):
         raise ValueError(f"region_size must be 256 or 512, got {region_size}")
-    if q.ndim != 3 or tuple(q.shape[1:]) != (16, 256) or q.dtype is not torch.bfloat16:
-        raise ValueError(f"Expected bfloat16 q [T, 16, 256], got {tuple(q.shape)} ({q.dtype})")
+    if q.ndim != 3 or q.dtype is not torch.bfloat16:
+        raise ValueError(f"Expected bfloat16 q [T, Hq, 256], got {tuple(q.shape)} ({q.dtype})")
+    q_heads, kv_heads, _ = qwen35_attention_tensor_heads(q, k_cache)
     if (
         not isinstance(gate, torch.Tensor)
         or gate.device != q.device
         or gate.dtype is not torch.bfloat16
         or gate.shape != q.shape
     ):
-        raise ValueError("Expected bfloat16 gate [T, 16, 256] matching q on q.device")
+        raise ValueError(f"Expected bfloat16 gate [T, {q_heads}, 256] matching q on q.device")
     if (
         not isinstance(k_cache, torch.Tensor)
         or not isinstance(v_cache, torch.Tensor)
@@ -268,12 +275,11 @@ def gated_fixed_region_attention_paged_prefill(
         or k_cache.shape != v_cache.shape
         or k_cache.ndim != 4
         or int(k_cache.shape[1]) not in (64, 128)
-        or tuple(k_cache.shape[2:]) != (2, 256)
         or k_cache.dtype is not torch.bfloat16
         or v_cache.dtype is not torch.bfloat16
     ):
         raise ValueError(
-            "Expected bfloat16 paged k_cache/v_cache [num_blocks, 64|128, 2, 256] on q.device"
+            f"Expected bfloat16 paged k_cache/v_cache [num_blocks, 64|128, {kv_heads}, 256] on q.device"
         )
     if (
         not isinstance(cu_seqlens_q, torch.Tensor)
@@ -317,7 +323,7 @@ def gated_fixed_region_attention_paged_prefill(
         else page_table.to(torch.int32).contiguous()
     )
     out = torch.empty_like(q_c)
-    lse = torch.empty((int(q_c.shape[0]), 16), dtype=torch.float32, device=q_c.device)
+    lse = torch.empty((int(q_c.shape[0]), q_heads), dtype=torch.float32, device=q_c.device)
     from invariant_kernel.kernels.qwen35.fa4.runtime import Config, run_varlen_paged_virtual
 
     run_varlen_paged_virtual(
@@ -356,9 +362,10 @@ def gated_fixed_region_attention_paged_decode(
     :func:`gated_fixed_region_attention_paged_prefill`. Forward-only rollout primitive.
 
     Args:
-        q: Decode query ``[B, 16, 256]`` (1 token/req) or ``[B, Q_len, 16, 256]`` BF16 on SM100.
-        k_cache: Paged key cache ``[num_blocks, page_size, 2, 256]`` BF16 (``page_size in {64, 128}``).
-        v_cache: Paged value cache ``[num_blocks, page_size, 2, 256]`` BF16.
+        q: Decode query ``[B, Hq, 256]`` (1 token/req) or ``[B, Q_len, Hq, 256]`` BF16 on SM100,
+            with ``(Hq, Hkv)`` in ``QWEN35_ATTENTION_HEAD_GEOMETRIES``.
+        k_cache: Paged key cache ``[num_blocks, page_size, Hkv, 256]`` BF16 (``page_size in {64, 128}``).
+        v_cache: Paged value cache ``[num_blocks, page_size, Hkv, 256]`` BF16.
         gate: Pre-sigmoid output gate matching ``q.shape`` in ``torch.bfloat16``.
         page_table: Block indices ``[B, max_pages]`` in ``torch.int32`` on device.
         seqused_k: Total valid KV length per request ``[B]`` in ``torch.int32`` on device.
@@ -366,7 +373,7 @@ def gated_fixed_region_attention_paged_decode(
             used to size split-region CTAs without a device-to-host sync.
         region_size: Fixed causal reduction region size in ``{256, 512}`` (default ``512``).
         workspace: Optional preallocated 16B-aligned ``uint8`` scratch buffer for CUDA Graphs.
-        return_lse: When ``True``, returns ``(out, lse)`` where ``lse`` matches ``(*q.shape[:-2], 16)``.
+        return_lse: When ``True``, returns ``(out, lse)`` where ``lse`` matches ``(*q.shape[:-2], Hq)``.
 
     Returns:
         ``out`` matching ``q.shape`` in ``torch.bfloat16``, or ``(out, lse)`` when ``return_lse=True``.
@@ -393,18 +400,17 @@ def gated_fixed_region_attention_paged_decode(
             f"Expected matching bfloat16 q and gate on one device, got q={tuple(q.shape)} ({q.dtype}) "
             f"gate={getattr(gate, 'shape', type(gate))} ({getattr(gate, 'dtype', None)})"
         )
+    q_heads, kv_heads, _ = qwen35_attention_tensor_heads(q, k_cache)
     was_3d = q.ndim == 3
     if was_3d:
-        if tuple(q.shape[1:]) != (16, 256):
-            raise ValueError(f"Expected 3D q [B, 16, 256], got {tuple(q.shape)}")
         q_4d = _ensure_16b_aligned_bf16(q).unsqueeze(1)
         g_4d = _ensure_16b_aligned_bf16(gate).unsqueeze(1)
-    elif q.ndim == 4 and tuple(q.shape[2:]) == (16, 256) and int(q.shape[1]) >= 1:
+    elif q.ndim == 4 and int(q.shape[1]) >= 1:
         q_4d = _ensure_16b_aligned_bf16(q)
         g_4d = _ensure_16b_aligned_bf16(gate)
     else:
         raise ValueError(
-            f"Expected q [B, 16, 256] or [B, Q_len, 16, 256], got {tuple(q.shape)}"
+            f"Expected q [B, {q_heads}, 256] or [B, Q_len, {q_heads}, 256], got {tuple(q.shape)}"
         )
 
     batch, q_len = int(q_4d.shape[0]), int(q_4d.shape[1])
@@ -416,13 +422,12 @@ def gated_fixed_region_attention_paged_decode(
         or k_cache.shape != v_cache.shape
         or k_cache.ndim != 4
         or int(k_cache.shape[1]) not in (64, 128)
-        or tuple(k_cache.shape[2:]) != (2, 256)
         or k_cache.dtype is not torch.bfloat16
         or v_cache.dtype is not torch.bfloat16
     ):
         raise ValueError(
-            f"Expected bfloat16 paged k_cache/v_cache [num_blocks, 64|128, 2, 256] on q.device, "
-            f"got {getattr(k_cache, 'shape', type(k_cache))}"
+            f"Expected bfloat16 paged k_cache/v_cache [num_blocks, 64|128, {kv_heads}, 256] on "
+            f"q.device, got {getattr(k_cache, 'shape', type(k_cache))}"
         )
     if (
         not isinstance(page_table, torch.Tensor)
@@ -452,10 +457,10 @@ def gated_fixed_region_attention_paged_decode(
         from invariant_kernel.kernels.qwen35.fa4.runtime import Config, run_varlen_paged_virtual
 
         cu_q = torch.arange(0, (batch + 1) * q_len, q_len, dtype=torch.int32, device=q.device)
-        out_3d = torch.empty((batch * q_len, 16, 256), dtype=torch.bfloat16, device=q.device)
-        lse_2d = torch.empty((batch * q_len, 16), dtype=torch.float32, device=q.device)
+        out_3d = torch.empty((batch * q_len, q_heads, 256), dtype=torch.bfloat16, device=q.device)
+        lse_2d = torch.empty((batch * q_len, q_heads), dtype=torch.float32, device=q.device)
         run_varlen_paged_virtual(
-            q_4d.view(batch * q_len, 16, 256),
+            q_4d.view(batch * q_len, q_heads, 256),
             k_cache,
             v_cache,
             cu_q,
@@ -463,14 +468,14 @@ def gated_fixed_region_attention_paged_decode(
             pt_c,
             output=out_3d,
             lse=lse_2d,
-            gate=g_4d.view(batch * q_len, 16, 256),
+            gate=g_4d.view(batch * q_len, q_heads, 256),
             config=Config(region_size=int(region_size)),
         )
-        out_ret = out_3d.view(batch, q_len, 16, 256)
-        return (out_ret, lse_2d.view(batch, q_len, 16)) if return_lse else out_ret
+        out_ret = out_3d.view(batch, q_len, q_heads, 256)
+        return (out_ret, lse_2d.view(batch, q_len, q_heads)) if return_lse else out_ret
 
     out_4d = torch.empty_like(q_4d)
-    lse_2d = torch.empty((batch, 16), dtype=torch.float32, device=q.device)
+    lse_2d = torch.empty((batch, q_heads), dtype=torch.float32, device=q.device)
     from invariant_kernel.kernels.qwen35.fa4.decode_sm100 import run_sm100_decode
 
     run_sm100_decode(

@@ -3,14 +3,16 @@
 
 # Qwen3.5 FA4 phase schedules
 
-Selected forward family for B200/SM100, BF16, 16 query heads, 2 KV heads, head
-size 256 and causal bottom-right attention. The vLLM and HF/FSDP adapters select this
+Selected forward family for B200/SM100, BF16, head size 256 and causal bottom-right
+attention, with 16 query heads over 2 KV heads (GQA=8, Qwen3.5-35B-A3B) or 24 over 4
+(GQA=6, Qwen3.5/3.6/3.8-27B); see [Head geometries](#head-geometries). The vLLM and HF/FSDP adapters select this
 family. Qwen3.5 carries its own qualification scope, separate from Gemma 4.
 
 `runtime.Attention` retains the parent plan/binding interface, and
-`runtime.run_varlen_paged_virtual` provides the single-launch ragged varlen
+`runtime.run_varlen_paged_virtual` provides the ragged varlen
 (`cu_seqlens_q`) + paged KV virtual-split entry point (zero per-shape plan cache,
-zero per-request host loop, zero DtoH sync). Q capacity 1 selects `Sm100Decode`
+zero per-request host loop, zero DtoH sync; one producer launch, or two on the
+padded route of [Head geometries](#head-geometries)). Q capacity 1 selects `Sm100Decode`
 (or `WarpDecode` fallback); larger capacities select the virtual split
 (`route="virtual"`). `route="decode"` forces the split decode + ordered merge at
 any query capacity; it is the virtual split's bitwise reference. The explicit
@@ -25,10 +27,41 @@ merge and BF16 output gate. `Config` defaults to `region_size=512`, `tile_m=128`
 R256 is a separately tested arithmetic family. Region size must stay fixed across
 phases; the number of regions is ceil(KV capacity / R).
 
+## Head geometries
+
+`attention_config.QWEN35_ATTENTION_HEAD_GEOMETRIES` lists the admitted
+`(query heads, KV heads)` pairs: `(16, 2)` and `(24, 4)`. A query head's regions,
+tile order, merge order and rounding do not depend on how many heads share its KV
+head, so for finite operands a head keeps its bits whichever pair it is launched in
+(`test_gqa6_rows_equal_the_same_heads_launched_as_gqa8`). The pair selects only the
+physical schedule:
+
+- **Virtual split.** The packed-GQA layout needs a query tile that holds whole KV-head
+  groups. `tile_m=128` holds groups of 8 and not of 6, so GQA=6 runs the same 2-CTA
+  producer unpacked (`_producer_pack_gqa`); the packed 2-CTA producer cannot load Q by
+  TMA there and is never built. Unpacked, each query head owns its tiles and every tile
+  scans the request's KV range, so `run_varlen_paged_virtual` runs short queries (a mean
+  of at most `MAX_MEAN_QUERY = 64` tokens per request, or 128 once the page table spans
+  `LONG_KV_CAPACITY = 16384` KV tokens) whose unpacked tiles need more than two waves of
+  the device (`prefers_padded_pack` in `padded_pack.py`) as packed 16Q/2KV launches
+  instead, two KV heads at a time with six query heads zero-padded to eight; the two
+  schedules are bitwise equal, and the output gate runs once on the restored rows. Every
+  compile and plan cache key carries the pair:
+  the tensor layouts of two pairs are otherwise indistinguishable to the cache.
+- **Decode.** `Sm100Decode` and `run_sm100_decode` launch one CTA per KV head, so the pair
+  sets the grid (`kv_heads`) and the rows a CTA stores (`qheads_per_kvhead`); a plan has
+  no default pair and `bind` rejects tensors of another one. The MMA tile
+  stays eight query rows: with six query heads the Q TMA box runs past the head axis and
+  zero-fills the last two, which are never folded or stored. The CTA split per request is
+  planned on `batch * kv_heads / 2`, the number of two-KV-head requests that load the
+  device equally. The warp-MMA reference decode and the `debug` intermediates remain
+  16Q/2KV layouts and reject other pairs.
+- **Backward.** The native FA4 backward takes the pair from its operands.
+
 ## Virtual split (prefill and HF/FSDP forward)
 
 One 2-CTA cluster (or 1-CTA fallback when `use_2cta_instrs=False`) owns one
-128-row Q tile (`pack_gqa=True` on the 2-CTA path) and visits its regions in
+128-row Q tile (`pack_gqa=True` on the 2-CTA path at 16Q/2KV, unpacked at 24Q/4KV) and visits its regions in
 ascending order (`RegionTileScheduler`). Each warp role runs its unchanged
 per-work-tile body once per region, so region r gets fresh softmax state and a
 zero-initialized O, as its explicit split CTA would. At the end of region r the
@@ -44,10 +77,10 @@ epilogue with the merge's expressions (chunked at `1 << 30` elements to prevent
 `i32` CuTe indexing overflow at `512K`). It is not a reduction; evaluating the
 per-element sigmoid inside the CTA serializes it on the correction warps and
 measured about four times slower than the GPU-wide epilogue. `ungated=` receives
-the pre-gate primal for HF backward. Recurring launches: producer + gate (two),
-versus two fills + producer + merge (four) on the retired explicit prefill.
+the pre-gate primal for HF backward. Recurring launches: producer + gate (two; three on
+the padded 24Q/4KV route), versus two fills + producer + merge (four) on the retired explicit prefill.
 
-Resources on the default SM100 2-CTA virtual schedule (`use_2cta_instrs=True`,
+Resources on the default SM100 2-CTA virtual schedule at 16Q/2KV (`use_2cta_instrs=True`,
 `qk_n_factor=2`, `pack_gqa=True`, `dual_correction=True`,
 `sm_stats_ping_pong=True`, `separate_kv_smem=True`, `q_stage=1`, 1 CTA/SM):
 
@@ -85,11 +118,11 @@ R256, forced rescale, a single query, and every BF16 gate bit pattern.
 For `Q` capacity 1 on SM100/B200 when eligible (`is_sm100_decode_eligible`: single
 KV slice up to 256 heads/dims, aligned strides, positive `kv_capacity`, `page_size`
 64 or 128, `region_size` multiple of 64), `runtime.Attention` dispatches to
-`decode_sm100.Sm100Decode` (`tcgen05` warp-specialized GQA=8 decode using `tiler_qk=(64,8,256)`
+`decode_sm100.Sm100Decode` (`tcgen05` warp-specialized decode using `tiler_qk=(64,8,256)`
 and single `D=256` `tiler_pv=(128,8,64)`, `fold_prefix` directly to gated BF16 output when
 `kv_capacity <= region_size`, or split-state reduction via `launch_phase_merge_fast`
 with the fused `ex2_noftz` + BF16 sigmoid output gate epilogue). Unsupported shapes and
-`route="decode"` fall back to the `mma.sync.m16n8k16` warp-MMA reference kernel in
+`route="decode"` fall back to the 16Q/2KV `mma.sync.m16n8k16` warp-MMA reference kernel in
 `decode.cu` (128 threads, 72,960 bytes dynamic SMEM, 148 registers/thread, explicit
 empty-slot writes, two launches: producer + merge), preserving `0-ULP` bitwise equality
 across `Sm100Decode`, `decode.cu`, and `route="virtual"`.

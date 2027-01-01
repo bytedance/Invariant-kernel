@@ -792,17 +792,17 @@ def test_run_varlen_paged_virtual_broadcast_guard_and_gate_dtype_cache_key() -> 
     runtime_path = KERNELS_ROOT / "qwen35" / "fa4" / "runtime.py"
     src = read_text_cached(runtime_path)
     tree = parse_ast_cached(runtime_path)
-    fn = next(
-        n
+    fn_src = {
+        n.name: ast.get_source_segment(src, n) or ""
         for n in ast.walk(tree)
-        if isinstance(n, ast.FunctionDef) and n.name == "run_varlen_paged_virtual"
-    )
-    fn_src = ast.get_source_segment(src, fn) or ""
-    assert "0 in t.stride()" in fn_src, (
-        "run_varlen_paged_virtual must reject stride-0 broadcast tensors from fast caches"
-    )
-    assert "(dev_idx, output.dtype)" in fn_src, (
-        "run_varlen_paged_virtual must include output.dtype in _GATE_FAST_CACHE key"
+        if isinstance(n, ast.FunctionDef)
+    }
+    for name in ("_launch_varlen_paged_virtual", "_apply_output_gate"):
+        assert "0 in t.stride()" in fn_src[name], (
+            f"{name} must reject stride-0 broadcast tensors from fast caches"
+        )
+    assert "(dev_idx, output.dtype)" in fn_src["_apply_output_gate"], (
+        "_apply_output_gate must include output.dtype in _GATE_FAST_CACHE key"
     )
 
 

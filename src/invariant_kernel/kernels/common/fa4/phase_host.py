@@ -259,15 +259,16 @@ def is_sm100_decode_eligible_common(
     page_table: torch.Tensor | None, *, head_dim: int, allowed_page_sizes: tuple[int, ...],
     debug: bool, require_q_contiguous: bool = True, gate: torch.Tensor | None = None,
     is_sm100_fn: Callable[[torch.device], bool] | None = None,
+    head_pairs: tuple[tuple[int, int], ...] = ((16, 2),),
 ) -> bool:
-    """Shared tensor/layout/device eligibility check for SM100 tcgen05 GQA=8 decode."""
+    """Shared tensor/layout/device eligibility check for SM100 tcgen05 decode of ``(Hq, Hkv)`` in ``head_pairs``."""
     if debug or page_table is None:
         return False
-    if q.ndim != 4 or q.shape[1] != 1 or q.shape[2] != 16 or q.shape[3] != head_dim:
+    if q.ndim != 4 or k.ndim != 4 or q.shape[1] != 1 or (q.shape[2], k.shape[2]) not in head_pairs or q.shape[3] != head_dim:
         return False
     if q.dtype != torch.bfloat16 or k.dtype != torch.bfloat16 or v.dtype != torch.bfloat16:
         return False
-    if k.shape != v.shape or k.shape[1] not in allowed_page_sizes or k.shape[2] != 2 or k.shape[3] != head_dim:
+    if k.shape != v.shape or k.shape[1] not in allowed_page_sizes or k.shape[3] != head_dim:
         return False
     if (q.data_ptr() % 16) or (k.data_ptr() % 16) or (v.data_ptr() % 16) or (output.data_ptr() % 16):
         return False
@@ -315,9 +316,10 @@ def prepare_sm100_decode_views(
     gate: torch.Tensor | None = None, with_gate: bool = False, has_gate: bool = False,
 ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """Build SM100 tcgen05 decode kernel tensor views and dummy fallbacks."""
-    qv = (q[:, 0, :, :] if q.ndim == 4 else q).view(batch, 2, 8, head_dim).permute(2, 3, 1, 0)
+    query_heads, kv_heads = q.shape[-2], k.shape[2]
+    qv = (q[:, 0, :, :] if q.ndim == 4 else q).view(batch, kv_heads, query_heads // kv_heads, head_dim).permute(2, 3, 1, 0)
     kv, vv = k.permute(1, 3, 2, 0), v.permute(3, 1, 2, 0)
-    ov, lv = output.view(batch, 16, head_dim), lse.view(batch, 16)
+    ov, lv = output.view(batch, query_heads, head_dim), lse.view(batch, query_heads)
     if needs_workspace:
         assert p0 is not None and l0 is not None
         p0_t, l0_t = p0, l0
@@ -326,7 +328,7 @@ def prepare_sm100_decode_views(
     uk = seqused_k if has_uk else dummies["idx"]
     uq = seqused_q if has_uq else dummies["idx"]
     if with_gate:
-        gv = dummies["gate"] if not has_gate else (gate[:, 0, :, :] if gate.ndim == 4 else gate).view(batch, 16, head_dim)
+        gv = dummies["gate"] if not has_gate else (gate[:, 0, :, :] if gate.ndim == 4 else gate).view(batch, query_heads, head_dim)
         return (qv, kv, vv, gv, ov, lv, p0_t, l0_t, page_table, uk, uq), p0_t, l0_t, ov, lv, gv
     return (qv, kv, vv, ov, lv, p0_t, l0_t, page_table, uk, uq), p0_t, l0_t, ov, lv, None
 
@@ -351,16 +353,17 @@ def validate_varlen_paged_virtual_inputs(
     seqused_k: torch.Tensor, page_table: torch.Tensor, *, output: torch.Tensor, lse: torch.Tensor,
     head_dim: int, allowed_page_sizes: tuple[int, ...], family_name: str,
     seqused_q: torch.Tensor | None = None, gate: torch.Tensor | None = None, ungated: torch.Tensor | None = None,
+    query_heads: int = 16, kv_heads: int = 2,
 ) -> int:
     """Validate ragged varlen+paged virtual-split inputs and return ``batch``."""
     if not q.is_cuda or not is_sm100(q.device):
         raise ValueError(f"{family_name} requires SM100")
-    if q.ndim != 3 or tuple(q.shape[1:]) != (16, head_dim) or q.shape[0] < 1:
-        raise ValueError(f"Expected Q[total_q,16,{head_dim}] with total_q >= 1")
+    if q.ndim != 3 or tuple(q.shape[1:]) != (query_heads, head_dim) or q.shape[0] < 1:
+        raise ValueError(f"Expected Q[total_q,{query_heads},{head_dim}] with total_q >= 1")
     if any(t.dtype != torch.bfloat16 or t.device != q.device for t in (q, k, v, output)):
         raise ValueError("Q/K/V/output must be BF16 on one device")
-    if k.shape != v.shape or k.ndim != 4 or k.shape[1] not in allowed_page_sizes or tuple(k.shape[2:]) != (2, head_dim):
-        raise ValueError(f"Expected paged K/V[P,{'|'.join(map(str, allowed_page_sizes))},2,{head_dim}]")
+    if k.shape != v.shape or k.ndim != 4 or k.shape[1] not in allowed_page_sizes or tuple(k.shape[2:]) != (kv_heads, head_dim):
+        raise ValueError(f"Expected paged K/V[P,{'|'.join(map(str, allowed_page_sizes))},{kv_heads},{head_dim}]")
     if not q.is_contiguous() or not output.is_contiguous() or q.data_ptr() % 16 or output.data_ptr() % 16 or output.shape != q.shape:
         raise ValueError("Q/output must be aligned contiguous BF16 with matching shape")
     for tensor in (k, v):
@@ -369,8 +372,8 @@ def validate_varlen_paged_virtual_inputs(
     for label, optional in (("Gate", gate), ("Ungated output", ungated)):
         if optional is not None and (optional.shape != q.shape or optional.dtype != q.dtype or optional.device != q.device or not optional.is_contiguous() or optional.data_ptr() % 16):
             raise ValueError(f"{label} must be aligned contiguous BF16 with Q shape")
-    if lse.shape != (q.shape[0], 16) or lse.dtype != torch.float32 or lse.device != q.device or not lse.is_contiguous() or lse.data_ptr() % 4:
-        raise ValueError("lse must be aligned contiguous FP32 [total_q,16] on Q device")
+    if lse.shape != (q.shape[0], query_heads) or lse.dtype != torch.float32 or lse.device != q.device or not lse.is_contiguous() or lse.data_ptr() % 4:
+        raise ValueError(f"lse must be aligned contiguous FP32 [total_q,{query_heads}] on Q device")
     if cu_seqlens_q.ndim != 1 or cu_seqlens_q.dtype != torch.int32 or cu_seqlens_q.device != q.device or not cu_seqlens_q.is_contiguous() or cu_seqlens_q.shape[0] < 2:
         raise ValueError("cu_seqlens_q must be contiguous device int32 [B+1]")
     batch = cu_seqlens_q.shape[0] - 1
