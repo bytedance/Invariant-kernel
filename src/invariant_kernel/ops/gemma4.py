@@ -12,6 +12,7 @@ import torch
 from invariant_kernel.attention_config import (
     get_gemma4_full_attention_region_size,
 )
+from invariant_kernel.kernels.gemma4.gated_gelu import gemma4_gated_gelu
 from invariant_kernel.kernels.gemma4.moe.backward import gemma4_moe_route_vjp
 from invariant_kernel.kernels.gemma4.moe.moe import gemma4_26b_a4b_complete_expert_forward
 from invariant_kernel.kernels.gemma4.moe.routing import gemma4_26b_a4b_routing_forward
@@ -786,12 +787,13 @@ class _Gemma4GeGLUMoEFn(torch.autograd.Function):
                 else None,
                 None,
             )
-        dx, dw13, dw2, droute = gemma4_moe_route_vjp(
-            (hidden_states, gate_up_weight, down_weight, tw_2d),
-            needs,
-            grad_output.contiguous(),
-            ids_2d,
-        )
+        with torch.cuda.device(hidden_states.device):
+            dx, dw13, dw2, droute = gemma4_moe_route_vjp(
+                (hidden_states, gate_up_weight, down_weight, tw_2d),
+                needs,
+                grad_output.contiguous(),
+                ids_2d,
+            )
         droute_out = (
             droute.to(ctx.weights_dtype).view(ctx.weights_shape)
             if (needs[3] and droute is not None)
@@ -853,8 +855,40 @@ def geglu_moe(
     return gemma4_26b_a4b_complete_expert_forward(x_2d, w13_bf16, w2_bf16, tw_2d, ids_2d).view(shape)
 
 
+def gated_gelu(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+    """Autograd-enabled SM100 fused GeGLU(tanh) activation ``gelu(gate, approximate='tanh') * up``.
+
+    Preserves Gemma 4's exact ATen BF16 rounding boundaries in forward and backward without
+    materializing intermediate GELU tensors.
+
+    Args:
+        gate: Gate projection output ``[..., I]`` in ``torch.bfloat16`` on SM100 CUDA.
+        up: Up projection output matching ``gate.shape`` in ``torch.bfloat16`` on ``gate.device``.
+
+    Returns:
+        Activated tensor matching ``gate.shape`` in ``torch.bfloat16``. Autograd is supported.
+    """
+    _require_sm100_cuda(gate, "gemma4.gated_gelu")
+    if (
+        not isinstance(up, torch.Tensor)
+        or gate.dtype is not torch.bfloat16
+        or up.dtype is not torch.bfloat16
+        or up.device != gate.device
+        or up.shape != gate.shape
+    ):
+        raise ValueError(
+            f"gemma4.gated_gelu requires matching bfloat16 gate and up on one SM100 device, "
+            f"got gate={tuple(gate.shape)} ({gate.dtype}) up={getattr(up, 'shape', type(up))} "
+            f"({getattr(up, 'dtype', None)})"
+        )
+    g_c = gate if gate.is_contiguous() else gate.contiguous()
+    u_c = up if up.is_contiguous() else up.contiguous()
+    return gemma4_gated_gelu(g_c, u_c)
+
+
 __all__ = [
     "expert_scaled_topk_routing",
+    "gated_gelu",
     "geglu_moe",
     "global_attention_d512_paged",
     "global_attention_d512_varlen",

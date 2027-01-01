@@ -209,6 +209,160 @@ def gated_fixed_region_attention_varlen(
     return (out, lse) if return_lse else out
 
 
+class _FixedRegionAttentionVarlenFn(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx: Any,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        region_size: int,
+        lengths: tuple[int, ...] | None,
+        return_lse: bool,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        ctx.set_materialize_grads(False)
+        q_c = _ensure_16b_aligned_bf16(q.detach())
+        k_c = _ensure_16b_aligned_bf16(k.detach())
+        v_c = _ensure_16b_aligned_bf16(v.detach())
+        cu_c = cu_seqlens if cu_seqlens.is_contiguous() else cu_seqlens.contiguous()
+        out, lse, _, max_seqlen = qwen35_ragged_attention_forward(
+            q_c,
+            k_c,
+            v_c,
+            None,
+            cu_c,
+            return_aux=True,
+            lengths=lengths,
+            region_size=int(region_size),
+        )
+        ctx.save_for_backward(q_c, k_c, v_c, cu_c, out, lse)
+        ctx.max_seqlen = int(max_seqlen)
+        ctx.return_lse = bool(return_lse)
+        if return_lse:
+            lse_out = lse
+            ctx.mark_non_differentiable(lse_out)
+            return out, lse_out
+        return out
+
+    @staticmethod
+    def backward(
+        ctx: Any,
+        *grad_outputs: torch.Tensor | None,
+    ) -> tuple[torch.Tensor | None, ...]:
+        grad_out = grad_outputs[0]
+        needs = tuple(bool(ctx.needs_input_grad[i]) for i in range(3))
+        if grad_out is None or not any(needs):
+            return (None,) * 7
+
+        q_c, k_c, v_c, cu_c, out, lse = ctx.saved_tensors
+        grad_c = _ensure_16b_aligned_bf16(grad_out)
+        if int(q_c.shape[0]) == 0:
+            dq, dk, dv = torch.zeros_like(q_c), torch.zeros_like(k_c), torch.zeros_like(v_c)
+        else:
+            from flash_attn.cute.interface import _flash_attn_bwd
+
+            with torch.cuda.device(q_c.device):
+                dq, dk, dv = _flash_attn_bwd(
+                    q_c,
+                    k_c,
+                    v_c,
+                    out,
+                    grad_c,
+                    qwen35_lse_heads_first(lse),
+                    softmax_scale=1.0 / 16.0,
+                    causal=True,
+                    softcap=0.0,
+                    cu_seqlens_q=cu_c,
+                    cu_seqlens_k=cu_c,
+                    max_seqlen_q=ctx.max_seqlen,
+                    max_seqlen_k=ctx.max_seqlen,
+                    deterministic=True,
+                )
+        return (
+            dq if needs[0] else None,
+            dk if needs[1] else None,
+            dv if needs[2] else None,
+            None,
+            None,
+            None,
+            None,
+        )
+
+
+def fixed_region_attention_varlen(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    *,
+    region_size: int = 512,
+    lengths: tuple[int, ...] | None = None,
+    return_lse: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Autograd-enabled SM100 ungated virtual-split fixed-region (``R=512``) GQA varlen attention.
+
+    Executes the exact same ``0-ULP`` causal fixed-region FA4 virtual split as
+    :func:`gated_fixed_region_attention_varlen` without the output-gate epilogue.
+    Geometry: ``16`` query heads, ``2`` KV heads (``GQA=8``), ``head_dim=256``, ``scale=1/16``.
+
+    Args:
+        q: Query tensor ``[T, 16, 256]`` in ``torch.bfloat16`` on SM100 CUDA.
+        k: Key tensor ``[T, 2, 256]`` in ``torch.bfloat16``.
+        v: Value tensor ``[T, 2, 256]`` in ``torch.bfloat16``.
+        cu_seqlens: Cumulative sequence lengths ``[N + 1]`` in ``torch.int32`` on device.
+        region_size: Fixed causal reduction region size in ``{256, 512}`` (default ``512``).
+        lengths: Optional pre-validated host tuple of sequence lengths ``(L_0, ..., L_{N-1})``.
+        return_lse: When ``True``, returns ``(out, lse)`` with non-differentiable FP32 ``lse``.
+
+    Returns:
+        ``out [T, 16, 256]`` BF16, or ``(out, lse)`` when ``return_lse=True``.
+    """
+    _require_sm100_cuda(q, "fixed_region_attention_varlen")
+    if int(region_size) not in (256, 512):
+        raise ValueError(
+            f"fixed_region_attention_varlen region_size must be 256 or 512, got {region_size}"
+        )
+    if q.ndim != 3 or tuple(q.shape[1:]) != (16, 256) or q.dtype is not torch.bfloat16:
+        raise ValueError(
+            f"Expected bfloat16 q [T, 16, 256], got shape={tuple(q.shape)} dtype={q.dtype}"
+        )
+    t_len = int(q.shape[0])
+    if (
+        not all(isinstance(t, torch.Tensor) for t in (k, v))
+        or k.shape != (t_len, 2, 256)
+        or v.shape != (t_len, 2, 256)
+        or any(t.dtype is not torch.bfloat16 or t.device != q.device for t in (k, v))
+    ):
+        raise ValueError("Expected bfloat16 k/v [T, 2, 256] on q.device")
+    if (
+        not isinstance(cu_seqlens, torch.Tensor)
+        or cu_seqlens.device != q.device
+        or cu_seqlens.ndim != 1
+        or int(cu_seqlens.numel()) < 2
+        or cu_seqlens.dtype not in (torch.int32, torch.int64)
+    ):
+        raise ValueError("cu_seqlens must be 1D int32/int64 [N + 1] on q.device")
+    cu_i32 = cu_seqlens if cu_seqlens.dtype is torch.int32 else cu_seqlens.to(torch.int32)
+
+    if torch.is_grad_enabled() and any(t.requires_grad for t in (q, k, v)):
+        return _FixedRegionAttentionVarlenFn.apply(
+            q, k, v, cu_i32, int(region_size), lengths, bool(return_lse)
+        )
+
+    out, lse = qwen35_ragged_attention_forward(
+        _ensure_16b_aligned_bf16(q),
+        _ensure_16b_aligned_bf16(k),
+        _ensure_16b_aligned_bf16(v),
+        None,
+        cu_i32 if cu_i32.is_contiguous() else cu_i32.contiguous(),
+        return_aux=False,
+        lengths=lengths,
+        region_size=int(region_size),
+    )
+    return (out, lse) if return_lse else out
+
+
 def gated_fixed_region_attention_paged_prefill(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -690,6 +844,7 @@ def mla_project_v(attn_out: torch.Tensor, w_uv: torch.Tensor) -> torch.Tensor:
 __all__ = [
     "absorbed_sparse_mla",
     "absorbed_sparse_mla_paged",
+    "fixed_region_attention_varlen",
     "gated_fixed_region_attention_paged_decode",
     "gated_fixed_region_attention_paged_prefill",
     "gated_fixed_region_attention_varlen",

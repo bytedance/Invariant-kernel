@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import math
+
 import torch
 import triton
 import triton.language as tl
@@ -159,7 +161,104 @@ def launch_partial_neox_rope_vjp(
     return out_q, out_k
 
 
+@triton.jit(do_not_specialize=["tokens"])
+def _interleaved_rope_tables_kernel(
+    x_ptr,
+    cos_ptr,
+    sin_ptr,
+    out_ptr,
+    tokens,
+    x_token_stride,
+    x_head_stride,
+    cos_token_stride,
+    out_token_stride,
+    out_head_stride,
+    HEADS: tl.constexpr,
+    HALF_DIM: tl.constexpr,
+    INVERSE: tl.constexpr,
+) -> None:
+    """Batch-invariant interleaved-in -> rotate-half-out RoPE (forward and inverse VJP)."""
+    token = tl.program_id(0).to(tl.int64)
+    head = tl.program_id(1).to(tl.int64)
+    if token >= tokens or head >= HEADS:
+        return
+    h = tl.arange(0, HALF_DIM)
+    c = tl.load(cos_ptr + token * cos_token_stride + h).to(tl.float32)
+    s = tl.load(sin_ptr + token * cos_token_stride + h).to(tl.float32)
+    x_base = x_ptr + token * x_token_stride + head * x_head_stride
+    o_base = out_ptr + token * out_token_stride + head * out_head_stride
+    if not INVERSE:
+        even = tl.load(x_base + 2 * h).to(tl.float32)
+        odd = tl.load(x_base + 2 * h + 1).to(tl.float32)
+        o0 = even * c - odd * s
+        o1 = odd * c + even * s
+        tl.store(o_base + h, o0)
+        tl.store(o_base + HALF_DIM + h, o1)
+    else:
+        g0 = tl.load(x_base + h).to(tl.float32)
+        g1 = tl.load(x_base + HALF_DIM + h).to(tl.float32)
+        dx_even = g0 * c + g1 * s
+        dx_odd = g1 * c - g0 * s
+        tl.store(o_base + 2 * h, dx_even)
+        tl.store(o_base + 2 * h + 1, dx_odd)
+
+
+def launch_interleaved_rope_tables(
+    x: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    *,
+    inverse: bool = False,
+) -> torch.Tensor:
+    """Apply ``0-ULP`` interleaved-in -> rotate-half-out RoPE (or inverse VJP) on ``[T, H, D]``."""
+    tokens, heads, dim = (int(d) for d in x.shape)
+    half = dim // 2
+    if half <= 0 or (half & (half - 1)) != 0 or (dim % 2) != 0:
+        raise ValueError(
+            f"launch_interleaved_rope_tables requires even power-of-two head_dim, got {dim}"
+        )
+    if cos.ndim < 2 or sin.shape != cos.shape:
+        raise ValueError(
+            f"launch_interleaved_rope_tables requires matching >=2D cos/sin, "
+            f"got cos={tuple(cos.shape)} sin={tuple(sin.shape)}"
+        )
+    table_width = int(cos.shape[-1])
+    if table_width not in (half, dim) or math.prod(cos.shape[:-1]) != tokens:
+        raise ValueError(
+            f"launch_interleaved_rope_tables expects cos/sin width in ({half}, {dim}) with "
+            f"{tokens} leading tokens, got cos={tuple(cos.shape)}"
+        )
+    xc = x if x.is_contiguous() else x.contiguous()
+    out = torch.empty_like(xc)
+    if tokens == 0 or heads == 0:
+        return out
+    cc = cos.reshape(tokens, table_width).contiguous()
+    sc = sin.reshape(tokens, table_width).contiguous()
+    with torch.cuda.device(xc.device):
+        _interleaved_rope_tables_kernel[(tokens, heads)](
+            xc,
+            cc,
+            sc,
+            out,
+            tokens,
+            xc.stride(0),
+            xc.stride(1),
+            cc.stride(0),
+            out.stride(0),
+            out.stride(1),
+            HEADS=heads,
+            HALF_DIM=half,
+            INVERSE=bool(inverse),
+            num_warps=4,
+            num_stages=1,
+            enable_fp_fusion=False,
+        )
+    return out
+
+
 __all__ = [
+    "_interleaved_rope_tables_kernel",
     "_partial_neox_rope_vjp_kernel",
+    "launch_interleaved_rope_tables",
     "launch_partial_neox_rope_vjp",
 ]

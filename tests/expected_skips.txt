@@ -83,6 +83,7 @@ tests/kernels/test_kernel_benchmark_leaves.py	could not import 'flash_attn.cute.
 tests/kernels/test_kernel_benchmark_leaves.py	could not import 'flashinfer.decode': No module named 'flashinfer'
 tests/kernels/test_kernel_benchmark_leaves.py	liger_kernel is not installed in this interpreter
 tests/kernels/test_kernel_benchmark_leaves.py	the FLA checkout is not present
+tests/kernels/test_ops_new_exports_sm100.py	SM100/B200 CUDA required
 tests/kernels/test_qwen35_decode_sm100.py	Qwen3.5 SM100 decode requires SM100
 tests/kernels/test_qwen35_fa4_selection.py	optional dependency 'cutlass' is not installed
 tests/kernels/test_qwen35_fa4_varlen_paged.py	Qwen3.5 FA4 varlen+paged tests require SM100/B200

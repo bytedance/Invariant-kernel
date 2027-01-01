@@ -10,22 +10,28 @@ import triton
 import triton.language as tl
 
 
-@triton.jit(do_not_specialize=["tokens", "k_width", "stride_r", "stride_out"])
+@triton.jit(do_not_specialize=["tokens", "k_width", "stride_r", "stride_out", "num_requests", "kv_rows"])
 def _qsa_prepare_routes_and_counts_kernel(
     routes_ptr,
     starts_ptr,
     requests_ptr,
+    seq_lens_ptr,
     bwd_routes_ptr,
     counts_ptr,
     tokens,
     k_width,
     stride_r,
     stride_out,
+    num_requests,
+    kv_rows,
     TRANSLATE: tl.constexpr,
     COMPUTE_COUNTS: tl.constexpr,
+    COMPACT: tl.constexpr,
+    CHECK_BOUNDS: tl.constexpr,
+    CHECK_KV_ROWS: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ) -> None:
-    """Single-pass fused QSA route offset translation + valid-entry count per token."""
+    """Single-pass fused QSA route bounds check, offset translation, compaction, and count."""
     tok = tl.program_id(0).to(tl.int64)
     tokens_i64 = tokens + tl.zeros((), dtype=tl.int64)
     if tok >= tokens_i64:
@@ -33,26 +39,71 @@ def _qsa_prepare_routes_and_counts_kernel(
     sr = stride_r + tl.zeros((), dtype=tl.int64)
     so = stride_out + tl.zeros((), dtype=tl.int64)
     kw = k_width + tl.zeros((), dtype=tl.int64)
-    offset = tl.full((), 0, dtype=tl.int32)
-    if TRANSLATE:
+    num_reqs_i64 = num_requests + tl.zeros((), dtype=tl.int64)
+    kv_rows_i64 = kv_rows + tl.zeros((), dtype=tl.int64)
+    offset = tl.full((), 0, dtype=tl.int64)
+    seq_len = tl.full((), 0, dtype=tl.int64)
+    valid_req = tl.full((), 1, dtype=tl.int1)
+    if TRANSLATE or CHECK_BOUNDS:
         req = tl.load(requests_ptr + tok).to(tl.int64)
-        offset = tl.load(starts_ptr + req).to(tl.int32)
-    acc = tl.zeros((BLOCK_K,), dtype=tl.int32)
+        valid_req = (req >= 0) & (req < num_reqs_i64)
+        safe_req = tl.minimum(tl.maximum(req, 0), tl.maximum(num_reqs_i64 - 1, 0))
+        if TRANSLATE:
+            offset = tl.load(starts_ptr + safe_req, mask=valid_req, other=0).to(tl.int64)
+        if CHECK_BOUNDS:
+            seq_len = tl.load(seq_lens_ptr + safe_req, mask=valid_req, other=0).to(tl.int64)
     k_offs = tl.arange(0, BLOCK_K).to(tl.int64)
     r_row = routes_ptr + tok * sr
     o_row = bwd_routes_ptr + tok * so
-    for base in range(0, kw, BLOCK_K):
-        cols = base + k_offs
-        mask = cols < kw
-        r = tl.load(r_row + cols, mask=mask, other=-1)
-        valid = (r >= 0) & mask
+    if COMPACT:
+        write_pos = tl.full((), 0, dtype=tl.int64)
+        for base in range(0, kw, BLOCK_K):
+            cols = base + k_offs
+            mask = cols < kw
+            r = tl.load(r_row + cols, mask=mask, other=-1)
+            r_i64 = r.to(tl.int64)
+            valid = (r >= 0) & mask
+            if TRANSLATE or CHECK_BOUNDS:
+                valid = valid & valid_req
+            if CHECK_BOUNDS:
+                valid = valid & (r_i64 < seq_len)
+            phys = r_i64 + offset if TRANSLATE else r_i64
+            if CHECK_KV_ROWS:
+                valid = valid & (phys >= 0) & (phys < kv_rows_i64)
+            local_pos = tl.cumsum(valid.to(tl.int32), axis=0) - 1
+            out_pos = write_pos + local_pos.to(tl.int64)
+            out_val = tl.where(valid, phys.to(tl.int32), -1)
+            tl.store(o_row + out_pos, out_val, mask=valid)
+            write_pos += tl.sum(valid.to(tl.int32), axis=0).to(tl.int64)
+        neg_one = tl.full((BLOCK_K,), -1, dtype=tl.int32)
+        for base in range(0, kw, BLOCK_K):
+            cols = base + k_offs
+            pad_mask = (cols >= write_pos) & (cols < kw)
+            tl.store(o_row + cols, neg_one, mask=pad_mask)
         if COMPUTE_COUNTS:
-            acc += valid.to(tl.int32)
-        if TRANSLATE:
-            out = tl.where(valid, r + offset, r)
-            tl.store(o_row + cols, out, mask=mask)
-    if COMPUTE_COUNTS:
-        tl.store(counts_ptr + tok, tl.sum(acc, axis=0))
+            tl.store(counts_ptr + tok, write_pos.to(tl.int32))
+    else:
+        acc = tl.zeros((BLOCK_K,), dtype=tl.int32)
+        for base in range(0, kw, BLOCK_K):
+            cols = base + k_offs
+            mask = cols < kw
+            r = tl.load(r_row + cols, mask=mask, other=-1)
+            r_i64 = r.to(tl.int64)
+            valid = (r >= 0) & mask
+            if TRANSLATE or CHECK_BOUNDS:
+                valid = valid & valid_req
+            if CHECK_BOUNDS:
+                valid = valid & (r_i64 < seq_len)
+            phys = r_i64 + offset if TRANSLATE else r_i64
+            if CHECK_KV_ROWS:
+                valid = valid & (phys >= 0) & (phys < kv_rows_i64)
+            if COMPUTE_COUNTS:
+                acc += valid.to(tl.int32)
+            if TRANSLATE or CHECK_BOUNDS or CHECK_KV_ROWS:
+                out = tl.where(valid, phys.to(tl.int32), -1)
+                tl.store(o_row + cols, out, mask=mask)
+        if COMPUTE_COUNTS:
+            tl.store(counts_ptr + tok, tl.sum(acc, axis=0))
 
 
 def qsa_prepare_routes_and_counts(
@@ -62,47 +113,116 @@ def qsa_prepare_routes_and_counts(
     *,
     translate: bool,
     compute_counts: bool,
+    compact: bool = False,
+    sequence_lengths: torch.Tensor | None = None,
+    kv_rows: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Fused single-pass route translation and/or valid-route count on CUDA."""
+    """Fused single-pass route bounds validation, translation, compaction, and/or count."""
+    routes = routes.contiguous()
     b, s, k_width = routes.shape
     tokens = b * s
+    check_bounds = sequence_lengths is not None
+    check_kv_rows = kv_rows is not None
+    if check_bounds and sequence_lengths.shape != starts.shape:
+        raise ValueError(
+            f"qsa_prepare_routes_and_counts expects sequence_lengths shape {tuple(starts.shape)}, "
+            f"got {tuple(sequence_lengths.shape)}"
+        )
+    if check_kv_rows and int(kv_rows) < 0:
+        raise ValueError(f"qsa_prepare_routes_and_counts expects kv_rows >= 0, got {kv_rows}")
     counts = (
         torch.empty((b, s), device=routes.device, dtype=torch.int32)
         if compute_counts
         else None
     )
-    bwd_routes = torch.empty_like(routes) if translate else routes
-    if tokens == 0 or (not translate and not compute_counts):
+    need_out = translate or compact or check_bounds or check_kv_rows
+    bwd_routes = (
+        torch.empty_like(routes, memory_format=torch.contiguous_format)
+        if need_out
+        else routes
+    )
+    if tokens == 0 or (not need_out and not compute_counts):
         return bwd_routes, counts
+    num_requests = int(starts.shape[0])
+    kv_rows_i = int(kv_rows) if check_kv_rows else 0
     if routes.is_cuda and routes.dtype is torch.int32 and k_width > 0:
         r2 = routes.reshape(tokens, k_width)
         if r2.stride(1) != 1:
             r2 = r2.contiguous()
-        o2 = bwd_routes.reshape(tokens, k_width) if translate else r2
-        c1 = counts.view(tokens) if counts is not None else r2
+        o2 = (
+            bwd_routes.reshape(tokens, k_width)
+            if need_out
+            else torch.empty((1,), dtype=torch.int32, device=routes.device)
+        )
+        c1 = counts.view(tokens) if counts is not None else torch.empty((1,), dtype=torch.int32, device=routes.device)
+        seq_lens_c = (
+            sequence_lengths.contiguous()
+            if sequence_lengths is not None
+            else torch.empty((1,), dtype=torch.int32, device=routes.device)
+        )
         with torch.cuda.device(routes.device):
             _qsa_prepare_routes_and_counts_kernel[(tokens,)](
                 r2,
-                starts,
-                requests,
+                starts.contiguous(),
+                requests.contiguous(),
+                seq_lens_c,
                 o2,
                 c1,
                 tokens,
                 k_width,
                 r2.stride(0),
                 o2.stride(0),
+                num_requests,
+                kv_rows_i,
                 TRANSLATE=translate,
                 COMPUTE_COUNTS=compute_counts,
+                COMPACT=compact,
+                CHECK_BOUNDS=check_bounds,
+                CHECK_KV_ROWS=check_kv_rows,
                 BLOCK_K=512,
                 num_warps=4,
                 num_stages=2,
             )
         return bwd_routes, counts
-    if compute_counts:
-        counts = (routes >= 0).sum(-1, dtype=torch.int32)
+    routes_i64 = routes.to(torch.int64)
+    valid = routes >= 0
+    if translate or check_bounds:
+        req_i64 = requests.to(torch.int64)
+        valid_req = (req_i64 >= 0) & (req_i64 < num_requests)
+        safe_req = req_i64.clamp(0, max(num_requests - 1, 0))
+        valid = valid & valid_req.view(b, s, 1)
+    else:
+        safe_req = None
+    if check_bounds:
+        assert sequence_lengths is not None and safe_req is not None
+        row_lens = (
+            sequence_lengths.index_select(0, safe_req).to(torch.int64).view(b, s, 1)
+            if num_requests > 0
+            else torch.zeros((b, s, 1), dtype=torch.int64, device=routes.device)
+        )
+        valid = valid & (routes_i64 < row_lens)
     if translate:
-        row_starts = starts.index_select(0, requests.long()).to(dtype=routes.dtype).view(1, s, 1)
-        bwd_routes = torch.where(routes >= 0, routes + row_starts, routes)
+        assert safe_req is not None
+        row_starts = (
+            starts.index_select(0, safe_req).to(torch.int64).view(b, s, 1)
+            if num_requests > 0
+            else torch.zeros((b, s, 1), dtype=torch.int64, device=routes.device)
+        )
+        phys = routes_i64 + row_starts
+    else:
+        phys = routes_i64
+    if check_kv_rows:
+        valid = valid & (phys >= 0) & (phys < kv_rows_i)
+    work = torch.where(valid, phys.to(routes.dtype), torch.full_like(routes, -1))
+    if compact:
+        # Stable compaction of valid (>=0) entries to leading prefix with trailing -1 pad.
+        order = torch.argsort((~valid).to(torch.int8), dim=-1, stable=True)
+        bwd_routes = torch.gather(work, -1, order)
+        bwd_routes = torch.where(bwd_routes >= 0, bwd_routes, torch.full_like(bwd_routes, -1))
+    else:
+        bwd_routes = work
+    if compute_counts:
+        counts = (bwd_routes >= 0).sum(-1, dtype=torch.int32)
     return bwd_routes, counts
 
 

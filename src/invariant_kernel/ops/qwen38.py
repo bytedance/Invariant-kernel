@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 import torch
@@ -28,11 +29,282 @@ from invariant_kernel.kernels.qwen38.qsa.bwd_ops import (
     qwen38_qsa_gate_vjp,
 )
 from invariant_kernel.kernels.qwen38.qsa.contiguous import (
+    qwen38_qsa_contiguous_pre_indexer,
     qwen38_qsa_contiguous_qk_gate,
     qwen38_qsa_fixed_sparse_contiguous_attention,
+    qwen38_qsa_select_contiguous_tokens,
 )
-from invariant_kernel.kernels.qwen38.qsa.qsa import qwen38_qsa_fixed_sparse_paged_attention
+from invariant_kernel.kernels.qwen38.qsa.qsa import (
+    QWEN38_QSA_OUTPUT_WIDTH,
+    qwen38_qsa_fixed_sparse_paged_attention,
+)
 from invariant_kernel.ops._validation import _require_sm100_cuda
+
+
+def qsa_indexer(
+    projected_q: torch.Tensor,
+    raw_k: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    q_norm_weight: torch.Tensor,
+    k_norm_weight: torch.Tensor,
+    *,
+    eps: float = 1e-6,
+    cu_seqlens: torch.Tensor | None = None,
+    packed_seq_lens: Sequence[int] | None = None,
+    max_seq_len: int | None = None,
+    return_global_indices: bool = False,
+) -> torch.Tensor:
+    """SM100 fused QSA pre-indexer + block-score + deterministic top-k + ordered token expansion.
+
+    Runs the pinned vLLM 0.32 QSA pre-indexer (zero-centered Q/K RMSNorm + partial NeoX RoPE-64 +
+    4-token mean key pooling) followed by unscaled FP32 ReLU block scoring, deterministic cutoff
+    tie resolution, and ascending block-to-token expansion (`2048` block tokens + `3` causal self
+    tail tokens, `-1` padded to width `2051`). Executes under ``torch.no_grad()`` because discrete
+    ``int32`` routing indices have no derivative (`0-ULP` bitwise identical to vLLM rollout).
+
+    Args:
+        projected_q: Unnormalized index query projection ``[B, S, 512]`` in ``torch.bfloat16``
+            (`4` index heads × `128` head dim) on SM100 CUDA.
+        raw_k: Unnormalized index key projection ``[B, S, 128]`` in ``torch.bfloat16``.
+        cos: Rotary cosine table ``[B, S, 64]`` in ``torch.bfloat16`` or ``torch.float32``.
+        sin: Rotary sine table ``[B, S, 64]`` in ``torch.bfloat16`` or ``torch.float32``.
+        q_norm_weight: Zero-centered Q RMSNorm weight ``[128]`` in ``torch.bfloat16`` or ``float32``.
+        k_norm_weight: Zero-centered K RMSNorm weight ``[128]`` in ``torch.bfloat16`` or ``float32``.
+        eps: RMSNorm epsilon (default ``1e-6``).
+        cu_seqlens: Optional 1D cumulative segment lengths ``[num_seqs + 1]`` in ``int32`` or
+            ``int64`` covering ``0..B*S`` for packed variable-length batches.
+        packed_seq_lens: Optional host sequence of positive segment lengths summing to ``B*S``.
+            When provided, validates segment bounds on host with zero device-to-host sync and
+            derives both canonical ``cu_seqlens`` and ``max_seq_len`` from one SSOT.
+        max_seq_len: Optional host upper bound on segment length (``>= max(diff(cu_seqlens))``).
+            Validated against actual segment lengths before allocation.
+        return_global_indices: When ``True`` and packed, offsets all ``>= 0`` selected token
+            indices by each segment's within-batch start (``row_starts % S``), leaving ``-1``
+            padding untouched.
+
+    Returns:
+        Contiguous selected token indices ``[B, S, 2051]`` in ``torch.int32`` (`-1` padded).
+    """
+    _require_sm100_cuda(projected_q, "qwen38.qsa_indexer")
+    if projected_q.ndim != 3 or int(projected_q.shape[2]) != 512 or projected_q.dtype is not torch.bfloat16:
+        raise ValueError(
+            f"qwen38.qsa_indexer expects bfloat16 projected_q [B, S, 512], "
+            f"got shape={tuple(projected_q.shape)} dtype={projected_q.dtype}"
+        )
+    batch, seq = int(projected_q.shape[0]), int(projected_q.shape[1])
+    device = projected_q.device
+    if (
+        not isinstance(raw_k, torch.Tensor)
+        or raw_k.device != device
+        or raw_k.dtype is not torch.bfloat16
+        or tuple(raw_k.shape) != (batch, seq, 128)
+    ):
+        raise ValueError(
+            f"qwen38.qsa_indexer expects bfloat16 raw_k ({batch}, {seq}, 128) on {device}, "
+            f"got shape={getattr(raw_k, 'shape', type(raw_k))} dtype={getattr(raw_k, 'dtype', None)}"
+        )
+    for name, table in (("cos", cos), ("sin", sin)):
+        if (
+            not isinstance(table, torch.Tensor)
+            or table.device != device
+            or table.dtype not in (torch.bfloat16, torch.float32)
+            or tuple(table.shape) != (batch, seq, 64)
+        ):
+            raise ValueError(
+                f"qwen38.qsa_indexer expects bfloat16/float32 {name} ({batch}, {seq}, 64) on {device}, "
+                f"got shape={getattr(table, 'shape', type(table))} dtype={getattr(table, 'dtype', None)}"
+            )
+    for name, weight in (("q_norm_weight", q_norm_weight), ("k_norm_weight", k_norm_weight)):
+        if (
+            not isinstance(weight, torch.Tensor)
+            or weight.device != device
+            or weight.dtype not in (torch.bfloat16, torch.float32)
+            or tuple(weight.shape) != (128,)
+        ):
+            raise ValueError(
+                f"qwen38.qsa_indexer expects bfloat16/float32 {name} (128,) on {device}, "
+                f"got shape={getattr(weight, 'shape', type(weight))} dtype={getattr(weight, 'dtype', None)}"
+            )
+    if cu_seqlens is not None and (
+        not isinstance(cu_seqlens, torch.Tensor)
+        or cu_seqlens.device != device
+        or cu_seqlens.ndim != 1
+        or cu_seqlens.dtype not in (torch.int32, torch.int64)
+        or int(cu_seqlens.numel()) < 2
+    ):
+        raise ValueError(
+            f"qwen38.qsa_indexer expects 1D int32/int64 cu_seqlens with length >= 2 on {device}, "
+            f"got shape={getattr(cu_seqlens, 'shape', type(cu_seqlens))} "
+            f"dtype={getattr(cu_seqlens, 'dtype', None)}"
+        )
+    if max_seq_len is not None and (
+        isinstance(max_seq_len, bool) or not isinstance(max_seq_len, int) or max_seq_len < 0
+    ):
+        raise ValueError(
+            f"qwen38.qsa_indexer expects non-negative int max_seq_len, got {max_seq_len!r}"
+        )
+
+    rows = batch * seq
+    canonical_boundaries: list[int] | None = None
+    trusted_max_seq: int | None = None
+    if packed_seq_lens is not None:
+        if len(packed_seq_lens) == 0:
+            raise ValueError("qwen38.qsa_indexer requires non-empty packed_seq_lens")
+        boundaries = [0]
+        total = 0
+        seg_max = 0
+        for length in packed_seq_lens:
+            if isinstance(length, bool) or not isinstance(length, int) or length <= 0:
+                raise ValueError(
+                    f"qwen38.qsa_indexer requires positive int packed_seq_lens, got {length!r}"
+                )
+            seg_start = total
+            seg_end = total + length
+            if batch > 1 and seq > 0 and ((seg_end - 1) // seq != seg_start // seq):
+                raise ValueError(
+                    "qwen38.qsa_indexer packed segments may not cross the batch dimension"
+                )
+            total = seg_end
+            if length > seg_max:
+                seg_max = length
+            boundaries.append(total)
+        if total != rows:
+            raise ValueError(
+                f"qwen38.qsa_indexer packed_seq_lens must sum to B*S ({rows}), got {total}"
+            )
+        if cu_seqlens is not None and cu_seqlens.shape != (len(boundaries),):
+            raise ValueError(
+                f"qwen38.qsa_indexer packed_seq_lens count ({len(packed_seq_lens)}) "
+                f"disagrees with cu_seqlens shape={tuple(cu_seqlens.shape)}"
+            )
+        if max_seq_len is not None and max_seq_len < seg_max:
+            raise ValueError(
+                f"qwen38.qsa_indexer max_seq_len ({max_seq_len}) is smaller than "
+                f"max(packed_seq_lens) ({seg_max})"
+            )
+        canonical_boundaries = boundaries
+        trusted_max_seq = seg_max if max_seq_len is None else max_seq_len
+    elif cu_seqlens is None and max_seq_len is not None and max_seq_len < seq:
+        raise ValueError(
+            f"qwen38.qsa_indexer max_seq_len ({max_seq_len}) must be >= seq ({seq}) for unpacked inputs"
+        )
+
+    if rows == 0:
+        return torch.empty((batch, seq, QWEN38_QSA_OUTPUT_WIDTH), dtype=torch.int32, device=device)
+
+    with torch.no_grad():
+        pq = projected_q.detach()
+        rk = raw_k.detach()
+        cos_bf16 = cos.detach() if cos.dtype is torch.bfloat16 else cos.detach().to(torch.bfloat16)
+        sin_bf16 = sin.detach() if sin.dtype is torch.bfloat16 else sin.detach().to(torch.bfloat16)
+        q_w = (
+            q_norm_weight.detach()
+            if q_norm_weight.dtype is torch.bfloat16
+            else q_norm_weight.detach().to(torch.bfloat16)
+        ).contiguous()
+        k_w = (
+            k_norm_weight.detach()
+            if k_norm_weight.dtype is torch.bfloat16
+            else k_norm_weight.detach().to(torch.bfloat16)
+        ).contiguous()
+
+        physical_rows = torch.arange(rows, dtype=torch.int64, device=device)
+        if cu_seqlens is None and canonical_boundaries is None:
+            sequence_lengths = torch.full((batch,), seq, dtype=torch.int32, device=device)
+            index_q, compressed_k = qwen38_qsa_contiguous_pre_indexer(
+                pq,
+                rk,
+                cos_bf16,
+                sin_bf16,
+                q_w,
+                k_w,
+                sequence_lengths,
+                eps=float(eps),
+                cu_seqlens=None,
+                max_seq_len=seq if max_seq_len is None else max_seq_len,
+            )
+            token_to_req = torch.div(physical_rows, seq, rounding_mode="floor").to(torch.int32)
+            query_positions = physical_rows.remainder(seq)
+            selected = qwen38_qsa_select_contiguous_tokens(
+                index_q,
+                compressed_k,
+                token_to_req,
+                query_positions,
+                sequence_lengths,
+            )
+        else:
+            if canonical_boundaries is not None:
+                cu_i32 = torch.tensor(canonical_boundaries, dtype=torch.int32, device=device)
+                cu_i64 = cu_i32.to(dtype=torch.int64)
+                eff_max_seq: int | None = trusted_max_seq
+            else:
+                assert cu_seqlens is not None
+                cu_i32 = cu_seqlens.detach().to(dtype=torch.int32).contiguous()
+                cu_i64 = cu_seqlens.detach().to(dtype=torch.int64).contiguous()
+                eff_max_seq = max_seq_len
+            num_seqs = int(cu_i32.numel()) - 1
+            sequence_lengths = (cu_i32[1:] - cu_i32[:-1]).contiguous()
+            if canonical_boundaries is None:
+                cu_vals = cu_i64.tolist()
+                if cu_vals[0] != 0 or cu_vals[-1] != rows:
+                    raise ValueError(
+                        f"qwen38.qsa_indexer cu_seqlens must start at 0 and end at B*S ({rows}), "
+                        f"got start={cu_vals[0]}, end={cu_vals[-1]}"
+                    )
+                actual_max_seq = 0
+                for seg_start, seg_end in zip(cu_vals[:-1], cu_vals[1:], strict=True):
+                    seg_len = seg_end - seg_start
+                    if seg_len <= 0:
+                        raise ValueError(
+                            f"qwen38.qsa_indexer cu_seqlens must be strictly increasing, "
+                            f"got segment [{seg_start}, {seg_end})"
+                        )
+                    if batch > 1 and ((seg_end - 1) // seq != seg_start // seq):
+                        raise ValueError(
+                            "qwen38.qsa_indexer cu_seqlens segments may not cross the batch dimension"
+                        )
+                    if seg_len > actual_max_seq:
+                        actual_max_seq = seg_len
+                if eff_max_seq is not None and eff_max_seq < actual_max_seq:
+                    raise ValueError(
+                        f"qwen38.qsa_indexer max_seq_len ({eff_max_seq}) is smaller than "
+                        f"max segment length ({actual_max_seq}) in cu_seqlens"
+                    )
+                if eff_max_seq is None:
+                    eff_max_seq = actual_max_seq
+            index_q, compressed_k = qwen38_qsa_contiguous_pre_indexer(
+                pq.reshape(1, rows, 512),
+                rk.reshape(1, rows, 128),
+                cos_bf16.reshape(1, rows, 64),
+                sin_bf16.reshape(1, rows, 64),
+                q_w,
+                k_w,
+                sequence_lengths,
+                eps=float(eps),
+                cu_seqlens=cu_i32,
+                max_seq_len=eff_max_seq,
+            )
+            req_i64 = torch.clamp(
+                torch.searchsorted(cu_i64[1:], physical_rows, right=True),
+                0,
+                num_seqs - 1,
+            )
+            token_to_req = req_i64.to(torch.int32)
+            row_starts = cu_i64[req_i64]
+            query_positions = physical_rows - row_starts
+            selected = qwen38_qsa_select_contiguous_tokens(
+                index_q,
+                compressed_k,
+                token_to_req,
+                query_positions,
+                sequence_lengths,
+            )
+            if return_global_indices:
+                within_batch_starts = row_starts.remainder(seq).to(torch.int32).unsqueeze(-1)
+                selected = torch.where(selected >= 0, selected + within_batch_starts, selected)
+
+        return selected.reshape(batch, seq, QWEN38_QSA_OUTPUT_WIDTH).contiguous()
 
 
 def qsa_qk_norm_rope_gate(
@@ -113,20 +385,26 @@ class _QsaSparseAttentionContigFn(torch.autograd.Function):
         )
         assert isinstance(res, tuple) and len(res) == 3
         final_out, ungated_out, lse = res
-        need_translate = int(sequence_starts.numel()) > 1 and rows > 0
-        routes_3d = logical_indices.reshape(1, rows, -1).contiguous()
-        if need_translate or counts is None:
+        k_width = int(logical_indices.shape[1])
+        kv_rows = int(k.shape[0])
+        if rows > 0:
+            routes_3d = logical_indices.reshape(1, rows, k_width).contiguous()
+            # Always translate (even single nonzero-base requests), enforce logical < seq_len
+            # and physical < kv_rows bounds matching forward, and compact valid routes to prefix.
             bwd_routes, computed_counts = qsa_prepare_routes_and_counts(
                 routes_3d,
                 sequence_starts.contiguous(),
                 token_to_req.contiguous(),
-                translate=need_translate,
-                compute_counts=(counts is None),
+                translate=True,
+                compute_counts=True,
+                compact=True,
+                sequence_lengths=sequence_lengths.contiguous(),
+                kv_rows=kv_rows,
             )
-            eff_counts = computed_counts if counts is None else counts.reshape(1, rows).to(torch.int32).contiguous()
+            eff_counts = computed_counts
         else:
-            bwd_routes = routes_3d
-            eff_counts = counts.reshape(1, rows).to(torch.int32).contiguous()
+            bwd_routes = logical_indices.reshape(1, 0, k_width).contiguous()
+            eff_counts = torch.empty((1, 0), dtype=torch.int32, device=q.device)
         assert eff_counts is not None
 
         empty_bf16 = torch.empty(0, dtype=torch.bfloat16, device=q.device)
@@ -165,6 +443,22 @@ class _QsaSparseAttentionContigFn(torch.autograd.Function):
 
         q_4d, k_4d, v_4d, ungated_4d, lse_3d, bwd_routes, eff_counts, gate_saved = ctx.saved_tensors
         rows, h_q, d_dim = int(q_4d.shape[1]), int(q_4d.shape[2]), int(q_4d.shape[3])
+        if rows == 0:
+            return (
+                torch.zeros_like(q_4d.squeeze(0)) if need_q else None,
+                torch.zeros_like(k_4d.squeeze(0)) if need_k else None,
+                torch.zeros_like(v_4d.squeeze(0)) if need_v else None,
+                None,
+                None,
+                None,
+                None,
+                torch.zeros(ctx.gate_shape, dtype=gate_saved.dtype, device=gate_saved.device)
+                if (need_g and ctx.gate_shape is not None)
+                else None,
+                None,
+                None,
+                None,
+            )
         grad_c = grad_out.to(torch.bfloat16).contiguous()
 
         dgate_out: torch.Tensor | None = None
@@ -297,6 +591,11 @@ def qsa_sparse_attention_contiguous(
         or sequence_lengths.ndim != 1
     ):
         raise ValueError("sequence_lengths must be a 1D tensor on q.device")
+    if sequence_lengths.shape != sequence_starts.shape:
+        raise ValueError(
+            f"sequence_lengths shape {tuple(sequence_lengths.shape)} must match "
+            f"sequence_starts shape {tuple(sequence_starts.shape)}"
+        )
     if token_to_req is None:
         token_to_req = torch.zeros((rows,), dtype=torch.int32, device=q.device)
     elif (
@@ -960,6 +1259,7 @@ __all__ = [
     "fp8_virtual_tp_tree_o_projection",
     "gated_residual_inject_combine_norm",
     "gated_residual_up_gate",
+    "qsa_indexer",
     "qsa_qk_norm_rope_gate",
     "qsa_sparse_attention_contiguous",
     "qsa_sparse_attention_paged",

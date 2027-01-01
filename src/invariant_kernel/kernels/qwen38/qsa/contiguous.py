@@ -129,7 +129,12 @@ def _qwen38_qsa_contiguous_score_kernel(
         req_k_ptr = k_ptr + safe_request.to(tl.int64) * stride_k_req
         for tile in tl.range(tile_start, tile_end, num_stages=STAGES):
             columns = tile * BLOCK_N + column_offsets
-            live = (request >= 0) & (request < num_requests) & (columns < visible)
+            live = (
+                (request >= 0)
+                & (request < num_requests)
+                & (columns < visible)
+                & (columns < num_columns)
+            )
             keys = tl.load(
                 req_k_ptr
                 + columns[:, None] * stride_k_group
@@ -251,7 +256,7 @@ def _qwen38_qsa_contiguous_score_kernel(
                         req_k_ptr = k_ptr + sreq.to(tl.int64) * stride_k_req
                         for tile in tl.range(tile_start, rtend, num_stages=STAGES):
                             columns = tile * BLOCK_N + column_offsets
-                            live = rvalid_req & (columns < rvis)
+                            live = rvalid_req & (columns < rvis) & (columns < num_columns)
                             keys = tl.load(
                                 req_k_ptr
                                 + columns[:, None] * stride_k_group
@@ -980,6 +985,7 @@ def qwen38_qsa_contiguous_pre_indexer(
     *,
     eps: float,
     cu_seqlens: torch.Tensor | None = None,
+    max_seq_len: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run the vLLM index-Q and compressed-K arithmetic on dense or packed HF rows."""
 
@@ -1024,7 +1030,16 @@ def qwen38_qsa_contiguous_pre_indexer(
     device = projected_q.device
     rows = batch * seq
     ratio = QWEN38_QSA_COMPRESS_RATIO
-    max_seq = int(sequence_lengths.max().item()) if (cu_seqlens is not None and num_seqs > 0) else seq
+    if max_seq_len is not None:
+        if isinstance(max_seq_len, bool) or not isinstance(max_seq_len, int) or max_seq_len < 0:
+            raise ValueError(f"QSA max_seq_len must be a non-negative int, got {max_seq_len!r}")
+        if cu_seqlens is None and max_seq_len < seq:
+            raise ValueError(
+                f"QSA max_seq_len ({max_seq_len}) must be >= seq ({seq}) for unpacked inputs"
+            )
+        max_seq = max_seq_len
+    else:
+        max_seq = int(sequence_lengths.max().item()) if (cu_seqlens is not None and num_seqs > 0) else seq
     max_groups = max(1, triton.cdiv(max_seq, ratio))
     q_out = torch.empty((rows, 4, 128), dtype=torch.bfloat16, device=device)
     compressed_k = torch.zeros(
@@ -1053,8 +1068,10 @@ def qwen38_qsa_contiguous_pre_indexer(
         query_start_loc = torch.arange(batch + 1, dtype=torch.int32, device=device) * seq
     positions = physical_rows.expand(3, rows).contiguous()
     groups = torch.div(logical_positions, ratio, rounding_mode="floor")
-    complete = (logical_positions.remainder(ratio) == ratio - 1) & (
-        logical_positions < sequence_lengths[requests]
+    complete = (
+        (logical_positions.remainder(ratio) == ratio - 1)
+        & (logical_positions < sequence_lengths[requests])
+        & (groups < max_groups)
     )
     compressed_slots = torch.where(complete, requests * max_groups + groups, -1)
     group_ids = torch.arange(max_groups, dtype=torch.int32, device=device)

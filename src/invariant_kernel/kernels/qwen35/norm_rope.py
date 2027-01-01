@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import math
+
 import torch
 import triton
 import triton.language as tl
@@ -98,6 +100,7 @@ def _qwen35_gdn_gated_norm_kernel(
     GATE_CONTIG: tl.constexpr = False,
     ALIGNED: tl.constexpr = False,
     USE_INT32: tl.constexpr = False,
+    IS_SIGMOID: tl.constexpr = False,
 ):
     # This is the IsoExec GDN out-norm program, adapted only from its
     # zero-centred Megatron gamma to the official HF checkpoint's direct
@@ -127,19 +130,23 @@ def _qwen35_gdn_gated_norm_kernel(
         mask = row < rows
         x_bf16 = tl.load(x_ptr + x_off, mask=mask, other=0.0)
         g_bf16 = tl.load(gate_ptr + gate_off, mask=mask, other=0.0)
-    weight = tl.load(weight_ptr + cols, eviction_policy="evict_last").to(tl.bfloat16)
-
     x = x_bf16.to(tl.float32)
     gate = g_bf16.to(tl.float32)
     sum_sq = tl.sum(x * x, axis=1)[:, None]
     inv = tl.rsqrt(sum_sq / BLOCK + eps)
-    norm_bf16 = (x * inv).to(tl.bfloat16)
-    scaled_bf16 = (norm_bf16.to(tl.float32) * weight).to(tl.bfloat16)
 
-    # Match ATen's FP32 SiLU expression used by the official module (0-ULP over
-    # all 65,280 finite BF16 gates, including subnormals below -88 and -0.0).
-    silu = _qwen35_silu_exact_bf16(gate)
-    out = scaled_bf16.to(tl.float32) * silu
+    # For Qwen3.8/Qwen4-Exp sigmoid gated RMSNorm, match vLLM/FLA layernorm_guard's
+    # FP32-through-final-store arithmetic (and FP32 backward). For Qwen3.5 SiLU/Swish,
+    # preserve the exact BF16 intermediate rounding + ATen FP32 SiLU expression.
+    if IS_SIGMOID:
+        weight = tl.load(weight_ptr + cols, eviction_policy="evict_last").to(tl.float32)
+        out = ((x * inv) * weight) * tl.sigmoid(gate)
+    else:
+        weight = tl.load(weight_ptr + cols, eviction_policy="evict_last").to(tl.bfloat16)
+        norm_bf16 = (x * inv).to(tl.bfloat16)
+        scaled_bf16 = (norm_bf16.to(tl.float32) * weight).to(tl.bfloat16)
+        gate_act = _qwen35_silu_exact_bf16(gate)
+        out = scaled_bf16.to(tl.float32) * gate_act
     if ALIGNED:
         tl.store(out_ptr + out_off, out)
     else:
@@ -384,6 +391,90 @@ def qwen35_gdn_gated_rms_norm_forward(
     return out
 
 
+def sm100_gdn_gated_rms_norm_forward(
+    hidden_states: torch.Tensor,
+    gate: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float = 1e-6,
+    *,
+    activation: str = "silu",
+) -> torch.Tensor:
+    """General SM100 gated RMSNorm forward supporting arbitrary ``[..., 128]`` and SiLU/sigmoid."""
+    if activation not in ("silu", "swish", "sigmoid"):
+        raise ValueError(
+            f"sm100_gdn_gated_rms_norm_forward supports activation in ('silu', 'swish', 'sigmoid'), "
+            f"got {activation!r}"
+        )
+    _require_sm100_bf16(hidden_states, "SM100 GDN gated RMSNorm")
+    if hidden_states.shape != gate.shape or hidden_states.ndim < 2 or hidden_states.shape[-1] != 128:
+        raise ValueError(
+            f"SM100 GDN gated norm requires matched >=2D [..., 128] inputs, "
+            f"got x={tuple(hidden_states.shape)} gate={tuple(gate.shape)}"
+        )
+    if weight.shape != (128,) or gate.dtype is not torch.bfloat16:
+        raise ValueError("SM100 GDN gated norm requires BF16 gate and weight [128]")
+    if gate.device != hidden_states.device or weight.device != hidden_states.device:
+        raise ValueError("SM100 GDN gated norm tensors must share one device")
+    is_sigmoid = activation == "sigmoid"
+    if (
+        not is_sigmoid
+        and hidden_states.ndim >= 3
+        and hidden_states.shape[-2] == 32
+        and gate.stride(-1) == 1
+        and gate.stride(-2) == 128
+    ):
+        return qwen35_gdn_gated_rms_norm_forward(hidden_states, gate, weight, eps)
+
+    out = torch.empty(
+        hidden_states.shape, dtype=hidden_states.dtype, device=hidden_states.device
+    )
+    rows = hidden_states.numel() // 128
+    if rows == 0:
+        return out
+    x_in = hidden_states if hidden_states.is_contiguous() else hidden_states.contiguous()
+    z_in = gate if gate.is_contiguous() else gate.contiguous()
+    if is_sigmoid:
+        if weight.dtype not in (torch.bfloat16, torch.float32):
+            raise ValueError(
+                f"SM100 GDN sigmoid gated norm requires BF16 or FP32 weight, got {weight.dtype}"
+            )
+        w_in = weight if weight.is_contiguous() else weight.contiguous()
+    else:
+        w_in = (
+            weight
+            if (weight.dtype is torch.bfloat16 and weight.is_contiguous())
+            else weight.to(torch.bfloat16).contiguous()
+        )
+    if rows <= 64:
+        rows_per_program, num_warps, num_stages = 2, 1, 1
+    else:
+        rows_per_program, num_warps, num_stages = 16, 8, 2
+    use_int32 = (rows + rows_per_program) * 128 < 0x7FFF_FFFF
+    with torch.cuda.device(hidden_states.device):
+        _qwen35_gdn_gated_norm_kernel[(triton.cdiv(rows, rows_per_program),)](
+            x_in,
+            z_in,
+            w_in,
+            out,
+            rows,
+            0,
+            0,
+            eps=float(eps),
+            HEADS=1,
+            BLOCK=128,
+            ROWS_PER_PROGRAM=rows_per_program,
+            X_CONTIG=True,
+            GATE_CONTIG=True,
+            ALIGNED=(rows % rows_per_program == 0),
+            USE_INT32=use_int32,
+            IS_SIGMOID=is_sigmoid,
+            num_warps=num_warps,
+            num_stages=num_stages,
+            enable_fp_fusion=False,
+        )
+    return out
+
+
 @triton.jit
 def _qwen35_rope_pair_kernel(
     q_ptr,
@@ -553,9 +644,103 @@ def qwen35_text_rope_forward(
     return q_out, k_out
 
 
+def neox_qk_rope_forward(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    *,
+    rotary_dim: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Apply general SM100 split-half (full or partial) NeoX RoPE to ``[T, H, D]`` Q/K."""
+    _require_sm100_bf16(query, "SM100 NeoX QK RoPE")
+    if query.ndim != 3 or key.ndim != 3:
+        raise ValueError("neox_qk_rope_forward requires 3D Q/K [T, H, D]")
+    tokens, q_heads, head_dim = (int(d) for d in query.shape)
+    k_tokens, k_heads, k_head_dim = (int(d) for d in key.shape)
+    if k_tokens != tokens or k_head_dim != head_dim:
+        raise ValueError(
+            f"neox_qk_rope_forward Q/K mismatch: q={tuple(query.shape)} k={tuple(key.shape)}"
+        )
+    if head_dim <= 0 or (head_dim & (head_dim - 1)) != 0:
+        raise ValueError(
+            f"neox_qk_rope_forward requires power-of-two head_dim, got {head_dim}"
+        )
+    if key.dtype is not torch.bfloat16 or key.device != query.device:
+        raise ValueError("neox_qk_rope_forward requires same-device BF16 Q and K")
+    if cos.ndim < 2 or sin.shape != cos.shape:
+        raise ValueError(
+            f"neox_qk_rope_forward requires matching >=2D cos/sin, "
+            f"got cos={tuple(cos.shape)} sin={tuple(sin.shape)}"
+        )
+    r_dim = int(cos.shape[-1]) if rotary_dim is None else int(rotary_dim)
+    if r_dim <= 0 or (r_dim % 2) != 0 or r_dim > head_dim:
+        raise ValueError(
+            f"neox_qk_rope_forward requires even 0 < rotary_dim <= head_dim ({head_dim}), got {r_dim}"
+        )
+    if int(cos.shape[-1]) != r_dim or math.prod(cos.shape[:-1]) != tokens:
+        raise ValueError(
+            f"neox_qk_rope_forward expects cos/sin with trailing dim {r_dim} and "
+            f"{tokens} leading tokens, got cos={tuple(cos.shape)}"
+        )
+    if cos.device != query.device or sin.device != query.device:
+        raise ValueError("neox_qk_rope_forward requires cos/sin on query.device")
+    q = query if query.is_contiguous() else query.contiguous()
+    k = key if key.is_contiguous() else key.contiguous()
+    q_out = torch.empty_like(q)
+    k_out = torch.empty_like(k)
+    if tokens == 0 or (q_heads + k_heads) == 0:
+        return q_out, k_out
+    cos_2d = cos.reshape(tokens, r_dim)
+    sin_2d = sin.reshape(tokens, r_dim)
+    cos_bf16 = cos_2d if (cos_2d.dtype is torch.bfloat16 and cos_2d.is_contiguous()) else cos_2d.to(torch.bfloat16).contiguous()
+    sin_bf16 = sin_2d if (sin_2d.dtype is torch.bfloat16 and sin_2d.is_contiguous()) else sin_2d.to(torch.bfloat16).contiguous()
+    dummy_i64 = torch.empty((1,), dtype=torch.int64, device=query.device)
+    dummy_bf16 = torch.empty((1,), dtype=torch.bfloat16, device=query.device)
+    with torch.cuda.device(query.device):
+        _qwen35_rope_pair_kernel[(tokens, q_heads + k_heads)](
+            q,
+            k,
+            cos_bf16,
+            sin_bf16,
+            q_out,
+            k_out,
+            q.stride(0),
+            q.stride(1),
+            k.stride(0),
+            k.stride(1),
+            cos_bf16.stride(0),
+            q_out.stride(0),
+            q_out.stride(1),
+            k_out.stride(0),
+            k_out.stride(1),
+            Q_HEADS=q_heads,
+            K_HEADS=k_heads,
+            HEAD_DIM=head_dim,
+            ROTARY_DIM=r_dim,
+            CACHED=False,
+            positions_ptr=dummy_i64,
+            axes_ptr=dummy_i64,
+            columns_ptr=dummy_i64,
+            position_token_stride=0,
+            position_axis_stride=0,
+            gate_ptr=dummy_bf16,
+            gate_out_ptr=dummy_bf16,
+            gate_token_stride=0,
+            gate_head_stride=0,
+            GATED=False,
+            num_warps=4,
+            num_stages=1,
+            enable_fp_fusion=False,
+        )
+    return q_out, k_out
+
+
 __all__ = [
+    "neox_qk_rope_forward",
     "qwen35_fused_add_zero_centered_rms_norm_forward",
     "qwen35_gdn_gated_rms_norm_forward",
     "qwen35_text_rope_forward",
     "qwen35_zero_centered_rms_norm_forward",
+    "sm100_gdn_gated_rms_norm_forward",
 ]

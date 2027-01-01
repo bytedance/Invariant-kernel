@@ -24,10 +24,12 @@ if TYPE_CHECKING:
         moe,
         norm,
         qwen38,
+        rope,
     )
     from invariant_kernel.ops.attention import (
         absorbed_sparse_mla,
         absorbed_sparse_mla_paged,
+        fixed_region_attention_varlen,
         gated_fixed_region_attention_paged_decode,
         gated_fixed_region_attention_paged_prefill,
         gated_fixed_region_attention_varlen,
@@ -43,6 +45,11 @@ if TYPE_CHECKING:
         causal_wy_gdn_decode_step,
         causal_wy_gdn_prefill,
         gdn_l2norm,
+        rms_norm_gated,
+    )
+    from invariant_kernel.ops.rope import (
+        interleaved_qk_rope_tables,
+        neox_qk_rope,
     )
     from invariant_kernel.ops.linear import (
         bf16_linear,
@@ -81,6 +88,7 @@ _LAZY_SUBMODULES: dict[str, str] = {
     "moe": "invariant_kernel.ops.moe",
     "norm": "invariant_kernel.ops.norm",
     "qwen38": "invariant_kernel.ops.qwen38",
+    "rope": "invariant_kernel.ops.rope",
 }
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
@@ -106,7 +114,18 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "causal_wy_gdn_decode_step": ("invariant_kernel.ops.gdn", "causal_wy_gdn_decode_step"),
     "causal_conv1d": ("invariant_kernel.ops.gdn", "causal_conv1d"),
     "gdn_l2norm": ("invariant_kernel.ops.gdn", "gdn_l2norm"),
+    "rms_norm_gated": ("invariant_kernel.ops.gdn", "rms_norm_gated"),
+    # Rotary Position Embeddings (NeoX full/partial & interleaved tables)
+    "neox_qk_rope": ("invariant_kernel.ops.rope", "neox_qk_rope"),
+    "interleaved_qk_rope_tables": (
+        "invariant_kernel.ops.rope",
+        "interleaved_qk_rope_tables",
+    ),
     # Fixed-Region Attention (FA4 & Absorbed Sparse MLA)
+    "fixed_region_attention_varlen": (
+        "invariant_kernel.ops.attention",
+        "fixed_region_attention_varlen",
+    ),
     "gated_fixed_region_attention_varlen": (
         "invariant_kernel.ops.attention",
         "gated_fixed_region_attention_varlen",
@@ -159,6 +178,7 @@ __all__ = [
     "causal_wy_gdn_prefill",
     "chunked_selected_lm_head",
     "ep_all2all_swiglu_moe",
+    "fixed_region_attention_varlen",
     "fp8_linear",
     "fp8_prepare_moe_weights",
     "fp8_quantize_act_1x128",
@@ -172,15 +192,19 @@ __all__ = [
     "gdn_l2norm",
     "gemma4",
     "glm5",
+    "interleaved_qk_rope_tables",
     "linear",
     "logprob",
     "mla_absorb_q",
     "mla_project_v",
     "moe",
+    "neox_qk_rope",
     "norm",
     "ordered_topk",
     "qwen38",
     "rms_norm",
+    "rms_norm_gated",
+    "rope",
     "selected_logprobs",
     "swiglu_moe",
     "tempered_selected_logprobs",

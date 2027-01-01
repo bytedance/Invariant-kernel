@@ -78,7 +78,10 @@ def _sm100_gated_rms_norm_bwd_kernel(
             tl.store(dw_part_ptr + i_s * D + o_d, tl.zeros((D,), dtype=tl.float32))
         return
 
-    b_w = tl.load(w_ptr + o_d, eviction_policy="evict_last").to(tl.bfloat16).to(tl.float32)
+    if IS_SIGMOID:
+        b_w = tl.load(w_ptr + o_d, eviction_policy="evict_last").to(tl.float32)
+    else:
+        b_w = tl.load(w_ptr + o_d, eviction_policy="evict_last").to(tl.bfloat16).to(tl.float32)
     b_dw = tl.zeros((BT, D), dtype=tl.float32)
 
     base_off = start * D

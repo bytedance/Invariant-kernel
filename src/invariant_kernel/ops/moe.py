@@ -101,6 +101,8 @@ class _SwiGLUMoEFn(torch.autograd.Function):
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
         expert_offset: int,
+        ep_tree_leaves: int,
+        activation: str,
     ) -> torch.Tensor:
         input_shape = hidden_states.shape
         h_dim = int(input_shape[-1])
@@ -127,6 +129,8 @@ class _SwiGLUMoEFn(torch.autograd.Function):
                 weights_2d,
                 ids_2d,
                 expert_offset=int(expert_offset),
+                ep_tree_leaves=int(ep_tree_leaves),
+                activation=activation,
             )
             state_tensors = tuple(state[:10])
             ctx.use_state = True
@@ -139,6 +143,8 @@ class _SwiGLUMoEFn(torch.autograd.Function):
                 weights_2d,
                 ids_2d,
                 expert_offset=int(expert_offset),
+                ep_tree_leaves=int(ep_tree_leaves),
+                activation=activation,
             )
             ctx.use_state = False
             ctx.save_for_backward(x_2d, w13_bf16, w2_bf16, weights_2d, ids_2d)
@@ -149,6 +155,7 @@ class _SwiGLUMoEFn(torch.autograd.Function):
         ctx.weights_shape = topk_weights.shape
         ctx.weights_dtype = topk_weights.dtype
         ctx.expert_offset = int(expert_offset)
+        ctx.activation = activation
         return out_2d if len(input_shape) == 2 else out_2d.view(*input_shape[:-1], h_dim)
 
     @staticmethod
@@ -163,7 +170,7 @@ class _SwiGLUMoEFn(torch.autograd.Function):
             bool(ctx.needs_input_grad[3]),
         )
         if not any(needs):
-            return (None,) * 6
+            return (None,) * 8
 
         h_dim = int(ctx.input_shape[-1])
         m_rows = int(grad_output.numel() // h_dim)
@@ -180,6 +187,7 @@ class _SwiGLUMoEFn(torch.autograd.Function):
                 dw_dtype=torch.bfloat16,
                 droute_dtype=ctx.weights_dtype,
                 release_state=True,
+                act=ctx.activation,
             )
         else:
             x_2d, w13_bf16, w2_bf16, weights_2d, ids_2d = ctx.saved_tensors
@@ -194,6 +202,7 @@ class _SwiGLUMoEFn(torch.autograd.Function):
                 dw13_dtype=torch.bfloat16,
                 dw2_dtype=torch.bfloat16,
                 expert_offset=ctx.expert_offset,
+                act=ctx.activation,
             )
 
         dx_out = dx.view(ctx.input_shape) if (needs[0] and dx is not None) else None
@@ -204,7 +213,7 @@ class _SwiGLUMoEFn(torch.autograd.Function):
             if (needs[3] and droute is not None)
             else None
         )
-        return dx_out, dw13_out, dw2_out, droute_out, None, None
+        return dx_out, dw13_out, dw2_out, droute_out, None, None, None, None
 
 
 def swiglu_moe(
@@ -215,6 +224,8 @@ def swiglu_moe(
     topk_ids: torch.Tensor,
     *,
     expert_offset: int = 0,
+    ep_tree_leaves: int = 0,
+    activation: str = "swiglu",
 ) -> torch.Tensor:
     """Batch-invariant SM100 routed SwiGLU Mixture-of-Experts (`0-ULP` across all `M`).
 
@@ -235,6 +246,11 @@ def swiglu_moe(
         Combined expert output matching ``hidden_states.shape`` in ``torch.bfloat16``.
         Autograd is supported for ``(hidden_states, gate_up_weight, down_weight, topk_weights)``.
     """
+    act = str(activation).lower()
+    if act not in ("swiglu", "geglu"):
+        raise ValueError(
+            f"swiglu_moe supports activation in ('swiglu', 'geglu'), got {activation!r}"
+        )
     _require_sm100_cuda(hidden_states, "swiglu_moe")
     if hidden_states.ndim < 2 or hidden_states.dtype is not torch.bfloat16:
         raise ValueError(
@@ -276,6 +292,8 @@ def swiglu_moe(
             topk_weights,
             topk_ids,
             int(expert_offset),
+            int(ep_tree_leaves),
+            act,
         )
 
     shape = hidden_states.shape
@@ -294,6 +312,8 @@ def swiglu_moe(
         topk_weights.reshape(m_rows, int(topk_weights.shape[-1])).contiguous(),
         topk_ids.reshape(m_rows, int(topk_ids.shape[-1])).contiguous(),
         expert_offset=int(expert_offset),
+        ep_tree_leaves=int(ep_tree_leaves),
+        activation=act,
     )
     return out_2d if len(shape) == 2 else out_2d.view(*shape[:-1], h_dim)
 
@@ -329,12 +349,16 @@ def fp8_prepare_moe_weights(
 
 def fp8_swiglu_moe(
     hidden_states: torch.Tensor,
-    gate_up_weight: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
-    down_weight: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+    gate_up_weight: Any,
+    down_weight: Any,
     topk_weights: torch.Tensor,
     topk_ids: torch.Tensor,
     *,
     expert_offset: int = 0,
+    ep_tree_leaves: int = 0,
+    swiglu_limit: float = 0.0,
+    fp8_backward: bool = False,
+    activation: str = "swiglu",
 ) -> torch.Tensor:
     """Batch-invariant SM100 FP8 W8A8 routed SwiGLU MoE (`0-ULP` across small-M CuTe & DeepGEMM).
 
@@ -357,6 +381,10 @@ def fp8_swiglu_moe(
         Combined expert output matching ``hidden_states.shape`` in ``torch.bfloat16``.
         Autograd (BF16 STE) is supported when unquantized BF16/FP32 weights are passed.
     """
+    if str(activation).lower() != "swiglu":
+        raise ValueError(
+            f"fp8_swiglu_moe supports only activation='swiglu', got activation={activation!r}"
+        )
     _require_sm100_cuda(hidden_states, "fp8_swiglu_moe")
     if hidden_states.ndim < 2 or hidden_states.dtype is not torch.bfloat16:
         raise ValueError(
@@ -463,10 +491,11 @@ def fp8_swiglu_moe(
             topk_ids.reshape(m_rows, int(topk_ids.shape[-1])).contiguous(),
             use_ue8m0=True,
             expert_offset=int(expert_offset),
+            ep_tree_leaves=int(ep_tree_leaves),
+            swiglu_limit=float(swiglu_limit),
         )
         return out_2d if len(shape) == 2 else out_2d.view(*shape[:-1], h_dim)
 
-    assert isinstance(gate_up_weight, torch.Tensor) and isinstance(down_weight, torch.Tensor)
     shape = hidden_states.shape
     h_dim = int(shape[-1])
     m_rows = int(hidden_states.numel() // h_dim)
@@ -483,20 +512,27 @@ def fp8_swiglu_moe(
         topk_ids.reshape(m_rows, int(topk_ids.shape[-1])),
         use_ue8m0=True,
         expert_offset=int(expert_offset),
+        ep_tree_leaves=int(ep_tree_leaves),
+        fp8_backward=bool(fp8_backward),
+        swiglu_limit=float(swiglu_limit),
     )
     return out_2d if len(shape) == 2 else out_2d.view(*shape[:-1], h_dim)
 
 
 def ep_all2all_swiglu_moe(
     hidden_states: torch.Tensor,
-    gate_up_weight: torch.Tensor,
-    down_weight: torch.Tensor,
+    gate_up_weight: Any,
+    down_weight: Any,
     topk_weights: torch.Tensor,
     topk_ids: torch.Tensor,
     *,
     ep_group: ProcessGroup | None = None,
     fp8_w8a8: bool = False,
     use_symm_p2p: bool = True,
+    ep_tree_leaves: int = 0,
+    swiglu_limit: float = 0.0,
+    fp8_backward: bool = False,
+    activation: str = "swiglu",
 ) -> torch.Tensor:
     """Topology-invariant SM100 Expert-Parallel all-to-all SwiGLU MoE (`EP=1 == EP=2 == EP=4 == EP=8`).
 
@@ -518,6 +554,15 @@ def ep_all2all_swiglu_moe(
     Returns:
         Combined output matching ``hidden_states.shape`` in ``torch.bfloat16``. Autograd is supported.
     """
+    act = str(activation).lower()
+    if act not in ("swiglu", "geglu"):
+        raise ValueError(
+            f"ep_all2all_swiglu_moe supports activation in ('swiglu', 'geglu'), got {activation!r}"
+        )
+    if fp8_w8a8 and act != "swiglu":
+        raise ValueError(
+            f"ep_all2all_swiglu_moe fp8_w8a8=True supports only activation='swiglu', got {activation!r}"
+        )
     _require_sm100_cuda(hidden_states, "ep_all2all_swiglu_moe")
     if hidden_states.ndim < 2 or hidden_states.dtype is not torch.bfloat16:
         raise ValueError(
@@ -540,8 +585,12 @@ def ep_all2all_swiglu_moe(
         topk_ids.reshape(m_rows, int(topk_ids.shape[-1])),
         ep_group=ep_group,
         use_symm_p2p=bool(use_symm_p2p),
+        ep_tree_leaves=int(ep_tree_leaves),
         fp8_w8a8=bool(fp8_w8a8),
         fp8_use_ue8m0=True,
+        fp8_backward=bool(fp8_backward),
+        activation=act,
+        swiglu_limit=float(swiglu_limit),
     )
     return out_2d if len(shape) == 2 else out_2d.view(*shape[:-1], h_dim)
 

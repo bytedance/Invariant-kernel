@@ -58,7 +58,7 @@ flowchart TD
     end
 
     subgraph L1B["Public Kernel API (src/invariant_kernel/{ops,nn}/)"]
-        POps["ops/ (Tier-1 linear, norm, gdn, attention, moe, logprob + Tier-2 gemma4, qwen38, glm5)"]
+        POps["ops/ (Tier-1 linear, norm, rope, gdn, attention, moe, logprob + Tier-2 gemma4, qwen38, glm5)"]
         PNn["nn/ (InvariantRMSNorm, InvariantLinear, InvariantTPRowParallelLinear, InvariantFP8Linear, InvariantCausalConv1d, InvariantSwiGLUMoE, InvariantFP8SwiGLUMoE, InvariantChunkedLMHead)"]
         POps --> PNn
     end
