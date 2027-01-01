@@ -132,7 +132,16 @@ bash tools/init_rl_node.sh --model qwen35 --dataset geo3k --check
 source .venv/bin/activate
 ```
 
-See [docs/environment.md](docs/environment.md) for full host requirements, exact version pins, and optional kernel precompilation (`tools/precompile_kernels.py`).
+### Option C — Docker (`linux/amd64` & `linux/arm64`)
+
+Thin wrapper over `nvidia/cuda` delegating to `tools/init_rl_node.sh --step env` under `/opt/invariant-kernel`:
+
+```bash
+docker build -f docker/Dockerfile --build-arg TORCH_CUDA_ARCH_LIST="10.0a" -t invariant-kernel:sm100 .
+# Optional: --build-arg VLLM_SOURCE_BUILD=0 (precompiled vLLM) | --build-arg KERNELS_ONLY=1
+```
+
+See [docs/environment.md](docs/environment.md) for custom base images (`BASE_IMAGE` / `COPY --from`) and pins.
 
 ---
 
