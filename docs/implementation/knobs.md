@@ -55,6 +55,7 @@ training forward (`F`) are frozen in Python/model configuration rather than read
 
 | Boundary | Frozen constant / automatic rule | Owning module |
 | --- | --- | --- |
+| SM90 BF16 TP linear | Use a 128×128×64 leaf tile for at least 512 rows when N is divisible by 128 and leaf K by 64. Fuse two local leaves for at most 32 rows when leaf K is divisible by 64. Shard the rank tree for TP4/8 at 1,024 or more rows with default chunking. | `kernels/common/linear/{fixed_matmul,tp_tree}.py` |
 | Gemma 4 global attention region | `R = 512` (`256` accepted only via explicit Python argument for tests/ablations) | `attention_config.py` |
 | Qwen3.5 global attention region | `QWEN35_ATTENTION_REGION = 512` (`256/512/1024/2048/4096` accepted only via explicit Python argument) | `kernels/qwen35/attention_config.py` |
 | Attention decode workspace & CTA split | Auto-derived from `(batch, max_model_len, region_size)` and device HBM (`qwen35_attention_workspace_bytes`), with wave-balanced `select_decode_nc` across prime split counts; prefill/training use CTA-resident virtual split | `kernels/common/fa4/phase_host.py`, `kernels/qwen35/attention.py`, `kernels/gemma4/attention/fa4/` |

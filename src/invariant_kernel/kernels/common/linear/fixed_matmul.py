@@ -11,6 +11,41 @@ import triton.language as tl
 
 
 @triton.jit
+def _fixed_dot_tile(
+    a_ptr,
+    b_ptr,
+    offs_m,
+    offs_n,
+    valid_m,
+    valid_n,
+    K: tl.constexpr,
+    stride_am,
+    stride_ak,
+    stride_bn,
+    stride_bk,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    offs_k = tl.arange(0, BLOCK_K).to(tl.int64)
+    acc = tl.zeros((BLOCK_M, BLOCK_N), tl.float32)
+    for k0 in range(0, K, BLOCK_K):
+        k = k0 + offs_k
+        a = tl.load(
+            a_ptr + offs_m[:, None] * stride_am + k[None, :] * stride_ak,
+            mask=valid_m[:, None] & (k[None, :] < K),
+            other=0.0,
+        )
+        b = tl.load(
+            b_ptr + offs_n[None, :] * stride_bn + k[:, None] * stride_bk,
+            mask=valid_n[None, :] & (k[:, None] < K),
+            other=0.0,
+        )
+        acc += tl.dot(a, b)
+    return acc
+
+
+@triton.jit
 def _qwen35_fixed_matmul_kernel(
     a_ptr,
     b_ptr,
@@ -27,30 +62,29 @@ def _qwen35_fixed_matmul_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    PAIR: tl.constexpr = False,
 ):
     pid_m = tl.program_id(0).to(tl.int64)
     pid_n = tl.program_id(1).to(tl.int64)
     offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
     offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N).to(tl.int64)
-    offs_k = tl.arange(0, BLOCK_K).to(tl.int64)
-    acc = tl.zeros((BLOCK_M, BLOCK_N), tl.float32)
-    for k0 in range(0, K, BLOCK_K):
-        k = k0 + offs_k
-        a = tl.load(
-            a_ptr + offs_m[:, None] * stride_am + k[None, :] * stride_ak,
-            mask=(offs_m[:, None] < M) & (k[None, :] < K),
-            other=0.0,
+    valid_m = offs_m < M
+    valid_n = offs_n < N
+    acc = _fixed_dot_tile(
+        a_ptr, b_ptr, offs_m, offs_n, valid_m, valid_n, K, stride_am, stride_ak, stride_bn, stride_bk,
+        BLOCK_M, BLOCK_N, BLOCK_K,
+    )
+    if PAIR:
+        # Match two BF16 stores followed by the canonical FP32 add and BF16 store.
+        right = _fixed_dot_tile(
+            a_ptr + K * stride_ak, b_ptr + K * stride_bk, offs_m, offs_n, valid_m, valid_n, K,
+            stride_am, stride_ak, stride_bn, stride_bk, BLOCK_M, BLOCK_N, BLOCK_K,
         )
-        b = tl.load(
-            b_ptr + offs_n[None, :] * stride_bn + k[:, None] * stride_bk,
-            mask=(offs_n[None, :] < N) & (k[:, None] < K),
-            other=0.0,
-        )
-        acc += tl.dot(a, b)
+        acc = acc.to(tl.bfloat16).to(tl.float32) + right.to(tl.bfloat16).to(tl.float32)
     tl.store(
         c_ptr + offs_m[:, None] * stride_cm + offs_n[None, :] * stride_cn,
         acc,
-        mask=(offs_m[:, None] < M) & (offs_n[None, :] < N),
+        mask=valid_m[:, None] & valid_n[None, :],
     )
 
 
@@ -59,12 +93,21 @@ def _fixed_matmul(
     weight: torch.Tensor,
     *,
     output_dtype: torch.dtype,
+    output: torch.Tensor | None = None,
+    sm90_tp: bool = False,
+    sm90_pair: bool = False,
 ) -> torch.Tensor:
     m, k = hidden_states.shape
     n = weight.shape[0]
-    output = torch.empty((m, n), device=hidden_states.device, dtype=output_dtype)
+    if output is None:
+        output = torch.empty((m, n), device=hidden_states.device, dtype=output_dtype)
+    elif output.shape != (m, n) or output.dtype != output_dtype or output.device != hidden_states.device:
+        raise ValueError("fixed matmul output shape, dtype or device mismatch")
     if hidden_states.dtype is torch.float32:
         block_m, block_n, block_k, warps, stages = 64, 16, 32, 4, 4
+    elif sm90_tp and m >= 512 and n % 128 == 0 and k % 64 == 0:
+        # Preserve the K recurrence and BF16 leaf boundary across TP sizes.
+        block_m, block_n, block_k, warps, stages = 128, 128, 64, 4, 3
     elif n == 1:
         # Preserves exact tcgen05 UMMA_K=16 sequential accumulation (0-ULP vs block_k=64).
         if m <= 4:
@@ -93,7 +136,7 @@ def _fixed_matmul(
         output,
         m,
         N=n,
-        K=k,
+        K=k // 2 if sm90_pair else k,
         stride_am=hidden_states.stride(0),
         stride_ak=hidden_states.stride(1),
         stride_bn=weight.stride(0),
@@ -103,6 +146,7 @@ def _fixed_matmul(
         BLOCK_M=block_m,
         BLOCK_N=block_n,
         BLOCK_K=block_k,
+        PAIR=sm90_pair,
         num_warps=warps,
         num_stages=stages,
     )

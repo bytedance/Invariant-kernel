@@ -1,7 +1,7 @@
 # Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
 # SPDX-License-Identifier: MIT
 
-"""Public SM100 0-ULP batch-invariant BF16, TP row-parallel, and FP8 W8A8 linear operators."""
+"""Public invariant BF16, TP row-parallel, and FP8 W8A8 linear operators."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+from invariant_kernel.kernels.common.arch import is_sm90, is_sm100
 from invariant_kernel.kernels.common.fp8.linear import (
     sm100_fp8_linear_autograd,
     sm100_fp8_linear_eligible,
@@ -259,15 +260,16 @@ def tp_row_parallel_linear(
     tp_size: int | None = None,
     chunk_rows: int | None = None,
 ) -> torch.Tensor:
-    """Topology-invariant SM100 row-parallel BF16 linear over a fixed binary reduction tree.
+    """Topology-invariant row-parallel BF16 linear over a fixed binary reduction tree.
 
     Decomposes the global ``K`` reduction into ``num_leaves`` fixed BF16 leaves reduced in a
-    canonical binary tree over PyTorch ``SymmetricMemory`` NVLink P2P (with NCCL fallback),
-    guaranteeing ``0-ULP`` forward parity across ``TP=1 == TP=2 == TP=4 == TP=8``. Backward
+    canonical binary tree. SM100 supports TP=1/2/4/8 via NVLink P2P with NCCL fallback.
+    SM90 supports TP=1/2/4/8 via Triton and NCCL. Forward parity is within an architecture
+    at fixed leaf count, with equal contiguous K partitions in rank order. Backward
     computes local dgrad/wgrad with zero collective communication.
 
     Args:
-        x_local: Local activation shard ``[..., K_local]`` in ``torch.bfloat16`` on SM100.
+        x_local: Local activation shard ``[..., K_local]`` in ``torch.bfloat16`` on SM90 or SM100.
         weight_local: Local weight shard ``[N, K_local]`` in ``torch.bfloat16`` or ``float32``.
         group: Optional distributed tensor-parallel ``ProcessGroup`` (``None`` for ``TP=1``).
         num_leaves: Fixed binary tree leaf count in ``{2, 4, 8}`` (must be ``>= tp_size``).
@@ -277,7 +279,10 @@ def tp_row_parallel_linear(
     Returns:
         All-reduced output tensor ``[..., N]`` in ``torch.bfloat16``. Autograd is supported.
     """
-    _require_sm100_cuda(x_local, "tp_row_parallel_linear")
+    if not isinstance(x_local, torch.Tensor):
+        raise TypeError(f"tp_row_parallel_linear expected torch.Tensor, got {type(x_local).__name__}")
+    if not x_local.is_cuda or not (is_sm100(x_local.device) or is_sm90(x_local.device)):
+        raise RuntimeError("tp_row_parallel_linear requires SM90 or SM100 CUDA tensors")
     if x_local.ndim < 2 or x_local.dtype is not torch.bfloat16:
         raise ValueError(
             f"tp_row_parallel_linear requires >=2D bfloat16 x_local [..., K_local], "
