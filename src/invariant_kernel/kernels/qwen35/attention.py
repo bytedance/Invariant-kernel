@@ -73,22 +73,23 @@ def _attention_inputs(
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
-    gate: torch.Tensor,
+    gate: torch.Tensor | None,
 ) -> None:
     expected = (
         query.ndim == 3
         and query.shape[1:] == (16, 256)
         and key.shape == (query.shape[0], 2, 256)
         and value.shape == key.shape
-        and gate.shape == query.shape
+        and (gate is None or gate.shape == query.shape)
     )
     if not expected:
         raise RuntimeError(
-            "Qwen3.5 gated attention requires Q/G [T,16,256], K/V [T,2,256]"
+            "Qwen3.5 gated attention requires Q[/G] [T,16,256], K/V [T,2,256]"
         )
-    if any(t.dtype is not torch.bfloat16 for t in (query, key, value, gate)):
+    tensors = (query, key, value) if gate is None else (query, key, value, gate)
+    if any(t.dtype is not torch.bfloat16 for t in tensors):
         raise RuntimeError("Qwen3.5 gated attention requires BF16 tensors")
-    if not query.is_cuda or any(t.device != query.device for t in (key, value, gate)):
+    if not query.is_cuda or any(t.device != query.device for t in tensors[1:]):
         raise RuntimeError("Qwen3.5 gated attention requires one CUDA device")
     if not is_sm100(query.device):
         raise RuntimeError("Qwen3.5 gated attention supports only B200/SM100")
@@ -155,7 +156,7 @@ class Qwen35FA4RaggedRunner:
         query: torch.Tensor,
         key: torch.Tensor,
         value: torch.Tensor,
-        gate: torch.Tensor,
+        gate: torch.Tensor | None,
         indptr: torch.Tensor,
         *,
         output: torch.Tensor | None = None,
@@ -198,7 +199,8 @@ class Qwen35FA4RaggedRunner:
         )
         # The backward's attention primal before the separately rounded BF16
         # sigmoid/product; the producer writes it, the gate epilogue reads it.
-        ungated = torch.empty_like(query) if return_aux else None
+        # When gate is None, output is already ungated.
+        ungated = torch.empty_like(query) if (return_aux and gate is not None) else None
         for start, end in zip(starts, starts[1:]):
             if start == end:
                 continue
@@ -207,7 +209,7 @@ class Qwen35FA4RaggedRunner:
                 query[start:end].unsqueeze(0),
                 key[start:end].unsqueeze(0),
                 value[start:end].unsqueeze(0),
-                gate[start:end].unsqueeze(0),
+                None if gate is None else gate[start:end].unsqueeze(0),
                 output[start:end].unsqueeze(0),
                 None if ungated is None else ungated[start:end].unsqueeze(0),
             )
@@ -238,7 +240,7 @@ class Qwen35FA4RaggedRunner:
             return (
                 output,
                 lse,
-                ungated,
+                output if ungated is None else ungated,
                 max((b - a for a, b in zip(starts, starts[1:])), default=0),
             )
         return output, lse
@@ -248,7 +250,7 @@ def qwen35_ragged_attention_forward(
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
-    gate: torch.Tensor,
+    gate: torch.Tensor | None,
     indptr: torch.Tensor,
     *,
     return_aux: bool = False,

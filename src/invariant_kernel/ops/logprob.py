@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import torch
@@ -21,7 +22,11 @@ from invariant_kernel.kernels.common.logprob.softmax_backward import (
     selected_logprob_logits_vjp_fast,
     selected_logprob_tempered_vjp_fast,
 )
-from invariant_kernel.kernels.common.logprob.vocab_ops import apply_sparse_vocab_mask
+from invariant_kernel.kernels.common.logprob.vocab_ops import (
+    apply_softcap_bf16_inplace,
+    apply_softcap_vjp_inplace,
+    apply_sparse_vocab_mask,
+)
 from invariant_kernel.ops._validation import _require_sm100_cuda
 from invariant_kernel.ops.linear import bf16_linear_2d_into
 
@@ -282,8 +287,10 @@ def _chunked_lm_head_forward_2d(
     chunk_size: int,
     entropy_1d: torch.Tensor | None = None,
     sum_pi_squared_1d: torch.Tensor | None = None,
+    softcap: float | None = None,
 ) -> torch.Tensor:
     rows = int(h_2d.shape[0])
+    hidden_dim = int(h_2d.shape[1])
     vocab_size = int(w_bf16.shape[0])
     out_1d = torch.empty((rows,), dtype=torch.float32, device=h_2d.device)
     if rows == 0:
@@ -294,12 +301,28 @@ def _chunked_lm_head_forward_2d(
     logits_buf = torch.empty((max_span, vocab_size), dtype=torch.bfloat16, device=h_2d.device)
     max_c4 = _can_use_max_contiguous_4(logits_buf)
     ws: dict[str, torch.Tensor] = {}
+    use_fused_softcap30 = (
+        softcap is not None
+        and float(softcap) == 30.0
+        and hidden_dim == 2816
+        and vocab_size == 262144
+    )
+    run_softcap30_into = None
+    if use_fused_softcap30:
+        from invariant_kernel.kernels.gemma4.linear_sm100 import run_sm100_linear_softcap30_into
+
+        run_softcap30_into = run_sm100_linear_softcap30_into
 
     with torch.cuda.device(h_2d.device):
         for start, stop in chunks:
             n = stop - start
             l_slice = logits_buf[:n]
-            bf16_linear_2d_into(h_2d[start:stop], w_bf16, l_slice)
+            if run_softcap30_into is not None and n > 256:
+                run_softcap30_into(h_2d[start:stop], w_bf16, l_slice)
+            else:
+                bf16_linear_2d_into(h_2d[start:stop], w_bf16, l_slice)
+                if softcap is not None:
+                    apply_softcap_bf16_inplace(l_slice, softcap)
             if mask_1d is not None:
                 apply_sparse_vocab_mask(l_slice, mask_1d)
             if entropy_1d is not None:
@@ -346,6 +369,7 @@ class _ChunkedSelectedLmHeadFn(torch.autograd.Function):
         temperatures: torch.Tensor | None,
         vocabulary_mask: torch.Tensor | None,
         chunk_size: int,
+        softcap: float | None,
     ) -> torch.Tensor:
         ctx.set_materialize_grads(False)
         lead_shape = hidden_states.shape[:-1]
@@ -374,7 +398,7 @@ class _ChunkedSelectedLmHeadFn(torch.autograd.Function):
             mask_1d = vocabulary_mask if vocabulary_mask.is_contiguous() else vocabulary_mask.contiguous()
 
         out_1d = _chunked_lm_head_forward_2d(
-            h_2d, w_bf16, labels_1d, temps_1d, mask_1d, int(chunk_size)
+            h_2d, w_bf16, labels_1d, temps_1d, mask_1d, int(chunk_size), softcap=softcap
         )
         empty_u8 = torch.empty(0, dtype=torch.uint8, device=hidden_states.device)
         ctx.save_for_backward(
@@ -387,6 +411,7 @@ class _ChunkedSelectedLmHeadFn(torch.autograd.Function):
         ctx.has_temps = temps_1d is not None
         ctx.has_mask = mask_1d is not None
         ctx.chunk_size = int(chunk_size)
+        ctx.softcap = softcap
         ctx.input_shape = hidden_states.shape
         return out_1d.view(lead_shape)
 
@@ -394,11 +419,11 @@ class _ChunkedSelectedLmHeadFn(torch.autograd.Function):
     def backward(
         ctx: Any,
         grad_selected: torch.Tensor | None,
-    ) -> tuple[torch.Tensor | None, torch.Tensor | None, None, None, None, None]:
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, None, None, None, None, None]:
         need_h = bool(ctx.needs_input_grad[0])
         need_w = bool(ctx.needs_input_grad[1])
         if grad_selected is None or not (need_h or need_w):
-            return None, None, None, None, None, None
+            return None, None, None, None, None, None, None
 
         h_2d, weight, labels_1d, temps_saved, mask_saved = ctx.saved_tensors
         temps_1d = temps_saved if ctx.has_temps else None
@@ -409,7 +434,7 @@ class _ChunkedSelectedLmHeadFn(torch.autograd.Function):
         if rows == 0:
             dh_empty = torch.empty(ctx.input_shape, dtype=h_2d.dtype, device=h_2d.device) if need_h else None
             dw_empty = torch.zeros_like(weight) if need_w else None
-            return dh_empty, dw_empty, None, None, None, None
+            return dh_empty, dw_empty, None, None, None, None, None
 
         w_bf16 = (
             weight
@@ -432,6 +457,11 @@ class _ChunkedSelectedLmHeadFn(torch.autograd.Function):
         chunks = _plan_row_chunks(rows, ctx.chunk_size)
         max_span = max(stop - start for start, stop in chunks)
         logits_buf = torch.empty((max_span, vocab_size), dtype=torch.bfloat16, device=h_2d.device)
+        tanh_buf = (
+            torch.empty((max_span, vocab_size), dtype=torch.bfloat16, device=h_2d.device)
+            if ctx.softcap is not None
+            else None
+        )
         dh_2d = torch.empty_like(h_2d) if need_h else None
         dw_fp32 = (
             torch.empty((vocab_size, hidden_dim), dtype=torch.float32, device=h_2d.device)
@@ -446,6 +476,12 @@ class _ChunkedSelectedLmHeadFn(torch.autograd.Function):
                 h_slice = h_2d[start:stop]
                 l_slice = logits_buf[:n]
                 bf16_linear_2d_into(h_slice, w_bf16, l_slice)
+                if ctx.softcap is not None:
+                    assert tanh_buf is not None
+                    t_slice = tanh_buf[:n]
+                    apply_softcap_bf16_inplace(l_slice, ctx.softcap, tanh_out=t_slice)
+                else:
+                    t_slice = None
                 if mask_1d is not None:
                     apply_sparse_vocab_mask(l_slice, mask_1d)
                 if temps_1d is None:
@@ -465,6 +501,8 @@ class _ChunkedSelectedLmHeadFn(torch.autograd.Function):
                         out=l_slice,
                         workspace=vjp_ws,
                     )
+                if t_slice is not None:
+                    apply_softcap_vjp_inplace(dz, t_slice)
                 if need_h and dh_2d is not None:
                     torch.mm(dz, w_bf16, out=dh_2d[start:stop])
                 if need_w and dw_fp32 is not None:
@@ -479,7 +517,7 @@ class _ChunkedSelectedLmHeadFn(torch.autograd.Function):
 
         dh_out = dh_2d.view(ctx.input_shape) if (need_h and dh_2d is not None) else None
         dw_out = dw_fp32.to(weight.dtype) if (need_w and dw_fp32 is not None) else None
-        return dh_out, dw_out, None, None, None, None
+        return dh_out, dw_out, None, None, None, None, None
 
 
 def _prepare_chunked_head_inputs(
@@ -548,6 +586,7 @@ class _ChunkedSelectedLmHeadAuxFn(torch.autograd.Function):
         chunk_size: int,
         calculate_entropy: bool,
         calculate_sum_pi_squared: bool,
+        softcap: float | None,
     ) -> tuple[torch.Tensor, ...]:
         ctx.set_materialize_grads(False)
         lead_shape = hidden_states.shape[:-1]
@@ -562,7 +601,15 @@ class _ChunkedSelectedLmHeadAuxFn(torch.autograd.Function):
             else None
         )
         out_1d = _chunked_lm_head_forward_2d(
-            h_2d, w_bf16, labels_1d, temps_1d, mask_1d, int(chunk_size), entropy_1d, sq_1d
+            h_2d,
+            w_bf16,
+            labels_1d,
+            temps_1d,
+            mask_1d,
+            int(chunk_size),
+            entropy_1d,
+            sq_1d,
+            softcap=softcap,
         )
         empty_u8 = torch.empty(0, dtype=torch.uint8, device=hidden_states.device)
         outputs = [out_1d.view(lead_shape)]
@@ -588,6 +635,7 @@ class _ChunkedSelectedLmHeadAuxFn(torch.autograd.Function):
         ctx.has_entropy = bool(calculate_entropy)
         ctx.has_sq = sq_1d is not None
         ctx.chunk_size = int(chunk_size)
+        ctx.softcap = softcap
         ctx.input_shape = hidden_states.shape
         return tuple(outputs)
 
@@ -595,7 +643,7 @@ class _ChunkedSelectedLmHeadAuxFn(torch.autograd.Function):
     def backward(ctx: Any, *grads: torch.Tensor | None) -> tuple[torch.Tensor | None, ...]:
         need_h = bool(ctx.needs_input_grad[0])
         need_w = bool(ctx.needs_input_grad[1])
-        no_grad = (None,) * 8
+        no_grad = (None,) * 9
         if all(g is None for g in grads) or not (need_h or need_w):
             return no_grad
 
@@ -640,6 +688,11 @@ class _ChunkedSelectedLmHeadAuxFn(torch.autograd.Function):
         chunks = _plan_row_chunks(rows, ctx.chunk_size)
         max_span = max(stop - start for start, stop in chunks)
         logits_buf = torch.empty((max_span, vocab_size), dtype=torch.bfloat16, device=h_2d.device)
+        tanh_buf = (
+            torch.empty((max_span, vocab_size), dtype=torch.bfloat16, device=h_2d.device)
+            if ctx.softcap is not None
+            else None
+        )
         dh_2d = torch.empty_like(h_2d) if need_h else None
         dw_fp32 = (
             torch.empty((vocab_size, hidden_dim), dtype=torch.float32, device=h_2d.device)
@@ -650,9 +703,16 @@ class _ChunkedSelectedLmHeadAuxFn(torch.autograd.Function):
 
         with torch.cuda.device(h_2d.device), torch.autocast("cuda", enabled=False):
             for idx, (start, stop) in enumerate(chunks):
+                n = stop - start
                 h_slice = h_2d[start:stop]
-                l_slice = logits_buf[: stop - start]
+                l_slice = logits_buf[:n]
                 bf16_linear_2d_into(h_slice, w_bf16, l_slice)
+                if ctx.softcap is not None:
+                    assert tanh_buf is not None
+                    t_slice = tanh_buf[:n]
+                    apply_softcap_bf16_inplace(l_slice, ctx.softcap, tanh_out=t_slice)
+                else:
+                    t_slice = None
                 if mask_1d is not None:
                     apply_sparse_vocab_mask(l_slice, mask_1d)
                 if use_aux_vjp:
@@ -686,6 +746,8 @@ class _ChunkedSelectedLmHeadAuxFn(torch.autograd.Function):
                         out=l_slice,
                         workspace=vjp_ws,
                     )
+                if t_slice is not None:
+                    apply_softcap_vjp_inplace(dz, t_slice)
                 if need_h and dh_2d is not None:
                     torch.mm(dz, w_bf16, out=dh_2d[start:stop])
                 if need_w and dw_fp32 is not None:
@@ -713,6 +775,7 @@ def chunked_selected_lm_head(
     chunk_size: int = 1024,
     calculate_entropy: bool = False,
     calculate_sum_pi_squared: bool = False,
+    softcap: float | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, ...]:
     """Bounded-memory SM100 chunked LM-head projection + selected-token log-probabilities.
 
@@ -810,6 +873,13 @@ def chunked_selected_lm_head(
             )
     if int(chunk_size) <= 0:
         raise ValueError(f"chunk_size must be positive, got {chunk_size}")
+    resolved_softcap: float | None = None
+    if softcap is not None:
+        if isinstance(softcap, bool) or not isinstance(softcap, (int, float)):
+            raise ValueError(f"softcap must be a positive finite float or None, got {softcap!r}")
+        resolved_softcap = float(softcap)
+        if not math.isfinite(resolved_softcap) or resolved_softcap <= 0.0:
+            raise ValueError(f"softcap must be a positive finite float or None, got {softcap!r}")
 
     with_aux = bool(calculate_entropy) or bool(calculate_sum_pi_squared)
     if torch.is_grad_enabled() and (hidden_states.requires_grad or weight.requires_grad):
@@ -823,6 +893,7 @@ def chunked_selected_lm_head(
                 int(chunk_size),
                 bool(calculate_entropy),
                 bool(calculate_sum_pi_squared),
+                resolved_softcap,
             )
         return _ChunkedSelectedLmHeadFn.apply(
             hidden_states,
@@ -831,6 +902,7 @@ def chunked_selected_lm_head(
             temperatures,
             vocabulary_mask,
             int(chunk_size),
+            resolved_softcap,
         )
 
     h_2d, w_bf16, labels_1d, temps_1d, mask_1d = _prepare_chunked_head_inputs(
@@ -838,7 +910,7 @@ def chunked_selected_lm_head(
     )
     if not with_aux:
         out_1d = _chunked_lm_head_forward_2d(
-            h_2d, w_bf16, labels_1d, temps_1d, mask_1d, int(chunk_size)
+            h_2d, w_bf16, labels_1d, temps_1d, mask_1d, int(chunk_size), softcap=resolved_softcap
         )
         return out_1d.view(lead_shape)
 
@@ -850,7 +922,15 @@ def chunked_selected_lm_head(
         else None
     )
     out_1d = _chunked_lm_head_forward_2d(
-        h_2d, w_bf16, labels_1d, temps_1d, mask_1d, int(chunk_size), entropy_1d, sq_1d
+        h_2d,
+        w_bf16,
+        labels_1d,
+        temps_1d,
+        mask_1d,
+        int(chunk_size),
+        entropy_1d,
+        sq_1d,
+        softcap=resolved_softcap,
     )
     outputs = [out_1d.view(lead_shape)]
     if calculate_entropy:

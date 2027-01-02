@@ -126,9 +126,68 @@ def apply_exact_temperature(
         )
 
 
+def apply_softcap_bf16_inplace(
+    logits: torch.Tensor,
+    softcap: float,
+    *,
+    tanh_out: torch.Tensor | None = None,
+) -> None:
+    """Apply exact BF16 logit softcap ``tanh(logits / softcap) * softcap`` in place."""
+    cap = float(softcap)
+    if tanh_out is None:
+        logits.div_(cap)
+        logits.tanh_()
+        logits.mul_(cap)
+    else:
+        torch.div(logits, cap, out=tanh_out)
+        tanh_out.tanh_()
+        torch.mul(tanh_out, cap, out=logits)
+
+
+@triton.jit(do_not_specialize=["n_elems"])
+def _softcap_vjp_inplace_kernel(
+    dz_ptr,
+    tanh_ptr,
+    n_elems,
+    BLOCK: tl.constexpr,
+) -> None:
+    """In-place softcap VJP ``dz *= (1 - tanh^2)`` in FP32 with 64-bit addressing."""
+    offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+    n64 = n_elems + tl.zeros((), dtype=tl.int64)
+    mask = offs < n64
+    dz = tl.load(dz_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    t = tl.load(tanh_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    out = dz * (1.0 - t * t)
+    tl.store(dz_ptr + offs, out, mask=mask)
+
+
+def apply_softcap_vjp_inplace(dz: torch.Tensor, tanh_buf: torch.Tensor) -> None:
+    """Multiply ``dz`` in-place by ``(1 - tanh_buf^2)`` with zero extra full-buffer allocation."""
+    n_elems = int(dz.numel())
+    if n_elems == 0:
+        return
+    if dz.is_cuda and tanh_buf.is_cuda and dz.is_contiguous() and tanh_buf.is_contiguous():
+        block = 1024
+        with torch.cuda.device(dz.device):
+            _softcap_vjp_inplace_kernel[(triton.cdiv(n_elems, block),)](
+                dz,
+                tanh_buf,
+                n_elems,
+                BLOCK=block,
+                num_warps=4,
+                num_stages=1,
+                enable_fp_fusion=False,
+            )
+        return
+    dz.copy_((dz.float() * (1.0 - tanh_buf.float().square())).to(dz.dtype))
+
+
 __all__ = [
     "_invariant_exact_temperature_kernel",
+    "_softcap_vjp_inplace_kernel",
     "_sparse_vocab_mask_fill_kernel",
     "apply_exact_temperature",
+    "apply_softcap_bf16_inplace",
+    "apply_softcap_vjp_inplace",
     "apply_sparse_vocab_mask",
 ]

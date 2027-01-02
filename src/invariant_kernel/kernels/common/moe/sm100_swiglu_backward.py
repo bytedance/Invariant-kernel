@@ -1203,9 +1203,14 @@ def _unfused_fallback_vjp(
     fc1 = torch.empty((total_routes, 2 * inter_dim), device=dev, dtype=x.dtype)
     _quack_gemm_tuned.fn(x, w13.transpose(1, 2), fc1, cu_seqlens_m=cu, A_idx=rows, config=None)
     gate, up = fc1.chunk(2, dim=-1)
+    gelu_g = None
     if act == "geglu":
-        intermediate = torch.empty(gate.shape, device=dev, dtype=x.dtype)
-        act_fwd_fn(gate, up, intermediate)
+        if act_fwd_fn is not None:
+            intermediate = torch.empty(gate.shape, device=dev, dtype=x.dtype)
+            act_fwd_fn(gate, up, intermediate)
+        else:
+            gelu_g = torch.ops.aten.gelu(gate, approximate="tanh")
+            intermediate = gelu_g * up
         silu_g = None
     elif act == "situ":
         g_f = gate.to(torch.float32)
@@ -1258,9 +1263,19 @@ def _unfused_fallback_vjp(
         _quack_gemm_tuned.fn(weighted_dy, w2, dintermediate, cu_seqlens_m=cu, config=None)
         del weighted_dy
         if act == "geglu":
-            act_bwd_inplace_fn(gate, up, dintermediate)
-            dfc1 = fc1
-            del gate, up, dintermediate
+            if act_bwd_inplace_fn is not None:
+                act_bwd_inplace_fn(gate, up, dintermediate)
+                dfc1 = fc1
+            else:
+                if gelu_g is None:
+                    gelu_g = torch.ops.aten.gelu(gate, approximate="tanh")
+                dgate = torch.ops.aten.gelu_backward(
+                    dintermediate * up, gate, approximate="tanh"
+                )
+                dup = gelu_g * dintermediate
+                dfc1 = torch.cat((dgate, dup), dim=-1)
+                del dgate, dup
+            del gate, up, gelu_g, dintermediate
         elif act == "situ":
             dgate, dup, _ = situ_forward_backward_reference(
                 gate, up, dintermediate,

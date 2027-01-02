@@ -200,6 +200,7 @@ def test_ops_and_nn_layer_boundary_and_zero_device_kernels() -> None:
         OPS_ROOT / "__init__.py",
         OPS_ROOT / "linear.py",
         OPS_ROOT / "norm.py",
+        OPS_ROOT / "rope.py",
         OPS_ROOT / "gdn.py",
         OPS_ROOT / "attention.py",
         OPS_ROOT / "moe.py",

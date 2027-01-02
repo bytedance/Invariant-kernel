@@ -13,12 +13,18 @@ from invariant_kernel.kernels.gdn.causal_conv1d_sm100 import (
     sm100_causal_conv1d_bwd,
     sm100_causal_conv1d_fwd,
 )
+from invariant_kernel.kernels.gdn.gated_norm_stats import (
+    sm100_gdn_gated_rms_norm_backward,
+)
 from invariant_kernel.kernels.gdn.ops import (
     gdn_causal_conv,
     gdn_causal_conv_batched,
     gdn_l2norm as _kernel_gdn_l2norm,
     gdn_native_chunk_synced,
     gdn_native_chunk_synced_mixed,
+)
+from invariant_kernel.kernels.qwen35.norm_rope import (
+    sm100_gdn_gated_rms_norm_forward,
 )
 from invariant_kernel.ops._validation import (
     _ensure_16b_aligned_bf16,
@@ -945,6 +951,134 @@ def gdn_l2norm(x: torch.Tensor) -> torch.Tensor:
     return _kernel_gdn_l2norm(x)
 
 
+class _RmsNormGatedFn(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx: Any,
+        x: torch.Tensor,
+        gate: torch.Tensor,
+        weight: torch.Tensor,
+        eps: float,
+        activation: str,
+    ) -> torch.Tensor:
+        if activation == "sigmoid":
+            wire_w = (
+                weight
+                if (weight.device == x.device and weight.is_contiguous())
+                else weight.to(device=x.device).contiguous()
+            )
+        else:
+            wire_w = (
+                weight
+                if (weight.dtype is torch.bfloat16 and weight.device == x.device and weight.is_contiguous())
+                else weight.to(device=x.device, dtype=torch.bfloat16).contiguous()
+            )
+        out = sm100_gdn_gated_rms_norm_forward(
+            x, gate, wire_w, float(eps), activation=activation
+        )
+        ctx.save_for_backward(x, gate, weight)
+        ctx.eps = float(eps)
+        ctx.activation = activation
+        return out
+
+    @staticmethod
+    def backward(
+        ctx: Any,
+        grad_output: torch.Tensor,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, None, None]:
+        x, gate, weight = ctx.saved_tensors
+        needs = (
+            bool(ctx.needs_input_grad[0]),
+            bool(ctx.needs_input_grad[1]),
+            bool(ctx.needs_input_grad[2]),
+        )
+        if not any(needs):
+            return None, None, None, None, None
+        dy = grad_output if grad_output.dtype is torch.bfloat16 else grad_output.to(torch.bfloat16)
+        with torch.cuda.device(x.device):
+            grads = sm100_gdn_gated_rms_norm_backward(
+                x,
+                gate,
+                weight,
+                dy,
+                ctx.eps,
+                activation=ctx.activation,
+                needs=needs,
+            )
+        if grads is None:
+            raise RuntimeError(
+                f"rms_norm_gated SM100 backward ineligible for x={tuple(x.shape)} "
+                f"activation={ctx.activation!r}"
+            )
+        return grads[0], grads[1], grads[2], None, None
+
+
+def rms_norm_gated(
+    x: torch.Tensor,
+    gate: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    eps: float = 1e-6,
+    activation: str = "silu",
+) -> torch.Tensor:
+    """Batch-invariant SM100 GDN gated RMSNorm ``weight * rms_norm(x) * act(gate)`` (``D=128``).
+
+    Supports arbitrary leading shapes ``[..., 128]`` (including 2D ``[T*H, 128]`` and 3D+
+    ``[..., H, 128]``) and ``activation in {"silu", "swish", "sigmoid"}`` with fused SM100
+    in-register ``rstd`` backward.
+
+    Args:
+        x: Input tensor ``[..., 128]`` in ``torch.bfloat16`` on SM100 CUDA.
+        gate: Output gate tensor matching ``x.shape`` in ``torch.bfloat16``.
+        weight: Direct scale parameter ``[128]`` in ``torch.bfloat16`` or ``torch.float32``.
+        eps: Numerical stability epsilon (default ``1e-6``).
+        activation: Gate activation in ``{"silu", "swish", "sigmoid"}`` (default ``"silu"``).
+
+    Returns:
+        Gated normalized tensor matching ``x.shape`` in ``torch.bfloat16``. Autograd is supported.
+    """
+    _require_sm100_cuda(x, "rms_norm_gated")
+    act = "silu" if activation is None else str(activation).lower()
+    if act not in ("silu", "swish", "sigmoid"):
+        raise ValueError(
+            f"rms_norm_gated supports activation in ('silu', 'swish', 'sigmoid'), got {activation!r}"
+        )
+    if x.ndim < 2 or int(x.shape[-1]) != CAUSAL_WY_HEAD_DIM or x.dtype is not torch.bfloat16:
+        raise ValueError(
+            f"rms_norm_gated requires >=2D bfloat16 x [..., {CAUSAL_WY_HEAD_DIM}], "
+            f"got shape={tuple(x.shape)} dtype={x.dtype}"
+        )
+    if (
+        not isinstance(gate, torch.Tensor)
+        or gate.shape != x.shape
+        or gate.dtype is not torch.bfloat16
+        or gate.device != x.device
+    ):
+        raise ValueError(
+            f"rms_norm_gated requires bfloat16 gate matching x.shape={tuple(x.shape)} on {x.device}"
+        )
+    if (
+        not isinstance(weight, torch.Tensor)
+        or tuple(weight.shape) != (CAUSAL_WY_HEAD_DIM,)
+        or weight.dtype not in (torch.bfloat16, torch.float32)
+        or weight.device != x.device
+    ):
+        raise ValueError(
+            f"rms_norm_gated requires bfloat16/float32 weight [{CAUSAL_WY_HEAD_DIM}] on {x.device}"
+        )
+    if torch.is_grad_enabled() and (x.requires_grad or gate.requires_grad or weight.requires_grad):
+        return _RmsNormGatedFn.apply(x, gate, weight, float(eps), act)
+    if act == "sigmoid":
+        wire_w = weight if weight.is_contiguous() else weight.contiguous()
+    else:
+        wire_w = (
+            weight
+            if (weight.dtype is torch.bfloat16 and weight.is_contiguous())
+            else weight.to(dtype=torch.bfloat16).contiguous()
+        )
+    return sm100_gdn_gated_rms_norm_forward(x, gate, wire_w, float(eps), activation=act)
+
+
 __all__ = [
     "CAUSAL_WY_CHUNK",
     "CAUSAL_WY_HEAD_DIM",
@@ -954,6 +1088,7 @@ __all__ = [
     "causal_wy_gdn_decode_step",
     "causal_wy_gdn_prefill",
     "gdn_l2norm",
+    "rms_norm_gated",
 ]
 
 
