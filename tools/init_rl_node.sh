@@ -842,19 +842,26 @@ PY
 }
 
 verify_kernels_only_packages() {
-  "$env_python" - "$pinned_torch" <<'PY'
+  local skip_shared="${1:-0}"
+  "$env_python" - "$pinned_torch" "$skip_shared" <<'PY'
 from importlib import metadata
+from pathlib import Path
 import sys
 
+skip_shared = sys.argv[2] == "1"
 expected = {
-    "torch": sys.argv[1],
     "triton": None,
     "flash-attn-4": None,
     "nvidia-cutlass-dsl": None,
     "quack-kernels": None,
-    "deep-gemm": None,
-    "invariant-kernel": None,
 }
+if not skip_shared:
+    expected = {
+        "torch": sys.argv[1],
+        **expected,
+        "deep-gemm": None,
+        "invariant-kernel": None,
+    }
 bad = []
 for pkg, prefix in expected.items():
     try:
@@ -876,6 +883,26 @@ try:
     else:
         print("  [MISSING] deep_gemm missing patched bf16_gemm_nt entrypoint")
         bad.append("deep_gemm.bf16_gemm_nt")
+except (ImportError, OSError) as exc:
+    # During GPU-less docker build, libcuda.so.1 is not mounted; fall back to static wheel inspection.
+    if "libcuda.so" in str(exc):
+        try:
+            dg_dist = metadata.distribution("deep-gemm")
+            dg_files = [str(f) for f in (dg_dist.files or ())]
+            has_ext = any(f.endswith(".so") for f in dg_files)
+            init_py = Path(dg_dist.locate_file("deep_gemm/__init__.py"))
+            has_bf16 = init_py.is_file() and "bf16_gemm_nt" in init_py.read_text(encoding="utf-8", errors="ignore")
+            if has_ext and has_bf16:
+                print("  [OK]      deep_gemm installed with bf16_gemm_nt (no libcuda driver; static check)")
+            else:
+                print(f"  [MISSING] deep_gemm incomplete under static check (ext={has_ext}, bf16_gemm_nt={has_bf16})")
+                bad.append("deep_gemm")
+        except Exception as static_exc:
+            print(f"  [MISSING] deep_gemm static check failed: {static_exc}")
+            bad.append("deep_gemm")
+    else:
+        print(f"  [MISSING] import deep_gemm failed: {exc}")
+        bad.append("deep_gemm")
 except Exception as exc:
     print(f"  [MISSING] import deep_gemm failed: {exc}")
     bad.append("deep_gemm")
@@ -954,6 +981,9 @@ run_check() {
     if ! verify_patched_vllm_and_packages 1; then
       env_ok=0
     fi
+    if ! verify_kernels_only_packages 1; then
+      env_ok=0
+    fi
   else
     printf '  [MISSING] virtualenv interpreter not found: %s\n' "$env_python"
     env_ok=0
@@ -961,6 +991,15 @@ run_check() {
   if ((env_ok == 0)); then
     missing=1
     missing_steps+=("env")
+  fi
+  if [[ "$step" == "env" ]]; then
+    printf '\n'
+    if ((env_ok)); then
+      log "CHECK PASSED: environment (Python 3.12, patched vLLM, DeepGEMM, VeRL, VeOmni, FLA, invariant-kernel) is ready."
+      return 0
+    fi
+    log "CHECK INCOMPLETE: missing step(s): env"
+    return 1
   fi
 
   # 2. Assets check
@@ -1123,8 +1162,14 @@ step_env() {
   local sync_py="${python_bin:-3.12}"
 
   local sync_extra=()
+  local defer_verl=0
   if ((vllm_source_build)); then
     sync_extra+=(--no-install-package vllm)
+    # Defer verl until after prepare_vllm_release.py: verl ships a top-level
+    # regular `scripts/__init__.py` package that shadows vLLM's vendored
+    # DeepGEMM `scripts/` namespace directory during --no-build-isolation builds.
+    sync_extra+=(--no-install-package verl)
+    defer_verl=1
   fi
 
   if ((recreate)) && [[ -e "$venv_dir" || -L "$venv_dir" ]]; then
@@ -1172,11 +1217,13 @@ wanted_ver = sys.argv[2]
 packages = [p for p in lock["package"] if p["name"] == "vllm"]
 if len(packages) != 1 or packages[0].get("version") != wanted_ver:
     raise SystemExit(f"uv.lock must contain exactly vllm {wanted_ver}")
-if platform.machine().lower() not in {"x86_64", "amd64"}:
+machine = platform.machine().lower()
+arch_tag = {"x86_64": "x86_64", "amd64": "x86_64", "aarch64": "aarch64", "arm64": "aarch64"}.get(machine)
+if arch_tag is None:
     raise SystemExit(f"unsupported architecture: {platform.machine()}")
 wheels = [
     w for w in packages[0].get("wheels", ())
-    if "manylinux_2_28_x86_64" in w["url"] and "cp38-abi3" in w["url"]
+    if f"manylinux_2_28_{arch_tag}" in w["url"] and "cp38-abi3" in w["url"]
 ]
 if len(wheels) == 1:
     w = wheels[0]
@@ -1184,19 +1231,26 @@ if len(wheels) == 1:
 elif not wheels and "git" in packages[0].get("source", {}):
     print("__GIT_SOURCE__ - 0 -")
 else:
-    raise SystemExit("exact x86_64 vLLM base wheel absent from uv.lock")
+    raise SystemExit(f"exact {arch_tag} vLLM base wheel absent from uv.lock")
 PY
       )
       if [[ "$locked_vllm_url" == "__GIT_SOURCE__" ]]; then
         need_vllm_prefetch=0
         vllm_lock_git_source=1
+        sync_extra+=(--no-install-package vllm --no-install-package verl)
+        defer_verl=1
         locked_vllm_url=""
         locked_vllm_sha=""
         locked_vllm_size=""
         locked_vllm_filename=""
       fi
     else
-      locked_vllm_filename="vllm-${pinned_vllm}-cp38-abi3-manylinux_2_28_x86_64.whl"
+      local _arch_tag
+      case "$(uname -m)" in
+        aarch64|arm64) _arch_tag="aarch64" ;;
+        *) _arch_tag="x86_64" ;;
+      esac
+      locked_vllm_filename="vllm-${pinned_vllm}-cp38-abi3-manylinux_2_28_${_arch_tag}.whl"
     fi
     if ((need_vllm_prefetch)); then
       downloaded_wheel="$effective_artifact_dir/inputs/$locked_vllm_filename"
@@ -1226,7 +1280,7 @@ PY
     --extra test
     --extra qualification
     --no-install-package deep-gemm
-    "${sync_extra[@]}"
+    ${sync_extra[@]+"${sync_extra[@]}"}
     --link-mode copy
     --python "$sync_py"
   )
@@ -1346,11 +1400,13 @@ wanted_ver = sys.argv[2]
 packages = [p for p in lock["package"] if p["name"] == "vllm"]
 if len(packages) != 1 or packages[0].get("version") != wanted_ver:
     raise SystemExit(f"uv.lock must contain exactly vllm {wanted_ver}")
-if platform.machine().lower() not in {"x86_64", "amd64"}:
+machine = platform.machine().lower()
+arch_tag = {"x86_64": "x86_64", "amd64": "x86_64", "aarch64": "aarch64", "arm64": "aarch64"}.get(machine)
+if arch_tag is None:
     raise SystemExit(f"unsupported architecture: {platform.machine()}")
 wheels = [
     w for w in packages[0].get("wheels", ())
-    if "manylinux_2_28_x86_64" in w["url"] and "cp38-abi3" in w["url"]
+    if f"manylinux_2_28_{arch_tag}" in w["url"] and "cp38-abi3" in w["url"]
 ]
 if len(wheels) == 1:
     w = wheels[0]
@@ -1358,7 +1414,7 @@ if len(wheels) == 1:
 elif not wheels and "git" in packages[0].get("source", {}):
     print("__GIT_SOURCE__ - 0 -")
 else:
-    raise SystemExit("exact x86_64 vLLM base wheel absent from uv.lock")
+    raise SystemExit(f"exact {arch_tag} vLLM base wheel absent from uv.lock")
 PY
         )
         if [[ "$locked_vllm_url" == "__GIT_SOURCE__" ]]; then
@@ -1388,13 +1444,46 @@ PY
     run_cmd uv pip install --python "$env_python" --no-deps --link-mode copy "${build_frontends[@]}"
     run_cmd "$env_python" "$repo_root/tools/release/prepare_vllm_release.py" \
       --python "$env_python" \
-      "${release_build_args[@]}" \
+      ${release_build_args[@]+"${release_build_args[@]}"} \
       --work-root "$effective_artifact_dir/release-work" \
       --wheel-dir "$effective_artifact_dir/wheels" \
       --install-python "$env_python" \
       --output-manifest "$effective_artifact_dir/build-manifest.json"
     run_cmd uv pip uninstall --python "$env_python" \
       cmake semantic-version setuptools-rust setuptools-scm vcs-versioning wheel
+  fi
+
+  if ((defer_verl)); then
+    if ((dry_run)); then
+      log "[dry-run] install locked verl==${pinned_verl} wheel from uv.lock (--no-deps)"
+    else
+      mkdir -p "$effective_artifact_dir/inputs"
+      read -r locked_verl_url locked_verl_sha locked_verl_size locked_verl_filename < <(
+        "$env_python" - "$repo_root/uv.lock" "$pinned_verl" <<'PY'
+import sys
+import tomllib
+from pathlib import Path
+from urllib.parse import urlsplit
+
+lock = tomllib.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+wanted_ver = sys.argv[2]
+packages = [p for p in lock["package"] if p["name"] == "verl"]
+if len(packages) != 1 or packages[0].get("version") != wanted_ver:
+    raise SystemExit(f"uv.lock must contain exactly verl {wanted_ver}")
+wheels = list(packages[0].get("wheels", ()))
+if len(wheels) != 1:
+    raise SystemExit(f"expected exactly one locked verl wheel in uv.lock, found {len(wheels)}")
+w = wheels[0]
+print(w["url"], w["hash"].removeprefix("sha256:"), w["size"], Path(urlsplit(w["url"]).path).name)
+PY
+      )
+      local verl_wheel="$effective_artifact_dir/inputs/$locked_verl_filename"
+      log "installing deferred locked verl wheel ($locked_verl_filename)"
+      curl --fail --location --retry 3 --output "$verl_wheel" "$locked_verl_url"
+      [[ "$(sha256_file "$verl_wheel")" == "$locked_verl_sha" ]] || die "verl wheel SHA-256 mismatch"
+      [[ "$(stat -c '%s' "$verl_wheel")" == "$locked_verl_size" ]] || die "verl wheel size mismatch"
+      run_cmd uv pip install --python "$env_python" --no-deps --link-mode copy "$verl_wheel"
+    fi
   fi
 
   local need_fla_install=1

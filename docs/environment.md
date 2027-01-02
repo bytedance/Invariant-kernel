@@ -22,7 +22,7 @@ an existing virtualenv, or any file outside the repository checkout.
 | Python | 3.12 (`>=3.12,<3.13`), including headers | CPython 3.12.16 |
 | uv | on `PATH` | 0.12.18 |
 | CUDA toolkit | complete toolkit with `nvcc`; the runtime alone is not enough | 13.1, `nvcc` V13.1.115, at `/usr/local/cuda-13.1` |
-| Other tools | `git`, `curl`, `bash`, `sha256sum`, `realpath` | Debian packages |
+| Other tools | `git`, `curl`, `bash`, `sha256sum`, `realpath`, `libdw-dev`, `libnuma-dev` (for vLLM source builds) | Debian packages |
 | Network | pypi.org / files.pythonhosted.org, github.com | |
 | Disk | local disk for the environment, downloads, builds and JIT caches | about 22 GB after the build; JIT caches grow on first use |
 
@@ -81,6 +81,26 @@ project wheel, and verifies pinned packages, patched vLLM compatibility seams, t
 smoke tests (`bash tools/init_rl_node.sh --check` re-runs the read-only environment,
 asset, and cache checks). Place virtual environments and compiler/JIT caches on local
 SSD rather than NAS-backed storage.
+
+### Docker (`docker/Dockerfile`)
+
+Thin wrapper over `nvidia/cuda:13.0.3-devel-ubuntu24.04` (override via `--build-arg BASE_IMAGE=...`)
+delegating to `tools/init_rl_node.sh --step env` into `/opt/invariant-kernel`:
+
+```bash
+docker build -f docker/Dockerfile --build-arg TORCH_CUDA_ARCH_LIST="10.0a" -t invariant-kernel:sm100 .
+# Precompiled vLLM wheel: --build-arg VLLM_SOURCE_BUILD=0
+# Standalone kernels only: --build-arg KERNELS_ONLY=1
+```
+
+Layer onto a custom cluster base image via multi-stage copy:
+
+```dockerfile
+FROM <your-cluster-base-image>
+COPY --from=invariant-kernel:sm100 /opt/invariant-kernel /opt/invariant-kernel
+ENV VIRTUAL_ENV="/opt/invariant-kernel/venv" \
+    PATH="/opt/invariant-kernel/venv/bin:${PATH}"
+```
 
 ## 4. Using and checking an environment
 
